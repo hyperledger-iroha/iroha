@@ -134,6 +134,8 @@ isi "iroha.upgrade" where
     "crates/iroha_core/src/runtime/catalog/global_foundation.rs::const SORAFS_RELIABILITY: Recipe",
     "crates/iroha_core/src/runtime/catalog/global_foundation.rs::const CITIZEN_REFERENDA: Recipe",
     "crates/iroha_core/src/runtime/catalog/global_foundation.rs::const SCCP_CITIZEN_REFERENDA: Recipe",
+    "crates/iroha_core/src/runtime/catalog/global_foundation.rs::const NPOS_ELECTION: Recipe",
+    "crates/iroha_core/src/runtime/catalog/global_foundation.rs::const STAKING_COMMISSION: Recipe",
     "crates/iroha_core/src/runtime/catalog/global_foundation.rs::const RECIPES",
     "crates/iroha_core/src/runtime/catalog/global_foundation.rs::pub(super) fn compile_global_foundations(",
     "crates/iroha_core/src/runtime/lifecycle_activation.rs::pub(crate) fn owns_global_foundation(",

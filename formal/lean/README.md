@@ -49,6 +49,18 @@ the original prepared self-bond floor. The [opening examples](Iroha/Isi/Witness/
 exercise both directions of that threshold, a submitted slash and renewal
 after a cancelled attempt. Signature and seat proof verification are inputs.
 
+The [registration model](Iroha/Isi/Finance/StakingRegistration.lean) checks
+whether new delegation contracts must include a limit or specify commission
+alone. [Nomination admission](Iroha/Isi/Finance/StakingFunded.lean) checks the
+nominator's consent against the retained contract. The theorem
+`admitNomination_retains_contract` shows that a change to the registration
+selection alone leaves this check unchanged. The
+[staking witnesses](Iroha/Isi/Witness/Staking.lean) cover both registration
+rules, the inclusive cap, and pending withdrawals of delegated and self stake.
+The models assume canonical metadata decoding, a checked selection and
+consistent custody rows. Snapshot validation and Rust refinement remain
+separate checks.
+
 ## Private settlement capsule padding
 
 The [padding model](Iroha/Isi/Privacy/SettlementPadding.lean) covers the two
@@ -129,7 +141,11 @@ deployment-bootstrap purpose and four distinct validator statements. Negative co
 missing Confirmation, a substituted proposal, an ineligible purpose, an unavailable receipt owner,
 a changed head and a missing validator. Separate ISI models cover proposal creation, baseline
 Parliament instructions, child-root administrator thresholds and nonces, and permanent retirement.
-The Taira bootstrap schedule has its own one-use certificate and handler in the ISI catalog.
+The SORA Parliament bootstrap schedule has its own one-use certificate and handler in the ISI catalog.
+The deployment check for this schedule includes the Taira ledger beginning with `2536`.
+For that ledger the certificate predicate assumes the exact chain, decision digest, predecessor,
+notice and proposer digest checked by Rust. The other Taira schedules have their own narrower
+deployment checks. Neither public genesis contains a candidate testing grant.
 An ordinary runtime proposer needs the explicit permission. The bootstrap exception admits only
 the operator named by a retained certificate whose exact change and notice match the activated
 row at or before the current height (`BootstrapAuthority.proposer_requires_activated_plan`).

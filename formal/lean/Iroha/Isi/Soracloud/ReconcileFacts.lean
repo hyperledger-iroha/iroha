@@ -185,6 +185,8 @@ theorem reconcile_spec {s s' : State} (h : s.reconcile = some s') :
       s' = { s with inrou := { hosts := s.sweptHosts, placements := lookupRecord rs
                                runtime := keepRuntime rs s.inrou.runtime } } := by
   unfold State.reconcile at h
+  split at h
+  · cases h
   simp only [Option.bind_eq_bind, Option.bind_eq_some_iff] at h
   obtain ⟨cs, hc, reserved, hr, rs, hp, h⟩ := h
   split at h
@@ -237,14 +239,34 @@ theorem reconcile_hosts {s s' : State} (h : s.reconcile = some s') :
     rw [Host.withdraw_ended] at hc
     cases hc
 
-/-- A sweep keeps the signing time of every advert that can still refuse a live one. -/
+/-- Under the original owner only live bound hosts and explicit withdrawals survive. -/
+theorem reconcile_baseline {s s' : State} (h : s.reconcile = some s')
+    (hs : s.env.inrouWatermarks = some false) :
+    ∀ x ∈ s'.inrou.hosts, x.withdrawn = false →
+      x.canHost s.env.nowMs = true ∧ s.env.peerBound x.validator x.peer = true := by
+  obtain ⟨_, _, _, _, _, _, _, rfl⟩ := reconcile_spec h
+  intro x hx hw
+  obtain ⟨y, hy, hxy⟩ := List.mem_map.1 (show x ∈ s.sweptHosts from hx)
+  by_cases hb : s.env.peerBound y.validator y.peer = true
+  · rw [if_pos hb] at hxy
+    subst hxy
+    simpa [Env.keepAdvert, hs, hw] using (List.mem_filter.1 hy).2
+  · rw [if_neg hb] at hxy
+    subst hxy
+    simp [Host.withdrawn, Host.withdraw] at hw
+
+/-- The adopted owner retains every unlapsed watermark. Explicit withdrawals have that
+protection under both owners, even if the peer binding has ended. -/
 theorem reconcile_watermark {s s' : State} (h : s.reconcile = some s') :
     ∀ x ∈ s.inrou.hosts, x.lapsed s.env.nowMs = false →
+      (s.env.inrouWatermarks = some true ∨ x.withdrawn = true) →
       ∃ y ∈ s'.inrou.hosts, y.validator = x.validator ∧ y.advertisedAt = x.advertisedAt := by
   obtain ⟨_, _, _, _, _, _, _, rfl⟩ := reconcile_spec h
-  intro x hx hl
+  intro x hx hl hp
+  have hk : s.env.keepAdvert x = true := by
+    rcases hp with hp | hp <;> simp [Env.keepAdvert, hp, hl]
   refine ⟨if s.env.peerBound x.validator x.peer = true then x else x.withdraw,
-    List.mem_map.2 ⟨x, List.mem_filter.2 ⟨hx, by simp [hl]⟩, rfl⟩, ?_⟩
+    List.mem_map.2 ⟨x, List.mem_filter.2 ⟨hx, hk⟩, rfl⟩, ?_⟩
   split <;> exact ⟨rfl, rfl⟩
 
 /-! ## A retained slot keeps its host -/

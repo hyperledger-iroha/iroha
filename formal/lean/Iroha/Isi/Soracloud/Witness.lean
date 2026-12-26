@@ -27,7 +27,8 @@ def deployment : Deployment :=
     active := none, last := none, lease := none, volumes := [] }
 
 def env : Env :=
-  { height := 5, servicePermissionActive := true, rawMs := 1000, txHash := some 9, validators := []
+  { height := 5, servicePermissionActive := true, inrouWatermarks := some false
+    rawMs := 1000, txHash := some 9, validators := []
     feePolicy := none
     scopeOf := fun _ => .global, transferPlan := fun _ _ _ _ => none, drainGraceMs := 0
     maxPlaintextBytes := 0, maxChunks := 0, pins := fun _ => none, resolveAsset := fun _ => none

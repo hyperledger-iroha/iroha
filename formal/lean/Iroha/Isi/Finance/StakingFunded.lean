@@ -101,9 +101,26 @@ structure BondDelta where
   validator : Validator
   share : Share
 
-def admitNomination (s : State) (v : Validator) (consent : Nat) : Except Err Unit := do
-  let commission ← get (← delegationTerms s v.metadata)
-  check ((← delegationTerms s consent) == some commission)
+/-- Check exact consent before consulting custody. Only a bounded contract
+needs the held balance. Subtract active and pending self stake to leave
+every nomination, including pending withdrawals, charged against its limit. -/
+def admitNomination (s : State) (v : Validator) (x : BondRequest) : Except Err Unit := do
+  let terms ← get (← delegationTerms s v.metadata)
+  check ((← delegationTerms s x.metadata) == some terms)
+  let some limit := terms.limit | return ()
+  let (_,held) ← get (s.custody v.key)
+  let delegated ← subQuantity held v.selfStake
+  let own := s.shares.lookup (v.key.1,v.key.2,v.key.2)
+  let pending := (own.map Share.pending).getD []
+  let delegated ← pending.foldlM (init := delegated) fun z (_,u) => subQuantity z u.amount
+  check ((← addQuantity delegated x.amount) <= limit * nanoXor)
+
+/-- Changing the owner of new registrations alone cannot change admission
+against an existing tenure. -/
+theorem admitNomination_retains_contract (s : State) (v : Validator) (x : BondRequest)
+    (selection : Option Bool) :
+    admitNomination {s with commissionOnly := selection} v x = admitNomination s v x := by
+  rfl
 
 /-- Each retained assignment separates adjacent mature starts when it includes the
 earlier start alone. Coalesce the newest remaining run of at least two starts. -/
@@ -174,7 +191,7 @@ def bondDelta (s : State) (l : Ledger) (x : BondRequest) : Except Err BondDelta 
   let bonded ← addQuantity sh.bonded x.amount
   if x.key.2.2 != k.2 then
     nominationFloor s bonded
-    admitNomination s v x.metadata
+    admitNomination s v x
   let lots ← depositLots s v sh x.amount
   verifyPlan s x.plan src dst x.amount (.bond v.activation v.peer)
   return ⟨src,dst,v,{sh with bonded, lots, metadata := x.metadata}⟩
@@ -240,7 +257,8 @@ isi "iroha.instruction.v1::staking::BondPublicLaneStake" where
     "crates/iroha_core/src/smartcontracts/isi/staking_delegation.rs::pub(super) fn check_minimum(",
     "crates/iroha_core/src/smartcontracts/isi/staking_delegation.rs::pub(super) fn admit(",
     "crates/iroha_core/src/smartcontracts/isi/staking_delegation.rs::pub(super) fn registered_terms(",
-    "crates/iroha_data_model/src/nexus/staking/delegation.rs::pub fn read(",
+    "crates/iroha_core/src/smartcontracts/isi/staking_delegation.rs::pub(super) fn check_capacity(",
+    "crates/iroha_data_model/src/nexus/staking/delegation.rs::impl DelegationContract {",
     "crates/iroha_core/src/smartcontracts/isi/staking_delegation.rs::pub(super) fn deposit(",
     "crates/iroha_core/src/smartcontracts/isi/staking_delegation.rs::fn compact_mature_lots(",
     "crates/iroha_core/src/sumeragi/lanes/custody.rs::pub(crate) fn retained_stake_cuts(",

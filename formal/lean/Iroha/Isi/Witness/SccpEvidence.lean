@@ -55,12 +55,28 @@ def base : State Unit where
   selfClaim := false
   pol := ()
 
-/-- The signed genesis block initializes SCCP with route 1 and its escrow account 100. -/
+def genesis (selection : Option FoundingSelection) : World (GState Unit) :=
+  ⟨emptyLedger, noAuthz, ⟨base, true, some 4, fun _ => true, true, fun _ => true,
+    none, none, selection, fun n => ⟨99 + n⟩⟩⟩
+
+/-- The signed baseline initializes the four routes, beginning with domain 1 and escrow 100. -/
 theorem initialize_succeeds :
-    (Initialize.exec [(1, ⟨100⟩)] ⟨true, 1, 100, 0⟩ 5).succeeds
-      ⟨emptyLedger, noAuthz, ⟨base, true, some 4, fun _ => true, true, fun _ => true, none, none⟩⟩
-      = true := by decide +kernel
+    (Initialize.exec ⟨true, 1, 100, 0⟩ 5).succeeds (genesis (some .other)) = true := by
+  decide +kernel
 witness "iroha.instruction.v1::sccp::InitializeSccpV1" := initialize_succeeds
+
+/-- An existing KUSD escrow conflicts with both signed SCCP foundations but leaves the four
+original registrations alone. An unavailable catalog cannot substitute the baseline. -/
+theorem signed_inventory :
+    let init := Initialize.exec (P := Unit) ⟨true, 1, 100, 0⟩ 5
+    let occupied := fun f => { genesis (some f) with
+      ledger := { emptyLedger with account := fun a => a == ⟨106⟩ } }
+    init.succeeds (genesis (some .sccp)) = true ∧
+    init.succeeds (genesis (some .sccpCitizen)) = true ∧
+    init.succeeds (occupied .other) = true ∧
+    init.succeeds (occupied .sccp) = false ∧
+    init.succeeds (occupied .sccpCitizen) = false ∧
+    init.succeeds (genesis none) = false := by decide +kernel
 
 /-- Revision 0 is quarantined. Local time has passed the earliest closure at 2000,
 but the rate is still open and proof 6 is exactly at the finalized source cut. -/

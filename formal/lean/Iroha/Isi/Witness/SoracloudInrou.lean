@@ -86,6 +86,34 @@ theorem withdrawal_fences :
     (InrouHost.Withdraw.exec validator ⟨validator, 2, fun _ => true⟩).succeeds placed = false := by
   decide +kernel
 
+/-- A validator's advert at the supplied block time, with no other deployments. -/
+def sweepInput (selected : Option Bool) (now : Nat) (bound : Bool) (h : Host) : W :=
+  { world with fam := { state with
+      env := { irEnv with
+        inrouWatermarks := selected, rawMs := now
+        validators := if bound then irEnv.validators else [] }
+      svc := { state.svc with deployments := [] }
+      inrou := { state.inrou with hosts := [h] } } }
+
+def swept (retain : Bool) (now : Nat) (bound : Bool) (h : Host) : Option (List Host) :=
+  match (InrouHost.Reconcile.exec alice).run (sweepInput (some retain) now bound h) with
+  | .ok (_, w) => some w.fam.inrou.hosts
+  | .error _ => none
+
+/-- The original binding prunes expired or unbound adverts. The adopted one keeps the signing
+time until the last possible expiry. Both owners keep an explicit withdrawal for that interval. -/
+theorem selected_sweep :
+    swept false 282000 true host = some [] ∧
+    swept true 282000 true host = some [host] ∧
+    swept false 1000 false host = some [] ∧
+    swept true 1000 false host = some [host.withdraw] ∧
+    swept false 282000 false host.withdraw = some [host.withdraw] ∧
+    swept true 282000 false host.withdraw = some [host.withdraw] ∧
+    swept true 3600001 true host = some [] ∧
+    swept false 3600001 true host.withdraw = some [] ∧
+    (InrouHost.Reconcile.exec alice).succeeds (sweepInput none 1000 true host) = false := by
+  decide +kernel
+
 /-- The replica opens its first usage checkpoint of lease epoch 1. -/
 def report : Usage.Report := ⟨9, 1, 1, 77, 1, 5, 0, false, true, true⟩
 
