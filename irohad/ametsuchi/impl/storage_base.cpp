@@ -5,7 +5,9 @@
 
 #include "ametsuchi/impl/storage_base.hpp"
 
+#include <algorithm>
 #include <utility>
+#include <vector>
 
 #include "ametsuchi/impl/block_index_impl.hpp"
 #include "ametsuchi/impl/peer_query_wsv.hpp"
@@ -19,6 +21,7 @@
 #include "logger/logger.hpp"
 #include "logger/logger_manager.hpp"
 #include "main/subscription.hpp"
+#include "common/std_format.hpp"
 
 namespace iroha::ametsuchi {
 
@@ -70,7 +73,6 @@ namespace iroha::ametsuchi {
         log_(log_manager_->getLogger()),
         ledger_state_(std::move(ledger_state)),
         prepared_blocks_enabled_(prepared_blocks_enabled),
-        block_is_prepared_(false),
         prepared_block_name_(prepared_block_name) {}
 
   StorageBase::StoreBlockResult StorageBase::storeBlock(
@@ -83,7 +85,8 @@ namespace iroha::ametsuchi {
   }
 
   bool StorageBase::preparedCommitEnabled() const {
-    return prepared_blocks_enabled_ and block_is_prepared_;
+    return prepared_blocks_enabled_
+        and prepared_state_ == PreparedState::kPrepared;
   }
 
   StorageBase::~StorageBase() {}
@@ -95,48 +98,110 @@ namespace iroha::ametsuchi {
     IROHA_EXPECTED_TRY_GET_VALUE(
         mutable_storage, createMutableStorage(std::move(command_executor)));
     const bool is_inserted = mutable_storage->apply(block);
-    commit(std::move(mutable_storage));
-    if (is_inserted) {
-      return {};
-    }
-    return "Stateful validation failed.";
+    if (!is_inserted)
+      return "Stateful validation failed.";
+    IROHA_EXPECTED_ERROR_CHECK(commit(std::move(mutable_storage)));
+    return {};
   }
 
   CommitResult StorageBase::commit(
       std::unique_ptr<MutableStorage> mutable_storage) {
-    auto old_height = blockStore()->size();
-    IROHA_EXPECTED_TRY_GET_VALUE(
-        result, std::move(*mutable_storage).commit(*blockStore()));
-    ledgerState(result.ledger_state);
-    auto new_height = blockStore()->size();
-    for (auto height = old_height + 1; height <= new_height; ++height) {
-      auto maybe_block = blockStore()->fetch(height);
-      if (not maybe_block) {
-        return fmt::format("Failed to fetch block {}", height);
+    auto idle = PreparedState::kNone;
+    if (not prepared_state_.compare_exchange_strong(
+            idle, PreparedState::kCommitting)) {
+      return "Transaction unresolved. Recover the WSV before committing.";
+    }
+    const auto previous = ledgerState();
+    auto outcome = std::move(*mutable_storage).commit(*blockStore());
+    if (expected::hasError(outcome)) {
+      auto error = std::move(outcome).assumeError();
+      if (not error.outcome_unknown) {
+        prepared_state_ = PreparedState::kNone;
       }
-      callback_(*std::move(maybe_block));
+      return std::move(error.message);
+    }
+    auto result = std::move(outcome).assumeValue();
+    ledgerState(result.ledger_state);
+    prepared_state_ = PreparedState::kNone;
+    // The restorer's no-op staging store reindexes existing blocks without
+    // publishing them as new commits.
+    if (result.block_storage->size() != 0) {
+      IROHA_EXPECTED_ERROR_CHECK(notifyCommittedBlocks(
+          *blockStore(), *result.block_storage,
+          previous ? (*previous)->top_block_info.height : 0,
+          result.ledger_state->top_block_info.height, callback_));
     }
     return expected::makeValue(std::move(result.ledger_state));
   }
 
-  void StorageBase::prepareBlockImpl(std::unique_ptr<TemporaryWsv> wsv,
-                                     DatabaseTransaction &db_context) {
+  expected::Result<void, std::string> notifyCommittedBlocks(
+      const BlockStorage &persistent, const BlockStorage &staged,
+      shared_model::interface::types::HeightType previous,
+      shared_model::interface::types::HeightType top,
+      const CommitCallback &notify) {
+    using shared_model::interface::types::HeightType;
+    while (previous < top) {
+      const size_t count = std::min<HeightType>(top - previous, kBlockFetchBatchSize);
+      std::vector<HeightType> batch;
+      batch.reserve(count);
+      for (size_t i = 0; i < count; ++i)
+        batch.push_back(++previous);
+      auto blocks = persistent.fetchBlocks(batch);
+      for (auto height : batch) {
+        auto it = blocks.find(height);
+        if (it != blocks.end()) {
+          notify(std::move(it->second));
+        } else if (auto block = staged.fetch(height)) {
+          notify(std::move(*block));
+        } else {
+          return std::format("Committed block {} unavailable in persistent and staged storage", height);
+        }
+      }
+    }
+    return {};
+  }
+
+  void StorageBase::prepareBlockImpl(
+      std::unique_ptr<TemporaryWsv> wsv,
+      const shared_model::interface::Block &block,
+      WsvCommand &wsv_command,
+      std::unique_ptr<Indexer> indexer) {
     if (not prepared_blocks_enabled_) {
       log()->warn("prepared blocks are not enabled");
       return;
     }
-    if (block_is_prepared_) {
-      log()->warn(
-          "Refusing to add new prepared state, because there already is one. "
-          "Multiple prepared states are not yet supported.");
+    auto idle = PreparedState::kNone;
+    if (not prepared_state_.compare_exchange_strong(
+            idle, PreparedState::kPreparing)) {
+      log()->warn("Another transaction is already in progress");
     } else {
+      bool prepare_attempted = false;
       try {
-        db_context.prepare(prepared_block_name_);
-        block_is_prepared_ = true;
+        // Restart uses this tip to decide which persistent blocks to replay.
+        // Make it durable at exactly the same point as the balance changes.
+        prepared_top_ = TopBlockInfo{block.height(), block.hash()};
+        BlockIndexImpl block_index(
+            std::move(indexer),
+            logManager()->getChild("BlockIndex")->getLogger());
+        if (not block_index.index(block)) {
+          prepared_state_ = PreparedState::kNone;
+          return;
+        }
+        if (auto e = expected::resultToOptionalError(
+                wsv_command.setTopBlockInfo(prepared_top_))) {
+          log()->warn("failed to prepare block tip: {}", e.value());
+          prepared_state_ = PreparedState::kNone;
+          return;
+        }
+        prepare_attempted = true;
+        wsv->getDbTransaction().prepare(prepared_block_name_);
       } catch (const std::exception &e) {
+        prepared_state_ = prepare_attempted ? PreparedState::kPrepareUncertain
+                                            : PreparedState::kNone;
         log()->warn("failed to prepare state: {}", e.what());
+        return;
       }
-
+      prepared_state_ = PreparedState::kPrepared;
       log()->info("state prepared successfully");
     }
   }
@@ -144,38 +209,32 @@ namespace iroha::ametsuchi {
   CommitResult StorageBase::commitPreparedImpl(
       std::shared_ptr<const shared_model::interface::Block> block,
       DatabaseTransaction &db_context,
-      WsvCommand &wsv_command,
-      WsvQuery &wsv_query,
-      std::unique_ptr<Indexer> indexer) {
+      WsvQuery &wsv_query) {
     if (not prepared_blocks_enabled_) {
       return expected::makeError(
           std::string{"prepared blocks are not enabled"});
     }
 
-    if (not block_is_prepared_) {
+    if (prepared_state_ != PreparedState::kPrepared) {
       return expected::makeError("there are no prepared blocks");
+    }
+
+    if (block->height() != prepared_top_.height
+        or block->hash() != prepared_top_.top_hash) {
+      return "Block does not match the prepared state.";
     }
 
     log()->info("applying prepared block");
 
     try {
       if (not blockStore()->insert(block)) {
-        return fmt::format("Failed to insert block {}", *block);
+        return std::format("Failed to insert block {}", *block);
       }
 
+      // From here on a retry must never execute this block again against
+      // the old ledger state, even if the database reply is lost.
+      prepared_state_ = PreparedState::kCommitting;
       db_context.commitPrepared(prepared_block_name_);
-      BlockIndexImpl block_index(
-          std::move(indexer),
-          logManager()->getChild("BlockIndex")->getLogger());
-      block_index.index(*block);
-      block_is_prepared_ = false;
-
-      if (auto e = expected::resultToOptionalError(wsv_command.setTopBlockInfo(
-              TopBlockInfo{block->height(), block->hash()}))) {
-        throw std::runtime_error(e.value());
-      }
-
-      callback_(block);
 
       boost::optional<
           std::vector<std::shared_ptr<shared_model::interface::Peer>>>
@@ -184,16 +243,18 @@ namespace iroha::ametsuchi {
       for (auto &peer_list : opt_ledger_peers)
         if (!peer_list)
           return expected::makeError(
-              std::string{"Failed to get ledger peers! Will retry."});
+              std::string{"Prepared block committed, but ledger peers are unavailable."});
 
       ledgerState(
           std::make_shared<const LedgerState>(std::move(*(opt_ledger_peers[0])),
                                               std::move(*(opt_ledger_peers[1])),
                                               block->height(),
                                               block->hash()));
+      prepared_state_ = PreparedState::kNone;
+      callback_(block);
       return expected::makeValue(ledgerState().value());
     } catch (const std::exception &e) {
-      std::string msg(fmt::format("failed to apply prepared block {}: {}",
+      std::string msg(std::format("failed to apply prepared block {}: {}",
                                   block->hash().hex(),
                                   e.what()));
       return expected::makeError(msg);

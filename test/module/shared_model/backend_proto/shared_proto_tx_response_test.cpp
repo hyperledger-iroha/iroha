@@ -10,7 +10,7 @@
 #include <gtest/gtest.h>
 #include <boost/range/algorithm/for_each.hpp>
 #include <boost/range/irange.hpp>
-#include <boost/variant.hpp>
+#include <variant>
 #include "cryptography/hash.hpp"
 
 /**
@@ -20,7 +20,7 @@
  */
 TEST(ProtoTxResponse, TxResponseLoad) {
   iroha::protocol::ToriiResponse response;
-  const std::string hash = "123";
+  const std::string hash(64, 'a');
   response.set_tx_hash(hash);
   auto desc = response.GetDescriptor();
   auto tx_status = desc->FindFieldByName("tx_status");
@@ -29,10 +29,10 @@ TEST(ProtoTxResponse, TxResponseLoad) {
   ASSERT_NE(nullptr, tx_status_enum);
 
   boost::for_each(boost::irange(0, tx_status_enum->value_count()), [&](auto i) {
-    response.GetReflection()->SetEnumValue(
-        &response, tx_status, tx_status_enum->value(i)->number());
+    const auto status = tx_status_enum->value(i)->number();
+    response.GetReflection()->SetEnumValue(&response, tx_status, status);
     auto model_response = shared_model::proto::TransactionResponse(response);
-    ASSERT_EQ(i, model_response.get().which());
+    ASSERT_EQ(i, model_response.get().index());
     ASSERT_EQ(model_response.transactionHash(),
               shared_model::crypto::Hash::fromHexString(hash));
   });
@@ -48,7 +48,7 @@ TEST(TxResponse, SafeToReadFromMultipleThreads) {
   // it usually throws a SIGSEGV during the first twenty iterations
   for (int counter = 0; counter < repetitions; ++counter) {
     iroha::protocol::ToriiResponse response;
-    const std::string hash = "123";
+    const std::string hash(64, 'a');
     response.set_tx_hash(hash);
     response.set_tx_status(iroha::protocol::TxStatus::COMMITTED);
     auto model_response = shared_model::proto::TransactionResponse(response);

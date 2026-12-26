@@ -42,6 +42,9 @@ namespace iroha {
           const PostgresOptions &options,
           bool skip_schema_check = false);
 
+      /// Writer-only upgrade; read-only comparison must never migrate a WSV.
+      static expected::Result<void, std::string> ensureBurrowTopicOrder(PoolWrapper &pool);
+
       static expected::Result<std::shared_ptr<PoolWrapper>, std::string>
       prepareConnectionPool(
           const ReconnectionStrategyFactory &reconnection_strategy_factory,

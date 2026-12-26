@@ -5,7 +5,7 @@
 
 #include <gtest/gtest.h>
 
-#include <boost/variant.hpp>
+#include <variant>
 #include <chrono>
 #include <thread>
 
@@ -436,7 +436,12 @@ TEST_P(BatchPipelineTest, SemisignedAtomicBatch) {
   batch = addSignaturesFromKeyPairs(batch, 0, kFirstUserKeypair);
   auto firstTxHash = batch->transactions()[0]->hash();
 
-  IntegrationTestFramework itf(2, std::get<StorageType>(GetParam()));
+  IntegrationTestFramework itf(2,
+                               std::get<StorageType>(GetParam()),
+                               boost::none,
+                               iroha::StartupWsvDataPolicy::kDrop,
+                               true,
+                               true);
   prepareState(itf, "10.0", "20.0")
       .sendTxAwait(raiseFirstUserQuorum(), CHECK_TXS_QUANTITY(1))
       .sendTxSequence(batchToSequence(batch))
@@ -472,7 +477,12 @@ TEST_P(BatchPipelineTest, CommitAtomicBatchStepByStepSigning) {
   auto batch1 = addSignaturesFromKeyPairs(batch, 0, kFirstUserKeypair);
   auto firstTxHash = batch->transactions()[0]->hash();
 
-  IntegrationTestFramework itf(2, std::get<StorageType>(GetParam()));
+  IntegrationTestFramework itf(2,
+                               std::get<StorageType>(GetParam()),
+                               boost::none,
+                               iroha::StartupWsvDataPolicy::kDrop,
+                               true,
+                               true);
   prepareState(itf, "10.0", "20.0")
       .sendTxAwait(raiseFirstUserQuorum(), CHECK_TXS_QUANTITY(1))
       .sendTxSequence(batchToSequence(batch1))

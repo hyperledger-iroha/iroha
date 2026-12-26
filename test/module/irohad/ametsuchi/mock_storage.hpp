@@ -9,6 +9,7 @@
 #include "ametsuchi/storage.hpp"
 
 #include <gmock/gmock.h>
+#include "interfaces/iroha_internal/block.hpp"
 #include "ametsuchi/block_storage_factory.hpp"
 #include "ametsuchi/mutable_storage.hpp"
 #include "ametsuchi/temporary_wsv.hpp"
@@ -65,11 +66,15 @@ namespace iroha {
           getLedgerState,
           boost::optional<std::shared_ptr<const iroha::LedgerState>>());
       MOCK_METHOD0(freeConnections, void());
-      MOCK_METHOD1(prepareBlock_, void(std::unique_ptr<TemporaryWsv> &));
+      MOCK_METHOD2(prepareBlock_,
+                   void(std::unique_ptr<TemporaryWsv> &,
+                        const shared_model::interface::Block &));
 
-      void prepareBlock(std::unique_ptr<TemporaryWsv> wsv) override {
+      void prepareBlock(
+          std::unique_ptr<TemporaryWsv> wsv,
+          const shared_model::interface::Block &block) override {
         // gmock workaround for non-copyable parameters
-        prepareBlock_(wsv);
+        prepareBlock_(wsv, block);
       }
 
       CommitResult commit(std::unique_ptr<MutableStorage> storage) override {

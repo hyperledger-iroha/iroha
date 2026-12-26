@@ -47,7 +47,6 @@ target_link_libraries(flat_file_storage
     shared_model_proto_backend
     logger
     Boost::boost
-    Boost::filesystem
     Boost::iostreams
     )
 
@@ -125,6 +124,7 @@ target_link_libraries(proto_specific_query_executor
     )
 
 add_library(ametsuchi
+    impl/account_detail_json.cpp
     impl/storage_base.cpp
     impl/storage_impl.cpp
     impl/rocksdb_storage_impl.cpp
@@ -142,6 +142,7 @@ add_library(ametsuchi
     impl/rocksdb_settings_query.cpp
     impl/rocksdb_block_query.cpp
     impl/executor_common.cpp
+    impl/receipt_transaction.cpp
     impl/command_executor.cpp
     impl/postgres_command_executor.cpp
     impl/wsv_restorer_impl.cpp
@@ -216,7 +217,6 @@ if(USE_BURROW)
     add_library(burrow_vm_caller impl/burrow_vm_caller.cpp)
     target_link_libraries(burrow_vm_caller
         burrow_vm_caller_generated
-        fmt::fmt
         proto_command_executor
         proto_specific_query_executor
         )
@@ -224,7 +224,9 @@ if(USE_BURROW)
     target_link_libraries(default_vm_call INTERFACE burrow_vm_caller)
 endif()
 
+find_package(nlohmann_json CONFIG REQUIRED)
 target_link_libraries(ametsuchi
+    nlohmann_json::nlohmann_json
     default_vm_call
     pg_connection_init
     rdb_connection_init
@@ -262,13 +264,13 @@ add_library(ametsuchi_rocksdb
     impl/rocksdb_specific_query_executor.cpp
     )
 target_link_libraries(ametsuchi_rocksdb
+    ametsuchi
     RocksDB::rocksdb
     logger
     logger_manager
     libs_files
     common
     Boost::boost
-    Boost::filesystem
     im_memory_block_storage
     shared_model_proto_backend
     shared_model_plain_backend

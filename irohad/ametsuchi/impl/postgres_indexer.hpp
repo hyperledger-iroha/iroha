@@ -25,7 +25,8 @@ namespace iroha {
       void committedTxHash(
           const TxPosition &position,
           shared_model::interface::types::TimestampType const ts,
-          const shared_model::interface::types::HashType &committed_tx_hash)
+          const shared_model::interface::types::HashType &committed_tx_hash,
+          const shared_model::interface::types::AccountIdType &creator)
           override;
 
       void rejectedTxHash(

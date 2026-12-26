@@ -6,6 +6,7 @@
 #include "ametsuchi/impl/postgres_burrow_storage.hpp"
 
 #include <optional>
+#include <numeric>
 
 #include <soci/soci.h>
 #include "ametsuchi/impl/soci_std_optional.hpp"
@@ -129,7 +130,7 @@ Result<void, std::string> PostgresBurrowStorage::storeLog(
               "  returning call_id"
               ")"
               "insert into burrow_tx_logs (call_id, address, data) "
-              "select call_id, :address, :data from "
+              "select call_id, lower(:address), :data from "
               "("
               "  ("
               "    select * from inserted_call_id"
@@ -151,9 +152,12 @@ Result<void, std::string> PostgresBurrowStorage::storeLog(
     }
     if (not topics.empty()) {
       std::vector<size_t> log_idxs(topics.size(), log_idx.value());
-      sql_ << "insert into burrow_tx_logs_topics (topic, log_idx) "
-              "values (lower(:topic), :log_idx)",
-          soci::use(topics, "topic"), soci::use(log_idxs, "log_idx");
+      std::vector<int> positions(topics.size());
+      std::iota(positions.begin(), positions.end(), 0);
+      sql_ << "insert into burrow_tx_logs_topics (topic, log_idx, topic_index) "
+              "values (lower(:topic), :log_idx, :topic_index)",
+          soci::use(topics, "topic"), soci::use(log_idxs, "log_idx"),
+          soci::use(positions, "topic_index");
     }
     return Value<void>{};
   } catch (std::exception const &e) {

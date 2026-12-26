@@ -7,6 +7,7 @@
 #include "builders/protobuf/transaction.hpp"
 #include "framework/integration_framework/integration_test_framework.hpp"
 #include "integration/acceptance/acceptance_fixture.hpp"
+#include "integration/acceptance/instantiate_test_suite.hpp"
 #include "module/shared_model/builders/protobuf/block.hpp"
 #include "module/shared_model/cryptography/crypto_defaults.hpp"
 
@@ -15,8 +16,10 @@ using namespace shared_model;
 using namespace common_constants;
 
 using shared_model::interface::types::PublicKeyHexStringView;
+using iroha::StorageType;
 
-class SetAccountDetail : public AcceptanceFixture {
+class SetAccountDetail : public AcceptanceFixture,
+                       public testing::WithParamInterface<iroha::StorageType> {
  public:
   auto makeUserWithPerms(const interface::RolePermissionSet &perms = {
                              interface::permissions::Role::kAddPeer}) {
@@ -54,6 +57,8 @@ class SetAccountDetail : public AcceptanceFixture {
       crypto::DefaultCryptoAlgorithmType::generateKeypair();
 };
 
+INSTANTIATE_TEST_SUITE_P_DifferentStorageTypes(SetAccountDetail);
+
 /**
  * TODO mboldyrev 18.01.2019 IR-223 convert to a field validator unit test
  *
@@ -62,9 +67,9 @@ class SetAccountDetail : public AcceptanceFixture {
  * @when execute tx with SetAccountDetail command with max key
  * @then there is the tx in block
  */
-TEST_F(SetAccountDetail, BigPossibleKey) {
+TEST_P(SetAccountDetail, BigPossibleKey) {
   const std::string kBigKey = std::string(64, 'a');
-  IntegrationTestFramework(1)
+  IntegrationTestFramework(1, GetParam())
       .setInitialState(kAdminKeypair)
       .sendTx(makeUserWithPerms())
       .skipProposal()
@@ -82,9 +87,9 @@ TEST_F(SetAccountDetail, BigPossibleKey) {
  * @when execute tx with SetAccountDetail command with empty key
  * @then there is no tx in block
  */
-TEST_F(SetAccountDetail, EmptyKey) {
+TEST_P(SetAccountDetail, EmptyKey) {
   const std::string kEmptyKey = "";
-  IntegrationTestFramework(1)
+  IntegrationTestFramework(1, GetParam())
       .setInitialState(kAdminKeypair)
       .sendTx(makeUserWithPerms())
       .skipProposal()
@@ -101,9 +106,9 @@ TEST_F(SetAccountDetail, EmptyKey) {
  * @when execute tx with SetAccountDetail command with empty value
  * @then there is no tx in block
  */
-TEST_F(SetAccountDetail, EmptyValue) {
+TEST_P(SetAccountDetail, EmptyValue) {
   const std::string kEmptyValue = "";
-  IntegrationTestFramework(1)
+  IntegrationTestFramework(1, GetParam())
       .setInitialState(kAdminKeypair)
       .sendTx(makeUserWithPerms())
       .skipProposal()
@@ -122,10 +127,10 @@ TEST_F(SetAccountDetail, EmptyValue) {
  * @when execute tx with SetAccountDetail command with huge both key and value
  * @then there is no tx in block
  */
-TEST_F(SetAccountDetail, HugeKeyValue) {
+TEST_P(SetAccountDetail, HugeKeyValue) {
   const std::string kHugeKey = std::string(10000, 'a');
   const std::string kHugeValue = std::string(10000, 'b');
-  IntegrationTestFramework(1)
+  IntegrationTestFramework(1, GetParam())
       .setInitialState(kAdminKeypair)
       .sendTx(makeUserWithPerms())
       .skipProposal()

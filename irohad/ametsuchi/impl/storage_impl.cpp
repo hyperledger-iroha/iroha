@@ -77,6 +77,12 @@ namespace iroha::ametsuchi {
     // proposal. this means that any state prepared before that moment is
     // not needed and must be removed to prevent locking
     tryRollback(postgres_command_executor->getSession());
+    if (prepared_state_ != PreparedState::kNone) {
+      log()->error(
+          "Transaction unresolved. Recover the WSV before "
+          "validating proposals.");
+      return nullptr;
+    }
     return std::make_unique<PostgresTemporaryWsvImpl>(
         std::move(postgres_command_executor),
         logManager()->getChild("TemporaryWorldStateView"));
@@ -154,6 +160,10 @@ namespace iroha::ametsuchi {
     // this means that any state prepared before that moment is not needed
     // and must be removed to prevent locking
     tryRollback(postgres_command_executor->getSession());
+
+    if (prepared_state_ != PreparedState::kNone) {
+      return "Transaction unresolved. Recover the WSV before replay.";
+    }
 
     auto ms_log_manager = logManager()->getChild("MutableStorageImpl");
 
@@ -233,13 +243,28 @@ namespace iroha::ametsuchi {
       auto maybe_ledger_peers = wsv_query.getPeers(false);
       auto maybe_ledger_syncing_peers = wsv_query.getPeers(true);
 
-      if (expected::hasValue(maybe_top_block_info) && maybe_ledger_peers
-          && maybe_ledger_syncing_peers)
+      if (not maybe_ledger_peers or not maybe_ledger_syncing_peers) {
+        return "Cannot load PostgreSQL peers. Refusing to replay the ledger.";
+      }
+      if (expected::hasValue(maybe_top_block_info)) {
         ledger_state = std::make_shared<const iroha::LedgerState>(
             std::move(*maybe_ledger_peers),
             std::move(*maybe_ledger_syncing_peers),
             maybe_top_block_info.assumeValue().height,
             maybe_top_block_info.assumeValue().top_hash);
+      } else {
+        // A failed read of an existing tip must never masquerade as an
+        // empty WSV and cause replay from genesis.
+        try {
+          int rows = 0;
+          sql << "SELECT count(*) FROM top_block_info", soci::into(rows);
+          if (rows != 0) {
+            return std::move(maybe_top_block_info).assumeError();
+          }
+        } catch (const std::exception &e) {
+          return expected::makeError(std::string{e.what()});
+        }
+      }
     }
 
     return expected::makeValue(std::shared_ptr<StorageImpl>(
@@ -269,13 +294,10 @@ namespace iroha::ametsuchi {
     soci::session sql(*connection_);
     PostgresDbTransaction db_context(sql);
 
-    PostgresWsvCommand wsv_command{sql};
     PostgresWsvQuery wsv_query(
         sql, this->logManager()->getChild("WsvQuery")->getLogger());
-    auto indexer = std::make_unique<PostgresIndexer>(sql);
 
-    return StorageBase::commitPreparedImpl(
-        block, db_context, wsv_command, wsv_query, std::move(indexer));
+    return StorageBase::commitPreparedImpl(block, db_context, wsv_query);
   }
 
   std::shared_ptr<WsvQuery> StorageImpl::getWsvQuery() const {
@@ -315,10 +337,15 @@ namespace iroha::ametsuchi {
     return boost::make_optional(std::move(setting_query_ptr));
   }
 
-  void StorageImpl::prepareBlock(std::unique_ptr<TemporaryWsv> wsv) {
-    auto &wsv_impl = static_cast<PostgresTemporaryWsvImpl &>(*wsv);
-    PostgresDbTransaction db_context(wsv_impl.getSession());
-    StorageBase::prepareBlockImpl(std::move(wsv), db_context);
+  void StorageImpl::prepareBlock(
+      std::unique_ptr<TemporaryWsv> wsv,
+      const shared_model::interface::Block &block) {
+    auto &sql = static_cast<PostgresTemporaryWsvImpl &>(*wsv).getSession();
+    PostgresWsvCommand wsv_command{sql};
+    StorageBase::prepareBlockImpl(std::move(wsv),
+                                  block,
+                                  wsv_command,
+                                  std::make_unique<PostgresIndexer>(sql));
   }
 
   StorageImpl::~StorageImpl() {
@@ -328,13 +355,16 @@ namespace iroha::ametsuchi {
   void StorageImpl::tryRollback(soci::session &session) {
     // TODO 17.06.2019 luckychess IR-568 split connection and schema
     // initialisation
-    if (blockIsPrepared()) {
+    // A lost PREPARE reply can leave the named transaction holding locks.
+    // Never commit that transaction. Only a confirmed rollback permits reuse.
+    if (preparedCommitEnabled()
+        or prepared_state_ == PreparedState::kPrepareUncertain) {
       auto result =
           PgConnectionInit::rollbackPrepared(session, prepared_block_name_);
       if (iroha::expected::hasError(result)) {
         log()->info("Block rollback  error: {}", result.assumeError());
       } else {
-        blockIsPrepared() = false;
+        prepared_state_ = PreparedState::kNone;
       }
     }
   }

@@ -9,13 +9,19 @@
 #include <boost/optional/optional_fwd.hpp>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
+#include <vector>
 
 #include "common/result_fwd.hpp"
 #include "interfaces/iroha_internal/block.hpp"
 
 namespace iroha {
   namespace ametsuchi {
+
+    /// Upper bound on blocks decoded into memory by a single batched
+    /// fetchBlocks call; callers fetching larger ranges must chunk them.
+    inline constexpr size_t kBlockFetchBatchSize = 100;
 
     /**
      * Append-only block storage interface
@@ -35,6 +41,28 @@ namespace iroha {
        */
       virtual boost::optional<std::unique_ptr<shared_model::interface::Block>>
       fetch(shared_model::interface::types::HeightType height) const = 0;
+
+      /**
+       * Get blocks with given heights in a single call.
+       * The default implementation calls fetch() for each height; storage
+       * backends able to batch reads should override it.
+       * @return map of height to block for every height that exists
+       */
+      virtual std::map<shared_model::interface::types::HeightType,
+                       std::unique_ptr<shared_model::interface::Block>>
+      fetchBlocks(
+          const std::vector<shared_model::interface::types::HeightType>
+              &heights) const {
+        std::map<shared_model::interface::types::HeightType,
+                 std::unique_ptr<shared_model::interface::Block>>
+            blocks;
+        for (auto height : heights) {
+          if (auto block = fetch(height)) {
+            blocks.emplace(height, std::move(*block));
+          }
+        }
+        return blocks;
+      }
 
       /**
        * Returns the size of the storage

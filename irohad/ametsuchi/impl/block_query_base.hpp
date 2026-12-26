@@ -38,6 +38,9 @@ namespace iroha::ametsuchi {
         const shared_model::crypto::Hash &hash) = 0;
 
    protected:
+    virtual boost::optional<std::unique_ptr<shared_model::interface::Block>>
+    fetchBlock(shared_model::interface::types::HeightType height) const;
+
     BlockStorage &block_storage_;
     logger::LoggerPtr log_;
   };

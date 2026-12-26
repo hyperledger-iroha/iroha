@@ -33,6 +33,17 @@ namespace iroha {
 
 namespace iroha::ametsuchi {
 
+  using CommitCallback =
+      std::function<void(std::shared_ptr<const shared_model::interface::Block>)>;
+
+  /// Notify in ledger order for (previous, top]. Staged blocks stay available
+  /// until notification finishes, even though the WSV has already committed.
+  expected::Result<void, std::string> notifyCommittedBlocks(
+      const BlockStorage &persistent, const BlockStorage &staged,
+      shared_model::interface::types::HeightType previous,
+      shared_model::interface::types::HeightType top,
+      const CommitCallback &notify);
+
   class AmetsuchiTest;
   class PostgresOptions;
   class VmCaller;
@@ -52,16 +63,25 @@ namespace iroha::ametsuchi {
     logger::LoggerPtr log_;
     boost::optional<std::shared_ptr<const iroha::LedgerState>> ledger_state_;
     bool prepared_blocks_enabled_;
-    std::atomic<bool> block_is_prepared_;
     std::string prepared_block_name_;
+    TopBlockInfo prepared_top_{0, shared_model::crypto::Hash{}};
 
    protected:
+    // A lost PREPARE reply permits only rollback. A lost COMMIT reply
+    // (ordinary or prepared) requires reloading the durable ledger tip.
+    enum class PreparedState {
+      kNone,
+      kPreparing,
+      kPrepareUncertain,
+      kPrepared,
+      kCommitting
+    };
+    std::atomic<PreparedState> prepared_state_{PreparedState::kNone};
+
     CommitResult commitPreparedImpl(
         std::shared_ptr<const shared_model::interface::Block> block,
         DatabaseTransaction &db_context,
-        WsvCommand &wsv_command,
-        WsvQuery &wsv_query,
-        std::unique_ptr<Indexer> indexer);
+        WsvQuery &wsv_query);
 
    public:
     using StoreBlockResult = iroha::expected::Result<void, std::string>;
@@ -88,10 +108,6 @@ namespace iroha::ametsuchi {
 
     logger::LoggerManagerTreePtr logManager() const {
       return log_manager_;
-    }
-
-    auto &blockIsPrepared() {
-      return block_is_prepared_;
     }
 
     std::shared_ptr<BlockStorage> blockStore() const {
@@ -147,7 +163,9 @@ namespace iroha::ametsuchi {
         std::unique_ptr<MutableStorage> mutable_storage) override;
 
     void prepareBlockImpl(std::unique_ptr<TemporaryWsv> wsv,
-                          DatabaseTransaction &db_context);
+                          const shared_model::interface::Block &block,
+                          WsvCommand &wsv_command,
+                          std::unique_ptr<Indexer> indexer);
 
     /**
      * add block to block storage

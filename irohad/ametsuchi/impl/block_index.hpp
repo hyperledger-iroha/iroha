@@ -26,8 +26,9 @@ namespace iroha {
       /**
        * Create necessary indexes for block
        * @param block to be indexed
+       * @return false if the index could not be flushed to the WSV.
        */
-      virtual void index(const shared_model::interface::Block &) = 0;
+      virtual bool index(const shared_model::interface::Block &) = 0;
     };
   }  // namespace ametsuchi
 }  // namespace iroha

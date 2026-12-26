@@ -8,6 +8,7 @@
 
 #include <boost/optional.hpp>
 #include <list>
+#include <mutex>
 #include <shared_mutex>
 #include <string>
 

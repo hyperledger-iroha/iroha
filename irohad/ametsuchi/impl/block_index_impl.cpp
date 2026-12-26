@@ -10,7 +10,7 @@
 #include <boost/range/adaptor/transformed.hpp>
 #include "ametsuchi/tx_cache_response.hpp"
 #include "common/visitor.hpp"
-#include "interfaces/commands/command_variant.hpp"
+#include "interfaces/commands/command.hpp"
 #include "interfaces/commands/transfer_asset.hpp"
 #include "interfaces/iroha_internal/block.hpp"
 #include "logger/logger.hpp"
@@ -71,14 +71,14 @@ BlockIndexImpl::BlockIndexImpl(std::unique_ptr<Indexer> indexer,
                                logger::LoggerPtr log)
     : indexer_(std::move(indexer)), log_(std::move(log)) {}
 
-void BlockIndexImpl::index(const shared_model::interface::Block &block) {
+bool BlockIndexImpl::index(const shared_model::interface::Block &block) {
   auto height = block.height();
   for (auto tx : block.transactions() | boost::adaptors::indexed(0)) {
     const auto &creator_id = tx.value().creatorAccountId();
     const TxPosition position{height, static_cast<size_t>(tx.index())};
 
     indexer_->committedTxHash(
-        position, tx.value().createdTime(), tx.value().hash());
+        position, tx.value().createdTime(), tx.value().hash(), creator_id);
     makeAccountAssetIndex(creator_id,
                           tx.value().hash(),
                           tx.value().createdTime(),
@@ -98,5 +98,7 @@ void BlockIndexImpl::index(const shared_model::interface::Block &block) {
 
   if (auto e = resultToOptionalError(indexer_->flush())) {
     log_->error(e.value());
+    return false;
   }
+  return true;
 }
