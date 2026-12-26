@@ -86,6 +86,68 @@ def test_checked_in_manifest_exhaustively_maps_locked_workspace() -> None:
     assert len(packages) == sum(len(packages) for packages in manifest.lanes.values())
 
 
+def test_isolated_matrix_covers_every_workspace_member_once() -> None:
+    """Include network suites and all execution groups, even without binary staging."""
+    plan = rust_ci.isolated_test_matrix()
+    rows = plan["standard"]["include"] + plan["swap"]["include"]
+    packages = [name for row in rows for name in row["packages"].split(",")]
+    assert sorted(packages) == sorted(rust_ci.load_lane_manifest().package_lane)
+    assert "integration_tests" in packages
+    assert {"node", "execution-privacy", "execution-model"} <= {
+        row["lane"] for row in plan["swap"]["include"]
+    }
+
+
+def test_isolated_tests_detect_missing_feature_hidden_by_sibling(tmp_path: Path, capsys) -> None:
+    """A grouped build passes only because the other member enables a dependency feature."""
+    (tmp_path / "Cargo.toml").write_text(
+        '[workspace]\nresolver = "2"\nmembers = ["base", "consumer", "sibling"]\n'
+        'default-members = ["sibling"]\n'
+    )
+    for name, config, source in [
+        ("base", "[features]\nextra = []", '#[cfg(feature = "extra")] pub fn extra() {}'),
+        ("consumer", '[dependencies]\nbase = { path = "../base" }',
+         "#[test] fn uses_extra() { base::extra(); }"),
+        ("sibling", '[dependencies]\nbase = { path = "../base", features = ["extra"] }',
+         '#[test] fn never_run() { panic!("compile only"); }'),
+    ]:
+        crate = tmp_path / name
+        (crate / "src").mkdir(parents=True)
+        (crate / "Cargo.toml").write_text(
+            f'[package]\nname = "{name}"\nversion = "0.1.0"\nedition = "2021"\n{config}\n'
+        )
+        (crate / "src/lib.rs").write_text(source)
+    subprocess.run(
+        ["cargo", "test", "--offline", "--no-run", "-p", "consumer", "-p", "sibling"],
+        cwd=tmp_path, check=True, capture_output=True,
+    )
+    manifest = tmp_path / "lanes.toml"
+    manifest.write_text('version = 1\n[lanes.foundation]\npackages = ["consumer", "sibling"]\n')
+    with pytest.raises(rust_ci.ClassificationError, match="missing from lanes"):
+        rust_ci.isolated_test_matrix(root=tmp_path, manifest_path=manifest)
+    with manifest.open("a") as handle:
+        handle.write('[lanes.services]\npackages = ["base"]\n')
+    plan = rust_ci.isolated_test_matrix(root=tmp_path, manifest_path=manifest)
+    assert [row["package_count"] for row in plan["standard"]["include"]] == [2, 1]
+    with pytest.raises(rust_ci.ClassificationError, match="failed: consumer$"):
+        rust_ci.run_isolated_tests(("consumer", "sibling"), root=tmp_path)
+    assert capsys.readouterr().out.splitlines() == [
+        "+ cargo test --locked --no-run --package consumer",
+        "+ cargo test --locked --no-run --package sibling",
+    ]
+
+
+def test_isolated_cli_keeps_tool_features_local(capsys) -> None:
+    """Feature-gated tools must compile without changing other members' feature sets."""
+    assert rust_ci.main([
+        "isolated-tests", "--packages", "xtask,iroha,iroha", "--dry-run"
+    ]) == 0
+    assert capsys.readouterr().out.splitlines() == [
+        "+ cargo test --locked --no-run --package iroha",
+        "+ cargo test --locked --no-run --package xtask --features xtask/dev-tools",
+    ]
+
+
 def test_adoption_import_runs_as_standalone_tooling() -> None:
     """The one-time importer needs coverage without launching a node."""
 

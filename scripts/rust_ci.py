@@ -1039,6 +1039,48 @@ def commands_for_checks(
     return commands
 
 
+def isolated_test_matrix(
+    *, root: Path = ROOT, manifest_path: Path = DEFAULT_MANIFEST
+) -> dict[str, dict[str, list[dict[str, Any]]]]:
+    """Group every workspace member for compilation, including network test owners."""
+
+    result = _run(("cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"), cwd=root)
+    packages = workspace_packages(json.loads(result.stdout), root=root)
+    manifest = load_lane_manifest(manifest_path)
+    validate_manifest(manifest, packages)
+    # No test executable runs, so even the network suites need no daemon artifacts.
+    rows = [
+        {"lane": lane, "packages": ",".join(names), "package_count": len(names)}
+        for lane, names in manifest.lanes.items() if names
+    ]
+    standard, swap = _binary_free_jobs(rows)
+    return {"standard": {"include": standard}, "swap": {"include": swap}}
+
+
+def run_isolated_tests(
+    packages: Sequence[str], *, root: Path = ROOT, dry_run: bool = False
+) -> None:
+    """Compile each package's tests in a separate Cargo feature resolution."""
+
+    failed = []
+    for package in packages:
+        if not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_-]*", package):
+            raise ClassificationError(f"invalid Cargo package name: {package}")
+        command = ["cargo", "test", "--locked", "--no-run", "--package", package]
+        # These tools have no testable targets under their default features.
+        if package in {"iroha_native_source_delivery", "kotlin-fixture-gen", "telemetry-schema-diff", "xtask"}:
+            command.extend(["--features", f"{package}/dev-tools"])
+        print("+", " ".join(command), flush=True)
+        if not dry_run:
+            try:
+                _run(command, cwd=root, capture_output=False)
+            except ClassificationError as error:
+                print(error, file=sys.stderr)
+                failed.append(package)
+    if failed:
+        raise ClassificationError(f"isolated test compilation failed: {', '.join(failed)}")
+
+
 def run_checks(
     packages: Sequence[str],
     checks: Sequence[str],
@@ -1267,6 +1309,14 @@ def build_parser() -> argparse.ArgumentParser:
         "--local", action="store_true",
         help="use cargo_fast with stable development metadata and incremental reuse",
     )
+    isolated = subparsers.add_parser(
+        "isolated-tests", help="compile test targets one workspace package at a time"
+    )
+    mode = isolated.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--matrix", action="store_true", help="print GitHub job matrices")
+    mode.add_argument("--packages", help="comma-separated Cargo package names")
+    isolated.add_argument("--dry-run", action="store_true", help="only print Cargo commands")
+
     binaries = subparsers.add_parser(
         "build-binaries", help="build selected binaries with their declared feature isolation"
     )
@@ -1311,6 +1361,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                 workspace=args.workspace,
                 local=args.local,
             )
+        elif args.command == "isolated-tests":
+            if args.matrix:
+                for name, matrix in isolated_test_matrix().items():
+                    print(f"{name}={json.dumps(matrix, separators=(',', ':'))}")
+            else:
+                run_isolated_tests(_parse_packages(args.packages), dry_run=args.dry_run)
         elif args.command == "build-binaries":
             build_binaries(_parse_packages(args.binaries), args.output_dir)
         else:
