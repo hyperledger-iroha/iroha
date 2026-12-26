@@ -1,25 +1,6 @@
 {
-  "bls_domain": "bls-iroha2:npos-sumeragi:v1",
   "chain": "00000000-0000-0000-0000-000000000000",
   "chain_discriminant": 753,
-  "consensus_fingerprint": "0xfed0dd949356d73782acd30f024f9a1a72a64344417c96ff195f19362812fe62",
-  "consensus_mode": "Npos",
-  "crypto": {
-    "allowed_curve_ids": [
-      1,
-      3,
-      4
-    ],
-    "allowed_signing": [
-      "ed25519",
-      "secp256k1",
-      "bls_normal"
-    ],
-    "default_hash": "blake2b-256",
-    "sm2_distid_default": "1234567812345678",
-    "sm_intrinsics": "auto",
-    "sm_openssl_preview": false
-  },
   "executor": null,
   "ivm_dir": ".",
   "transactions": [
@@ -30,20 +11,17 @@
             "Domain": {
               "id": "wonderland.universal",
               "logo": null,
-              "metadata": {
-                "key": "value"
-              }
+              "metadata": {}
             }
           }
         },
         {
           "Register": {
             "Account": {
-              "id": "sorauﾛ1Npﾃﾕヱﾇq11pｳﾘ2ｱ5ﾇｦiCJKjRﾔzｷNMNﾆｹﾕPCｳﾙFvｵE9LBLB",
+              "id": "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
               "label": null,
-              "metadata": {
-                "key": "value"
-              },
+              "metadata": {},
+              "opaque_ids": [],
               "uaid": null
             }
           }
@@ -51,6 +29,8 @@
         {
           "Register": {
             "AssetDefinition": {
+              "alias": null,
+              "balance_scope_policy": "Global",
               "confidential_policy": {
                 "mode": "TransparentOnly",
                 "pedersen_params_id": null,
@@ -58,14 +38,15 @@
                 "poseidon_params_id": null,
                 "vk_set_hash": null
               },
-              "id": "62Fk4FPcMuLvW5QjDGNF2a4jAmjM",
+              "description": null,
+              "id": "6pEP9RjNoZ7beWkT3pLfKoM1dyfi",
               "logo": null,
               "metadata": {},
               "mintable": "Infinitely",
+              "name": "rose",
               "spec": {
                 "scale": null
-              },
-              "name": "rose"
+              }
             }
           }
         },
@@ -81,9 +62,10 @@
         {
           "Register": {
             "Account": {
-              "id": "sorauﾛ1PyXﾉspjg6gnvｴ1ﾒﾑLﾈｵBﾄEwtﾃD8Rｸﾇgｦﾎｾﾚｶ7ｴvWUJA5A",
+              "id": "sorauﾛ1PｽNgｿﾘ9ﾏﾕ2ﾕ9ﾄZﾀﾃﾌWwNｸｾヰﾄﾂT3WｺTxｶｵﾎKﾓﾛmｷ4Y6PLN",
               "label": null,
               "metadata": {},
+              "opaque_ids": [],
               "uaid": null
             }
           }
@@ -91,6 +73,8 @@
         {
           "Register": {
             "AssetDefinition": {
+              "alias": null,
+              "balance_scope_policy": "Global",
               "confidential_policy": {
                 "mode": "TransparentOnly",
                 "pedersen_params_id": null,
@@ -98,22 +82,65 @@
                 "poseidon_params_id": null,
                 "vk_set_hash": null
               },
-              "id": "5CJ6HCMxWw9xhuHmxDrzEfWGeE7M",
+              "description": null,
+              "id": "7juDbiprDn46sQ8YRdmM4VbUMYot",
               "logo": null,
               "metadata": {},
               "mintable": "Infinitely",
+              "name": "cabbage",
               "spec": {
                 "scale": null
-              },
-              "name": "cabbage"
+              }
             }
           }
         }
       ],
       "ivm_triggers": [],
       "parameters": {
+        "sumeragi": {
+          "block_time_ms": 100,
+          "commit_time_ms": 100,
+          "min_finality_ms": 100,
+          "pacing_factor_bps": 10000,
+          "max_clock_drift_ms": 1000,
+          "collectors_k": 3,
+          "collectors_redundant_send_r": 3,
+          "da_enabled": true,
+          "key_activation_lead_blocks": 1,
+          "key_overlap_grace_blocks": 8,
+          "key_expiry_grace_blocks": 0,
+          "key_require_hsm": false,
+          "key_allowed_algorithms": [
+            "bls_normal"
+          ],
+          "key_allowed_hsm_providers": [
+            "pkcs11",
+            "yubihsm",
+            "softkey"
+          ]
+        },
         "block": {
           "max_transactions": 512
+        },
+        "transaction": {
+          "max_signatures": 16,
+          "max_instructions": 100000,
+          "ivm_bytecode_size": 4194304,
+          "max_tx_bytes": 10485760,
+          "max_decompressed_bytes": 10485760,
+          "max_metadata_depth": 8,
+          "require_height_ttl": false,
+          "require_sequence": false
+        },
+        "executor": {
+          "fuel": 55000000,
+          "memory": 55000000,
+          "execution_depth": 3
+        },
+        "smart_contract": {
+          "fuel": 55000000,
+          "memory": 55000000,
+          "execution_depth": 3
         },
         "custom": {
           "ivm_gas_limit_per_block": {
@@ -123,72 +150,24 @@
           "sumeragi_npos_parameters": {
             "id": "sumeragi_npos_parameters",
             "payload": {
-              "activation_lag_blocks": 1,
-              "block_time_ms": 100,
-              "epoch_length_blocks": 3600,
               "epoch_seed": "0000000000000000000000000000000000000000000000000000000000000000",
-              "evidence_horizon_blocks": 7200,
-              "finality_margin_blocks": 8,
               "k_aggregators": 3,
-              "max_entity_correlation_pct": 25,
-              "max_nominator_concentration_pct": 25,
-              "max_validators": 128,
-              "min_nomination_bond": 1,
-              "min_self_bond": 1000,
               "redundant_send_r": 3,
-              "seat_band_pct": 5,
-              "slashing_delay_blocks": 259200,
-              "timeout_aggregator_ms": 120,
-              "timeout_commit_ms": 150,
-              "timeout_da_ms": 300,
-              "timeout_precommit_ms": 250,
-              "timeout_prevote_ms": 300,
-              "timeout_propose_ms": 300,
               "vrf_commit_window_blocks": 100,
-              "vrf_reveal_window_blocks": 40
+              "vrf_reveal_window_blocks": 40,
+              "max_validators": 128,
+              "min_self_bond": 1000,
+              "min_nomination_bond": 1,
+              "max_nominator_concentration_pct": 25,
+              "seat_band_pct": 5,
+              "max_entity_correlation_pct": 25,
+              "finality_margin_blocks": 8,
+              "evidence_horizon_blocks": 7200,
+              "activation_lag_blocks": 1,
+              "slashing_delay_blocks": 259200,
+              "epoch_length_blocks": 3600
             }
           }
-        },
-        "executor": {
-          "execution_depth": 3,
-          "fuel": 55000000,
-          "memory": 55000000
-        },
-        "smart_contract": {
-          "execution_depth": 3,
-          "fuel": 55000000,
-          "memory": 55000000
-        },
-        "sumeragi": {
-          "block_time_ms": 100,
-          "collectors_k": 3,
-          "collectors_redundant_send_r": 3,
-          "commit_time_ms": 100,
-          "da_enabled": true,
-          "key_activation_lead_blocks": 1,
-          "key_allowed_algorithms": [
-            "bls_normal"
-          ],
-          "key_allowed_hsm_providers": [
-            "pkcs11",
-            "yubihsm",
-            "softkey"
-          ],
-          "key_expiry_grace_blocks": 0,
-          "key_overlap_grace_blocks": 8,
-          "key_require_hsm": false,
-          "max_clock_drift_ms": 1000,
-          "min_finality_ms": 100
-        },
-        "transaction": {
-          "ivm_bytecode_size": 4194304,
-          "max_decompressed_bytes": 10485760,
-          "max_instructions": 20000,
-          "max_metadata_depth": 8,
-          "max_signatures": 16,
-          "max_tx_bytes": 10485760,
-          "require_height_ttl": false,
-          "require_sequence": false
         }
       },
       "topology": []
@@ -196,9 +175,32 @@
     {
       "instructions": [
         {
+          "Grant": {
+            "Permission": {
+              "destination": "sorauﾛ1PｵEmｷjMZZﾑﾙeｱﾁﾎﾅﾂﾊmECepdbﾎｳ2uWﾃｸﾊﾘvｵi2ｦP1Y18A",
+              "object": {
+                "name": "CanManageVerifyingKeys"
+              }
+            }
+          }
+        }
+      ],
+      "ivm_triggers": [],
+      "topology": []
+    },
+    {
+      "instructions": [
+        "TlJUMAAAc8KEg7+3KM1zwoSDv7cozQChAQAAAAAAAFixx5buNv8RAjw7aXJvaGFfZGF0YV9tb2RlbDo6aXNpOjp2ZXJpZnlpbmdfa2V5czo6UmVnaXN0ZXJWZXJpZnlpbmdLZXniAloBAAAAAAAATlJUMAAA9aEMC57MDTj1oQwLnswNOAAyAQAAAAAAADaNY3EkgNw4AikKCWhhbG8yL2lwYR0cb2ZmbGluZS1ub3RlLXYyLXJlY3Vyc2l2ZS12MYYCBAEAAAAdHG9mZmxpbmUtbm90ZS12Mi1yZWN1cnNpdmUtdjEBABAPb2ZmbGluZV9ub3RlX3YyBAAAAAAHBnBhbGxhcyAtIGoFEyGc4f9EKjyDizk8AwYZLSHTmSTIH0huDpHrwyBHNr5znxcbrYQqdJkwNHq9ESTH5vY7ppdu6w1JGv8+HQRCAAAABAAAgAAQAQ4NaGFsbzJfZGVmYXVsdAEAAQABAAEAWAFWCgloYWxvMi9pcGFKQgAAAAAAAABaSzEASVBBSwQAAAAHAAAASDJWSyoAAAACBwAAAAABAAAACHhQmxVrpzNt1+OwSDF6IIfJEbCLOOMYwD67kZBaBxwEAQAAAA=="
+      ],
+      "ivm_triggers": [],
+      "topology": []
+    },
+    {
+      "instructions": [
+        {
           "Mint": {
             "Asset": {
-              "destination": "62Fk4FPcMuLvW5QjDGNF2a4jAmjM#sorauﾛ1Npﾃﾕヱﾇq11pｳﾘ2ｱ5ﾇｦiCJKjRﾔzｷNMNﾆｹﾕPCｳﾙFvｵE9LBLB",
+              "destination": "6pEP9RjNoZ7beWkT3pLfKoM1dyfi#sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
               "object": "13"
             }
           }
@@ -206,7 +208,7 @@
         {
           "Mint": {
             "Asset": {
-              "destination": "5CJ6HCMxWw9xhuHmxDrzEfWGeE7M#sorauﾛ1Npﾃﾕヱﾇq11pｳﾘ2ｱ5ﾇｦiCJKjRﾔzｷNMNﾆｹﾕPCｳﾙFvｵE9LBLB",
+              "destination": "7juDbiprDn46sQ8YRdmM4VbUMYot#sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
               "object": "44"
             }
           }
@@ -214,16 +216,16 @@
         {
           "Transfer": {
             "AssetDefinition": {
-              "destination": "sorauﾛ1Npﾃﾕヱﾇq11pｳﾘ2ｱ5ﾇｦiCJKjRﾔzｷNMNﾆｹﾕPCｳﾙFvｵE9LBLB",
-              "object": "62Fk4FPcMuLvW5QjDGNF2a4jAmjM",
-              "source": "sorauﾛ1Nﾉﾏ2ｽﾍﾈdmcLfDBwoｽﾘｼoF5sHeｶdｶQbﾈxGVヰ8tCﾎ4P4KX7"
+              "destination": "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+              "object": "6pEP9RjNoZ7beWkT3pLfKoM1dyfi",
+              "source": "sorauﾛ1PｵEmｷjMZZﾑﾙeｱﾁﾎﾅﾂﾊmECepdbﾎｳ2uWﾃｸﾊﾘvｵi2ｦP1Y18A"
             }
           }
         },
         {
           "Grant": {
             "Permission": {
-              "destination": "sorauﾛ1Npﾃﾕヱﾇq11pｳﾘ2ｱ5ﾇｦiCJKjRﾔzｷNMNﾆｹﾕPCｳﾙFvｵE9LBLB",
+              "destination": "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
               "object": {
                 "name": "CanSetParameters"
               }
@@ -233,7 +235,7 @@
         {
           "Grant": {
             "Permission": {
-              "destination": "sorauﾛ1Npﾃﾕヱﾇq11pｳﾘ2ｱ5ﾇｦiCJKjRﾔzｷNMNﾆｹﾕPCｳﾙFvｵE9LBLB",
+              "destination": "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
               "object": {
                 "name": "CanRegisterDomain"
               }
@@ -243,7 +245,17 @@
         {
           "Grant": {
             "Permission": {
-              "destination": "sorauﾛ1Npﾃﾕヱﾇq11pｳﾘ2ｱ5ﾇｦiCJKjRﾔzｷNMNﾆｹﾕPCｳﾙFvｵE9LBLB",
+              "destination": "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+              "object": {
+                "name": "CanManageSoracloud"
+              }
+            }
+          }
+        },
+        {
+          "Grant": {
+            "Permission": {
+              "destination": "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
               "object": {
                 "name": "CanRegisterAccount"
               }
@@ -255,7 +267,26 @@
       "topology": []
     }
   ],
+  "consensus_mode": "Npos",
+  "bls_domain": "bls-iroha2:npos-sumeragi:v1",
   "wire_proto_versions": [
     2
-  ]
+  ],
+  "consensus_fingerprint": "0x7a5e4f9fab5390123f770dfe3654507a51d7f2e9eb1b3f2710fbb262fe026830",
+  "crypto": {
+    "sm_openssl_preview": false,
+    "sm_intrinsics": "auto",
+    "default_hash": "blake2b-256",
+    "allowed_signing": [
+      "ed25519",
+      "secp256k1",
+      "bls_normal"
+    ],
+    "sm2_distid_default": "1234567812345678",
+    "allowed_curve_ids": [
+      1,
+      3,
+      4
+    ]
+  }
 }
