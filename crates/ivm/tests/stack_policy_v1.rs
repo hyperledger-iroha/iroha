@@ -38,8 +38,18 @@ fn every_public_vm_constructor_exposes_the_same_v1_stack_top() {
         encoding::wide::encode_halt(),
     ]);
     let expected = Memory::STACK_START + IvmStackPolicy::V1.stack_limit_for_gas(GAS_LIMIT);
+    let budget = iroha_allocation::AllocationBudget::new(32 * 1024 * 1024);
     let observed = [
         observe_stack_top(IVM::new(GAS_LIMIT), &program),
+        observe_stack_top(IVM::try_new(GAS_LIMIT).unwrap(), &program),
+        observe_stack_top(
+            IVM::try_new_with_memory_budget(GAS_LIMIT, &budget).unwrap(),
+            &program,
+        ),
+        IVM::try_new_for_external_host_with_memory_budget(GAS_LIMIT, &budget)
+            .unwrap()
+            .memory
+            .stack_top(),
         observe_stack_top(
             IVM::new_with_config(IvmConfig::adaptive(GAS_LIMIT)),
             &program,
@@ -53,7 +63,7 @@ fn every_public_vm_constructor_exposes_the_same_v1_stack_top() {
             &program,
         ),
     ];
-    assert_eq!(observed, [expected; 4]);
+    assert_eq!(observed, [expected; 7]);
 }
 #[test]
 fn guest_stack_top_is_an_exclusive_memory_boundary() {
@@ -189,9 +199,20 @@ fn production_ivm_sources_have_no_mutable_guest_stack_policy() {
         IVM_SOURCE.contains("Memory::new_with_stack_limit(config.stack_limit_for_gas())?"),
         "the production VM constructor must propagate the fallible one-argument memory constructor"
     );
+    // Funded construction admits the image before reading developer settings.
+    // Check the derivation and its use together so a rebound limit cannot pass.
+    let funded = IVM_SOURCE
+        .split_once("fn try_new_funded(")
+        .and_then(|(_, tail)| tail.split_once("\n    }"))
+        .expect("funded VM constructor")
+        .0
+        .split_whitespace()
+        .collect::<String>();
     assert!(
-        IVM_SOURCE
-            .contains("Memory::new_with_stack_limit_funded(config.stack_limit_for_gas(), budget)?"),
+        funded.contains(concat!(
+            "letstack_limit=IvmStackPolicy::V1.stack_limit_for_gas(gas_limit);",
+            "letmemory=Memory::new_with_stack_limit_funded(stack_limit,budget)?;",
+        )),
         "the budget-funded VM constructor must derive the same stack limit and propagate refusal"
     );
     let node_configuration_sources = [
