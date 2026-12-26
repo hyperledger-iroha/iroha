@@ -397,9 +397,10 @@ Bonds additional stake (validator self-bond or delegator contribution).
 
 A validator accepts nominations without an aggregate amount limit by signing
 `operator_commission_bps` at registration. The value is an unsigned JSON integer
-from 0 through 9,999. Zero opens nominations without commission. Omission allows
-self-bonds only. The rate stays fixed for that registration. Every third-party
-bond must sign the same rate. Quoted numbers and mismatched rates fail.
+from 0 through 10,000. Zero opens nominations without commission. At 10,000
+the validator receives all service rewards. Omission allows self-bonds only.
+The rate stays fixed for that registration. Every third-party bond must sign
+the same rate. Quoted numbers and mismatched rates fail.
 On `register`, `register-candidate` and `bond`, the CLI encodes
 `--operator-commission-bps 500` as a 5% commission. Supply the rate once,
 either via the flag or via metadata.

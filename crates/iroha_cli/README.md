@@ -546,10 +546,11 @@ iroha --config staker.toml --fee-payer authority app staking claim-rewards \
   --lane-id 0 --claim-plan claim-plan.json
 ```
 
-**Delegation.** Set `--operator-commission-bps` to an integer from 0 to 9999
+**Delegation.** Set `--operator-commission-bps` to an integer from 0 to 10000
 on `register` or `register-candidate` to accept nominations of any amount.
-Use `0` to charge no commission. Omitting the commission permits self-stake
-only. The rate is fixed for that registration. Omit it on self-bonds and
+Use `0` to charge no commission or `10000` to keep all service rewards.
+Omitting the commission permits self-stake only. The rate is fixed for that
+registration. Omit it on self-bonds and
 match it exactly on every nomination. The minimum active nomination and
 the number of stake positions per validator still apply.
 

@@ -15993,7 +15993,7 @@ export interface StakingInstructionPinsV1 {
 }
 /** Nomination terms a validator registers and each nominator restates exactly. */
 export interface StakingDelegationTermsV1 {
-  /** Operator share of gross rewards in basis points, 0–9999. Zero accepts nominations. */
+  /** Operator share of gross rewards in basis points, 0–10,000 inclusive. Zero accepts nominations. */
   commissionBps: bigint | number;
 }
 export interface StakingSignedTermsV1 {

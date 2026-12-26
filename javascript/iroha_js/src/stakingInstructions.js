@@ -114,7 +114,7 @@ function operatorCommission(delegation, label) {
   if (!(typeof value === "bigint" || (typeof value === "number" && Number.isSafeInteger(value)))) {
     throw new TypeError(`${label} delegation.commissionBps must be a bigint or a safe integer`);
   }
-  if (value < 0 || value >= 10_000) {
+  if (value < 0 || value > 10_000) {
     throw new RangeError(`${label} delegation.commissionBps is out of range`);
   }
   return Number(value);

@@ -95,8 +95,11 @@ test("registration distinguishes zero commission from self-stake only", () => {
   const { RegisterPublicLaneValidator: payload } = register(value, terms);
   assert.equal(payload.stake_account, payload.validator);
   assert.deepEqual({ ...payload.metadata }, { operator_commission_bps: 525, purpose: "sdk-fixture" });
-  const open = register(value, { ...terms, delegation: { commissionBps: 0 }, metadata: undefined });
-  assert.deepEqual({ ...open.RegisterPublicLaneValidator.metadata }, { operator_commission_bps: 0 });
+  for (const commissionBps of [0, 10_000]) {
+    const open = register(value, { ...terms, delegation: { commissionBps }, metadata: undefined });
+    assert.deepEqual({ ...open.RegisterPublicLaneValidator.metadata }, { operator_commission_bps: commissionBps });
+  }
+  assert.throws(() => register(value, { ...terms, delegation: { commissionBps: 10_001 } }), /out of range/);
   const closed = register(value, { ...terms, delegation: undefined, metadata: undefined });
   assert.deepEqual(Object.keys(closed.RegisterPublicLaneValidator.metadata), []);
 });
@@ -166,12 +169,12 @@ test("nominations sign the exact commission and self-bonds omit it", () => {
   const [value, terms] = nomination();
   const delegation = (commissionBps) => ({ ...terms, delegation: { commissionBps } });
   assert.deepEqual({ ...bond(value, terms).BondPublicLaneStake.metadata }, { operator_commission_bps: 0 });
-  assert.deepEqual({ ...bond(value, delegation(9_999n)).BondPublicLaneStake.metadata }, { operator_commission_bps: 9999 });
+  assert.deepEqual({ ...bond(value, delegation(10_000n)).BondPublicLaneStake.metadata }, { operator_commission_bps: 10_000 });
   assert.throws(() => bond(value, { ...terms, delegation: null }), /requires the validator's exact delegation terms/);
   const [own, ownTerms] = selfBond();
   assert.throws(() => bond(own, { ...ownTerms, delegation: terms.delegation }), /self-bond cannot change/);
 
-  for (const rate of [-1n, 10_000, U64_MAX]) assert.throws(() => bond(value, delegation(rate)), /out of range/);
+  for (const rate of [-1n, 10_001, U64_MAX]) assert.throws(() => bond(value, delegation(rate)), /out of range/);
   for (const rate of [Number.MAX_SAFE_INTEGER + 1, 1.5, "1", NaN, true, null, undefined]) {
     assert.throws(() => bond(value, delegation(rate)), /bigint or a safe integer/);
   }

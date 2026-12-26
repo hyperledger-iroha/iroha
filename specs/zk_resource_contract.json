@@ -31334,7 +31334,7 @@
             {
               "path": "crates/iroha_core/src/validation_fee_rewards/exposure.rs",
               "sites": {
-                "commission_bps >= 10_000": 1
+                "commission_bps > 10_000": 1
               }
             },
             {
@@ -31346,7 +31346,7 @@
             {
               "path": "crates/iroha_data_model/src/nexus/staking/delegation.rs",
               "sites": {
-                "commission_bps >= 10_000": 1
+                "commission_bps > 10_000": 1
               }
             },
             {
@@ -31417,7 +31417,7 @@
             {
               "path": "crates/iroha_data_model/src/validation_fee_rewards.rs",
               "sites": {
-                "cohort.commission_bps >= 10_000": 1,
+                "cohort.commission_bps > 10_000": 1,
                 "value.scale > 18": 1,
                 "xor_scale > 18": 2
               }

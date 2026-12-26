@@ -180,7 +180,7 @@ mod tests {
         candidate
             .registration
             .metadata
-            .insert(DelegationTerms::COMMISSION.parse().unwrap(), 10_000_u32);
+            .insert(DelegationTerms::COMMISSION.parse().unwrap(), 10_001_u32);
         let value = crate::instruction_to_json_value(&candidate.into()).unwrap();
         assert!(crate::value_to_instruction(value).is_err());
     }
@@ -194,7 +194,7 @@ mod tests {
                 .insert("counter".parse().unwrap(), counter);
             registration
                 .metadata
-                .insert(DelegationTerms::COMMISSION.parse().unwrap(), 9_999_u32);
+                .insert(DelegationTerms::COMMISSION.parse().unwrap(), 10_000_u32);
             registration.monetary_plan.valid_until_height = height;
             registration
         };
@@ -222,7 +222,7 @@ mod tests {
                     .unwrap()
                     .unwrap()
                     .commission_bps,
-                9_999
+                10_000
             );
         }
 

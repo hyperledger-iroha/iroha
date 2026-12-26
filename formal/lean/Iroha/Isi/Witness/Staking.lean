@@ -153,7 +153,7 @@ theorem nomination_commission :
       (admitNomination s validator5 2).isOk
     accepts (some 0) (some 0) = true ∧ accepts (some 9999) (some 9999) = true ∧
       accepts none none = false ∧ accepts (some 0) (some 1) = false ∧
-      accepts (some 10000) (some 10000) = false := by
+      accepts (some 10000) (some 10000) = true ∧ accepts (some 10001) (some 10001) = false := by
   decide +kernel
 
 /-- Only the surviving lots liable at the original height can absorb a debit. -/

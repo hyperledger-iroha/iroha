@@ -127,8 +127,8 @@ impl Run for PrepareArgs {
 /// Commission shared by candidate registration and nomination.
 #[derive(clap::Args, Debug, Default)]
 pub struct DelegationArgs {
-    /// Commission in basis points. Set 0 for free delegation or omit at registration for self-stake only.
-    #[arg(long, value_name = "BPS", value_parser = clap::value_parser!(u16).range(0..=9999))]
+    /// Commission in basis points (0 to 10000). Omit at registration for self-stake only.
+    #[arg(long, value_name = "BPS", value_parser = clap::value_parser!(u16).range(0..=10000))]
     pub operator_commission_bps: Option<u16>,
 }
 impl DelegationArgs {
@@ -1124,7 +1124,8 @@ mod tests {
             parse_command(&args)
         };
         let rate = "--operator-commission-bps";
-        assert!(parse(&[rate, "10000"]).is_err());
+        assert!(parse(&[rate, "10000"]).is_ok());
+        assert!(parse(&[rate, "10001"]).is_err());
         assert!(parse(&["--delegation-limit-xor", "1", rate, "0"]).is_err());
         let conflicting = tempfile::NamedTempFile::new().unwrap();
         fs::write(conflicting.path(), r#"{"operator_commission_bps":75}"#).unwrap();

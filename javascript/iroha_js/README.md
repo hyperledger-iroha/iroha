@@ -6756,7 +6756,8 @@ const instruction = buildBondPublicLaneStakeInstruction(prepared, {
 Each term is compared with the prepared request, and any difference throws.
 Direct registration needs a preparation requested with `candidate: false`.
 Omit `delegation` at registration for self-stake only. Set `commissionBps` to
-an integer from 0 to 9999 to accept nominations. Zero means no commission.
+an integer from 0 to 10,000 basis points (0% to 100% inclusive) to accept
+nominations. Zero means no commission.
 A nomination restates that exact commission. A self-bond omits it.
 Review the withdrawal and reward amounts in the preparation before signing.
 

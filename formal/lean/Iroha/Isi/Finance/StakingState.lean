@@ -278,7 +278,7 @@ def admissionPolicy (s : State) : Except Err Npos := do
 
 def delegationTerms (s : State) (metadata : Nat) : Except Err (Option Nat) := do
   let commission ← s.commissionBps metadata
-  check (commission.all fun rate => rate < 10000)
+  check (commission.all fun rate => rate <= 10000)
   return commission
 
 def laneAllowed (s : State) (l : Lane) : Bool :=

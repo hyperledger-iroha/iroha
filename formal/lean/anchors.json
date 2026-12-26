@@ -2937,7 +2937,7 @@
   "crates/iroha_data_model/src/nexus/private_settlement/padding.rs::pub struct PrivateSettlementPaddingRevisionV1": "bd7a25ce649f7a0a22cbcc5b7bb26612934e4c9f3172e68d6c696dafe571bc98",
   "crates/iroha_data_model/src/nexus/staking.rs::impl PublicLaneFeeRewardClaimV1": "9c73fb1b3b145687f55fa51c0f5a13afd095e8058a6f15775d044983839c3631",
   "crates/iroha_data_model/src/nexus/staking.rs::pub fn has_canonical_shape(&self)": "97c49942c8a0fe4bde3ff800ec0bacc8024d47e1b7137e0658d9545eb976cb6b",
-  "crates/iroha_data_model/src/nexus/staking/delegation.rs::pub fn read(": "325504e2c5992e3c91580ffcf575b8572edd88045caca15d502a3a7153d8c951",
+  "crates/iroha_data_model/src/nexus/staking/delegation.rs::pub fn read(": "aacd31f29047135ea45e9bab364d569afaeaefc5deac3af834cfc259c36775b7",
   "crates/iroha_data_model/src/nexus/staking/lots.rs::fn reconcile(": "9e800d124664620d25e284911cfb81882627d1d95575698aed40fd589ff33412",
   "crates/iroha_data_model/src/nexus/staking/lots.rs::pub const MAX_LOTS:": "574a3e8f718b128a5a849eee5340dd0d23262fb4bfd90fb968be77194d507647",
   "crates/iroha_data_model/src/nexus/staking/lots.rs::pub fn add_bonded_lot(": "3b47fd341921c791a34846ec0bd5c9ccfffe3181da8eb9fa55cb52310315d906",

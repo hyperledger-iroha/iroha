@@ -2397,7 +2397,7 @@ fn registration_metadata_requires_the_complete_delegation_contract() {
     let field = &properties[DelegationTerms::COMMISSION];
     assert_eq!(field["type"].as_str(), Some("integer"));
     assert_eq!(field["minimum"].as_u64(), Some(0));
-    assert_eq!(field["maximum"].as_u64(), Some(9_999));
+    assert_eq!(field["maximum"].as_u64(), Some(10_000));
 }
 
 #[test]

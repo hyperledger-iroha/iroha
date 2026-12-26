@@ -228,7 +228,7 @@ def test_delegation_metadata_distinguishes_zero_commission_from_self_stake_only(
     from iroha_python.staking_instructions import _signed_metadata
 
     metadata = {"purpose": "nomination"}
-    for rate in (0, 9999):
+    for rate in (0, 9999, 10_000):
         assert _signed_metadata(metadata, StakingDelegationTermsV1(rate)) == {
             "purpose": "nomination",
             "operator_commission_bps": rate,
@@ -242,7 +242,7 @@ def test_delegation_terms_require_only_an_exact_commission():
         StakingDelegationTermsV1()
     with pytest.raises(TypeError):
         StakingDelegationTermsV1(limit_xor_minor=1, commission_bps=0)
-    for commission in (-1, 10_000, True, 1.0, "0", None):
+    for commission in (-1, 10_001, True, 1.0, "0", None):
         with pytest.raises(ValueError, match="operator commission"):
             StakingDelegationTermsV1(commission)
 

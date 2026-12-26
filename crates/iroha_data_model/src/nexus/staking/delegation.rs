@@ -17,7 +17,7 @@ impl DelegationTerms {
     /// An absent commission leaves the validator open to self-stake only.
     ///
     /// # Errors
-    /// Rejects obsolete limits and commissions outside the unsigned range 0..=9999.
+    /// Rejects obsolete limits and commissions outside the unsigned range 0..=10000.
     pub fn read(metadata: &Metadata) -> Result<Option<Self>, &'static str> {
         // Never reinterpret a signature over bounded exposure as unlimited consent.
         if metadata.get("delegation_limit_xor_minor").is_some() {
@@ -30,8 +30,8 @@ impl DelegationTerms {
             .get()
             .parse::<u16>()
             .map_err(|_| "operator commission must be unsigned basis points")?;
-        if commission_bps >= 10_000 {
-            return Err("operator commission must be below 10000 bps");
+        if commission_bps > 10_000 {
+            return Err("operator commission cannot exceed 10000 bps");
         }
         Ok(Some(Self { commission_bps }))
     }
@@ -46,7 +46,7 @@ mod tests {
         let mut data = Metadata::default();
         data.insert("purpose".parse().unwrap(), "validator");
         assert_eq!(DelegationTerms::read(&data), Ok(None));
-        for commission_bps in [0_u16, 525, 9999] {
+        for commission_bps in [0_u16, 525, 9_999, 10_000] {
             data.insert(
                 DelegationTerms::COMMISSION.parse().unwrap(),
                 u32::from(commission_bps),
@@ -62,7 +62,7 @@ mod tests {
 
     #[test]
     fn rejects_invalid_commission_and_obsolete_limits() {
-        for bad in ["10000", "65536", "-1", "null", "true", r#""25""#] {
+        for bad in ["10001", "65536", "-1", "null", "true", r#""25""#] {
             let text = format!(r#"{{"operator_commission_bps":{bad}}}"#);
             let data: Metadata = norito::json::from_str(&text).unwrap();
             assert!(DelegationTerms::read(&data).is_err(), "{bad}");
