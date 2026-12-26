@@ -2,11 +2,11 @@
 use error_stack::{Report, fmt::ColorMode};
 use std::{
     any::TypeId,
-    collections::HashSet,
+    collections::HashMap,
     fmt::{Debug, Display, Formatter},
     marker::PhantomData,
     path::{Path, PathBuf},
-    sync::{Mutex, OnceLock},
+    sync::{Arc, LazyLock, Mutex, OnceLock},
 };
 const ANSI_RESET: &str = "\u{1b}[0m";
 const ANSI_BOLD_CYAN: &str = "\u{1b}[1;36m";
@@ -27,25 +27,28 @@ fn colorize_attachment_message(message: &str, mode: ColorMode) -> String {
         }
     }
 }
+
+fn display_hook_slot<T: 'static>() -> Arc<OnceLock<()>> {
+    static HOOKS: LazyLock<Mutex<HashMap<TypeId, Arc<OnceLock<()>>>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+    let mut hooks = HOOKS
+        .lock()
+        .expect("hook installation registry is poisoned");
+    Arc::clone(hooks.entry(TypeId::of::<T>()).or_default())
+}
+
 fn ensure_display_hook<T>()
 where
     T: Display + Send + Sync + 'static,
 {
-    static INSTALLED: OnceLock<Mutex<HashSet<TypeId>>> = OnceLock::new();
-    let registry = INSTALLED.get_or_init(|| Mutex::new(HashSet::new()));
-    let type_id = TypeId::of::<T>();
-    {
-        let mut guard = registry
-            .lock()
-            .expect("hook installation registry is poisoned");
-        if !guard.insert(type_id) {
-            return;
-        }
-    }
-    Report::install_debug_hook::<T>(|value, context| {
-        let message = format!("{value}");
-        let formatted = colorize_attachment_message(&message, context.color_mode());
-        context.push_body(formatted);
+    // Release the registry mutex before waiting or taking error-stack's hook lock.
+    // The slot becomes ready only after the hook is visible to report formatting.
+    display_hook_slot::<T>().get_or_init(|| {
+        Report::install_debug_hook::<T>(|value, context| {
+            let message = format!("{value}");
+            let formatted = colorize_attachment_message(&message, context.color_mode());
+            context.push_body(formatted);
+        });
     });
 }
 use crate::{ParameterId, ParameterOrigin};
@@ -409,6 +412,35 @@ mod tests {
             &ExtendsChain::new(path, "next.toml".into(), 0),
             "extending (0): `config/�.toml` -> `next.toml`",
         );
+    }
+
+    #[test]
+    fn concurrent_first_use_does_not_mistake_a_reserved_slot_for_a_ready_hook() {
+        #[derive(Debug)]
+        struct Probe;
+
+        impl Display for Probe {
+            fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+                f.write_str("probe")
+            }
+        }
+
+        // Pause the first caller between registry lookup and installation. The
+        // second caller must finish installing the hook before returning.
+        let first = display_hook_slot::<ActualValue<Probe>>();
+        assert!(first.get().is_none());
+        let attachment = std::thread::spawn(|| ActualValue::new(Probe))
+            .join()
+            .expect("second constructor");
+        assert_eq!(first.get(), Some(&()));
+        first.get_or_init(|| panic!("duplicate hook installation"));
+        let _guard = COLOR_MODE_GUARD
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .expect("color mode guard poisoned");
+        reset_color_mode(ColorMode::Emphasis);
+        let report = Report::new(Error::from(ErrorKind::Other)).attach(attachment);
+        assert!(format!("{report:?}").contains("\u{1b}[3mactual value:"));
     }
 
     fn reset_color_mode(mode: ColorMode) {
