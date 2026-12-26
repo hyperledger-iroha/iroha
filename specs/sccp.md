@@ -4050,8 +4050,11 @@ are operator-governed.
 - **One escrow per route.** It is `sccp_route_escrow_account_id_v1(network_id,
   route_id, asset_id)`, derived without the revision and non-signable. It holds
   only the route's asset (§2.3), and no route reads another route's balance.
-  `InitializeSccpV1` creates it in genesis for all five routes, so it cannot
-  be front-run. Core rejects every ordinary `Register<Account>` and
+  `InitializeSccpV1` creates the four XOR escrows in baseline genesis.
+  The [signed SCCP foundation](live_runtime_upgrades.md#34-optional-signed-global-foundations)
+  also creates the TON testnet KUSD escrow. Installing software that recognizes
+  another profile leaves the original registrations and events unchanged.
+  Core rejects every ordinary `Register<Account>` and
   `Unregister<Account>` of an escrow id, whatever the executor.
 - **Core custody guards.** `ensure_not_sccp_escrow_source` and
   `ensure_not_sccp_escrow_destination` in
@@ -4282,7 +4285,7 @@ changed. Deleted: `SubjectCreated`, `AttestationSigned`, `BlockAttested`,
   token metadata and the wallet UI ("Taira test XOR; redeemable only on Taira
   network `<NetworkId>`", and the same for KUSD).
 - **Genesis and the reset configuration MUST seed** `InitializeSccpV1`
-  (creating generation 1 and the five escrows, and no route) and everything
+  (creating generation 1 and the selected escrows, with no active revision) and everything
   the Parliament needs (§4.14.5). A test network MAY also set the separate
   custom chain parameter `sccp_test_network_operator` (§4.14.8):
   - in genesis: each citizen's account, bond, fee float and `RegisterCitizen`,

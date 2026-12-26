@@ -61,6 +61,19 @@ pub fn unit_quantity(amount: u128) -> Result<Quantity, Error> {
         })
 }
 
+/// The four escrow registrations in the installed baseline, in execution order.
+/// The set of profiles known to a new binary must never extend this list.
+pub(super) const BASELINE_ROUTES: [SccpNetworkV1; 4] = [
+    SccpNetworkV1::EthereumMainnet,
+    SccpNetworkV1::BscMainnet,
+    SccpNetworkV1::TonMainnet,
+    SccpNetworkV1::TonTestnet,
+];
+
+/// The signed SCCP foundation also provisions the separate TON testnet KUSD escrow.
+/// Extending the route registry requires reviewing the founding inventory.
+pub(super) const FOUNDATION_ROUTES: [SccpNetworkV1; 5] = SCCP_ROUTE_NETWORKS_V1;
+
 /// Create the route escrow accounts and empty routes (genesis, §4.1).
 ///
 /// Each escrow is registered as its own authority with the effects and events of an ordinary
@@ -71,8 +84,27 @@ pub fn unit_quantity(amount: u128) -> Result<Quantity, Error> {
 ///
 /// Fails when a route or escrow account already exists.
 pub fn create_route_escrows(state_transaction: &mut StateTransaction<'_, '_>) -> Result<(), Error> {
+    // The original signed foundation is installed before the first transaction.
+    // Neither a copied custom parameter nor the operator account selects a recipe.
+    let foundation = crate::runtime::release_catalog()
+        .and_then(|catalog| catalog.sccp_foundation())
+        .map_err(|error| Error::InvariantViolation(format!("SCCP foundation: {error}").into()))?;
+    let routes: &[SccpNetworkV1] =
+        if state_transaction.world.runtime_selection() == &foundation.selection {
+            &FOUNDATION_ROUTES
+        } else {
+            &BASELINE_ROUTES
+        };
+    create_escrows_for(state_transaction, routes)
+}
+
+/// Register each escrow and its empty revision history in the selected order.
+pub(super) fn create_escrows_for(
+    state_transaction: &mut StateTransaction<'_, '_>,
+    routes: &[SccpNetworkV1],
+) -> Result<(), Error> {
     let network_id = *state_transaction.network_id();
-    for network in SCCP_ROUTE_NETWORKS_V1 {
+    for &network in routes {
         if store::routes::contains(&*state_transaction.world, &network) {
             return Err(Error::InvariantViolation(
                 format!("SCCP: route {} already exists", network.profile_key()).into(),
@@ -340,7 +372,7 @@ mod tests {
         let mut stx = block.transaction();
         let future = escrow_account(stx.network_id(), SCCP_ROUTE_NETWORKS_V1[0]).expect("route");
         assert!(!is_escrow(&*stx.world, &future));
-        create_route_escrows(&mut stx).expect("escrows");
+        create_escrows_for(&mut stx, &FOUNDATION_ROUTES).expect("escrows");
         assert!(is_escrow(&*stx.world, &future));
         assert_eq!(
             store::routes::iter(&*stx.world)
@@ -406,7 +438,7 @@ mod tests {
         let state = blank_state();
         let mut block = state.block(header(1));
         let mut stx = block.transaction();
-        create_route_escrows(&mut stx).expect("escrows");
+        create_escrows_for(&mut stx, &FOUNDATION_ROUTES).expect("escrows");
         for network in SCCP_ROUTE_NETWORKS_V1 {
             let escrow = escrow_account(stx.network_id(), network).expect("route");
             assert!(

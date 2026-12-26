@@ -587,6 +587,16 @@ fn an_operator_needs_the_signed_foundation_to_use_the_second_ton_testnet_profile
             super::super::risk::require_selected(&*stx.world).is_ok(),
             founded
         );
+        // Both signed chains have an operator. Only the SCCP founding selection
+        // authorizes a fifth registration and its corresponding empty route.
+        let kusd = SccpNetworkV1::TonTestnetKusd;
+        let escrow = super::super::escrow::escrow_account(stx.network_id(), kusd).unwrap();
+        assert_eq!(store::routes::len(&*stx.world), if founded { 5 } else { 4 });
+        assert_eq!(stx.world.account(&escrow).is_ok(), founded);
+        assert_eq!(
+            store::routes::get(&*stx.world, &kusd).map(|route| &route.escrow),
+            founded.then_some(&escrow)
+        );
         let proposal = SccpGovernanceProposalV1 {
             network_id: *stx.network_id(),
             base_revisions: vec![(SccpGovernanceSubjectV1::LightClient(network), 0).into()],
