@@ -70,7 +70,7 @@ pub enum Error {
 }
 
 /// Execution statement and prospective lifetime count awaiting proof verification.
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct PendingReceipt {
     /// Identity shared by all registrations of this function.
     pub function: RamLfeFunctionIdV1,
