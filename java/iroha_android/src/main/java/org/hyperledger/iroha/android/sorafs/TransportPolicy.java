@@ -1,19 +1,20 @@
 package org.hyperledger.iroha.android.sorafs;
 
-import java.util.Locale;
-
 /**
- * Transport selection ordering used by the SoraFS orchestrator.
+ * Transport policy carried by a gateway fetch request.
  *
- * <p>The enum mirrors the Rust {@code sorafs_orchestrator::TransportPolicy} so Android callers can
- * deterministically map between labels and policy variants when building fetch requests.
+ * <p>The enum mirrors {@code iroha_service_model::soranet::TransportPolicy}. The gateway client in
+ * this SDK has no SoraNet transport.
  */
 public enum TransportPolicy {
-  /** Prefer SoraNet relays, then QUIC, then Torii/HTTP, finally any vendor transport. */
+  /**
+   * Prefer providers that advertise SoraNet support and allow direct transport. This SDK's gateway
+   * client always sends these requests over direct HTTPS.
+   */
   SORANET_FIRST("soranet-first"),
-  /** Require SoraNet relays and fail rather than selecting direct transports. */
+  /** Require an established SoraNet route. The gateway client refuses these requests unsent. */
   SORANET_STRICT("soranet-strict"),
-  /** Restrict selection to direct transports (Torii/QUIC). */
+  /** Use direct transport only. */
   DIRECT_ONLY("direct-only");
 
   private final String label;
@@ -32,19 +33,17 @@ public enum TransportPolicy {
   }
 
   /**
-     * Parse a policy label, accepting dash or underscore separated forms. Returns {@code null} when
-     * the input does not match a known policy.
-     */
+   * Parse one exact canonical V1 policy label. Returns {@code null} when the input does not match a
+   * known policy byte-for-byte.
+   */
   public static TransportPolicy fromLabel(final String raw) {
     if (raw == null) {
       return null;
     }
-    final String normalised =
-        raw.trim().toLowerCase(Locale.ROOT).replace('-', '_');
-    return switch (normalised) {
-      case "soranet_first" -> SORANET_FIRST;
-      case "soranet_strict", "soranet_only" -> SORANET_STRICT;
-      case "direct_only" -> DIRECT_ONLY;
+    return switch (raw) {
+      case "soranet-first" -> SORANET_FIRST;
+      case "soranet-strict" -> SORANET_STRICT;
+      case "direct-only" -> DIRECT_ONLY;
       default -> null;
     };
   }

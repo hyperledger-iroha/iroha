@@ -1,5 +1,7 @@
 package org.hyperledger.iroha.sdk.core.model.instructions
 
+import org.hyperledger.iroha.sdk.numeric.KotodamaQuantity
+
 private const val ACTION = "TransferAsset"
 
 /** Typed representation of the `TransferAsset` instruction. */
@@ -15,9 +17,9 @@ class TransferAssetInstruction private constructor(
         quantity: String,
         destinationAccountId: String,
     ) : this(
-        assetId = validated(assetId, "assetId"),
-        quantity = validatedQuantity(quantity),
-        destinationAccountId = validated(destinationAccountId, "destinationAccountId"),
+        assetId = requireNonBlankInstructionValue(assetId, "assetId"),
+        quantity = requireCanonicalQuantity(quantity),
+        destinationAccountId = requireNonBlankInstructionValue(destinationAccountId, "destinationAccountId"),
         arguments = linkedMapOf(
             "action" to ACTION,
             "asset" to assetId,
@@ -28,7 +30,7 @@ class TransferAssetInstruction private constructor(
 
     constructor(
         assetId: String,
-        quantity: Number,
+        quantity: KotodamaQuantity,
         destinationAccountId: String,
     ) : this(assetId, quantity.toString(), destinationAccountId)
 
@@ -52,31 +54,15 @@ class TransferAssetInstruction private constructor(
     companion object {
         @JvmStatic
         fun fromArguments(arguments: Map<String, String>): TransferAssetInstruction {
-            val assetId = require(arguments, "asset")
-            val quantity = require(arguments, "quantity")
-            val destinationAccountId = require(arguments, "destination")
+            val assetId = arguments.requiredArgument("asset")
+            val quantity = arguments.requiredArgument("quantity")
+            val destinationAccountId = arguments.requiredArgument("destination")
             return TransferAssetInstruction(
                 assetId = assetId,
-                quantity = quantity,
+                quantity = requireCanonicalQuantity(quantity),
                 destinationAccountId = destinationAccountId,
                 arguments = LinkedHashMap(arguments),
             )
-        }
-
-        private fun require(arguments: Map<String, String>, key: String): String {
-            val value = arguments[key]
-            require(!value.isNullOrBlank()) { "Instruction argument '$key' is required" }
-            return value
-        }
-
-        private fun validated(value: String, name: String): String {
-            require(value.isNotBlank()) { "$name must not be blank" }
-            return value
-        }
-
-        private fun validatedQuantity(value: String): String {
-            require(value.isNotBlank()) { "quantity must not be blank" }
-            return value
         }
     }
 }

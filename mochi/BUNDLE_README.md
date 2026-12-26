@@ -1,174 +1,124 @@
-# MOCHI Desktop Bundle
+# Mochi native developer bundle
 
-This directory contains a portable build of the MOCHI desktop supervisor for
-local Hyperledger Iroha networks. The layout is intentionally simple so it can
-be unpacked anywhere and checked into reproducible build artefacts:
+The bundle contains matching native executables for the desktop, developer CLI
+and four-validator runtime:
 
-```
-bin/mochi              # egui desktop executable
-bin/kagami             # bundled kagami helper for genesis generation
-config/sample.toml     # starter configuration and comments
-docs/README.md         # this guide
-LICENSE                # workspace licence
-manifest.json          # deterministic file manifest with SHA-256 hashes
-```
+On macOS the package contains one application with all three programs:
 
-## Running the desktop shell
-
-1. Install the `irohad` and `iroha_cli` binaries somewhere in your `PATH`.
-   MOCHI supervises these executables instead of embedding the node itself.
-   The bundle now includes a matching `kagami` binary under `bin/` so genesis
-   generation works out of the box. If you store the binaries elsewhere, point
-   the supervisor at them with the `MOCHI_IROHAD`/`MOCHI_KAGAMI`
-   environment variables, command-line overrides (e.g., `./bin/mochi --kagami
-   /path/to/kagami --chain-id sora-devnet`), or the `binaries`/`supervisor`
-   sections in `config/local.toml`. When running from the source workspace you
-   can also pass `--build-binaries` (or set `MOCHI_BUILD_BINARIES=true`) to let
-   MOCHI invoke `cargo build` automatically when binaries are missing. Bundled
-   configs can persist the same toggle via `supervisor.build_binaries = true`.
-2. (Optional) Copy `config/sample.toml` to `config/local.toml` and customise the
-   data directory, base ports, generated chain ID, or restart policy before
-   first launch. The `[supervisor.restart]` table lets you disable automatic
-   restarts (`mode = "never"`) or adjust the retry count/backoff for flaky
-   development environments.
-   You can also switch topology profiles: presets use `profile = "single-peer"`
-   or `profile = "four-peer-bft"`, while custom profiles use a table such as
-   `profile = { peer_count = 3, consensus_mode = "permissioned" }`. For NPoS
-   genesis presets, set `consensus_mode = "npos"` and include
-   `genesis_profile = "iroha3-dev"` in the same table (or set
-   `supervisor.genesis_profile` when using presets).
-   CLI runs accept the same presets or an inline profile table via
-   `--profile '{ peer_count = 3, consensus_mode = "permissioned" }'`.
-   For multi-lane/Nexus profiles, populate the `[nexus]` and `[sumeragi]`
-   sections in `config/local.toml` (or pass `--nexus-config`, `--enable-nexus`,
-   and `--enable-da` on the CLI). MOCHI validates `nexus.enabled` against lane
-   counts and forces `sumeragi.da.enabled = true` when Nexus is enabled, because
-   Iroha 3 always runs with DA gating enabled. Use `[torii.da_ingest]` to pin
-   DA replay/manifest spool roots if you do not want the per-peer defaults.
-3. Start the supervisor via `./bin/mochi`. The egui application will create the
-   per-profile data tree on demand and generate a Kagami-aligned genesis block.
-   The dashboard shows a compatibility summary (binary build-line/version and
-   `kagami verify` output for genesis profiles) before peers are launched.
-   Readiness is gated on a small smoke transaction by default; disable it with
-   `--disable-smoke`, `MOCHI_READINESS_SMOKE=false`, or
-   `supervisor.readiness_smoke = false`.
-
-The bundle keeps everything relative so the archive can be expanded anywhere
-on disk or inside CI artefact stores. All generated state (peer configs,
-genesis manifests, logs, Kura storage) lives under the data root configured in
-the sample manifest.
-Generated `config.toml` files include a short MOCHI header with the resolved
-chain id and (when available) consensus fingerprint so operators can confirm
-they are launching the intended genesis profile.
-
-## Topology recipes
-
-Use these quick snippets inside `config/local.toml` to match common layouts:
-
-```
-[supervisor]
-profile = "single-peer" # 1 node
+```text
+Mochi.app/Contents/Info.plist
+Mochi.app/Contents/MacOS/mochi
+Mochi.app/Contents/MacOS/kagami
+Mochi.app/Contents/MacOS/iroha3d
+Mochi.app/Contents/Resources/Mochi.icns # Finder icon
+Mochi.app/Contents/Resources/network-profiles.nrt # required release-owned Taira preset
+docs/README.md
+LICENSE
+manifest.json
 ```
 
-```
-[supervisor]
-profile = { peer_count = 3, consensus_mode = "permissioned" } # 3 nodes
-```
+Linux and Windows put the three programs and release-owned `network-profiles.nrt` in
+`bin/`; executable names end in `.exe` on Windows. macOS has no outer `bin/`
+copies or launch scripts. Keep the application intact: its CLI and validator
+are part of the same installed runtime. You may move or rename the application
+before creating a managed environment. Retained environments pin their original
+runtime location; relocation does not rewrite that custody.
 
-```
-[supervisor]
-profile = "four-peer-bft" # 4 nodes
-```
+The application metadata supplies a native desktop identity and the Mochi icon
+shown in Finder. Bundle assembly alone does not establish code signing,
+notarization or authenticated release provenance.
 
-```
-[supervisor]
-profile = { peer_count = 5, consensus_mode = "permissioned" } # 5 nodes
-```
+## Start from a project
 
-For NPoS/Nexus runs, switch to `consensus_mode = "npos"` and include a genesis
-profile (`iroha3-dev`, `iroha3-testus`, or `iroha3-nexus`) as shown below.
+On macOS, copy `Mochi.app` to your preferred installation directory and use its
+CLI directly (or add that exact `Contents/MacOS` directory to your shell PATH):
 
-## Nexus lane runs
-
-Define Nexus lane catalogs in `config/local.toml`:
-
-```
-[supervisor]
-profile = { peer_count = 4, consensus_mode = "npos", genesis_profile = "iroha3-nexus" }
-
-[nexus]
-enabled = true
-lane_count = 3
-
-[[nexus.lane_catalog]]
-index = 0
-alias = "core"
-dataspace = "universal"
-visibility = "public"
-
-[[nexus.lane_catalog]]
-index = 1
-alias = "governance"
-dataspace = "universal"
-visibility = "restricted"
-
-[[nexus.lane_catalog]]
-index = 2
-alias = "zk"
-dataspace = "universal"
-visibility = "restricted"
-
-[[nexus.dataspace_catalog]]
-alias = "universal"
-id = 0
-
-[sumeragi]
-da_enabled = true
+```sh
+/Applications/Mochi.app/Contents/MacOS/kagami localnet up
+/Applications/Mochi.app/Contents/MacOS/kagami contract deploy hello.ko
+/Applications/Mochi.app/Contents/MacOS/kagami localnet down
 ```
 
-Alternatively, store the `[nexus]` block above in a standalone TOML file and
-load it with `--nexus-config path/to/nexus.toml` plus `--enable-nexus`.
+On Linux and Windows use the corresponding `bin/kagami` or `bin/kagami.exe`
+inside the extracted bundle.
 
-To override Torii DA ingest spool roots, add:
+No supplied TOML, source checkout, build tools or container runtime is needed.
+Deployment accepts `.ko`, `.to` and existing Musubi packages. With no selected
+context, deployment starts the default localnet in the same invocation.
 
-```
-[torii]
-[torii.da_ingest]
-replay_cache_store_dir = "/path/to/da_replay"
-manifest_store_dir = "/path/to/da_manifests"
-```
+Open the desktop for the same project with:
 
-## Lane maintenance and status
-
-The Settings dialog exposes lane catalogs, DA toggles, and DA spool roots, plus
-a per-lane Kura/merge-log path preview (the generated peer configs include the
-same paths in their header). Use the Maintenance bar to reset a single lane:
-MOCHI wipes the lane storage, re-applies the lane catalog via Torii, and restarts
-peers as needed. The Lane status panel surfaces DA cursors, relay lag, RBC bytes,
-and relay ingest state per peer so operators can spot lagging lanes quickly.
-The Settings dialog also includes a profile override field that accepts preset
-slugs or inline TOML tables for custom peer counts/consensus modes.
-
-## Deterministic manifest
-
-`manifest.json` lists every file in the bundle with its byte size and SHA-256
-hash. CI systems can use it to implement snapshot automation:
-
-```json
-{
-  "generated_unix_ms": 1711843200000,
-  "target": "macos-aarch64",
-  "profile": "release",
-  "files": [
-    { "path": "bin/mochi", "size": 123456, "sha256": "…" }
-  ]
-}
+```sh
+/Applications/Mochi.app/Contents/MacOS/mochi --workspace /path/to/project
 ```
 
-Use `sha256sum` (or your platform equivalent) to verify entries against the
-manifest when promoting bundles to release channels.
+You can also open `Mochi.app` in Finder, then choose the project directory in the
+workspace field and select **Open** before starting a network. Launch alone
+creates no network or signing identity. On Linux/Windows launch `bin/mochi`
+(`mochi.exe` on Windows). Omit `--workspace` when launching from a shell to use
+the current directory. Both frontends call the same
+services and select the same retained context. The desktop does not own a
+separate network generator or supervisor.
 
-## Support
+## Retained state
 
-MOCHI is still in early development. File issues in the main Iroha repository
-if the bundle script or documentation falls behind — PRs are welcome!
+Generated configuration, keys, journals and ledger files stay in private OS
+application storage outside the project. Each workspace has its own selection.
+Repeated `localnet up` and `down`/`up` retain the same network and account.
+Repeated unchanged deployment recovers its original evidence and verifies
+current code and alias state.
+The result says which localnet or private dataspace applied the deployment.
+Any parent receipt is shown separately as historical evidence; parent observation
+failure preserves the original successful deployment and recovery journal.
+
+Use `kagami context list`, `context show`, `context use <name>`,
+`localnet status` and `localnet logs` to inspect the environment.
+`localnet reset local` explicitly retires a stopped generation; a subsequent
+`localnet up` creates a fresh ledger. Reset does not transfer old funds or
+contract state.
+
+Advanced developer bundle generation is `kagami localnet generate`; managed
+startup needs none of its input files or generated scripts. Sora network
+bundles (Nexus, Taira and the private dataspace presets) come from
+`kagami sora-network generate`.
+
+## Artifact verification and qualification
+
+`manifest.json` records every packaged file and its size and SHA-256 digest.
+Release provenance must authenticate the manifest before those digests establish
+trust in a downloaded bundle.
+
+Release tooling automatically includes the exact committed
+`defaults/developer/network-profiles.nrt` from the authenticated release source. It requires
+an independently approved Taira release key, rollback floor and HTTPS checkpoint location;
+missing or changed original material refuses packaging. The bundle manifest includes its
+exact digest. Installed developers supply no artifact. Neither a downloaded checkpoint nor
+an installer argument may choose the official release authority. Debug/development bundles
+may intentionally supply an explicit fixture profile or omit remote authority.
+
+Preset installation does not prove current remote service or attachment. Production Taira
+checkpoint publication and official remote attachment still require their separate checks.
+
+The repository's `cargo xtask` alias enables the required `dev-tools` feature.
+
+The release acceptance gates include clean-install runs on macOS/Linux ARM64
+and x86-64 and Windows x86-64. Source compilation and component tests do not
+establish those native runtime results. Private dataspace attachment and startup
+latency remain separate acceptance gates in the repository's developer-experience
+specification.
+
+The repository's `devex_native.yml` workflow is a manual native qualification
+entry point. Dispatch it at the candidate commit with existing runner labels for
+all five required OS/architecture targets; each runner must provide at least
+13 GiB RAM and 50 GiB free build storage. It builds the locked `release` profile,
+runs native custody and managed-runtime tests, and exercises the installed bundle.
+Its runtime-directory inputs resolve to `Mochi.app/Contents/MacOS` on both macOS
+architectures and `bin` on Linux/Windows.
+It also runs the ignored eight-validator attachment fixture. That test controller
+requires Python 3.10 or newer with SSL support and OpenSSL; its temporary CA is
+supplied only to the fixture's child processes, without changing system trust.
+These tools are qualification prerequisites; installed developer commands use
+the native executables in the bundle.
+`local-release` is rejected for packaging. Workflow source and component checks
+do not imply that those native jobs have passed; official-network attachment and
+the repeated startup-latency campaign remain separate qualification work.

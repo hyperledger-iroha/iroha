@@ -1,0 +1,758 @@
+//! Shared real Parliament corridor, rooted in independently validated native genesis.
+//! The publication harness imports these helpers without collecting unrelated beacon scenarios.
+
+use std::{
+    num::NonZeroU64,
+    time::{Duration, Instant},
+};
+
+use eyre::{Result, WrapErr as _, eyre};
+use iroha::{
+    blocking::Client,
+    crypto::{Algorithm, Hash, KeyPair, Signature},
+    data_model::{
+        account::AccountId,
+        block::SignedBlock,
+        governance::types::{GovernanceAttemptId, ParliamentBody},
+        isi::{
+            InstructionBox, Log,
+            consensus_keys::{
+                ApplyThresholdKeyLifecycleCertificateV1, ThresholdKeyLifecycleActionV1,
+                ThresholdKeyLifecycleCertificateV1, ThresholdKeyLifecycleSignatureV1,
+            },
+            governance::{
+                ParliamentLifecycleTransitionV1, RegisterCitizen,
+                SubmitParliamentLifecycleTransitionV1,
+            },
+        },
+        parameter::{
+            Parameter,
+            system::{SumeragiNposParameters, SumeragiParameter},
+        },
+        prelude::{Account, Level, Register, SetParameter},
+    },
+};
+
+use iroha_core::beacon::global_threshold_beacon_npos_successor_seed_v1;
+use iroha_core::beacon::global_threshold_beacon_roster_hash_v1;
+use iroha_core::governance::parliament::ParliamentAttemptStateV1;
+use iroha_core::state::THRESHOLD_KEY_LIFECYCLE_CERTIFICATE_VERSION_V1;
+use iroha_core::state::threshold_key_lifecycle_certificate_preimage_v1;
+use iroha_core::state::verify_threshold_key_lifecycle_certificate_v1;
+use iroha_model_base::peer::PeerId;
+use iroha_test_network::{NetworkBuilder, ParliamentBeaconSignerMode, read_on_dedicated_thread};
+use norito::codec::Encode as _;
+
+pub const VALIDATOR_COUNT: usize = 4;
+pub const CITIZEN_COUNT: usize = 24;
+pub const BODY_SEATS: u32 = 3;
+// An isolated ordinary transaction executes in the next certified global carrier.
+pub const EXECUTION_CARRIER_BLOCKS: u64 = 1;
+// Keep real FastPQ proving enabled, but prevent four local debug daemons from
+// each provisioning a wide Rayon pool on the same host while consensus traffic is live.
+pub const PARLIAMENT_NETWORK_RAYON_THREADS_PER_PEER: i64 = 2;
+// Six three-seat bodies can draw eighteen distinct invitees. Keep enough native
+// execution heights for separately signed responses and the exact roster seal.
+pub const INVITATION_PHASE_BLOCKS: u64 = 56;
+pub const MIN_ENACTMENT_DELAY: u64 = 4;
+
+// One signed NPoS epoch length for every converted sortition corridor. A sortition slot
+// is a consensus-native pre-boundary pulse height, so each draw waits for `(h + 1) % L == 0`.
+// The corridors submit at exact heights, one carrier per height, and a native pulse height
+// finalizes without a carrier. `L` therefore has to exceed the longest exact-height run
+// between two draws: the invitation window (40, 56 or 68 blocks), the roster seal, and the
+// public-finding phases with their 8 or 20 block deadline. 128 covers each of those runs
+// with margin while the first slot (height 127) stays reachable by plain carriers.
+pub const CORRIDOR_NPOS_EPOCH_LENGTH_BLOCKS: u64 = 128;
+
+// Exact-roster certificates bind their containing height. Leave time to sign
+// and submit against the immediately preceding certified State.
+pub const EXACT_HEIGHT_SUBMISSION_CADENCE: Duration = Duration::from_secs(5);
+
+pub const TEST_NEXUS_LOCAL_STORAGE_BUDGET_BYTES: i64 = 1_073_741_824;
+
+pub const POSITIVE_BEACON_SIGNER_MODES: [ParliamentBeaconSignerMode; VALIDATOR_COUNT] = [
+    ParliamentBeaconSignerMode::Valid,
+    ParliamentBeaconSignerMode::Valid,
+    ParliamentBeaconSignerMode::Absent,
+    ParliamentBeaconSignerMode::Invalid,
+];
+
+#[path = "support/parliament_submission.rs"]
+pub mod submission;
+pub use submission::{OPERATION_TIMEOUT, submit_parliament_instructions};
+
+pub fn citizen_keys() -> Vec<KeyPair> {
+    (0..CITIZEN_COUNT)
+        .map(|index| {
+            KeyPair::try_from_seed(
+                format!("sora-parliament-modern-citizen-{index:02}").into_bytes(),
+                Algorithm::Ed25519,
+            )
+            .expect("derive deterministic citizen key")
+        })
+        .collect()
+}
+
+pub fn citizen_accounts(keys: &[KeyPair]) -> Vec<AccountId> {
+    let mut accounts = keys
+        .iter()
+        .map(|key| AccountId::new(key.public_key().clone()))
+        .collect::<Vec<_>>();
+    accounts.sort_unstable();
+    accounts
+}
+
+pub fn client_for(base: &Client, account: &AccountId, keys: &[KeyPair]) -> Client {
+    let key = keys
+        .iter()
+        .find(|key| account.bind_signer_key(key.public_key()).is_ok())
+        .expect("selected citizen owns one deterministic key")
+        .clone();
+    integration_tests::sync::rebind_blocking_client(base, |builder| {
+        builder.account = account.clone();
+        builder.key_pair = key;
+    })
+}
+
+const STATUS_RETRY_DELAY: Duration = Duration::from_millis(150);
+const STATUS_RETRY_WINDOW: Duration = Duration::from_secs(30);
+
+/// Classify the two typed transient status refusals; every other error is final.
+///
+/// Same policy as `support/committee_status.rs`: only the SDK's typed `StateBusy` and
+/// `DeadlineElapsed` reasons are retry authority, and never past the remaining window.
+fn status_retry_delay(error: &iroha::Error, remaining: Duration) -> Option<Duration> {
+    let iroha::Error::StatusUnavailable {
+        reason:
+            Some(iroha::StatusFailureReason::DeadlineElapsed | iroha::StatusFailureReason::StateBusy),
+        retry_after,
+    } = error
+    else {
+        return None;
+    };
+    let delay = retry_after
+        .unwrap_or(STATUS_RETRY_DELAY)
+        .max(STATUS_RETRY_DELAY);
+    (delay < remaining).then_some(delay)
+}
+
+/// Read the finalized height from the status projection.
+///
+/// A status read that lost the State publication race answers HTTP 503 `status_state_busy`
+/// without publishing a snapshot. That is a property of the read, not of the chain, so it is
+/// retried inside one bounded window; any other failure is returned unchanged.
+pub async fn current_height(client: &Client) -> Result<u64> {
+    let deadline = Instant::now() + STATUS_RETRY_WINDOW;
+    loop {
+        match client.client().status().get().await {
+            Ok(status) => return Ok(status.blocks),
+            Err(error) => {
+                let Some(delay) =
+                    status_retry_delay(&error, deadline.saturating_duration_since(Instant::now()))
+                else {
+                    return Err(error.into());
+                };
+                tokio::time::sleep(delay).await;
+            }
+        }
+    }
+}
+
+#[test]
+fn status_retry_accepts_only_typed_busy_or_deadline_inside_the_window() {
+    use iroha::StatusFailureReason;
+    let window = Duration::from_secs(1);
+    for reason in [
+        StatusFailureReason::StateBusy,
+        StatusFailureReason::DeadlineElapsed,
+    ] {
+        let error = iroha::Error::StatusUnavailable {
+            reason: Some(reason),
+            retry_after: None,
+        };
+        assert_eq!(status_retry_delay(&error, window), Some(STATUS_RETRY_DELAY));
+        assert_eq!(status_retry_delay(&error, STATUS_RETRY_DELAY), None);
+        let advised = iroha::Error::StatusUnavailable {
+            reason: Some(reason),
+            retry_after: Some(Duration::from_millis(400)),
+        };
+        assert_eq!(
+            status_retry_delay(&advised, window),
+            Some(Duration::from_millis(400))
+        );
+    }
+    for reason in [
+        None,
+        Some(StatusFailureReason::StateUnavailable),
+        Some(StatusFailureReason::MissingBlock),
+        Some(StatusFailureReason::MetricsStale),
+    ] {
+        let error = iroha::Error::StatusUnavailable {
+            reason,
+            retry_after: None,
+        };
+        assert_eq!(status_retry_delay(&error, window), None);
+    }
+}
+
+pub async fn tick(client: &Client, label: impl Into<String>) -> Result<u64> {
+    submit_parliament_instructions(client, [Log::new(Level::INFO, label.into())]).await?;
+    current_height(client).await
+}
+
+pub async fn next_execution_height(
+    client: &Client,
+    minimum_height: u64,
+    label: &str,
+) -> Result<u64> {
+    loop {
+        let authority_height = current_height(client).await?;
+        let execution_height = authority_height
+            .checked_add(EXECUTION_CARRIER_BLOCKS)
+            .ok_or_else(|| eyre!("{label}: native transaction execution height overflow"))?;
+        if execution_height >= minimum_height {
+            return Ok(execution_height);
+        }
+        tick(
+            client,
+            format!("{label} authority-height tick {}", authority_height + 1),
+        )
+        .await?;
+    }
+}
+
+pub async fn advance_to_height_with_carriers(
+    network: &iroha_test_network::Network,
+    client: &Client,
+    target_height: u64,
+    label: &str,
+) -> Result<()> {
+    loop {
+        let height = current_height(client).await?;
+        if height == target_height {
+            return Ok(());
+        }
+        if height > target_height {
+            return Err(eyre!(
+                "{label}: exact height {target_height} passed at finalized height {height}"
+            ));
+        }
+        let carrier_height = height
+            .checked_add(1)
+            .ok_or_else(|| eyre!("{label}: native transaction carrier height overflow"))?;
+        admit_parliament_height_carrier(
+            client,
+            [Log::new(
+                Level::INFO,
+                format!("{label} admission carrier {carrier_height}"),
+            )],
+        )
+        .await?;
+        network.ensure_blocks(carrier_height).await?;
+        observe_exact_height(client, carrier_height, label).await?;
+    }
+}
+
+/// Observe one exact finalized height through the client's status projection.
+///
+/// `ensure_blocks` can return from durable block storage before the status projection
+/// publishes the same height. The projection may therefore trail by a bounded interval,
+/// but it must never pass the expected height.
+pub async fn observe_exact_height(
+    client: &Client,
+    expected_height: u64,
+    label: &str,
+) -> Result<()> {
+    let deadline = Instant::now() + OPERATION_TIMEOUT;
+    loop {
+        let observed_height = current_height(client).await?;
+        if observed_height == expected_height {
+            return Ok(());
+        }
+        if observed_height > expected_height {
+            return Err(eyre!(
+                "{label}: expected exact height {expected_height}, observed {observed_height}"
+            ));
+        }
+        if Instant::now() >= deadline {
+            return Err(eyre!(
+                "{label}: status stayed at height {observed_height} below committed height {expected_height} for {OPERATION_TIMEOUT:?}"
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+pub async fn advance_to_execution_predecessor(
+    network: &iroha_test_network::Network,
+    client: &Client,
+    execution_height: u64,
+    label: &str,
+) -> Result<()> {
+    let authority_height = execution_height
+        .checked_sub(EXECUTION_CARRIER_BLOCKS)
+        .ok_or_else(|| {
+            eyre!(
+                "{label}: native transaction execution height {execution_height} has no H - {EXECUTION_CARRIER_BLOCKS} authority"
+            )
+        })?;
+    advance_to_height_with_carriers(network, client, authority_height, label).await
+}
+
+pub async fn submit_transition(
+    client: &Client,
+    attempt_id: GovernanceAttemptId,
+    transition: ParliamentLifecycleTransitionV1,
+) -> Result<u64> {
+    submit_parliament_instructions(
+        client,
+        [SubmitParliamentLifecycleTransitionV1 {
+            governance_attempt_id: attempt_id,
+            transition,
+        }],
+    )
+    .await?;
+    current_height(client).await
+}
+
+pub async fn submit_transitions(
+    client: &Client,
+    attempt_id: GovernanceAttemptId,
+    transitions: impl IntoIterator<Item = ParliamentLifecycleTransitionV1>,
+) -> Result<u64> {
+    submit_parliament_instructions(
+        client,
+        transitions.into_iter().map(|transition| {
+            InstructionBox::from(SubmitParliamentLifecycleTransitionV1 {
+                governance_attempt_id: attempt_id,
+                transition,
+            })
+        }),
+    )
+    .await?;
+    current_height(client).await
+}
+
+pub async fn assert_transition_rejected_without_state_change(
+    client: &Client,
+    attempt_id: GovernanceAttemptId,
+    transition: ParliamentLifecycleTransitionV1,
+    label: &str,
+) -> Result<()> {
+    let before = read_on_dedicated_thread({
+        let client = client.client().clone();
+        move || client.get_parliament_attempt(attempt_id)
+    })
+    .await?
+    .state_payload_hex;
+    if submit_parliament_instructions(
+        client,
+        [SubmitParliamentLifecycleTransitionV1 {
+            governance_attempt_id: attempt_id,
+            transition,
+        }],
+    )
+    .await
+    .is_ok()
+    {
+        return Err(eyre!("{label}: invalid Parliament transition was accepted"));
+    }
+    let after = read_on_dedicated_thread({
+        let client = client.client().clone();
+        move || client.get_parliament_attempt(attempt_id)
+    })
+    .await?
+    .state_payload_hex;
+    if after != before {
+        return Err(eyre!(
+            "{label}: rejected Parliament transition mutated reducer state"
+        ));
+    }
+    Ok(())
+}
+
+pub async fn read_attempt(
+    client: &Client,
+    attempt_id: GovernanceAttemptId,
+) -> Result<ParliamentAttemptStateV1> {
+    let response = read_on_dedicated_thread({
+        let client = client.client().clone();
+        move || client.get_parliament_attempt(attempt_id)
+    })
+    .await?;
+    let frame = hex::decode(response.state_payload_hex)?;
+    norito::decode_canonical(&frame).wrap_err("decode canonical Parliament reducer projection")
+}
+
+pub async fn ordered_validator_roster(
+    network: &iroha_test_network::Network,
+    client: &Client,
+) -> Result<Vec<PeerId>> {
+    let height = current_height(client).await?;
+    let (proof, verified) = finality::certified_block(network, client, height).await?;
+    assert_eq!(verified.height(), height);
+    let roster = proof
+        .committee
+        .into_iter()
+        .map(|validator| PeerId::new(validator.public_key))
+        .collect::<Vec<_>>();
+    eprintln!(
+        "SORA_PARLIAMENT_LIFECYCLE frozen_roster authority_height={height} roster_hash={}",
+        hex::encode(global_threshold_beacon_roster_hash_v1(&roster)),
+    );
+    Ok(roster)
+}
+
+/// Return the validators' consensus key pairs in exact frozen roster order.
+///
+/// The signed all-edge beacon fixture ceremony needs every seat's signature, so only a
+/// harness that owns the whole committee can build it.
+pub fn ordered_validator_signing_keys(
+    network: &iroha_test_network::Network,
+    ordered_roster: &[PeerId],
+) -> Result<Vec<KeyPair>> {
+    ordered_roster
+        .iter()
+        .map(|peer_id| {
+            network
+                .peers()
+                .iter()
+                .find(|peer| peer.id() == *peer_id)
+                .ok_or_else(|| eyre!("signed roster peer is absent from the network"))?
+                .bls_key_pair()
+                .cloned()
+                .ok_or_else(|| eyre!("validator lacks its normal BLS keypair"))
+        })
+        .collect()
+}
+
+pub fn lifecycle_certificate(
+    network: &iroha_test_network::Network,
+    ordered_roster: &[PeerId],
+    action: ThresholdKeyLifecycleActionV1,
+    session_id: [u8; 32],
+    transcript_hash: [u8; 32],
+    public_state: Vec<u8>,
+    effective_height: u64,
+) -> Result<ApplyThresholdKeyLifecycleCertificateV1> {
+    lifecycle_certificate_replacing(
+        network,
+        ordered_roster,
+        action,
+        (None, session_id),
+        transcript_hash,
+        public_state,
+        effective_height,
+    )
+}
+
+pub fn lifecycle_certificate_replacing(
+    network: &iroha_test_network::Network,
+    ordered_roster: &[PeerId],
+    action: ThresholdKeyLifecycleActionV1,
+    (expected_active_session_id, session_id): (Option<[u8; 32]>, [u8; 32]),
+    transcript_hash: [u8; 32],
+    public_state: Vec<u8>,
+    effective_height: u64,
+) -> Result<ApplyThresholdKeyLifecycleCertificateV1> {
+    let mut certificate = ThresholdKeyLifecycleCertificateV1 {
+        version: THRESHOLD_KEY_LIFECYCLE_CERTIFICATE_VERSION_V1,
+        action,
+        expected_active_session_id,
+        effective_height,
+        network_id: network.network_id(),
+        roster_hash: global_threshold_beacon_roster_hash_v1(ordered_roster),
+        committee_size: u16::try_from(VALIDATOR_COUNT).expect("fixture committee size fits u16"),
+        quorum: 3,
+        session_id,
+        transcript_hash,
+        public_state,
+        signatures: Vec::new(),
+    };
+    let preimage = threshold_key_lifecycle_certificate_preimage_v1(&certificate)
+        .wrap_err("encode lifecycle QC preimage")?;
+    certificate.signatures = ordered_roster
+        .iter()
+        .take(3)
+        .enumerate()
+        .map(|(index, peer_id)| {
+            let peer = network
+                .peers()
+                .iter()
+                .find(|peer| peer.id() == *peer_id)
+                .ok_or_else(|| eyre!("signed roster peer is absent from the network"))?;
+            let key = peer
+                .bls_key_pair()
+                .ok_or_else(|| eyre!("validator lacks its normal BLS keypair"))?;
+            Ok(ThresholdKeyLifecycleSignatureV1 {
+                signer_index: u16::try_from(index)?,
+                signature: Signature::try_new(key.private_key(), &preimage)?,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    verify_threshold_key_lifecycle_certificate_v1(
+        &certificate,
+        &network.network_id(),
+        effective_height,
+        ordered_roster,
+    )
+    .wrap_err("independently verify the exact lifecycle certificate before submission")?;
+    Ok(ApplyThresholdKeyLifecycleCertificateV1 { certificate })
+}
+
+/// The pulse of a finalized block, from its certified execution commitment. The native
+/// control witness owns a pulse; a block payload never carries one.
+pub async fn pulse_at(
+    client: &Client,
+    height: u64,
+    network: &iroha_test_network::Network,
+) -> Result<iroha::data_model::consensus::FinalizedGlobalThresholdBeaconPulseV1> {
+    let (_, verified) = finality::certified_block(network, client, height).await?;
+    verified
+        .commitment()
+        .beacon
+        .ok_or_else(|| eyre!("block {height} does not carry a finalized global beacon pulse"))
+}
+
+pub fn public_finding_root(attempt_id: GovernanceAttemptId, body: ParliamentBody) -> [u8; 32] {
+    let body = body.encode();
+    Hash::new_from_chunks(&[
+        b"iroha.integration.parliament.public-finding.v1\0",
+        attempt_id.as_bytes(),
+        &body,
+    ])
+    .into()
+}
+
+pub async fn exact_block(
+    client: &Client,
+    height: u64,
+    network: &iroha_test_network::Network,
+) -> Result<SignedBlock> {
+    let requested_height =
+        NonZeroU64::new(height).ok_or_else(|| eyre!("finalized block height must be nonzero"))?;
+    let root_scope = iroha_genesis::signed_genesis_consensus_metadata(&network.genesis().0)?
+        .sumeragi_context
+        .root_scope;
+    // Signed queries no longer admit an unbounded `FindBlocks` listing. The finality-proof
+    // route returns exactly one finalized block for exactly one requested height.
+    let proof = read_on_dedicated_thread({
+        let client = client.client().clone();
+        move || {
+            client
+                .get_sumeragi_finality_proof(requested_height, root_scope)
+                .map_err(|error| eyre!("read finalized block for exact height {height}: {error}"))
+        }
+    })
+    .await?;
+    let block = iroha::data_model::block::decode_framed_signed_block(&proof.block_wire)
+        .map_err(|error| eyre!("decode finalized block at exact height {height}: {error:?}"))?;
+    if block.header().height() != requested_height {
+        return Err(eyre!(
+            "finality proof returned height {} for exact request {height}",
+            block.header().height()
+        ));
+    }
+    if block.header() != proof.block_header {
+        return Err(eyre!(
+            "finality proof header differs from its finalized block at height {height}"
+        ));
+    }
+    Ok(block)
+}
+
+/// Sign one explicit `NPoS` snapshot whose epoch length is `epoch_length_blocks`.
+/// This is the genesis recipe of the mandatory-beacon corridors, for any epoch length.
+pub fn with_signed_npos_epoch(builder: NetworkBuilder, epoch_length_blocks: u64) -> NetworkBuilder {
+    let npos = SumeragiNposParameters {
+        epoch_length_blocks: NonZeroU64::new(epoch_length_blocks)
+            .expect("corridor NPoS epoch length is non-zero"),
+        evidence_horizon_blocks: epoch_length_blocks * 2,
+        slashing_delay_blocks: epoch_length_blocks,
+        ..SumeragiNposParameters::default()
+    };
+    npos.validate()
+        .expect("corridor NPoS epoch fixture must be valid");
+    // Genesis rejects an NPoS snapshot whose epoch length differs from the signed
+    // Sumeragi schedule, so both parameters carry the same length.
+    builder
+        .with_genesis_instruction(SetParameter::new(Parameter::Sumeragi(
+            SumeragiParameter::EpochLengthBlocks(npos.epoch_length_blocks),
+        )))
+        .with_genesis_instruction(SetParameter::new(Parameter::Custom(
+            npos.into_custom_parameter(),
+        )))
+}
+
+/// Read the `NPoS` epoch length from independently authenticated finality at the current tip.
+/// The claimed status and local configuration never select this value.
+pub async fn certified_npos_epoch_length(
+    network: &iroha_test_network::Network,
+    client: &Client,
+) -> Result<u64> {
+    let height = current_height(client).await?;
+    let (_, verified) = finality::certified_block(network, client, height).await?;
+    let authorization = &verified.commitment().schedule.current.authorization;
+    let epochs = authorization
+        .epoch
+        .checked_add(1)
+        .ok_or_else(|| eyre!("certified NPoS epoch index overflow"))?;
+    let epoch_length_blocks = authorization.last_height / epochs;
+    if epoch_length_blocks < 3
+        || authorization.last_height % epochs != 0
+        || (height - 1) / epoch_length_blocks != authorization.epoch
+    {
+        return Err(eyre!(
+            "certified NPoS authorization at height {height} does not expose a uniform epoch length"
+        ));
+    }
+    Ok(epoch_length_blocks)
+}
+
+/// First consensus-native pulse height at or after `earliest`: `(h + 1) % L == 0`.
+pub fn aligned_native_pulse_height(earliest: u64, epoch_length_blocks: u64) -> Result<u64> {
+    if earliest == 0 || epoch_length_blocks < 3 {
+        return Err(eyre!(
+            "native pulse alignment needs a height and an NPoS epoch"
+        ));
+    }
+    earliest
+        .checked_add(epoch_length_blocks - 1 - earliest % epoch_length_blocks)
+        .filter(|height| height.checked_add(1).is_some())
+        .ok_or_else(|| eyre!("native pulse height overflow"))
+}
+
+/// Slot of a sortition generation registered at `request_height`: the first native pulse
+/// height at or after `max(request_height + delay, previous generation slot + 1)`.
+/// The epoch length comes from certified finality and must equal the attempt's frozen one.
+pub async fn expected_sortition_slot(
+    network: &iroha_test_network::Network,
+    client: &Client,
+    attempt_id: GovernanceAttemptId,
+    request_height: u64,
+    previous_generation_slot: Option<u64>,
+) -> Result<u64> {
+    let attempt = read_attempt(client, attempt_id).await?;
+    let epoch_length_blocks = certified_npos_epoch_length(network, client).await?;
+    if attempt.sortition_pulse_epoch_length_blocks() != epoch_length_blocks {
+        return Err(eyre!(
+            "attempt froze epoch length {} but certified finality schedules {epoch_length_blocks}",
+            attempt.sortition_pulse_epoch_length_blocks()
+        ));
+    }
+    let delayed = request_height
+        .checked_add(attempt.sortition_pulse_delay_blocks())
+        .ok_or_else(|| eyre!("sortition delay height overflow"))?;
+    let earliest = match previous_generation_slot {
+        Some(previous) => delayed.max(
+            previous
+                .checked_add(1)
+                .ok_or_else(|| eyre!("sortition generation slot overflow"))?,
+        ),
+        None => delayed,
+    };
+    let slot = aligned_native_pulse_height(earliest, epoch_length_blocks)?;
+    eprintln!(
+        "SORA_PARLIAMENT_LIFECYCLE sortition_slot request_height={request_height} earliest={earliest} epoch_length={epoch_length_blocks} slot={slot}",
+    );
+    Ok(slot)
+}
+
+/// Governance-local wait: carry the chain to the slot's predecessor, then observe the
+/// consensus-native pre-boundary pulse that every validator finalized at the slot.
+pub async fn await_native_sortition_pulse(
+    network: &iroha_test_network::Network,
+    client: &Client,
+    slot: u64,
+    label: &str,
+) -> Result<iroha::data_model::consensus::FinalizedGlobalThresholdBeaconPulseV1> {
+    // A pulse never creates a block (`specs/sumeragi.md`): real work carries the slot
+    // block, and its leader starts pulse production only after selecting it. The
+    // native pre-boundary pulse must finalize exactly the slot height.
+    advance_to_height_with_carriers(network, client, slot, label).await?;
+    let mut pulses = Vec::with_capacity(network.peers().len());
+    for peer in network.peers() {
+        pulses.push(pulse_at(&peer.client(), slot, network).await?);
+    }
+    if !pulses.windows(2).all(|pair| pair[0] == pair[1]) {
+        return Err(eyre!(
+            "{label}: validators disagree on the native slot pulse"
+        ));
+    }
+    let pulse = pulses.swap_remove(0);
+    if pulse.height != slot || pulse.network_id != network.network_id() {
+        return Err(eyre!("{label}: slot {slot} carries a foreign beacon pulse"));
+    }
+    Ok(pulse)
+}
+
+/// Cross the epoch boundary behind a slot pulse and prove from certified finality that the
+/// same pulse scheduled the successor epoch. Consumption therefore happens after the boundary.
+pub async fn cross_native_boundary_after_pulse(
+    network: &iroha_test_network::Network,
+    client: &Client,
+    pulse: &iroha::data_model::consensus::FinalizedGlobalThresholdBeaconPulseV1,
+    label: &str,
+) -> Result<u64> {
+    let epoch_length_blocks = certified_npos_epoch_length(network, client).await?;
+    let boundary_height = pulse
+        .height
+        .checked_add(1)
+        .ok_or_else(|| eyre!("{label}: boundary height overflow"))?;
+    if boundary_height % epoch_length_blocks != 0 {
+        return Err(eyre!(
+            "{label}: sortition slot {} is not a native pre-boundary pulse height",
+            pulse.height
+        ));
+    }
+    let successor_height = boundary_height
+        .checked_add(1)
+        .ok_or_else(|| eyre!("{label}: successor height overflow"))?;
+    // Idle chains create no blocks: real work carries the boundary and the first block
+    // of the successor epoch.
+    advance_to_height_with_carriers(network, client, successor_height, label).await?;
+    let successor_epoch = boundary_height / epoch_length_blocks;
+    let (_, verified) = finality::certified_block(network, client, successor_height).await?;
+    let context = &verified.commitment().schedule.current;
+    if context.authorization.epoch != successor_epoch
+        || context.authorization.last_height != boundary_height + epoch_length_blocks
+        || context.leader_seed
+            != global_threshold_beacon_npos_successor_seed_v1(
+                pulse,
+                boundary_height,
+                successor_epoch,
+            )
+    {
+        return Err(eyre!(
+            "{label}: the slot pulse is not the consensus-native boundary pulse of epoch {successor_epoch}"
+        ));
+    }
+    Ok(successor_height)
+}
+
+#[path = "sora_parliament_finality.rs"]
+pub mod finality;
+
+#[path = "sora_parliament_enactment.rs"]
+pub mod enactment;
+
+// The caller observes the exact certified carrier height after native admission.
+pub async fn admit_parliament_height_carrier(
+    client: &Client,
+    instructions: [Log; 1],
+) -> Result<()> {
+    let transaction = submission::prepare_parliament_transaction(client, instructions).await?;
+    let admitted_hash = tokio::time::timeout(
+        OPERATION_TIMEOUT,
+        client.account_client().submit_transaction(&transaction),
+    )
+    .await
+    .map_err(|_| eyre!("Parliament carrier admission exceeded {OPERATION_TIMEOUT:?}"))??;
+    if admitted_hash != transaction.hash() {
+        return Err(eyre!(
+            "Parliament carrier admission substituted the signed hash"
+        ));
+    }
+    Ok(())
+}

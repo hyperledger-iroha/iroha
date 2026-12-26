@@ -1,76 +1,100 @@
 //! ZK convenience commands for the CLI (experimental/app API).
-#![allow(
-    clippy::struct_excessive_bools,
-    clippy::explicit_iter_loop,
-    clippy::option_if_let_else,
-    clippy::nonminimal_bool,
-    clippy::explicit_into_iter_loop,
-    clippy::needless_collect,
-    clippy::ignored_unit_patterns,
-    clippy::too_many_lines,
-    clippy::map_unwrap_or,
-    clippy::redundant_closure_for_method_calls,
-    clippy::redundant_closure,
-    clippy::cast_possible_truncation,
-    clippy::uninlined_format_args,
-    unused_imports
-)]
-// Current allowances cover the data-munging helpers used by the ZK CLI.
-// They stay until the module is decomposed and the conversion helpers are refactored.
 //!
 //! Provides thin wrappers over Torii app endpoints for ZK features. These are
 //! intended for operator/testing convenience and are not consensus-critical.
-
 use eyre::{Context, Result};
+use std::{fs::File, path::Path};
 // For base64 Engine trait (decode)
+use crate::{Run, RunContext, json_utils};
 use base64::Engine as _;
-use iroha::client::{Client, ZkProofsFilter};
 use iroha::data_model::prelude::{Executable, InstructionBox};
-use iroha_crypto::Hash as CryptoHash;
-use iroha_zkp_halo2::OpenVerifyEnvelope as Halo2Envelope;
-
-use crate::{CliOutputFormat, Run, RunContext, json_utils};
-
+use iroha::{
+    blocking::Client as BlockingClient,
+    client::{Client, ZkProofsFilter},
+};
+// Proof/attachment tooling shares the first-release CLI's 64 MiB local-input
+// corridor. Backend-specific VK inputs use the stricter 8 MiB protocol cap.
+// JSON and Norito decoders additionally receive explicit graph/allocation
+// limits so a short hostile frame cannot request a much larger heap.
+const ZK_CLI_INPUT_MAX_BYTES_V1: usize = super::MAX_CLI_STDIN_BYTES_V1;
+const ZK_CLI_JSON_MAX_SEQUENCE_ELEMENTS_V1: usize = 65_536;
+const ZK_CLI_JSON_MAX_TOTAL_ELEMENTS_V1: usize = 4 * ZK_CLI_JSON_MAX_SEQUENCE_ELEMENTS_V1;
+const ZK_CLI_MAX_DECODE_ALLOCATION_BYTES_V1: usize = 128 * 1024 * 1024;
+const ZK_CLI_JSON_MAX_NESTING_DEPTH_V1: usize = norito::json::MAX_JSON_VALUE_NESTING_DEPTH;
+const ZK_CLI_JSON_DECODE_LIMITS_V1: norito::DecodeLimits = norito::DecodeLimits::new(
+    ZK_CLI_JSON_MAX_SEQUENCE_ELEMENTS_V1,
+    ZK_CLI_INPUT_MAX_BYTES_V1,
+    ZK_CLI_JSON_MAX_TOTAL_ELEMENTS_V1,
+    ZK_CLI_MAX_DECODE_ALLOCATION_BYTES_V1,
+    ZK_CLI_JSON_MAX_NESTING_DEPTH_V1,
+);
+fn read_zk_file_bounded(path: &Path, max_bytes: usize, label: &str) -> Result<Vec<u8>> {
+    let mut file =
+        File::open(path).wrap_err_with(|| format!("failed to open {label} {}", path.display()))?;
+    let before = file
+        .metadata()
+        .wrap_err_with(|| format!("failed to inspect {label} {}", path.display()))?;
+    if !before.is_file() {
+        eyre::bail!("{label} must be a regular file: {}", path.display());
+    }
+    if before.len() > max_bytes as u64 {
+        eyre::bail!(
+            "{label} {} exceeds the first-release limit of {} bytes",
+            path.display(),
+            max_bytes
+        );
+    }
+    let bytes = super::read_cli_input_bounded(&mut file, max_bytes, label)
+        .wrap_err_with(|| format!("failed to read {label} {}", path.display()))?;
+    let after = file
+        .metadata()
+        .wrap_err_with(|| format!("failed to reinspect {label} {}", path.display()))?;
+    if before.len() != after.len() || after.len() != bytes.len() as u64 {
+        eyre::bail!("{label} changed while reading: {}", path.display());
+    }
+    Ok(bytes)
+}
+fn decode_zk_json_file<T>(path: &Path, label: &str) -> Result<T>
+where
+    T: norito::json::JsonDeserialize,
+{
+    let bytes = read_zk_file_bounded(path, ZK_CLI_INPUT_MAX_BYTES_V1, label)?;
+    norito::json::preflight_slice(
+        &bytes,
+        norito::json::JsonPreflightLimits::from_decode_limits(
+            ZK_CLI_INPUT_MAX_BYTES_V1,
+            ZK_CLI_JSON_DECODE_LIMITS_V1,
+        ),
+    )
+    .map_err(|error| eyre::eyre!("{label} JSON exceeds its lexical resource bounds: {error}"))?;
+    norito::with_decode_limits_scope(ZK_CLI_JSON_DECODE_LIMITS_V1, || {
+        norito::json::from_slice(&bytes)
+    })
+    .map_err(|error| eyre::eyre!("failed to decode {label} JSON: {error}"))
+}
 #[derive(clap::Subcommand, Debug)]
 pub enum Command {
     /// Get recent shielded roots for an asset (JSON). Posts to /v1/zk/roots
     Roots(RootsArgs),
-    /// Verify a ZK proof by posting an `OpenVerifyEnvelope` (Norito) or a JSON DTO to /v1/zk/verify
-    Verify(VerifyArgs),
-    /// Submit a ZK proof envelope for later reference/inspection. Posts to /v1/zk/submit-proof
-    SubmitProof(SubmitProofArgs),
     /// Verify a batch of ZK `OpenVerify` envelopes (Norito vector) via /v1/zk/verify-batch
     VerifyBatch(VerifyBatchArgs),
-    /// Compute the Blake2b-32 hash required for `public_inputs_schema_hash` and print it
-    SchemaHash(SchemaHashArgs),
     /// Manage ZK attachments in the app API
     #[command(subcommand)]
     Attachments(AttachmentsCommand),
     /// Register a ZK-capable asset (Hybrid mode) with policy and VK ids
     RegisterAsset(ZkRegisterAssetArgs),
-    /// Shield public funds into a shielded ledger (demo flow)
-    Shield(ShieldArgs),
-    /// Unshield funds from shielded ledger to public (demo flow)
-    Unshield(UnshieldArgs),
-    /// Verifying-key registry lifecycle (register/update/deprecate/get)
+    /// Verifying-key registry lifecycle (register/update/get)
     #[command(subcommand)]
     Vk(VkCommand),
     /// Inspect proof registry (list/count/get)
     #[command(subcommand)]
     Proofs(ProofCommand),
-    /// Inspect background prover reports (list/get/delete)
-    #[command(subcommand)]
-    Prover(ProverCommand),
-    /// IVM prove helpers (non-consensus, app API)
-    #[command(subcommand)]
-    Ivm(IvmCommand),
     /// ZK Vote helpers (tally)
     #[command(subcommand)]
     Vote(VoteCommand),
-    /// Encode a confidential encrypted payload (memo) into Norito bytes/base64
+    /// Validate and encode a typed confidential encrypted memo
     Envelope(EnvelopeArgs),
 }
-
 #[derive(clap::Args, Debug)]
 pub struct RootsArgs {
     /// Canonical unprefixed Base58 `AssetDefinitionId`
@@ -80,98 +104,39 @@ pub struct RootsArgs {
     #[arg(long, default_value_t = 0)]
     max: u32,
 }
-
 impl Run for Command {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
         match self {
             Command::Roots(args) => args.run(context),
-            Command::Verify(args) => args.run(context),
-            Command::SubmitProof(args) => args.run(context),
             Command::VerifyBatch(args) => args.run(context),
-            Command::SchemaHash(args) => args.run(context),
             Command::Attachments(args) => args.run(context),
             Command::RegisterAsset(args) => args.run(context),
-            Command::Shield(args) => args.run(context),
-            Command::Unshield(args) => args.run(context),
             Command::Vk(args) => args.run(context),
             Command::Proofs(args) => args.run(context),
-            Command::Prover(args) => args.run(context),
-            Command::Ivm(args) => args.run(context),
             Command::Vote(args) => args.run(context),
             Command::Envelope(args) => args.run(context),
         }
     }
 }
-
+impl Command {
+    #[expect(
+        clippy::unused_self,
+        reason = "Command instances expose the same fallback-config capability query across CLI modules."
+    )]
+    pub(crate) fn allows_fallback_config(&self) -> bool {
+        false
+    }
+}
 impl Run for RootsArgs {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
-        let client: Client = context.client_from_config();
-        let value = client.get_zk_roots_json(&self.asset_id, self.max)?;
+        let client = BlockingClient::from_client(context.client_from_config()?)?;
+        let value = client
+            .client()
+            .get_zk_roots_json(&self.asset_id, self.max)?;
         context.print_data(&value)?;
         Ok(())
     }
 }
-
-#[derive(clap::Args, Debug)]
-pub struct VerifyArgs {
-    /// Path to Norito-encoded `OpenVerifyEnvelope` bytes (mutually exclusive with --json)
-    #[arg(long, value_name = "PATH", conflicts_with = "json")]
-    norito: Option<std::path::PathBuf>,
-    /// Path to a JSON DTO describing the proof (backend, proof, vk) (mutually exclusive with --norito)
-    #[arg(long, value_name = "PATH", conflicts_with = "norito")]
-    json: Option<std::path::PathBuf>,
-}
-
-impl Run for VerifyArgs {
-    fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
-        let client: Client = context.client_from_config();
-        if let Some(p) = self.norito {
-            let body = std::fs::read(&p)?;
-            let value = client.post_zk_verify_norito(&body)?;
-            context.print_data(&value)?;
-            return Ok(());
-        }
-        if let Some(p) = self.json {
-            let s = std::fs::read_to_string(&p)?;
-            let v: norito::json::Value = norito::json::from_str(&s)?;
-            let value = client.post_zk_verify_json(&v)?;
-            context.print_data(&value)?;
-            return Ok(());
-        }
-        eyre::bail!("provide either --norito <file> or --json <file>");
-    }
-}
-
-#[derive(clap::Args, Debug)]
-pub struct SubmitProofArgs {
-    /// Path to Norito-encoded proof envelope bytes (mutually exclusive with --json)
-    #[arg(long, value_name = "PATH", conflicts_with = "json")]
-    norito: Option<std::path::PathBuf>,
-    /// Path to a JSON DTO describing the proof (backend, proof, vk) (mutually exclusive with --norito)
-    #[arg(long, value_name = "PATH", conflicts_with = "norito")]
-    json: Option<std::path::PathBuf>,
-}
-
-impl Run for SubmitProofArgs {
-    fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
-        let client: Client = context.client_from_config();
-        if let Some(p) = self.norito {
-            let body = std::fs::read(&p)?;
-            let value = client.post_zk_submit_proof_norito(&body)?;
-            context.print_data(&value)?;
-            return Ok(());
-        }
-        if let Some(p) = self.json {
-            let s = std::fs::read_to_string(&p)?;
-            let v: norito::json::Value = norito::json::from_str(&s)?;
-            let value = client.post_zk_submit_proof_json(&v)?;
-            context.print_data(&value)?;
-            return Ok(());
-        }
-        eyre::bail!("provide either --norito <file> or --json <file>");
-    }
-}
-
 #[derive(clap::Args, Debug)]
 pub struct VerifyBatchArgs {
     /// Path to a Norito-encoded Vec<OpenVerifyEnvelope> (mutually exclusive with --json)
@@ -181,55 +146,24 @@ pub struct VerifyBatchArgs {
     #[arg(long, value_name = "PATH", conflicts_with = "norito")]
     json: Option<std::path::PathBuf>,
 }
-
 impl Run for VerifyBatchArgs {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
-        let client: Client = context.client_from_config();
+        let client = BlockingClient::from_client(context.client_from_config()?)?;
         if let Some(p) = self.norito {
-            let body = std::fs::read(&p)?;
-            let value = client.post_zk_verify_batch_norito(&body)?;
+            let body = read_zk_file_bounded(&p, ZK_CLI_INPUT_MAX_BYTES_V1, "ZK verify batch")?;
+            let value = client.client().post_zk_verify_batch_norito(&body)?;
             context.print_data(&value)?;
             return Ok(());
         }
         if let Some(p) = self.json {
-            let s = std::fs::read_to_string(&p)?;
-            let v: norito::json::Value = norito::json::from_str(&s)?;
-            let value = client.post_zk_verify_batch_json(&v)?;
+            let v: norito::json::Value = decode_zk_json_file(&p, "ZK verify batch")?;
+            let value = client.client().post_zk_verify_batch_json(&v)?;
             context.print_data(&value)?;
             return Ok(());
         }
         eyre::bail!("provide either --norito <file> or --json <file>");
     }
 }
-
-#[derive(clap::Args, Debug)]
-pub struct SchemaHashArgs {
-    /// Path to a Norito-encoded `OpenVerifyEnvelope`
-    #[arg(long, value_name = "PATH", conflicts_with = "public_inputs_hex")]
-    norito: Option<std::path::PathBuf>,
-    /// Hex-encoded public inputs (when not using --norito)
-    #[arg(long, value_name = "HEX", conflicts_with = "norito")]
-    public_inputs_hex: Option<String>,
-}
-
-impl Run for SchemaHashArgs {
-    fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
-        let bytes = if let Some(path) = self.norito {
-            let raw = std::fs::read(&path)?;
-            let env: Halo2Envelope = norito::decode_from_bytes(&raw)
-                .map_err(|e| eyre::eyre!("failed to decode Norito envelope: {e}"))?;
-            env.public.encode_bytes()
-        } else if let Some(hex) = self.public_inputs_hex {
-            parse_hex_string(&hex)?
-        } else {
-            eyre::bail!("provide either --norito <file> or --public-inputs-hex <hex>");
-        };
-        let hash: [u8; 32] = CryptoHash::new(&bytes).into();
-        context.println(hex::encode(hash))?;
-        Ok(())
-    }
-}
-
 #[derive(clap::Subcommand, Debug)]
 pub enum ProofCommand {
     /// List proof records maintained by Torii.
@@ -243,7 +177,6 @@ pub enum ProofCommand {
     /// Submit a pruning transaction to enforce proof retention immediately.
     Prune(ProofPruneArgs),
 }
-
 impl Run for ProofCommand {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
         match self {
@@ -255,10 +188,9 @@ impl Run for ProofCommand {
         }
     }
 }
-
 #[derive(clap::Args, Debug, Clone, Default)]
 pub struct ProofFilterArgs {
-    /// Filter by backend identifier (e.g., `halo2/ipa`).
+    /// Filter by backend identifier (e.g., `pipa-r/pasta`).
     #[arg(long, value_name = "BACKEND")]
     backend: Option<String>,
     /// Filter by verification status (`Submitted`, `Verified`, `Rejected`).
@@ -283,10 +215,12 @@ pub struct ProofFilterArgs {
     #[arg(long, value_name = "ORDER")]
     order: Option<String>,
 }
-
 impl ProofFilterArgs {
-    fn as_filter(&self) -> ZkProofsFilter<'_> {
-        ZkProofsFilter {
+    fn as_filter(&self) -> Result<ZkProofsFilter<'_>> {
+        if let Some(backend) = self.backend.as_deref() {
+            ensure_verifier_backend_registry_label_v1(backend, "proof filter backend")?;
+        }
+        Ok(ZkProofsFilter {
             backend: self.backend.as_deref(),
             status: self.status.as_deref(),
             has_tag: self.has_tag.as_deref(),
@@ -296,10 +230,9 @@ impl ProofFilterArgs {
             offset: self.offset,
             order: self.order.as_deref(),
             ids_only: None,
-        }
+        })
     }
 }
-
 #[derive(clap::Args, Debug)]
 pub struct ProofListArgs {
     #[command(flatten)]
@@ -308,11 +241,10 @@ pub struct ProofListArgs {
     #[arg(long)]
     ids_only: bool,
 }
-
 impl Run for ProofListArgs {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
-        let client: Client = context.client_from_config();
-        let mut filter = self.filter.as_filter();
+        let client: Client = context.client_from_config()?;
+        let mut filter = self.filter.as_filter()?;
         if self.ids_only {
             filter.ids_only = Some(true);
         }
@@ -321,775 +253,77 @@ impl Run for ProofListArgs {
         Ok(())
     }
 }
-
 #[derive(clap::Args, Debug)]
 pub struct ProofCountArgs {
     #[command(flatten)]
     filter: ProofFilterArgs,
 }
-
 impl Run for ProofCountArgs {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
-        let client: Client = context.client_from_config();
-        let filter = self.filter.as_filter();
+        let client: Client = context.client_from_config()?;
+        let filter = self.filter.as_filter()?;
         let count = client.get_zk_proofs_count(&filter)?;
         let value = json_utils::json_object(vec![("count", json_utils::json_value(&count)?)])?;
         context.print_data(&value)?;
         Ok(())
     }
 }
-
 #[derive(clap::Args, Debug)]
 pub struct ProofGetArgs {
-    /// Backend identifier (e.g., `halo2/ipa`).
+    /// Backend identifier (e.g., `pipa-r/pasta`).
     #[arg(long, value_name = "BACKEND")]
     backend: String,
     /// Proof hash (hex, with or without `0x` prefix).
     #[arg(long, value_name = "HASH")]
     hash: String,
 }
-
 impl Run for ProofGetArgs {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
-        let client: Client = context.client_from_config();
-        let hash_hex = self
-            .hash
-            .strip_prefix("0x")
-            .map_or_else(|| self.hash.clone(), str::to_string);
-        let value = client.get_zk_proof_json(&self.backend, &hash_hex)?;
+        let client: Client = context.client_from_config()?;
+        let backend =
+            ensure_verifier_backend_registry_label_v1(&self.backend, "proof get backend")?;
+        let hash_hex = parse_hex32_lower(&self.hash, "proof hash")?;
+        let value = client.get_zk_proof_json(backend, &hash_hex)?;
         context.print_data(&value)?;
         Ok(())
     }
 }
-
 #[derive(clap::Args, Debug)]
 pub struct ProofRetentionArgs {}
-
 impl Run for ProofRetentionArgs {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
-        let client: Client = context.client_from_config();
-        let status = client.get_proof_retention_status()?;
+        let operator_key_pair = context
+            .operator_key_pair()
+            .cloned()
+            .ok_or_else(|| eyre::eyre!("proof retention requires an operator signing key"))?;
+        let client = BlockingClient::from_client(context.client_from_config()?)?;
+        let operator = client.operator_client(operator_key_pair)?;
+        let status = operator.get_proof_retention_status()?;
         context.print_data(&status)?;
         Ok(())
     }
 }
-
 #[derive(clap::Args, Debug)]
 pub struct ProofPruneArgs {
-    /// Restrict pruning to a single backend (e.g., `halo2/ipa`). Omit to prune all backends.
+    /// Restrict pruning to a single backend (e.g., `pipa-r/pasta`). Omit to prune all backends.
     #[arg(long, value_name = "BACKEND")]
     backend: Option<String>,
 }
-
 impl Run for ProofPruneArgs {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
+        if let Some(backend) = self.backend.as_deref() {
+            ensure_verifier_backend_registry_label_v1(backend, "proof prune backend")?;
+        }
         let prune: InstructionBox =
             iroha_data_model::isi::zk::PruneProofs::new(self.backend).into();
         context.finish(Executable::Instructions(vec![prune].into()))
     }
 }
-
-#[derive(clap::Subcommand, Debug)]
-pub enum ProverCommand {
-    /// Manage prover reports
-    #[command(subcommand)]
-    Reports(ProverReportsCommand),
-}
-
-impl Run for ProverCommand {
-    fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
-        match self {
-            ProverCommand::Reports(cmd) => cmd.run(context),
-        }
-    }
-}
-
-#[derive(clap::Subcommand, Debug)]
-pub enum ProverReportsCommand {
-    /// List available prover reports (JSON array)
-    List(ProverReportsListArgs),
-    /// Get a single prover report by id (JSON)
-    Get(ProverReportsGetArgs),
-    /// Delete a prover report by id
-    Delete(ProverReportsDeleteArgs),
-    /// Cleanup reports in bulk (apply filters, delete matches)
-    Cleanup(ProverReportsCleanupArgs),
-    /// Count reports matching filters (server-side)
-    Count(ProverReportsCountArgs),
-}
-
-impl Run for ProverReportsCommand {
-    fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
-        match self {
-            ProverReportsCommand::List(args) => args.run(context),
-            ProverReportsCommand::Get(args) => args.run(context),
-            ProverReportsCommand::Delete(args) => args.run(context),
-            ProverReportsCommand::Cleanup(args) => args.run(context),
-            ProverReportsCommand::Count(args) => args.run(context),
-        }
-    }
-}
-
-#[derive(clap::Args, Debug)]
-pub struct ProverReportsListArgs {
-    /// Print a one-line summary per report (id, ok, `content_type`, `zk1_tags`)
-    #[arg(long)]
-    summary: bool,
-    /// Show only successful reports
-    #[arg(long, conflicts_with = "failed_only")]
-    ok_only: bool,
-    /// Show only failed reports
-    #[arg(long, conflicts_with = "ok_only")]
-    failed_only: bool,
-    /// Alias for failed-only (errors have ok=false)
-    #[arg(long, hide_short_help = true)]
-    errors_only: bool,
-    /// Filter by exact id (hex)
-    #[arg(long, value_name = "ID")]
-    id: Option<String>,
-    /// Filter by content-type substring (e.g., application/x-norito)
-    #[arg(long, value_name = "MIME")]
-    content_type: Option<String>,
-    /// Filter reports that contain a ZK1 tag (e.g., PROF, IPAK)
-    #[arg(long, value_name = "TAG")]
-    has_tag: Option<String>,
-    /// Return only ids (server-side projection)
-    #[arg(long)]
-    ids_only: bool,
-    /// Return only `{ id, error }` objects for failed reports (server-side projection)
-    #[arg(long)]
-    messages_only: bool,
-    /// Project returned fields (client-side) from full objects, comma-separated (e.g., "`id,ok,content_type,processed_ms`"). Ignored with --summary/--ids-only/--messages-only.
-    #[arg(long, value_name = "CSV")]
-    fields: Option<String>,
-    /// Limit number of reports returned (server-side). Max 1000.
-    #[arg(long, value_name = "N")]
-    limit: Option<u32>,
-    /// Only reports with `processed_ms` >= this value (server-side)
-    #[arg(long, value_name = "MS")]
-    since_ms: Option<u64>,
-    /// Only reports with `processed_ms` <= this value (server-side)
-    #[arg(long, value_name = "MS")]
-    before_ms: Option<u64>,
-    /// Result ordering: asc (default) or desc
-    #[arg(long, value_name = "ORDER", default_value = "asc")]
-    order: String,
-    /// Offset after ordering/filtering (server-side)
-    #[arg(long, value_name = "N")]
-    offset: Option<u32>,
-    /// Return only the latest report after filters
-    #[arg(long)]
-    latest: bool,
-    // (duplicate removed)
-}
-
-impl Run for ProverReportsListArgs {
-    fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
-        let client: Client = context.client_from_config();
-        let use_server_filters = self.ok_only
-            || self.failed_only
-            || self.errors_only
-            || self.messages_only
-            || self.id.is_some()
-            || self.content_type.is_some()
-            || self.has_tag.is_some()
-            || self.ids_only;
-        let value = if use_server_filters
-            || self.limit.is_some()
-            || self.since_ms.is_some()
-            || self.before_ms.is_some()
-            || self.offset.is_some()
-            || !self.order.is_empty()
-            || self.latest
-        {
-            let filter = iroha::client::ZkProverReportsFilter {
-                ok_only: Some(self.ok_only).filter(|v| *v),
-                failed_only: Some(self.failed_only).filter(|v| *v),
-                errors_only: Some(self.messages_only || self.errors_only).filter(|v| *v),
-                id: self.id.as_deref(),
-                content_type: self.content_type.as_deref(),
-                has_tag: self.has_tag.as_deref(),
-                limit: self.limit,
-                since_ms: self.since_ms,
-                before_ms: self.before_ms,
-                ids_only: Some(self.ids_only).filter(|v| *v),
-                order: Some(self.order.as_str()),
-                offset: self.offset,
-                latest: Some(self.latest).filter(|v| *v),
-                messages_only: Some(self.messages_only).filter(|v| *v),
-            };
-            client.get_zk_prover_reports_list_filtered(&filter)?
-        } else {
-            client.get_zk_prover_reports_list()?
-        };
-        // If projection requested, print raw array and return
-        if self.ids_only || self.messages_only {
-            context.print_data(&value)?;
-            return Ok(());
-        }
-        let arr = value
-            .as_array()
-            .cloned()
-            .ok_or_else(|| eyre::eyre!("expected array from /v1/zk/prover/reports"))?;
-        // Apply filters
-        let mut filtered = Vec::new();
-        for v in arr.iter() {
-            let id_ok = match &self.id {
-                Some(needle) => v.get("id").and_then(|x| x.as_str()) == Some(needle.as_str()),
-                None => true,
-            };
-            if !id_ok {
-                continue;
-            }
-            let ok_flag = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
-            if self.ok_only && !ok_flag {
-                continue;
-            }
-            if self.failed_only && ok_flag {
-                continue;
-            }
-            let ct_ok = match &self.content_type {
-                Some(substr) => v
-                    .get("content_type")
-                    .and_then(|x| x.as_str())
-                    .map(|ct| ct.contains(substr))
-                    .unwrap_or(false),
-                None => true,
-            };
-            if !ct_ok {
-                continue;
-            }
-            let tag_ok = match &self.has_tag {
-                Some(tag) => v
-                    .get("zk1_tags")
-                    .and_then(|x| x.as_array())
-                    .map(|a| a.iter().any(|t| t.as_str() == Some(tag.as_str())))
-                    .unwrap_or(false),
-                None => true,
-            };
-            if !tag_ok {
-                continue;
-            }
-            filtered.push(v.clone());
-        }
-
-        if !self.summary {
-            // Apply client-side field projection if requested
-            if let Some(csv) = &self.fields {
-                let want: Vec<&str> = csv
-                    .split(',')
-                    .map(|s| s.trim())
-                    .filter(|s| !s.is_empty())
-                    .collect();
-                let mut out = Vec::with_capacity(filtered.len());
-                for v in filtered {
-                    if let Some(obj) = v.as_object() {
-                        let mut m = norito::json::Map::new();
-                        for k in &want {
-                            if let Some(val) = obj.get(*k) {
-                                m.insert((*k).to_string(), val.clone());
-                            }
-                        }
-                        out.push(norito::json::Value::Object(m));
-                    }
-                }
-                context.print_data(&norito::json::Value::from(out))?;
-            } else {
-                context.print_data(&norito::json::Value::from(filtered))?;
-            }
-            return Ok(());
-        }
-        for v in filtered {
-            let id = v.get("id").and_then(|x| x.as_str()).unwrap_or("");
-            let ok = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
-            let ct = v.get("content_type").and_then(|x| x.as_str()).unwrap_or("");
-            let tags = v
-                .get("zk1_tags")
-                .and_then(|x| x.as_array())
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|x| x.as_str())
-                        .collect::<Vec<_>>()
-                        .join(",")
-                })
-                .unwrap_or_default();
-            context.println(format!("id={id} ok={ok} ct={ct} tags=[{tags}]"))?;
-        }
-        Ok(())
-    }
-}
-
-#[derive(clap::Args, Debug)]
-pub struct ProverReportsCountArgs {
-    /// Show only successful reports
-    #[arg(long, conflicts_with = "failed_only")]
-    ok_only: bool,
-    /// Show only failed reports
-    #[arg(long, conflicts_with = "ok_only")]
-    failed_only: bool,
-    /// Alias for failed-only (errors have ok=false)
-    #[arg(long, hide_short_help = true)]
-    errors_only: bool,
-    /// Filter by exact id (hex)
-    #[arg(long, value_name = "ID")]
-    id: Option<String>,
-    /// Filter by content-type substring (e.g., application/x-norito)
-    #[arg(long, value_name = "MIME")]
-    content_type: Option<String>,
-    /// Filter reports that contain a ZK1 tag (e.g., PROF, IPAK)
-    #[arg(long, value_name = "TAG")]
-    has_tag: Option<String>,
-    /// Only reports with `processed_ms` >= this value (server-side)
-    #[arg(long, value_name = "MS")]
-    since_ms: Option<u64>,
-    /// Only reports with `processed_ms` <= this value (server-side)
-    #[arg(long, value_name = "MS")]
-    before_ms: Option<u64>,
-}
-
-impl Run for ProverReportsCountArgs {
-    fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
-        let client: Client = context.client_from_config();
-        let filter = iroha::client::ZkProverReportsFilter {
-            ok_only: Some(self.ok_only).filter(|v| *v),
-            failed_only: Some(self.failed_only || self.errors_only).filter(|v| *v),
-            errors_only: None,
-            id: self.id.as_deref(),
-            content_type: self.content_type.as_deref(),
-            has_tag: self.has_tag.as_deref(),
-            limit: None,
-            since_ms: self.since_ms,
-            before_ms: self.before_ms,
-            ids_only: None,
-            order: None,
-            offset: None,
-            latest: None,
-            messages_only: None,
-        };
-        let count = client.get_zk_prover_reports_count(&filter)?;
-        match context.output_format() {
-            CliOutputFormat::Json => context.print_data(&count)?,
-            CliOutputFormat::Text => context.println(count.to_string())?,
-        }
-        Ok(())
-    }
-}
-
-#[cfg(test)]
-mod prover_list_tests {
-    use super::*;
-
-    fn sample_reports() -> norito::json::Value {
-        let json = r#"[
-            {"id":"a","ok":true,"content_type":"application/json"},
-            {"id":"b","ok":false,"content_type":"application/x-norito","zk1_tags":["PROF"]},
-            {"id":"c","ok":true,"content_type":"application/x-norito","zk1_tags":["PROF","IPAK"]}
-        ]"#;
-        norito::json::from_str(json).expect("sample reports")
-    }
-
-    #[test]
-    fn filter_ok_only() {
-        let arr = sample_reports().as_array().unwrap().clone();
-        // Simulate filtering logic by reusing code paths (extract; run manual inline filter)
-        let filtered: Vec<_> = arr
-            .into_iter()
-            .filter(|v| v.get("ok").and_then(|x| x.as_bool()) == Some(true))
-            .collect();
-        assert_eq!(filtered.len(), 2);
-    }
-
-    #[test]
-    fn filter_by_tag() {
-        let arr = sample_reports().as_array().unwrap().clone();
-        let tag = "IPAK";
-        let filtered: Vec<_> = arr
-            .into_iter()
-            .filter(|v| {
-                v.get("zk1_tags")
-                    .and_then(|x| x.as_array())
-                    .map(|a| a.iter().any(|t| t.as_str() == Some(tag)))
-                    .unwrap_or(false)
-            })
-            .collect();
-        assert_eq!(filtered.len(), 1);
-        assert_eq!(filtered[0].get("id").and_then(|x| x.as_str()), Some("c"));
-    }
-}
-
-#[derive(clap::Args, Debug)]
-pub struct ProverReportsCleanupArgs {
-    /// Proceed without confirmation (dangerous)
-    #[arg(long)]
-    yes: bool,
-    /// Show only successful reports
-    #[arg(long, conflicts_with = "failed_only")]
-    ok_only: bool,
-    /// Show only failed reports
-    #[arg(long, conflicts_with = "ok_only")]
-    failed_only: bool,
-    /// Alias for failed-only (errors have ok=false)
-    #[arg(long, hide_short_help = true)]
-    errors_only: bool,
-    /// Filter by exact id (hex)
-    #[arg(long, value_name = "ID")]
-    id: Option<String>,
-    /// Filter by content-type substring (e.g., application/x-norito)
-    #[arg(long, value_name = "MIME")]
-    content_type: Option<String>,
-    /// Filter reports that contain a ZK1 tag (e.g., PROF, IPAK)
-    #[arg(long, value_name = "TAG")]
-    has_tag: Option<String>,
-    /// Limit number of reports returned (server-side). Max 1000.
-    #[arg(long, value_name = "N")]
-    limit: Option<u32>,
-    /// Only reports with `processed_ms` >= this value (server-side)
-    #[arg(long, value_name = "MS")]
-    since_ms: Option<u64>,
-    /// Only reports with `processed_ms` <= this value (server-side)
-    #[arg(long, value_name = "MS")]
-    before_ms: Option<u64>,
-    /// Use server-side bulk deletion instead of client-side delete loop
-    #[arg(long)]
-    server: bool,
-}
-
-impl Run for ProverReportsCleanupArgs {
-    fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
-        let client: Client = context.client_from_config();
-        let use_server_filters = self.ok_only
-            || self.failed_only
-            || self.id.is_some()
-            || self.content_type.is_some()
-            || self.has_tag.is_some();
-        let value = if use_server_filters
-            || self.limit.is_some()
-            || self.since_ms.is_some()
-            || self.before_ms.is_some()
-        {
-            let filter = iroha::client::ZkProverReportsFilter {
-                ok_only: if self.ok_only { Some(true) } else { None },
-                failed_only: if self.failed_only { Some(true) } else { None },
-                errors_only: if self.errors_only { Some(true) } else { None },
-                id: self.id.as_deref(),
-                content_type: self.content_type.as_deref(),
-                has_tag: self.has_tag.as_deref(),
-                limit: self.limit,
-                since_ms: self.since_ms,
-                before_ms: self.before_ms,
-                ids_only: None,
-                order: None,
-                offset: None,
-                latest: None,
-                messages_only: None,
-            };
-            client.get_zk_prover_reports_list_filtered(&filter)?
-        } else {
-            client.get_zk_prover_reports_list()?
-        };
-        let arr = value
-            .as_array()
-            .cloned()
-            .ok_or_else(|| eyre::eyre!("expected array from /v1/zk/prover/reports"))?;
-        // Server-side deletion path
-        if self.server {
-            if !self.yes {
-                context.println("Pass --yes to confirm server-side deletion.")?;
-                context.println(format!(
-                    "Matched ~{} report(s) (server-side filter)",
-                    arr.len()
-                ))?;
-                return Ok(());
-            }
-            let filter = iroha::client::ZkProverReportsFilter {
-                ok_only: Some(self.ok_only).filter(|v| *v),
-                failed_only: Some(self.failed_only).filter(|v| *v),
-                errors_only: Some(self.errors_only).filter(|v| *v),
-                id: self.id.as_deref(),
-                content_type: self.content_type.as_deref(),
-                has_tag: self.has_tag.as_deref(),
-                limit: None,
-                since_ms: self.since_ms,
-                before_ms: self.before_ms,
-                ids_only: None,
-                order: None,
-                offset: None,
-                latest: None,
-                messages_only: None,
-            };
-            let deleted = client.delete_zk_prover_reports_filtered(&filter)?;
-            context.println(format!("Deleted {deleted}"))?;
-            return Ok(());
-        }
-        let mut ids: Vec<String> = Vec::new();
-        for v in arr.iter() {
-            let id_ok = match &self.id {
-                Some(needle) => v.get("id").and_then(|x| x.as_str()) == Some(needle.as_str()),
-                None => true,
-            };
-            if !id_ok {
-                continue;
-            }
-            let ok_flag = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
-            if self.ok_only && !ok_flag {
-                continue;
-            }
-            if self.failed_only && ok_flag {
-                continue;
-            }
-            let ct_ok = match &self.content_type {
-                Some(substr) => v
-                    .get("content_type")
-                    .and_then(|x| x.as_str())
-                    .map(|ct| ct.contains(substr))
-                    .unwrap_or(false),
-                None => true,
-            };
-            if !ct_ok {
-                continue;
-            }
-            let tag_ok = match &self.has_tag {
-                Some(tag) => v
-                    .get("zk1_tags")
-                    .and_then(|x| x.as_array())
-                    .map(|a| a.iter().any(|t| t.as_str() == Some(tag.as_str())))
-                    .unwrap_or(false),
-                None => true,
-            };
-            if !tag_ok {
-                continue;
-            }
-            if let Some(id) = v.get("id").and_then(|x| x.as_str()) {
-                ids.push(id.to_string());
-            }
-        }
-
-        // Sort ids for deterministic deletion order
-        ids.sort();
-        context.println(format!("Matched {} report(s)", ids.len()))?;
-        if ids.is_empty() {
-            return Ok(());
-        }
-        if !self.yes {
-            context.println("Pass --yes to confirm deletion.")?;
-            for id in &ids {
-                context.println(format!("  would delete: {id}"))?;
-            }
-            return Ok(());
-        }
-        for id in ids {
-            client.delete_zk_prover_report(&id)?;
-            context.println(format!("Deleted {id}"))?;
-        }
-        Ok(())
-    }
-}
-
-#[derive(clap::Args, Debug)]
-pub struct ProverReportsGetArgs {
-    /// Report id (attachment id)
-    #[arg(long, value_name = "ID")]
-    id: String,
-}
-
-impl Run for ProverReportsGetArgs {
-    fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
-        let client: Client = context.client_from_config();
-        let value = client.get_zk_prover_report_json(&self.id)?;
-        context.print_data(&value)?;
-        Ok(())
-    }
-}
-
-#[derive(clap::Args, Debug)]
-pub struct ProverReportsDeleteArgs {
-    /// Report id (attachment id)
-    #[arg(long, value_name = "ID")]
-    id: String,
-}
-
-impl Run for ProverReportsDeleteArgs {
-    fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
-        let client: Client = context.client_from_config();
-        client.delete_zk_prover_report(&self.id)?;
-        context.println("Deleted")?;
-        Ok(())
-    }
-}
-
-#[derive(clap::Subcommand, Debug)]
-pub enum IvmCommand {
-    /// Derive an `IvmProved` payload via `/v1/zk/ivm/derive`
-    Derive(IvmDeriveArgs),
-    /// Submit a prove job for an `IvmProved` payload via `/v1/zk/ivm/prove`
-    Prove(IvmProveArgs),
-    /// Get a prove job status via `/v1/zk/ivm/prove/{job_id}`
-    Get(IvmProveGetArgs),
-    /// Delete a prove job via `/v1/zk/ivm/prove/{job_id}`
-    Delete(IvmProveDeleteArgs),
-    /// Derive a proving key (.pk) from verifying key bytes (.vk) for the Halo2 IPA IVM bind circuit
-    DerivePk(IvmDerivePkArgs),
-}
-
-impl Run for IvmCommand {
-    fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
-        match self {
-            IvmCommand::Derive(args) => args.run(context),
-            IvmCommand::Prove(args) => args.run(context),
-            IvmCommand::Get(args) => args.run(context),
-            IvmCommand::Delete(args) => args.run(context),
-            IvmCommand::DerivePk(args) => args.run(context),
-        }
-    }
-}
-
-#[derive(clap::Args, Debug)]
-pub struct IvmDeriveArgs {
-    /// Path to a JSON request DTO `{ vk_ref, authority, metadata, bytecode }`
-    #[arg(long, value_name = "PATH")]
-    json: std::path::PathBuf,
-}
-
-impl Run for IvmDeriveArgs {
-    fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
-        let client: Client = context.client_from_config();
-        let s = std::fs::read_to_string(&self.json)?;
-        let req: norito::json::Value = norito::json::from_str(&s)?;
-        let value = client.post_zk_ivm_derive_json(&req)?;
-        context.print_data(&value)?;
-        Ok(())
-    }
-}
-
-#[derive(clap::Args, Debug)]
-pub struct IvmProveArgs {
-    /// Path to a JSON request DTO `{ vk_ref, authority, metadata, bytecode, proved? }`
-    #[arg(long, value_name = "PATH")]
-    json: std::path::PathBuf,
-    /// Poll the job until it reaches `done` or `error`
-    #[arg(long)]
-    wait: bool,
-    /// Poll interval (milliseconds) when using --wait
-    #[arg(long, default_value_t = 250)]
-    poll_interval_ms: u64,
-    /// Optional timeout (seconds) when using --wait (0 = no timeout)
-    #[arg(long, default_value_t = 0)]
-    timeout_secs: u64,
-}
-
-impl Run for IvmProveArgs {
-    fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
-        let client: Client = context.client_from_config();
-        let s = std::fs::read_to_string(&self.json)?;
-        let req: norito::json::Value = norito::json::from_str(&s)?;
-        let created = client.post_zk_ivm_prove_json(&req)?;
-        if !self.wait {
-            context.print_data(&created)?;
-            return Ok(());
-        }
-        let job_id = created
-            .get("job_id")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| eyre::eyre!("response missing job_id"))?
-            .to_string();
-
-        let started = std::time::Instant::now();
-        let poll = std::time::Duration::from_millis(self.poll_interval_ms.max(10));
-        let timeout =
-            (self.timeout_secs > 0).then(|| std::time::Duration::from_secs(self.timeout_secs));
-
-        loop {
-            if let Some(timeout) = timeout
-                && started.elapsed() >= timeout
-            {
-                eyre::bail!("timed out waiting for ivm prove job {job_id}");
-            }
-            let status = client.get_zk_ivm_prove_job_json(&job_id)?;
-            let label = status
-                .get("status")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default();
-            match label {
-                "pending" | "running" => std::thread::sleep(poll),
-                "done" | "error" => {
-                    context.print_data(&status)?;
-                    return Ok(());
-                }
-                other => eyre::bail!("unexpected job status `{other}` for job {job_id}"),
-            }
-        }
-    }
-}
-
-#[derive(clap::Args, Debug)]
-pub struct IvmProveGetArgs {
-    /// Prove job id returned by `iroha zk ivm prove`
-    #[arg(long, value_name = "JOB_ID")]
-    job_id: String,
-}
-
-impl Run for IvmProveGetArgs {
-    fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
-        let client: Client = context.client_from_config();
-        let value = client.get_zk_ivm_prove_job_json(&self.job_id)?;
-        context.print_data(&value)?;
-        Ok(())
-    }
-}
-
-#[derive(clap::Args, Debug)]
-pub struct IvmProveDeleteArgs {
-    /// Prove job id returned by `iroha zk ivm prove`
-    #[arg(long, value_name = "JOB_ID")]
-    job_id: String,
-}
-
-impl Run for IvmProveDeleteArgs {
-    fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
-        let client: Client = context.client_from_config();
-        let value = client.delete_zk_ivm_prove_job_json(&self.job_id)?;
-        context.print_data(&value)?;
-        Ok(())
-    }
-}
-
-#[derive(clap::Args, Debug)]
-pub struct IvmDerivePkArgs {
-    /// Backend label for the verifying key bytes (must match Torii `vk_ref.backend`), e.g. `halo2/ipa`
-    #[arg(long, default_value = "halo2/ipa", value_name = "BACKEND")]
-    backend: String,
-    /// Path to verifying key bytes (`.vk`) in Halo2 "processed" format
-    #[arg(long, value_name = "PATH")]
-    vk: std::path::PathBuf,
-    /// Output path for proving key bytes (`.pk`)
-    #[arg(long, value_name = "PATH")]
-    out: std::path::PathBuf,
-}
-
-impl Run for IvmDerivePkArgs {
-    fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
-        let vk_bytes = std::fs::read(&self.vk)?;
-        let vk_box = iroha::data_model::proof::VerifyingKeyBox::new(self.backend, vk_bytes);
-        let pk = iroha_core::zk::derive_halo2_ipa_ivm_execution_proving_key_bytes(&vk_box)
-            .map_err(|err| {
-                eyre::eyre!("failed to derive proving key bytes from verifying key bytes: {err}")
-            })?;
-        std::fs::write(&self.out, &pk)?;
-        context.println(format!(
-            "Wrote {} bytes to {}",
-            pk.len(),
-            self.out.display()
-        ))?;
-        Ok(())
-    }
-}
-
 #[derive(clap::Subcommand, Debug)]
 pub enum VoteCommand {
     /// Get election tally (JSON)
     Tally(VoteTallyArgs),
 }
-
 impl Run for VoteCommand {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
         match self {
@@ -1097,23 +331,24 @@ impl Run for VoteCommand {
         }
     }
 }
-
 #[derive(clap::Args, Debug)]
 pub struct VoteTallyArgs {
     /// Election identifier
-    #[arg(long, value_name = "ELECTION_ID")]
+    #[arg(
+        long,
+        value_name = "ELECTION_ID",
+        value_parser = crate::gov::parse_governance_selector_v1
+    )]
     election_id: String,
 }
-
 impl Run for VoteTallyArgs {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
-        let client: Client = context.client_from_config();
+        let client: Client = context.client_from_config()?;
         let value = client.post_zk_vote_tally_json(&self.election_id)?;
         context.print_data(&value)?;
         Ok(())
     }
 }
-
 #[derive(clap::Subcommand, Debug)]
 pub enum AttachmentsCommand {
     /// Upload a file as an attachment. Returns JSON metadata.
@@ -1127,7 +362,6 @@ pub enum AttachmentsCommand {
     /// Cleanup attachments by filters (age/content-type/ids). Deletes individually via API.
     Cleanup(AttachmentCleanupArgs),
 }
-
 impl Run for AttachmentsCommand {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
         match self {
@@ -1139,7 +373,6 @@ impl Run for AttachmentsCommand {
         }
     }
 }
-
 #[derive(clap::Args, Debug)]
 pub struct AttachmentUploadArgs {
     /// Path to the file to upload
@@ -1149,29 +382,25 @@ pub struct AttachmentUploadArgs {
     #[arg(long, value_name = "MIME", default_value = "application/octet-stream")]
     content_type: String,
 }
-
 impl Run for AttachmentUploadArgs {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
-        let client: Client = context.client_from_config();
-        let body = std::fs::read(&self.file)?;
+        let client: Client = context.client_from_config()?;
+        let body = read_zk_file_bounded(&self.file, ZK_CLI_INPUT_MAX_BYTES_V1, "ZK attachment")?;
         let value = client.post_zk_attachment(&body, &self.content_type)?;
         context.print_data(&value)?;
         Ok(())
     }
 }
-
 #[derive(clap::Args, Debug)]
 pub struct AttachmentListArgs {}
-
 impl Run for AttachmentListArgs {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
-        let client: Client = context.client_from_config();
+        let client: Client = context.client_from_config()?;
         let value = client.get_zk_attachments_list()?;
         context.print_data(&value)?;
         Ok(())
     }
 }
-
 #[derive(clap::Args, Debug)]
 pub struct AttachmentGetArgs {
     /// Attachment id (hex)
@@ -1181,10 +410,9 @@ pub struct AttachmentGetArgs {
     #[arg(long, value_name = "PATH")]
     out: std::path::PathBuf,
 }
-
 impl Run for AttachmentGetArgs {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
-        let client: Client = context.client_from_config();
+        let client: Client = context.client_from_config()?;
         let (bytes, _ct) = client.get_zk_attachment_raw(&self.id)?;
         std::fs::write(&self.out, &bytes)?;
         context.println(format!(
@@ -1195,24 +423,25 @@ impl Run for AttachmentGetArgs {
         Ok(())
     }
 }
-
 #[derive(clap::Args, Debug)]
 pub struct AttachmentDeleteArgs {
     /// Attachment id (hex)
     #[arg(long, value_name = "ID")]
     id: String,
 }
-
 impl Run for AttachmentDeleteArgs {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
-        let client: Client = context.client_from_config();
+        let client: Client = context.client_from_config()?;
         client.delete_zk_attachment(&self.id)?;
         context.println("Deleted")?;
         Ok(())
     }
 }
-
 #[derive(clap::Args, Debug)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Clap flags independently control confirmation, selection, and output."
+)]
 pub struct AttachmentCleanupArgs {
     /// Proceed without confirmation
     #[arg(long)]
@@ -1242,15 +471,16 @@ pub struct AttachmentCleanupArgs {
     #[arg(long)]
     summary: bool,
 }
-
 fn now_ms_u64() -> u64 {
     use std::time::{SystemTime, UNIX_EPOCH};
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
+    u64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis(),
+    )
+    .unwrap_or(u64::MAX)
 }
-
 fn select_attachment_ids(
     list: &norito::json::Value,
     content_type_sub: Option<&str>,
@@ -1261,7 +491,7 @@ fn select_attachment_ids(
 ) -> Vec<(String, String, u64, u64)> {
     let mut out = Vec::new();
     let arr = list.as_array().cloned().unwrap_or_default();
-    for v in arr.into_iter() {
+    for v in arr {
         let id = v
             .get("id")
             .and_then(|x| x.as_str())
@@ -1283,16 +513,22 @@ fn select_attachment_ids(
         {
             continue;
         }
-        let created_ms = v.get("created_ms").and_then(|x| x.as_u64()).unwrap_or(0);
-        let size = v.get("size").and_then(|x| x.as_u64()).unwrap_or(0);
+        let created_ms = v
+            .get("created_ms")
+            .and_then(norito::json::native::Value::as_u64)
+            .unwrap_or(0);
+        let size = v
+            .get("size")
+            .and_then(norito::json::native::Value::as_u64)
+            .unwrap_or(0);
         if let Some(ms) = before_ms
-            && !(created_ms < ms)
+            && (created_ms >= ms)
         {
             continue;
         }
         if let Some(secs) = older_than_secs {
             let threshold = now_ms.saturating_sub(secs.saturating_mul(1000));
-            if !(created_ms < threshold) {
+            if created_ms >= threshold {
                 continue;
             }
         }
@@ -1300,10 +536,9 @@ fn select_attachment_ids(
     }
     out
 }
-
 impl Run for AttachmentCleanupArgs {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
-        let client: Client = context.client_from_config();
+        let client: Client = context.client_from_config()?;
         let list = client.get_zk_attachments_list()?;
         let now_ms = now_ms_u64();
         let before_ms = if self.older_than_secs.is_some() {
@@ -1311,7 +546,6 @@ impl Run for AttachmentCleanupArgs {
         } else {
             self.before_ms
         };
-
         if !(self.all
             || self.content_type.is_some()
             || before_ms.is_some()
@@ -1325,7 +559,6 @@ impl Run for AttachmentCleanupArgs {
         if self.all && !self.yes {
             eyre::bail!("--all requires --yes confirmation");
         }
-
         let mut matches = if self.all {
             // select everything
             select_attachment_ids(&list, None, None, &[], None, now_ms)
@@ -1346,7 +579,6 @@ impl Run for AttachmentCleanupArgs {
         {
             matches.truncate(cap);
         }
-
         if !self.yes {
             if self.ids_only {
                 let ids = json_utils::json_array(matches.iter().map(|(id, _, _, _)| id.as_str()))?;
@@ -1376,25 +608,22 @@ impl Run for AttachmentCleanupArgs {
             }
             return Ok(());
         }
-
         // Proceed with deletion
         let mut ok = 0usize;
         let mut failed = 0usize;
         for (id, _ct, _size, _created) in &matches {
             match client.delete_zk_attachment(id) {
-                Ok(_) => ok += 1,
+                Ok(()) => ok += 1,
                 Err(_) => failed += 1,
             }
         }
-        context.println(format!("Deleted {} attachment(s), failed {}.", ok, failed))?;
+        context.println(format!("Deleted {ok} attachment(s), failed {failed}."))?;
         Ok(())
     }
 }
-
 #[cfg(test)]
 mod attachments_cleanup_tests {
     use super::select_attachment_ids;
-
     #[test]
     fn selects_by_ct_and_age() {
         let now_ms = 1_000_000u64;
@@ -1417,475 +646,694 @@ mod attachments_cleanup_tests {
         assert_eq!(ids, vec!["b"]);
     }
 }
-
-// ---------------- Shield / Unshield demo flows ----------------
-
-#[derive(clap::Args, Debug)]
-pub struct ShieldArgs {
-    /// Canonical unprefixed Base58 `AssetDefinitionId`
-    #[arg(long, value_name = "ASSET_ID")]
-    asset: String,
-    /// Account identifier to debit (canonical I105 account literal)
-    #[arg(long, value_name = "ACCOUNT_ID")]
-    from: String,
-    /// Public amount to debit
-    #[arg(long, value_name = "AMOUNT")]
-    amount: u128,
-    /// Output note commitment (hex, 64 chars)
-    #[arg(long, value_name = "HEX32")]
-    note_commitment: String,
-    /// Encrypted recipient payload envelope (Norito bytes). Optional; empty if not provided.
-    #[arg(long, value_name = "PATH")]
-    enc_payload: Option<std::path::PathBuf>,
-    /// Ephemeral public key for encrypted payload (hex, 64 chars).
-    #[arg(
-        long,
-        value_name = "HEX32",
-        requires_all = ["nonce_hex", "ciphertext_b64"]
-    )]
-    ephemeral_pubkey: Option<String>,
-    /// XChaCha20-Poly1305 nonce for encrypted payload (hex, 48 chars).
-    #[arg(
-        long,
-        value_name = "HEX24",
-        requires_all = ["ephemeral_pubkey", "ciphertext_b64"]
-    )]
-    nonce_hex: Option<String>,
-    /// Ciphertext payload (base64). Includes Poly1305 authentication tag.
-    #[arg(
-        long,
-        value_name = "BASE64",
-        requires_all = ["ephemeral_pubkey", "nonce_hex"]
-    )]
-    ciphertext_b64: Option<String>,
+// ---------------- Confidential envelope helpers ----------------
+#[derive(clap::ValueEnum, Clone, Copy, Debug)]
+enum MemoEncoding {
+    Base64,
+    Hex,
+    Json,
 }
-
 #[derive(clap::Args, Debug)]
 pub struct EnvelopeArgs {
-    /// Ephemeral public key (hex, 64 chars).
-    #[arg(long, value_name = "HEX32")]
-    ephemeral_pubkey: String,
-    /// XChaCha20-Poly1305 nonce (hex, 48 chars).
-    #[arg(long, value_name = "HEX24")]
-    nonce_hex: String,
-    /// Ciphertext payload (base64) including Poly1305 tag.
-    #[arg(long, value_name = "BASE64")]
-    ciphertext_b64: String,
+    /// Path to one typed `ConfidentialMemoEnvelopeV1` JSON object.
+    #[arg(long, value_name = "PATH")]
+    envelope_json: std::path::PathBuf,
     /// Optional output path for Norito bytes.
     #[arg(long, value_name = "PATH")]
     output: Option<std::path::PathBuf>,
-    /// Print base64 of the encoded envelope (default when no output file is provided).
-    #[arg(long, default_value_t = false)]
-    print_base64: bool,
-    /// Print hexadecimal representation of the encoded envelope.
-    #[arg(long, default_value_t = false)]
-    print_hex: bool,
-    /// Print JSON representation of the envelope.
-    #[arg(long, default_value_t = false)]
-    print_json: bool,
+    /// Emit exactly one stdout encoding; defaults to base64 when no output file is given.
+    #[arg(long, value_enum, value_name = "ENCODING")]
+    format: Option<MemoEncoding>,
 }
-
-fn parse_hex32(s: &str) -> eyre::Result<[u8; 32]> {
-    let bytes = hex::decode(s).map_err(|e| eyre::eyre!("invalid hex: {e}"))?;
-    if bytes.len() != 32 {
-        return Err(eyre::eyre!("expected 32 bytes, got {}", bytes.len()));
-    }
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&bytes);
-    Ok(out)
+fn read_confidential_memo_envelope_json(
+    path: &Path,
+) -> eyre::Result<iroha::data_model::confidential::ConfidentialMemoEnvelopeV1> {
+    let payload: iroha::data_model::confidential::ConfidentialMemoEnvelopeV1 =
+        decode_zk_json_file(path, "confidential memo envelope")?;
+    payload
+        .validate()
+        .map_err(|error| eyre::eyre!("invalid confidential memo envelope: {error}"))?;
+    Ok(payload)
 }
-
-fn parse_hex_array<const N: usize>(s: &str) -> eyre::Result<[u8; N]> {
-    let bytes = hex::decode(s).map_err(|e| eyre::eyre!("invalid hex: {e}"))?;
-    if bytes.len() != N {
-        return Err(eyre::eyre!("expected {N} bytes, got {}", bytes.len()));
-    }
-    let mut out = [0u8; N];
-    out.copy_from_slice(&bytes);
-    Ok(out)
-}
-
-fn build_encrypted_payload(
-    ephemeral_hex: &str,
-    nonce_hex: &str,
-    ciphertext_b64: &str,
-) -> eyre::Result<iroha::data_model::confidential::ConfidentialEncryptedPayload> {
-    use iroha::data_model::confidential::ConfidentialEncryptedPayload;
-
-    let ephemeral = parse_hex_array::<32>(ephemeral_hex)?;
-    let nonce = parse_hex_array::<24>(nonce_hex)?;
-    let ciphertext = base64::engine::general_purpose::STANDARD
-        .decode(ciphertext_b64)
-        .map_err(|e| eyre::eyre!("invalid ciphertext base64: {e}"))?;
-    Ok(ConfidentialEncryptedPayload::new(
-        ephemeral, nonce, ciphertext,
-    ))
-}
-
-fn encode_encrypted_payload(
-    ephemeral_hex: &str,
-    nonce_hex: &str,
-    ciphertext_b64: &str,
+fn encode_confidential_memo_envelope(
+    payload: iroha::data_model::confidential::ConfidentialMemoEnvelopeV1,
 ) -> eyre::Result<(
-    iroha::data_model::confidential::ConfidentialEncryptedPayload,
+    iroha::data_model::confidential::ConfidentialMemoEnvelopeV1,
     Vec<u8>,
 )> {
-    let payload = build_encrypted_payload(ephemeral_hex, nonce_hex, ciphertext_b64)?;
+    payload
+        .validate()
+        .map_err(|error| eyre::eyre!("invalid confidential memo envelope: {error}"))?;
     let bytes = norito::codec::encode_adaptive(&payload);
     Ok((payload, bytes))
 }
-
-impl Run for ShieldArgs {
-    fn run<C: RunContext>(self, context: &mut C) -> eyre::Result<()> {
-        use iroha::data_model::{
-            confidential::ConfidentialEncryptedPayload,
-            prelude::{AccountId, AssetDefinitionId, InstructionBox},
-        };
-        let asset = AssetDefinitionId::parse_address_literal(&self.asset)?;
-        let from =
-            crate::resolve_account_id(context, &self.from).wrap_err("failed to resolve --from")?;
-        let note_commitment = parse_hex32(&self.note_commitment)?;
-        let enc_payload = if let (Some(ephemeral_hex), Some(nonce_hex), Some(ciphertext_b64)) = (
-            &self.ephemeral_pubkey,
-            &self.nonce_hex,
-            &self.ciphertext_b64,
-        ) {
-            build_encrypted_payload(ephemeral_hex, nonce_hex, ciphertext_b64)?
-        } else {
-            match &self.enc_payload {
-                Some(p) => {
-                    let bytes = std::fs::read(p)?;
-                    norito::decode_from_bytes::<ConfidentialEncryptedPayload>(&bytes)
-                        .map_err(|e| eyre::eyre!("failed to decode encrypted payload: {e}"))?
-                }
-                None => {
-                    return Err(eyre::eyre!(
-                        "encrypted payload requires ephemeral_pubkey, nonce_hex, and ciphertext_b64 or an encoded envelope file"
-                    ));
-                }
-            }
-        };
-        let ib: InstructionBox = iroha::data_model::isi::zk::Shield::new(
-            asset,
-            from,
-            self.amount,
-            note_commitment,
-            enc_payload,
-        )
-        .into();
-        context.finish(vec![ib])
+impl EnvelopeArgs {
+    /// Encode an encrypted memo locally without reading client credentials.
+    pub(crate) fn run_without_client_config(self, mut output: impl std::io::Write) -> Result<()> {
+        if let Some(rendered) = self.execute()? {
+            writeln!(output, "{rendered}")?;
+        }
+        Ok(())
     }
-}
 
-impl Run for EnvelopeArgs {
-    fn run<C: RunContext>(self, context: &mut C) -> eyre::Result<()> {
-        let (payload, bytes) = encode_encrypted_payload(
-            &self.ephemeral_pubkey,
-            &self.nonce_hex,
-            &self.ciphertext_b64,
-        )?;
-
+    fn execute(self) -> Result<Option<String>> {
+        let payload = read_confidential_memo_envelope_json(&self.envelope_json)?;
+        let (payload, bytes) = encode_confidential_memo_envelope(payload)?;
         if let Some(path) = &self.output {
             std::fs::write(path, &bytes)
                 .with_context(|| format!("failed to write envelope to {}", path.display()))?;
-            context.println(format!("Wrote {} bytes to {}", bytes.len(), path.display()))?;
         }
-
-        if self.output.is_none() || self.print_base64 {
-            let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
-            context.println(encoded)?;
+        if self.output.is_none() || self.format.is_some() {
+            Ok(Some(match self.format.unwrap_or(MemoEncoding::Base64) {
+                MemoEncoding::Base64 => base64::engine::general_purpose::STANDARD.encode(&bytes),
+                MemoEncoding::Hex => hex::encode(&bytes),
+                MemoEncoding::Json => norito::json::to_json_pretty(&payload)?,
+            }))
+        } else {
+            Ok(None)
         }
-
-        if self.print_hex {
-            context.println(hex::encode(&bytes))?;
+    }
+}
+impl Run for EnvelopeArgs {
+    fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
+        if let Some(rendered) = self.execute()? {
+            context.println_data(rendered)?;
         }
-
-        if self.print_json {
-            context.print_data(&payload)?;
-        }
-
         Ok(())
     }
 }
-
-#[derive(clap::Args, Debug)]
-pub struct UnshieldArgs {
-    /// Canonical unprefixed Base58 `AssetDefinitionId`
-    #[arg(long, value_name = "ASSET_ID")]
-    asset: String,
-    /// Recipient account identifier to credit (canonical I105 account literal)
-    #[arg(long, value_name = "ACCOUNT_ID")]
-    to: String,
-    /// Public amount to credit
-    #[arg(long, value_name = "AMOUNT")]
-    amount: u128,
-    /// Spent nullifiers (comma-separated list of 64-hex strings)
-    #[arg(long, value_name = "HEX32[,HEX32,...]")]
-    inputs: String,
-    /// Proof attachment JSON file describing { backend, `proof_b64`, `vk_ref{backend,name}`, `vk_inline{backend,bytes_b64}`, optional `vk_commitment_hex` }
-    #[arg(long, value_name = "PATH")]
-    proof_json: std::path::PathBuf,
-    /// Optional Merkle root hint (hex, 64 chars)
-    #[arg(long, value_name = "HEX32")]
-    root_hint: Option<String>,
-}
-
-fn parse_inputs_csv(s: &str) -> eyre::Result<Vec<[u8; 32]>> {
-    s.split(',')
-        .filter(|x| !x.is_empty())
-        .map(|h| parse_hex32(h.trim()))
-        .collect()
-}
-
-fn parse_hex_string(hex_str: &str) -> eyre::Result<Vec<u8>> {
-    let trimmed = hex_str.trim();
-    let without_prefix = trimmed.strip_prefix("0x").unwrap_or(trimmed);
-    let bytes = hex::decode(without_prefix).map_err(|e| eyre::eyre!("invalid hex string: {e}"))?;
-    Ok(bytes)
-}
-
-fn build_proof_attachment_from_json(
-    v: &norito::json::Value,
-) -> eyre::Result<iroha::data_model::proof::ProofAttachment> {
-    use iroha::data_model::proof::{ProofAttachment, ProofBox, VerifyingKeyBox, VerifyingKeyId};
-    let backend = v
-        .get("backend")
-        .and_then(|x| x.as_str())
-        .ok_or_else(|| eyre::eyre!("missing backend"))?;
-    let proof_b64 = v
-        .get("proof_b64")
-        .and_then(|x| x.as_str())
-        .ok_or_else(|| eyre::eyre!("missing proof_b64"))?;
-    let proof_bytes = base64::engine::general_purpose::STANDARD
-        .decode(proof_b64)
-        .map_err(|e| eyre::eyre!("invalid proof_b64: {e}"))?;
-    let proof = ProofBox::new(backend.into(), proof_bytes);
-    // vk_ref or vk_inline
-    let vk_ref = v.get("vk_ref").and_then(|x| x.as_object());
-    let vk_inline = v.get("vk_inline").and_then(|x| x.as_object());
-    let mut att = if let Some(obj) = vk_ref {
-        let b = obj
-            .get("backend")
-            .and_then(|x| x.as_str())
-            .ok_or_else(|| eyre::eyre!("vk_ref.backend missing"))?;
-        let name = obj
-            .get("name")
-            .and_then(|x| x.as_str())
-            .ok_or_else(|| eyre::eyre!("vk_ref.name missing"))?;
-        let id = VerifyingKeyId::new(b, name);
-        ProofAttachment::new_ref(backend.into(), proof, id)
-    } else if let Some(obj) = vk_inline {
-        let b = obj
-            .get("backend")
-            .and_then(|x| x.as_str())
-            .ok_or_else(|| eyre::eyre!("vk_inline.backend missing"))?;
-        let bytes_b64 = obj
-            .get("bytes_b64")
-            .and_then(|x| x.as_str())
-            .ok_or_else(|| eyre::eyre!("vk_inline.bytes_b64 missing"))?;
-        let bytes = base64::engine::general_purpose::STANDARD
-            .decode(bytes_b64)
-            .map_err(|e| eyre::eyre!("invalid vk_inline.bytes_b64: {e}"))?;
-        let vk = VerifyingKeyBox::new(b.into(), bytes);
-        ProofAttachment::new_inline(backend.into(), proof, vk)
-    } else {
-        return Err(eyre::eyre!("either vk_ref or vk_inline must be provided"));
-    };
-    if let Some(hex) = v.get("vk_commitment_hex").and_then(|x| x.as_str()) {
-        let bytes = hex::decode(hex).map_err(|e| eyre::eyre!("invalid vk_commitment_hex: {e}"))?;
-        if bytes.len() == 32 {
-            let mut arr = [0u8; 32];
-            arr.copy_from_slice(&bytes);
-            att.vk_commitment = Some(arr);
-        }
+fn ensure_verifier_backend_registry_label_v1<'a>(backend: &'a str, field: &str) -> Result<&'a str> {
+    if backend.is_empty() {
+        eyre::bail!("{field} must be non-empty");
     }
-    Ok(att)
+    if !iroha_core_zk::is_verifier_backend_registry_label_v1(backend) {
+        eyre::bail!("{field} uses unsupported verifier-registry label `{backend}`");
+    }
+    Ok(backend)
 }
-
+fn parse_hex32_lower(value: &str, field: &str) -> Result<String> {
+    let bytes = parse_hex32_str(value, field)?;
+    Ok(hex::encode(bytes))
+}
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    struct VkSubmissionContext {
+        submitted: Option<Executable>,
+        reject: bool,
+    }
+    impl RunContext for VkSubmissionContext {
+        fn config(&self) -> &iroha::config::Config {
+            panic!("VK command must defer client construction to the shared submission owner")
+        }
+        fn transaction_metadata(&self) -> Option<&iroha_model_base::metadata::Metadata> {
+            panic!("shared submission owns metadata")
+        }
+        fn input_instructions(&self) -> bool {
+            false
+        }
+        fn output_instructions(&self) -> bool {
+            false
+        }
+        fn i18n(&self) -> &iroha_i18n::Localizer {
+            panic!("shared submission owns output")
+        }
+        fn print_data<T: norito::json::JsonSerialize + ?Sized>(&mut self, _: &T) -> Result<()> {
+            panic!("shared submission owns its JSON receipt")
+        }
+        fn println(&mut self, _: impl std::fmt::Display) -> Result<()> {
+            panic!("VK command must not substitute a diagnostic for the receipt")
+        }
+        fn finish_unconfirmed(&mut self, executable: impl Into<Executable>) -> Result<()> {
+            assert!(self.submitted.replace(executable.into()).is_none());
+            if self.reject {
+                eyre::bail!("canonical submission failed");
+            }
+            Ok(())
+        }
+    }
+
+    fn check_vk_submission_dispatch(operation: VkSubmissionOperation) {
+        use iroha::data_model::isi::verifying_keys::{RegisterVerifyingKey, UpdateVerifyingKey};
+        let mut payload = sample_vk_submission(Some("core"));
+        payload.circuit_id = "pipa-r/pasta/kaigi-usage-v1".to_owned();
+        let record = build_vk_record(&payload, operation).expect("canonical submission record");
+        let directory = tempfile::tempdir().unwrap();
+        let json = directory.path().join("vk.json");
+        std::fs::write(&json, norito::json::to_vec(&payload).unwrap()).unwrap();
+        let id = iroha::data_model::proof::VerifyingKeyId::new(&payload.backend, &payload.name);
+        let expected: InstructionBox = match operation {
+            VkSubmissionOperation::Register => RegisterVerifyingKey { id, record }.into(),
+            VkSubmissionOperation::Update => UpdateVerifyingKey { id, record }.into(),
+        };
+        for reject in [false, true] {
+            let mut context = VkSubmissionContext {
+                submitted: None,
+                reject,
+            };
+            let result = match operation {
+                VkSubmissionOperation::Register => {
+                    VkRegisterArgs { json: json.clone() }.run(&mut context)
+                }
+                VkSubmissionOperation::Update => {
+                    VkUpdateArgs { json: json.clone() }.run(&mut context)
+                }
+            };
+            if reject {
+                assert_eq!(
+                    result.unwrap_err().to_string(),
+                    "canonical submission failed"
+                );
+            } else {
+                result.unwrap();
+            }
+            assert_eq!(
+                context.submitted,
+                Some(Executable::Instructions(vec![expected.clone()].into()))
+            );
+        }
+    }
+
     #[test]
-    fn build_proof_attachment_from_json_vk_ref() {
-        // proof_b64 = "Hello" in base64
-        let proof_b64 = "SGVsbG8=";
-        let json = format!(
-            r#"{{
-                "backend": "halo2/ipa",
-                "proof_b64": "{proof_b64}",
-                "vk_ref": {{ "backend": "halo2/ipa", "name": "vk_transfer" }},
-                "vk_commitment_hex": "0000000000000000000000000000000000000000000000000000000000000000"
-            }}"#
+    fn vk_submission_register_uses_canonical_receipt_owner() {
+        check_vk_submission_dispatch(VkSubmissionOperation::Register);
+    }
+
+    #[test]
+    fn vk_submission_update_uses_canonical_receipt_owner() {
+        check_vk_submission_dispatch(VkSubmissionOperation::Update);
+    }
+
+    fn checked_zk_ed25519_key_fixture() -> iroha_crypto::KeyPair {
+        iroha_crypto::KeyPair::try_random_with_algorithm(iroha_crypto::Algorithm::Ed25519)
+            .expect("generate checked ZK fixture key")
+    }
+    #[test]
+    fn zk_fixture_uses_checked_ed25519_key_generation() {
+        let key_pair = checked_zk_ed25519_key_fixture();
+        let actual = key_pair
+            .public_key()
+            .try_algorithm()
+            .expect("ZK fixture key advertises a valid algorithm");
+        assert_eq!(actual, iroha_crypto::Algorithm::Ed25519);
+    }
+    #[test]
+    fn proof_filter_args_reject_unsupported_backend_labels() {
+        for backend in [
+            " halo2/ipa",
+            "halo2/ipa ",
+            "\thalo2/ipa",
+            "halo2/ipa\n",
+            "HALO2/IPA",
+            "stark/FRI",
+            "halo2/ipa::ivm-replay-binding-v1",
+            "halo2//ipa",
+            "halo2/ipa:",
+            "halo2/ipa.",
+            "halo2/ipa/.ivm-replay-binding-v1",
+            "halo2/ipa:ivm..execution-v1",
+            "halo2/ipa/orchard",
+            "halo2/kzg",
+            "mock/dev",
+            "stark/fri/latest",
+            "stark/fri/random-profile",
+            "stark/fri/boi-audited",
+            "halo2/ipa:release-ready",
+            "halo2/ipa:tiny-add",
+        ] {
+            let args = ProofFilterArgs {
+                backend: Some(backend.to_string()),
+                ..ProofFilterArgs::default()
+            };
+            let err = args
+                .as_filter()
+                .expect_err("unsupported proof filter backend rejected");
+            assert!(format!("{err}").contains("unsupported verifier-registry label"));
+        }
+    }
+    #[test]
+    fn parse_vk_id_pair_rejects_unsupported_backend_aliases_and_accepts_registry_labels() {
+        for literal in [
+            " halo2/ipa:vk_transfer",
+            "halo2/ipa :vk_transfer",
+            "HALO2/IPA:vk_transfer",
+            "stark/FRI:vk_transfer",
+            "halo2/ipa::ivm-replay-binding-v1:vk_transfer",
+            "halo2//ipa:vk_transfer",
+            "halo2/ipa.:vk_transfer",
+            "halo2/ipa:ivm..execution-v1:vk_transfer",
+            "halo2/ipa/orchard:vk_transfer",
+            "stark/fri/latest:vk_transfer",
+            "stark/fri/random-profile:vk_transfer",
+            "stark/fri/boi-audited:vk_transfer",
+            "halo2/ipa:release-ready:vk_transfer",
+            "halo2/ipa:tiny-add:vk_transfer",
+            "halo2/ipa:ivm-replay-binding-v1:vk_ivm",
+            "halo2/ipa:ivm-execution-v1:vk_ivm",
+            "halo2/pasta/ivm-execution-v1:vk_ivm",
+            "halo2/pasta/ivm-replay-binding-v1:vk_ivm",
+            "mock/dev:vk_transfer",
+            "halo2/ipa:",
+            "halo2/ipa:vk:shadow",
+        ] {
+            assert!(
+                parse_vk_id_pair(literal).is_err(),
+                "{literal:?} must reject before building a verifying-key id"
+            );
+        }
+        let parsed = parse_vk_id_pair("stark/fri/poseidon-x7-goldilocks-6x64-v1:vk_stark")
+            .expect("stark vk id");
+        assert_eq!(
+            parsed.backend.as_str(),
+            "stark/fri/poseidon-x7-goldilocks-6x64-v1"
         );
-        let v = norito::json::from_str(&json).expect("vk_ref json");
-        let att = build_proof_attachment_from_json(&v).expect("ok");
-        assert_eq!(att.backend.as_str(), "halo2/ipa");
-        assert_eq!(att.proof.backend.as_str(), "halo2/ipa");
-        assert_eq!(att.proof.bytes, b"Hello");
-        assert!(att.vk_ref.is_some());
-        assert!(att.vk_inline.is_none());
-        assert_eq!(att.vk_commitment.unwrap(), [0u8; 32]);
+        assert_eq!(parsed.name.as_str(), "vk_stark");
     }
-
     #[test]
-    fn build_proof_attachment_from_json_vk_inline() {
-        // vk bytes = [1,2,3,4] -> AQIDBA==
-        let vk_b64 = "AQIDBA==";
-        // proof bytes = [5,6] -> BQY=
-        let proof_b64 = "BQY=";
-        let json = format!(
-            r#"{{
-                "backend": "halo2/ipa",
-                "proof_b64": "{proof_b64}",
-                "vk_inline": {{ "backend": "halo2/ipa", "bytes_b64": "{vk_b64}" }}
-            }}"#
+    fn parse_hex32_lower_canonicalizes_and_rejects_malformed_hashes() {
+        assert_eq!(
+            parse_hex32_lower(&format!("0x{}", "AA".repeat(32)), "proof hash").expect("hash"),
+            "aa".repeat(32)
         );
-        let v = norito::json::from_str(&json).expect("vk_inline json");
-        let att = build_proof_attachment_from_json(&v).expect("ok");
-        assert_eq!(att.proof.bytes, vec![5u8, 6u8]);
-        assert!(att.vk_inline.is_some());
-        assert!(att.vk_ref.is_none());
-        let vk = att.vk_inline.as_ref().unwrap();
-        assert_eq!(vk.backend.as_str(), "halo2/ipa");
-        assert_eq!(vk.bytes, vec![1u8, 2u8, 3u8, 4u8]);
+        for value in [
+            String::new(),
+            "abc".to_string(),
+            "z".repeat(64),
+            "a".repeat(63),
+            format!("0x0x{}", "aa".repeat(32)),
+        ] {
+            assert!(
+                parse_hex32_lower(&value, "proof hash").is_err(),
+                "{value:?} must reject as malformed proof hash"
+            );
+        }
     }
-
     #[test]
-    fn parse_hex_array_exact_length() {
-        let value = "01".repeat(32);
-        let arr = parse_hex_array::<32>(&value).expect("parse hex array");
-        assert_eq!(arr, [1u8; 32]);
-    }
-
-    #[test]
-    fn parse_hex_array_rejects_wrong_length() {
-        let err = parse_hex_array::<24>("00").expect_err("should fail");
-        assert!(format!("{err}").contains("expected 24 bytes"));
-    }
-
-    #[test]
-    fn encode_encrypted_payload_returns_expected_bytes() {
-        use base64::Engine as _;
-        let epk = "11".repeat(32);
-        let nonce = "22".repeat(24);
-        let (payload, bytes) =
-            encode_encrypted_payload(&epk, &nonce, "AQIDBA==").expect("encode envelope");
-        let expected_b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
-        let decoded: iroha::data_model::confidential::ConfidentialEncryptedPayload =
+    fn encode_confidential_memo_envelope_returns_expected_bytes() {
+        use iroha::data_model::confidential::{
+            CONFIDENTIAL_MEMO_WRAPPED_KEY_BYTES_V1, CONFIDENTIAL_MEMO_XCHACHA_NONCE_BYTES_V1,
+            CONFIDENTIAL_MEMO_XCHACHA_TAG_BYTES_V1, ConfidentialMemoEnvelopeV1,
+            ConfidentialMemoRecipientSlotV1, ConfidentialMemoSuiteV1,
+        };
+        let payload = ConfidentialMemoEnvelopeV1::new(
+            core::array::from_fn(|index| {
+                let suite = ConfidentialMemoSuiteV1::MlKem768XChaCha20Poly1305;
+                ConfidentialMemoRecipientSlotV1::new(
+                    suite,
+                    vec![
+                        u8::try_from(index).expect("slot index fits u8") + 1;
+                        suite.encapsulation_bytes()
+                    ],
+                    [u8::try_from(index).expect("slot index fits u8") + 17;
+                        CONFIDENTIAL_MEMO_XCHACHA_NONCE_BYTES_V1],
+                    [u8::try_from(index).expect("slot index fits u8") + 33;
+                        CONFIDENTIAL_MEMO_WRAPPED_KEY_BYTES_V1],
+                )
+                .expect("canonical slot")
+            }),
+            [0xA5; CONFIDENTIAL_MEMO_XCHACHA_NONCE_BYTES_V1],
+            vec![0x5A; CONFIDENTIAL_MEMO_XCHACHA_TAG_BYTES_V1],
+        )
+        .expect("canonical memo envelope");
+        let (payload, bytes) = encode_confidential_memo_envelope(payload).expect("encode envelope");
+        let decoded: iroha::data_model::confidential::ConfidentialMemoEnvelopeV1 =
             norito::codec::decode_adaptive(&bytes).expect("decode envelope");
         assert_eq!(payload, decoded);
-        assert!(!expected_b64.is_empty());
-    }
-}
-
-impl Run for UnshieldArgs {
-    fn run<C: RunContext>(self, context: &mut C) -> eyre::Result<()> {
-        use iroha::data_model::prelude::{AccountId, AssetDefinitionId, InstructionBox};
-        let asset = AssetDefinitionId::parse_address_literal(&self.asset)?;
-        let to = crate::resolve_account_id(context, &self.to).wrap_err("failed to resolve --to")?;
-        let inputs = parse_inputs_csv(&self.inputs)?;
-        let proof_json_str = std::fs::read_to_string(&self.proof_json)?;
-        let v: norito::json::Value = norito::json::from_str(&proof_json_str)?;
-        let mut proof_att = build_proof_attachment_from_json(&v)?;
-        let root_hint = match self.root_hint {
-            Some(h) => Some(parse_hex32(&h)?),
-            None => None,
-        };
-        // Optional: derive envelope hash from proof_b64 for audit binding (demo).
-        // We use blake2b-32 of proof bytes as a placeholder.
-        if proof_att.envelope_hash.is_none() {
-            use iroha::crypto::Hash;
-            let h = Hash::new(&proof_att.proof.bytes);
-            proof_att.envelope_hash = Some(h.into());
+        let json = norito::json::to_json(&payload).expect("encode typed JSON");
+        let directory = tempfile::tempdir().expect("memo directory");
+        let path = directory.path().join("memo.json");
+        std::fs::write(&path, json).expect("write typed JSON");
+        assert_eq!(
+            read_confidential_memo_envelope_json(&path).expect("read typed JSON"),
+            payload
+        );
+        let output = directory.path().join("memo.bin");
+        EnvelopeArgs {
+            envelope_json: path,
+            output: Some(output.clone()),
+            format: None,
         }
-        let ib: InstructionBox = iroha::data_model::isi::zk::Unshield::new(
-            asset,
-            to,
-            self.amount,
-            inputs,
-            proof_att,
-            root_hint,
+        .run(&mut VkSubmissionContext {
+            submitted: None,
+            reject: false,
+        })
+        .expect("file-only memo must not access credentials or emit a diagnostic");
+        assert_eq!(std::fs::read(output).unwrap(), bytes);
+    }
+    #[test]
+    fn vk_submission_backend_parser_accepts_only_supported_open_verify_engines() {
+        use iroha::data_model::zk::BackendTag;
+        for (label, expected) in [
+            ("pipa-r/pasta", BackendTag::NativePipaRPasta),
+            (
+                "pipa-r/pasta/kaigi-authorization-v1",
+                BackendTag::NativePipaRPasta,
+            ),
+            ("pipa-r/pasta/kaigi-usage-v1", BackendTag::NativePipaRPasta),
+            (
+                "stark/fri/poseidon-x7-goldilocks-6x64-v1",
+                BackendTag::Stark,
+            ),
+        ] {
+            assert_eq!(
+                vk_backend_tag_from_label(label).expect("supported engine"),
+                expected,
+                "{label} must map to its exact generic engine",
+            );
+        }
+        for label in [
+            "halo2/ipa",
+            "halo2/pasta/kaigi-authorization-v1",
+            "halo2/pasta/kaigi-usage-v1",
+            "pipa-r/ipa/pasta/kaigi-usage-v1",
+            "halo2/ipa/orchard",
+            "groth16/bls12-377",
+            "sis-hints-anoncred-pq-v0",
+            "sis-with-hints",
+            "unknown/privacy/backend",
+        ] {
+            let _ = vk_backend_tag_from_label(label)
+                .expect_err("protocol names and unknown labels must not map to generic engines");
+        }
+    }
+    fn sample_vk_submission(namespace: Option<&str>) -> VkSubmissionJson {
+        VkSubmissionJson {
+            backend: "pipa-r/pasta".to_owned(),
+            name: "vk_namespace_test".to_owned(),
+            version: 1,
+            circuit_id: "namespace-test-v1".to_owned(),
+            public_inputs_schema_hash_hex: "11".repeat(32),
+            curve: Some("vesta".to_owned()),
+            gas_schedule_id: Some("zk-gas-v1".to_owned()),
+            vk_len: Some(32),
+            max_proof_bytes: Some(4096),
+            metadata_uri_cid: None,
+            vk_bytes_cid: None,
+            activation_height: None,
+            withdraw_height: None,
+            commitment_hex: Some("22".repeat(32)),
+            vk_bytes: None,
+            status: Some(iroha::data_model::confidential::ConfidentialStatus::Active),
+            namespace: namespace.map(str::to_owned),
+        }
+    }
+    #[test]
+    fn vk_submission_namespace_explicit_and_defaults() {
+        let encoded = norito::json::to_value(&sample_vk_submission(Some("example_v1")))
+            .expect("serialize VK submission fixture");
+        let explicit: VkSubmissionJson =
+            norito::json::from_value(encoded.clone()).expect("deserialize explicit namespace");
+        assert_eq!(
+            build_vk_record(&explicit, VkSubmissionOperation::Register)
+                .expect("build explicit namespace record")
+                .namespace,
+            "example_v1"
+        );
+        let mut omitted = encoded.clone();
+        omitted
+            .as_object_mut()
+            .expect("VK submission JSON object")
+            .remove("namespace");
+        let omitted: VkSubmissionJson =
+            norito::json::from_value(omitted).expect("deserialize omitted namespace");
+        assert_eq!(
+            build_vk_record(&omitted, VkSubmissionOperation::Register)
+                .expect("build default namespace record")
+                .namespace,
+            DEFAULT_VK_NAMESPACE
+        );
+        let mut null = encoded;
+        null.as_object_mut()
+            .expect("VK submission JSON object")
+            .insert("namespace".to_owned(), norito::json::Value::Null);
+        let null: VkSubmissionJson =
+            norito::json::from_value(null).expect("deserialize null namespace");
+        assert_eq!(
+            build_vk_record(&null, VkSubmissionOperation::Register)
+                .expect("build null-defaulted namespace record")
+                .namespace,
+            DEFAULT_VK_NAMESPACE
+        );
+    }
+    #[test]
+    fn vk_submission_namespace_rejects_blank_or_untrimmed_values() {
+        for namespace in ["", " \t ", " example_v1", "example_v1 "] {
+            let err = build_vk_record(
+                &sample_vk_submission(Some(namespace)),
+                VkSubmissionOperation::Register,
+            )
+            .expect_err("blank or untrimmed namespace must be rejected");
+            assert!(
+                err.to_string().contains("namespace must not"),
+                "unexpected error for {namespace:?}: {err}"
+            );
+        }
+    }
+    #[test]
+    fn vk_submission_rejects_signing_secrets_and_unknown_fields() {
+        let encoded =
+            norito::json::to_value(&sample_vk_submission(None)).expect("serialize VK submission");
+        for field in ["authority", "private_key", "unexpected"] {
+            let mut value = encoded.clone();
+            value
+                .as_object_mut()
+                .expect("VK submission JSON object")
+                .insert(
+                    field.to_owned(),
+                    norito::json::Value::String("retired".to_owned()),
+                );
+            let error = norito::json::from_value::<VkSubmissionJson>(value)
+                .expect_err("strict VK submission schema must reject unknown fields");
+            assert!(
+                error.to_string().contains(field),
+                "unexpected error for {field}: {error}"
+            );
+        }
+    }
+    #[test]
+    fn vk_submission_rejects_nonportable_names_before_key_preparation() {
+        let directory = tempfile::tempdir().expect("VK submission directory");
+        let path = directory.path().join("key.json");
+        let mut payload = sample_vk_submission(None);
+        // Invalid key bytes distinguish early ID rejection from key preparation.
+        payload.vk_bytes = Some("not valid base64!".to_owned());
+        for name in [
+            String::new(),
+            " key".to_owned(),
+            "quoted\"key".to_owned(),
+            "back\\slash".to_owned(),
+            "a".repeat(iroha_data_model::proof::VERIFYING_KEY_ID_MAX_FIELD_BYTES + 1),
+        ] {
+            payload.name = name;
+            std::fs::write(
+                &path,
+                norito::json::to_json(&payload).expect("serialize DTO"),
+            )
+            .expect("write DTO");
+            for operation in [
+                VkSubmissionOperation::Register,
+                VkSubmissionOperation::Update,
+            ] {
+                let error = load_vk_submission(&path, operation)
+                    .err()
+                    .expect("nonportable ID must reject before key decoding");
+                assert!(
+                    error.to_string().contains("portable registry syntax"),
+                    "{error}"
+                );
+            }
+        }
+        payload.name = "portable_key".to_owned();
+        std::fs::write(
+            &path,
+            norito::json::to_json(&payload).expect("serialize DTO"),
         )
-        .into();
-        context.finish(vec![ib])
+        .expect("write DTO");
+        let error = load_vk_submission(&path, VkSubmissionOperation::Register)
+            .err()
+            .expect("portable name proceeds to invalid key bytes");
+        assert!(error.to_string().contains("base64"), "{error}");
+    }
+    #[test]
+    fn vk_submission_enforces_backend_specific_key_size_limits() {
+        use base64::Engine as _;
+        for (backend, limit) in [
+            (
+                iroha_core_zk::ZK_BACKEND_STARK_FRI_V1,
+                iroha_core_zk::STARK_FRI_VERIFYING_KEY_V1_MAX_BYTES,
+            ),
+            (
+                "pipa-r/pasta",
+                iroha_core_zk::NATIVE_PIPA_R_VERIFYING_KEY_V1_MAX_BYTES,
+            ),
+        ] {
+            // This tests CLI container bounds, not cryptographic key admission.
+            let mut inline = sample_vk_submission(None);
+            inline.backend = backend.to_owned();
+            inline.commitment_hex = None;
+            inline.vk_len = Some(u32::try_from(limit).expect("VK limit fits u32"));
+            inline.vk_bytes =
+                Some(base64::engine::general_purpose::STANDARD.encode(vec![0xA5; limit]));
+            assert!(
+                build_vk_record(&inline, VkSubmissionOperation::Register).is_ok(),
+                "the exact {backend} VK byte limit must be admitted by the CLI builder"
+            );
+            inline.vk_len = Some(u32::try_from(limit + 1).expect("VK overflow fits u32"));
+            inline.vk_bytes =
+                Some(base64::engine::general_purpose::STANDARD.encode(vec![0xA5; limit + 1]));
+            let error = build_vk_record(&inline, VkSubmissionOperation::Register)
+                .expect_err("the first byte over the VK limit must be rejected");
+            assert!(error.to_string().contains("backend limit"), "{error}");
+
+            let mut commitment_only = sample_vk_submission(None);
+            commitment_only.backend = backend.to_owned();
+            commitment_only.vk_len = Some(u32::try_from(limit).expect("VK limit fits u32"));
+            assert!(
+                build_vk_record(&commitment_only, VkSubmissionOperation::Register).is_ok(),
+                "the exact declared {backend} VK limit must be admitted"
+            );
+            commitment_only.vk_len = Some(u32::try_from(limit + 1).expect("VK overflow fits u32"));
+            let error = build_vk_record(&commitment_only, VkSubmissionOperation::Register)
+                .expect_err("an oversized declared VK length must be rejected");
+            assert!(error.to_string().contains("backend limit"), "{error}");
+        }
+    }
+    #[test]
+    fn vk_submission_requires_strict_withdrawal_ordering() {
+        for (activation_height, withdraw_height) in [(10, 10), (11, 10)] {
+            let mut payload = sample_vk_submission(None);
+            payload.activation_height = Some(activation_height);
+            payload.withdraw_height = Some(withdraw_height);
+            let error = build_vk_record(&payload, VkSubmissionOperation::Register)
+                .expect_err("withdrawal must follow activation");
+            assert!(
+                error.to_string().contains("greater than activation_height"),
+                "{error}"
+            );
+        }
+        let mut payload = sample_vk_submission(None);
+        payload.activation_height = Some(10);
+        payload.withdraw_height = Some(11);
+        assert!(build_vk_record(&payload, VkSubmissionOperation::Register).is_ok());
+    }
+    #[test]
+    fn vk_submission_rejects_withdrawn_registration_but_allows_update() {
+        use iroha::data_model::confidential::ConfidentialStatus;
+        let mut payload = sample_vk_submission(None);
+        payload.status = Some(ConfidentialStatus::Withdrawn);
+        let error = build_vk_record(&payload, VkSubmissionOperation::Register)
+            .expect_err("new withdrawn records must be rejected");
+        assert!(
+            error.to_string().contains("cannot be registered"),
+            "{error}"
+        );
+        let record = build_vk_record(&payload, VkSubmissionOperation::Update)
+            .expect("updates may transition an existing verifier to withdrawn");
+        assert_eq!(record.status, ConfidentialStatus::Withdrawn);
+    }
+    #[test]
+    fn typed_memo_json_rejects_invalid_placeholder() {
+        let placeholder = iroha::data_model::confidential::ConfidentialMemoEnvelopeV1::default();
+        let json = norito::json::to_json(&placeholder).expect("serialize placeholder JSON");
+        let directory = tempfile::tempdir().expect("memo directory");
+        let path = directory.path().join("invalid.json");
+        std::fs::write(&path, json).expect("write placeholder JSON");
+        let err = read_confidential_memo_envelope_json(&path)
+            .expect_err("invalid confidential memo placeholder must fail");
+        assert!(
+            format!("{err}").contains("recipient slot 0"),
+            "unexpected error: {err}"
+        );
+    }
+    #[test]
+    fn zk_file_reader_accepts_exact_limit_and_rejects_sparse_overflow() {
+        let directory = tempfile::tempdir().expect("create ZK input directory");
+        let exact = directory.path().join("exact.bin");
+        std::fs::write(&exact, [0xA5; 32]).expect("write exact ZK input");
+        assert_eq!(
+            read_zk_file_bounded(&exact, 32, "fixture").expect("read exact ZK input"),
+            vec![0xA5; 32]
+        );
+        let oversized = directory.path().join("oversized.bin");
+        let file = File::create(&oversized).expect("create sparse ZK input");
+        file.set_len(33).expect("extend sparse ZK input");
+        let error = read_zk_file_bounded(&oversized, 32, "fixture")
+            .expect_err("first over-limit ZK input must fail before reading");
+        assert!(error.to_string().contains("first-release limit"));
+    }
+    #[test]
+    fn zk_json_depth_bound_rejects_first_overflow() {
+        let directory = tempfile::tempdir().expect("create ZK JSON directory");
+        let exact = directory.path().join("exact.json");
+        let exact_body = format!(
+            "{}0{}",
+            "[".repeat(ZK_CLI_JSON_MAX_NESTING_DEPTH_V1 - 1),
+            "]".repeat(ZK_CLI_JSON_MAX_NESTING_DEPTH_V1 - 1)
+        );
+        std::fs::write(&exact, exact_body).expect("write exact-depth JSON");
+        let _: norito::json::Value =
+            decode_zk_json_file(&exact, "fixture").expect("exact JSON depth is admitted");
+        let over = directory.path().join("over.json");
+        let over_body = format!(
+            "{}0{}",
+            "[".repeat(ZK_CLI_JSON_MAX_NESTING_DEPTH_V1),
+            "]".repeat(ZK_CLI_JSON_MAX_NESTING_DEPTH_V1)
+        );
+        std::fs::write(&over, over_body).expect("write over-depth JSON");
+        let error = decode_zk_json_file::<norito::json::Value>(&over, "fixture")
+            .expect_err("first over-limit JSON depth must fail");
+        assert!(error.to_string().contains("lexical resource bounds"));
     }
 }
-
-// --------------- Register ZK Asset (Hybrid) ---------------
-
+// --------------- Register ZK Asset ---------------
 #[derive(clap::Args, Debug)]
 pub struct ZkRegisterAssetArgs {
     /// Canonical unprefixed Base58 `AssetDefinitionId`
     #[arg(long, value_name = "ASSET_ID")]
     asset: String,
-    /// Allow shielding from public to shielded (default: true)
-    #[arg(long, default_value_t = true)]
-    allow_shield: bool,
-    /// Allow unshielding from shielded to public (default: true)
-    #[arg(long, default_value_t = true)]
-    allow_unshield: bool,
-    /// Verifying key id for private transfers (format: `<backend>:<name>`, e.g., `halo2/ipa:vk_transfer`)
-    #[arg(long, value_name = "BACKEND:NAME")]
-    vk_transfer: Option<String>,
     /// Verifying key id for unshield proofs (format: `<backend>:<name>`)
     #[arg(long, value_name = "BACKEND:NAME")]
     vk_unshield: Option<String>,
-    /// Verifying key id for shield proofs (optional; format: `<backend>:<name>`)
-    #[arg(long, value_name = "BACKEND:NAME")]
-    vk_shield: Option<String>,
 }
-
 fn parse_vk_id_pair(s: &str) -> eyre::Result<iroha::data_model::proof::VerifyingKeyId> {
     use iroha::data_model::proof::VerifyingKeyId;
     let (backend, name) = s
-        .split_once(':')
+        .rsplit_once(':')
         .ok_or_else(|| eyre::eyre!("expected BACKEND:NAME for verifying key id"))?;
+    let backend = ensure_verifier_backend_registry_label_v1(backend, "verifying key backend")?;
+    let name = name.trim();
+    if name.is_empty() {
+        eyre::bail!("verifying key name must be non-empty");
+    }
+    if name.contains(':') {
+        eyre::bail!("verifying key name must not contain ':'");
+    }
     Ok(VerifyingKeyId::new(backend, name))
 }
-
 impl Run for ZkRegisterAssetArgs {
     fn run<C: RunContext>(self, context: &mut C) -> eyre::Result<()> {
-        use iroha::data_model::isi::zk::{RegisterZkAsset, ZkAssetMode};
+        use iroha::data_model::isi::zk::RegisterZkAsset;
         use iroha::data_model::prelude::{AssetDefinitionId, InstructionBox};
-
         let asset = AssetDefinitionId::parse_address_literal(&self.asset)?;
-        let vk_transfer = match self.vk_transfer {
-            Some(s) => Some(parse_vk_id_pair(&s)?),
-            None => None,
-        };
         let vk_unshield = match self.vk_unshield {
             Some(s) => Some(parse_vk_id_pair(&s)?),
             None => None,
         };
-        let vk_shield = match self.vk_shield {
-            Some(s) => Some(parse_vk_id_pair(&s)?),
-            None => None,
-        };
-        let ib: InstructionBox = RegisterZkAsset::new(
-            asset,
-            ZkAssetMode::Hybrid,
-            self.allow_shield,
-            self.allow_unshield,
-            vk_transfer,
-            vk_unshield,
-            vk_shield,
-        )
-        .into();
+        let registration = RegisterZkAsset::new(asset, vk_unshield);
+        let ib: InstructionBox = registration.into();
         context.finish(vec![ib])
     }
 }
-
 #[derive(clap::Subcommand, Debug)]
 pub enum VkCommand {
-    /// Register a verifying key record (signed transaction via Torii app API)
+    /// Register a verifying key record with the configured account and key
     Register(VkRegisterArgs),
     /// Update an existing verifying key record (version must increase)
     Update(VkUpdateArgs),
     /// Get a verifying key record by backend and name
     Get(VkGetArgs),
 }
-
 impl Run for VkCommand {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
         match self {
@@ -1895,56 +1343,29 @@ impl Run for VkCommand {
         }
     }
 }
-
 #[derive(clap::Args, Debug)]
 pub struct VkRegisterArgs {
-    /// Path to a JSON DTO file for register (authority, `private_key`, backend, name, version, optional `vk_bytes` (base64) or `commitment_hex`)
+    /// Path to a JSON DTO file for register (backend, name, version, optional `vk_bytes` (base64)
+    /// or `commitment_hex`). The configured client account and key sign the transaction. Optional
+    /// `namespace` defaults to `core` and must be non-empty without leading or trailing whitespace.
     #[arg(long, value_name = "PATH")]
     json: std::path::PathBuf,
 }
-
-#[derive(Debug, Clone, norito::json::JsonDeserialize)]
-struct VkSubmissionJson {
-    authority: iroha::data_model::account::AccountId,
-    private_key: iroha::data_model::prelude::ExposedPrivateKey,
-    backend: String,
-    name: String,
-    version: u32,
-    circuit_id: String,
-    public_inputs_schema_hex: String,
-    #[norito(default)]
-    curve: Option<String>,
-    #[norito(default)]
-    gas_schedule_id: Option<String>,
-    #[norito(default)]
-    vk_len: Option<u32>,
-    #[norito(default)]
-    max_proof_bytes: Option<u32>,
-    #[norito(default)]
-    metadata_uri_cid: Option<String>,
-    #[norito(default)]
-    vk_bytes_cid: Option<String>,
-    #[norito(default)]
-    activation_height: Option<u64>,
-    #[norito(default)]
-    withdraw_height: Option<u64>,
-    #[norito(default)]
-    commitment_hex: Option<String>,
-    #[norito(default)]
-    vk_bytes: Option<String>,
-    #[norito(default)]
-    status: Option<iroha::data_model::confidential::ConfidentialStatus>,
-}
+#[path = "zk_registry_json.rs"]
+mod registry_json;
+use registry_json::VkSubmissionJson;
 
 struct PreparedVkSubmission {
-    authority: iroha::data_model::account::AccountId,
-    private_key: iroha::data_model::prelude::ExposedPrivateKey,
     id: iroha::data_model::proof::VerifyingKeyId,
     record: iroha::data_model::proof::VerifyingKeyRecord,
 }
-
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VkSubmissionOperation {
+    Register,
+    Update,
+}
 fn parse_hex32_str(value: &str, field: &str) -> Result<[u8; 32]> {
-    let trimmed = value.trim_start_matches("0x");
+    let trimmed = value.strip_prefix("0x").unwrap_or(value);
     let bytes = hex::decode(trimmed).wrap_err_with(|| format!("invalid {field}"))?;
     if bytes.len() != 32 {
         eyre::bail!("{field} must be 32 bytes");
@@ -1953,39 +1374,70 @@ fn parse_hex32_str(value: &str, field: &str) -> Result<[u8; 32]> {
     out.copy_from_slice(&bytes);
     Ok(out)
 }
-
 fn parse_commitment_hex(value: &str) -> Result<[u8; 32]> {
     parse_hex32_str(value, "commitment_hex")
 }
-
-fn build_vk_record(payload: &VkSubmissionJson) -> Result<iroha::data_model::proof::VerifyingKeyRecord> {
+fn vk_backend_tag_from_label(label: &str) -> Result<iroha::data_model::zk::BackendTag> {
+    iroha_core_zk::verifier_backend_registry_tag_v1(label)
+        .ok_or_else(|| eyre::eyre!("unsupported generic OpenVerify backend `{label}`"))
+}
+const DEFAULT_VK_NAMESPACE: &str = "core";
+fn resolve_vk_namespace(namespace: Option<&str>) -> Result<String> {
+    let Some(namespace) = namespace else {
+        return Ok(DEFAULT_VK_NAMESPACE.to_owned());
+    };
+    if namespace.trim().is_empty() {
+        eyre::bail!("namespace must not be empty or whitespace-only");
+    }
+    if namespace.trim() != namespace {
+        eyre::bail!("namespace must not contain leading or trailing whitespace");
+    }
+    Ok(namespace.to_owned())
+}
+fn build_vk_record(
+    payload: &VkSubmissionJson,
+    operation: VkSubmissionOperation,
+) -> Result<iroha::data_model::proof::VerifyingKeyRecord> {
     use iroha::data_model::{
         confidential::ConfidentialStatus,
         proof::{VerifyingKeyBox, VerifyingKeyRecord},
-        zk::BackendTag,
     };
-    use iroha_core::zk::hash_vk;
-
-    if let Some(ref status_value) = payload.status {
-        if !matches!(*status_value, ConfidentialStatus::Active | ConfidentialStatus::Proposed) {
-            eyre::bail!("status must be Active or Proposed");
+    use iroha_core_zk::hash_vk;
+    let backend =
+        ensure_verifier_backend_registry_label_v1(&payload.backend, "verifying key backend")?;
+    let backend_tag = vk_backend_tag_from_label(backend)?;
+    let max_vk_bytes = match backend_tag {
+        iroha::data_model::zk::BackendTag::NativePipaRPasta => {
+            iroha_core_zk::NATIVE_PIPA_R_VERIFYING_KEY_V1_MAX_BYTES
         }
-    }
-
+        iroha::data_model::zk::BackendTag::Stark => {
+            iroha_core_zk::STARK_FRI_VERIFYING_KEY_V1_MAX_BYTES
+        }
+    };
     let vk_bytes = match payload.vk_bytes.as_deref() {
-        Some(value) => Some(
-            base64::engine::general_purpose::STANDARD
+        Some(value) => {
+            if base64::decoded_len_estimate(value.len()) > max_vk_bytes.saturating_add(2) {
+                eyre::bail!(
+                    "inline verifying-key container exceeds the {max_vk_bytes}-byte backend limit"
+                );
+            }
+            let bytes = base64::engine::general_purpose::STANDARD
                 .decode(value.as_bytes())
-                .wrap_err("failed to decode vk_bytes base64")?,
-        ),
+                .wrap_err("failed to decode vk_bytes base64")?;
+            if bytes.len() > max_vk_bytes {
+                eyre::bail!(
+                    "inline verifying-key container exceeds the {max_vk_bytes}-byte backend limit"
+                );
+            }
+            Some(bytes)
+        }
         None => None,
     };
-
     let mut key_opt = None;
     let commitment;
     let vk_len_value;
     if let Some(bytes) = vk_bytes {
-        let vk = VerifyingKeyBox::new(payload.backend.as_str().into(), bytes);
+        let vk = VerifyingKeyBox::new(backend.into(), bytes);
         let actual_commitment = hash_vk(&vk);
         if let Some(hex) = payload.commitment_hex.as_deref() {
             let parsed = parse_commitment_hex(hex)?;
@@ -1994,11 +1446,12 @@ fn build_vk_record(payload: &VkSubmissionJson) -> Result<iroha::data_model::proo
             }
         }
         commitment = actual_commitment;
-        let actual_len = vk.bytes.len() as u32;
-        if let Some(explicit_len) = payload.vk_len {
-            if explicit_len != actual_len {
-                eyre::bail!("vk_len mismatch with provided vk_bytes");
-            }
+        let actual_len =
+            u32::try_from(vk.bytes.len()).wrap_err("verifying key length exceeds u32")?;
+        if let Some(explicit_len) = payload.vk_len
+            && explicit_len != actual_len
+        {
+            eyre::bail!("vk_len mismatch with provided vk_bytes");
         }
         vk_len_value = actual_len;
         key_opt = Some(vk);
@@ -2010,41 +1463,41 @@ fn build_vk_record(payload: &VkSubmissionJson) -> Result<iroha::data_model::proo
         if explicit_len == 0 {
             eyre::bail!("vk_len must be > 0");
         }
+        if usize::try_from(explicit_len).map_or(true, |len| len > max_vk_bytes) {
+            eyre::bail!(
+                "declared verifying-key length exceeds the {max_vk_bytes}-byte backend limit"
+            );
+        }
         vk_len_value = explicit_len;
     } else {
         eyre::bail!("provide either vk_bytes or commitment_hex");
     }
-
-    let backend_tag = match payload.backend.as_str() {
-        b if b.contains("halo2") && (b.contains("pasta") || b.contains("ipa")) => {
-            BackendTag::Halo2IpaPasta
-        }
-        b if b.contains("groth16") => BackendTag::Groth16,
-        b if b.contains("stark") => BackendTag::Stark,
-        _ => BackendTag::Unsupported,
-    };
-    let schema_hash =
-        parse_hex32_str(&payload.public_inputs_schema_hex, "public_inputs_schema_hex")?;
-    let gas_schedule_id = payload
+    let schema_hash = parse_hex32_str(
+        &payload.public_inputs_schema_hash_hex,
+        "public_inputs_schema_hash_hex",
+    )?;
+    if payload
         .gas_schedule_id
-        .clone()
-        .ok_or_else(|| eyre::eyre!("gas_schedule_id is required"))?;
-    if gas_schedule_id.trim().is_empty() {
+        .as_ref()
+        .is_some_and(|gas_schedule_id| gas_schedule_id.trim().is_empty())
+    {
         eyre::bail!("gas_schedule_id must not be empty");
     }
     if let (Some(activation_height), Some(withdraw_height)) =
         (payload.activation_height, payload.withdraw_height)
+        && activation_height >= withdraw_height
     {
-        if activation_height > withdraw_height {
-            eyre::bail!("withdraw_height must be >= activation_height");
-        }
+        eyre::bail!("withdraw_height must be greater than activation_height");
     }
-
+    let status = payload.status.unwrap_or(ConfidentialStatus::Active);
+    if operation == VkSubmissionOperation::Register && status == ConfidentialStatus::Withdrawn {
+        eyre::bail!("a new verifying key cannot be registered as withdrawn");
+    }
     let mut record = VerifyingKeyRecord::new_with_owner(
         payload.version,
         payload.circuit_id.clone(),
         None,
-        "core",
+        resolve_vk_namespace(payload.namespace.as_deref())?,
         backend_tag,
         payload.curve.clone().unwrap_or_else(|| "unknown".into()),
         schema_hash,
@@ -2052,111 +1505,81 @@ fn build_vk_record(payload: &VkSubmissionJson) -> Result<iroha::data_model::proo
     );
     record.vk_len = vk_len_value;
     record.max_proof_bytes = payload.max_proof_bytes.unwrap_or(0);
-    record.status = payload.status.unwrap_or(ConfidentialStatus::Active);
-    record.metadata_uri_cid = payload.metadata_uri_cid.clone();
-    record.vk_bytes_cid = payload.vk_bytes_cid.clone();
+    record.status = status;
+    record
+        .metadata_uri_cid
+        .clone_from(&payload.metadata_uri_cid);
+    record.vk_bytes_cid.clone_from(&payload.vk_bytes_cid);
     record.activation_height = payload.activation_height;
     record.withdraw_height = payload.withdraw_height;
     record.key = key_opt;
-    record.gas_schedule_id = Some(gas_schedule_id);
+    record.gas_schedule_id.clone_from(&payload.gas_schedule_id);
     Ok(record)
 }
-
-fn load_vk_submission(path: &std::path::Path) -> Result<PreparedVkSubmission> {
-    let raw = std::fs::read_to_string(path)
-        .wrap_err_with(|| format!("failed to read {}", path.display()))?;
-    let payload: VkSubmissionJson =
-        norito::json::from_str(&raw).wrap_err("failed to parse VK submission JSON")?;
-    let id = iroha::data_model::proof::VerifyingKeyId::new(
-        payload.backend.clone(),
-        payload.name.clone(),
-    );
-    let record = build_vk_record(&payload)?;
-    Ok(PreparedVkSubmission {
-        authority: payload.authority,
-        private_key: payload.private_key,
-        id,
-        record,
-    })
+fn load_vk_submission(
+    path: &std::path::Path,
+    operation: VkSubmissionOperation,
+) -> Result<PreparedVkSubmission> {
+    let payload: VkSubmissionJson = decode_zk_json_file(path, "verifying-key submission")?;
+    let backend =
+        ensure_verifier_backend_registry_label_v1(&payload.backend, "verifying key backend")?;
+    let id =
+        iroha::data_model::proof::VerifyingKeyId::new(backend.to_string(), payload.name.clone());
+    if !id.is_portable_registry_id() {
+        eyre::bail!("verifying-key ID must use bounded portable registry syntax");
+    }
+    let record = build_vk_record(&payload, operation)?;
+    Ok(PreparedVkSubmission { id, record })
 }
-
 impl Run for VkRegisterArgs {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
-        use iroha::data_model::{isi::verifying_keys, prelude::TransactionBuilder};
-
-        let client: Client = context.client_from_config();
-        let prepared = load_vk_submission(&self.json)?;
-        let metadata = context.transaction_metadata().cloned().unwrap_or_default();
-        let tx = TransactionBuilder::new(
-            context.config().chain.clone(),
-            prepared.authority.clone().into(),
-        )
-        .with_metadata(metadata)
-        .with_instructions(core::iter::once(InstructionBox::from(
-            verifying_keys::RegisterVerifyingKey {
+        let prepared = load_vk_submission(&self.json, VkSubmissionOperation::Register)?;
+        context.finish_unconfirmed(vec![InstructionBox::from(
+            iroha::data_model::isi::verifying_keys::RegisterVerifyingKey {
                 id: prepared.id,
                 record: prepared.record,
             },
-        )))
-        .sign(&prepared.private_key.0);
-        let hash = tx.hash();
-        client
-            .submit_transaction(&tx)
-            .wrap_err("failed to submit VK register transaction")?;
-        context.println(format!("VK register submitted: {hash}"))?;
-        Ok(())
+        )])
     }
 }
-
 #[derive(clap::Args, Debug)]
 pub struct VkUpdateArgs {
-    /// Path to a JSON DTO file for update (authority, `private_key`, backend, name, version, optional `vk_bytes` or `commitment_hex`)
+    /// Path to a JSON DTO file for update (backend, name, version, optional `vk_bytes` or
+    /// `commitment_hex`). The configured client account and key sign the transaction. Optional
+    /// `namespace` defaults to `core` and must be non-empty without leading or trailing whitespace.
     #[arg(long, value_name = "PATH")]
     json: std::path::PathBuf,
 }
-
 impl Run for VkUpdateArgs {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
-        use iroha::data_model::{isi::verifying_keys, prelude::TransactionBuilder};
-
-        let client: Client = context.client_from_config();
-        let prepared = load_vk_submission(&self.json)?;
-        let metadata = context.transaction_metadata().cloned().unwrap_or_default();
-        let tx = TransactionBuilder::new(
-            context.config().chain.clone(),
-            prepared.authority.clone().into(),
-        )
-        .with_metadata(metadata)
-        .with_instructions(core::iter::once(InstructionBox::from(
-            verifying_keys::UpdateVerifyingKey {
+        let prepared = load_vk_submission(&self.json, VkSubmissionOperation::Update)?;
+        context.finish_unconfirmed(vec![InstructionBox::from(
+            iroha::data_model::isi::verifying_keys::UpdateVerifyingKey {
                 id: prepared.id,
                 record: prepared.record,
             },
-        )))
-        .sign(&prepared.private_key.0);
-        let hash = tx.hash();
-        client
-            .submit_transaction(&tx)
-            .wrap_err("failed to submit VK update transaction")?;
-        context.println(format!("VK update submitted: {hash}"))?;
-        Ok(())
+        )])
     }
 }
-
 #[derive(clap::Args, Debug)]
 pub struct VkGetArgs {
-    /// Backend identifier (e.g., "halo2/ipa")
+    /// Backend identifier (e.g., "pipa-r/pasta")
     #[arg(long, value_name = "BACKEND")]
     backend: String,
     /// Verifying key name
     #[arg(long, value_name = "NAME")]
     name: String,
 }
-
 impl Run for VkGetArgs {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
-        let client: Client = context.client_from_config();
-        let v = client.get_zk_vk_json(&self.backend, &self.name)?;
+        let backend =
+            ensure_verifier_backend_registry_label_v1(&self.backend, "verifying key get backend")?;
+        let name = self.name.trim();
+        if name.is_empty() {
+            eyre::bail!("verifying key get name must be non-empty");
+        }
+        let client: Client = context.client_from_config()?;
+        let v = client.get_zk_vk_json(backend, name)?;
         context.print_data(&v)?;
         Ok(())
     }

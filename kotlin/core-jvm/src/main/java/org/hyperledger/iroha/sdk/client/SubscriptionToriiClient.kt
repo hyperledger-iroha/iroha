@@ -1,5 +1,7 @@
 package org.hyperledger.iroha.sdk.client
 
+import org.hyperledger.iroha.sdk.client.transport.HttpTransportScope
+
 import java.net.URI
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
@@ -12,35 +14,27 @@ import org.hyperledger.iroha.sdk.client.transport.TransportRequest
 import org.hyperledger.iroha.sdk.subscriptions.*
 
 /** Lightweight HTTP client for Torii subscription endpoints (`/v1/subscriptions/`). */
-class SubscriptionToriiClient private constructor(builder: Builder) {
+class SubscriptionToriiClient private constructor(builder: Builder) : AutoCloseable {
+    /** Cancels this client's calls; an injected executor remains application-owned. */
+    override fun close() { executor.close() }
 
-    private val executor: HttpTransportExecutor = builder.executor
+
+    private val executor: HttpTransportExecutor = HttpTransportScope.create(builder.executor)
     private val baseUri: URI = builder.baseUri
+    private val allowLocalDevelopmentHttp: Boolean = builder.allowLocalDevelopmentHttp
     private val timeout: Duration? = builder.timeout
     private val defaultHeaders: Map<String, String> = Collections.unmodifiableMap(LinkedHashMap(builder.defaultHeaders))
     private val observers: List<ClientObserver> = builder.observers.toList()
 
-    fun listSubscriptionPlans(params: SubscriptionPlanListParams?): CompletableFuture<SubscriptionPlanListResponse> {
-        val request = buildGetRequest(PLANS_PATH, params?.toQueryParameters() ?: emptyMap())
-        notifyRequest(request)
-        return executeHttpRequest(request, SubscriptionJsonParser::parsePlanList)
-    }
-
     fun createSubscriptionPlan(request: SubscriptionPlanCreateRequest): CompletableFuture<SubscriptionPlanCreateResponse> {
         return unsupportedServerSideSigning("/v1/subscriptions/plans")
-    }
-
-    fun listSubscriptions(params: SubscriptionListParams?): CompletableFuture<SubscriptionListResponse> {
-        val request = buildGetRequest(SUBSCRIPTIONS_PATH, params?.toQueryParameters() ?: emptyMap())
-        notifyRequest(request)
-        return executeHttpRequest(request, SubscriptionJsonParser::parseSubscriptionList)
     }
 
     fun createSubscription(request: SubscriptionCreateRequest): CompletableFuture<SubscriptionCreateResponse> {
         return unsupportedServerSideSigning("/v1/subscriptions")
     }
 
-    fun getSubscription(subscriptionId: String): CompletableFuture<SubscriptionListResponse.SubscriptionRecord?> {
+    fun getSubscription(subscriptionId: String): CompletableFuture<SubscriptionRecord?> {
         val normalizedId = requireNonBlank(subscriptionId, "subscription_id")
         val path = "$SUBSCRIPTIONS_PATH/${urlEncode(normalizedId)}"
         val request = buildGetRequest(path, emptyMap())
@@ -77,6 +71,7 @@ class SubscriptionToriiClient private constructor(builder: Builder) {
             target,
             headers,
             null,
+            allowLocalDevelopmentHttp = allowLocalDevelopmentHttp,
         )
         val builder = TransportRequest.builder().setUri(target).setMethod("GET").setTimeout(timeout)
         headers.forEach { (k, v) -> builder.addHeader(k, v) }
@@ -92,6 +87,7 @@ class SubscriptionToriiClient private constructor(builder: Builder) {
             target,
             headers,
             body,
+            allowLocalDevelopmentHttp = allowLocalDevelopmentHttp,
         )
         val builder = TransportRequest.builder().setUri(target).setMethod("POST").setTimeout(timeout).setBody(body)
         headers.forEach { (k, v) -> builder.addHeader(k, v) }
@@ -122,10 +118,15 @@ class SubscriptionToriiClient private constructor(builder: Builder) {
     private fun notifyResponse(request: TransportRequest, response: ClientResponse) { for (observer in observers) observer.onResponse(request, response) }
     private fun notifyFailure(request: TransportRequest, error: Throwable) { for (observer in observers) observer.onFailure(request, error) }
 
-    private fun <T> unsupportedServerSideSigning(endpoint: String): CompletableFuture<T> =
-        throw UnsupportedOperationException(
-            "$endpoint no longer accepts server-side signing inputs; submit a locally signed transaction instead.",
+    private fun <T> unsupportedServerSideSigning(endpoint: String): CompletableFuture<T> {
+        val future = CompletableFuture<T>()
+        future.completeExceptionally(
+            SubscriptionToriiException(
+                "$endpoint no longer accepts server-side signing inputs; submit a locally signed transaction instead.",
+            ),
         )
+        return future
+    }
 
     private fun <T> executeHttpRequest(request: TransportRequest, parser: (ByteArray) -> T): CompletableFuture<T> {
         val future = CompletableFuture<T>()
@@ -167,20 +168,29 @@ class SubscriptionToriiClient private constructor(builder: Builder) {
     }
 
     class Builder internal constructor() {
-        internal var executor: HttpTransportExecutor = PlatformHttpTransportExecutor.createDefault()
+        internal var executor: HttpTransportExecutor? = null
         internal var baseUri: URI = URI.create("http://localhost:8080")
+        internal var allowLocalDevelopmentHttp: Boolean = false
         internal var timeout: Duration? = Duration.ofSeconds(15)
         internal val defaultHeaders = LinkedHashMap<String, String>()
         internal val observers = ArrayList<ClientObserver>()
 
         fun executor(executor: HttpTransportExecutor): Builder { this.executor = executor; return this }
         fun baseUri(baseUri: URI): Builder { this.baseUri = baseUri; return this }
+
+        /**
+         * Allow credentialed HTTP to the same loopback or private IPv4 origin; disabled by default.
+         * See [ClientConfig.Builder.setAllowLocalDevelopmentHttp] for the allowed address ranges.
+         */
+        fun setAllowLocalDevelopmentHttp(allow: Boolean): Builder = apply {
+            this.allowLocalDevelopmentHttp = allow
+        }
         fun timeout(timeout: Duration?): Builder { this.timeout = timeout; return this }
-        fun addHeader(name: String, value: String): Builder { if (name != null && value != null) defaultHeaders[name] = value; return this }
-        fun defaultHeaders(headers: Map<String, String>?): Builder { defaultHeaders.clear(); headers?.forEach { (k, v) -> if (k != null && v != null) defaultHeaders[k] = v }; return this }
+        fun addHeader(name: String, value: String): Builder { defaultHeaders[name] = value; return this }
+        fun defaultHeaders(headers: Map<String, String>?): Builder { defaultHeaders.clear(); headers?.forEach { (key, value) -> defaultHeaders[key] = value }; return this }
         fun addObserver(observer: ClientObserver?): Builder { if (observer != null) observers.add(observer); return this }
         fun observers(observers: List<ClientObserver>?): Builder { this.observers.clear(); observers?.forEach { addObserver(it) }; return this }
-        fun build(): SubscriptionToriiClient { check(baseUri != null) { "baseUri is required" }; return SubscriptionToriiClient(this) }
+        fun build(): SubscriptionToriiClient = SubscriptionToriiClient(this)
     }
 
     companion object {
@@ -201,9 +211,13 @@ class SubscriptionToriiClient private constructor(builder: Builder) {
 
         private fun appendQuery(target: URI, params: Map<String, String>?): URI {
             if (params.isNullOrEmpty()) return target
-            val builder = StringBuilder(target.toString())
-            builder.append(if (target.toString().contains("?")) "&" else "?")
+            val targetText = target.toString()
+            val fragmentIndex = targetText.indexOf('#').let { if (it >= 0) it else targetText.length }
+            val builder = StringBuilder(targetText.length + 1)
+                .append(targetText, 0, fragmentIndex)
+            builder.append(if (builder.indexOf("?") >= 0) "&" else "?")
             builder.append(encodeQuery(params))
+            builder.append(targetText, fragmentIndex, targetText.length)
             return URI.create(builder.toString())
         }
 

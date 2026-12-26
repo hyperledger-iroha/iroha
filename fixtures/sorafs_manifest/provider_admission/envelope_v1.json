@@ -1,6 +1,16 @@
 {
-  "advert_body_digest_hex": "14d61861b2a7edc4acb4eb66de105edbac96ad03aeb774f2d1e70ab7be378110",
+  "admission_revision": 1,
+  "advert_body_digest_hex": "72bda3a2c414c5523b2d943da8de1cfcf15f31af7412e16201d105ce4a89e428",
+  "authorization_digest_hex": "245fc8a7fc9eb7d491283e995b264ec5b0e851727a3708d6de6dd489a226050a",
   "council_signature_count": 1,
-  "envelope_digest_hex": "49a04ef708e0ac41e9c1a0dd7c44d5f264470425c5686cb6a00645d4d7374afc",
-  "proposal_digest_hex": "2bc1b6aa4269d8a1201064a935efedbe0b92dd29ad4de10b38507081ccc2d076"
+  "envelope_digest_hex": "6583a44c4ca5fec411ea83207f8bec48b97de9d835a595d98f655e823b9e54a2",
+  "network_id_hex": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+  "policy_digest_hex": "d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1",
+  "policy_id_hex": "c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1",
+  "policy_revision": 1,
+  "proposal_digest_hex": "8ebd7463b2c6c72bdf50eea5536420ada3540a056956dec00b0a0ca36a7952df",
+  "signature_threshold": 1,
+  "trusted_council_keys_hex": [
+    "6355691c178a8ff91007a7478afb955ef7352c63e7b25703984cf78b26e21a56"
+  ]
 }

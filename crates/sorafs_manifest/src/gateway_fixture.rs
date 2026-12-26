@@ -4,32 +4,30 @@
 //! avoid a dependency cycle between `sorafs_manifest` and `sorafs_car`. This
 //! module exposes the published metadata so runtime components can validate the
 //! bundle released for the trustless gateway profile.
-
 /// Semantic version string for the published gateway fixture bundle.
 pub const SORAFS_GATEWAY_FIXTURE_VERSION: &str = "1.0.0";
-
 /// Gateway profile identifier covered by the canonical bundle.
 pub const SORAFS_GATEWAY_PROFILE_VERSION: &str = "sf1";
-
 /// Release timestamp (seconds since the UNIX epoch) for the bundle.
 pub const SORAFS_GATEWAY_FIXTURE_RELEASE_UNIX: u64 = 1_770_854_400;
-
 /// Aggregated BLAKE3 digest (hex) covering the canonical fixture bundle.
 pub const SORAFS_GATEWAY_FIXTURE_DIGEST_HEX: &str =
-    "fa5bcbc0776fcc762c6df13b0dfa8ad15673fd65509f505ea3ea0f0ffab32cdf";
-
+    "57c6cd930cadd80b39da8504cc1ae8a539e708620aeb2310058716a20f7cfd2c";
 /// Canonical manifest payload digest (hex).
 pub const SORAFS_GATEWAY_MANIFEST_DIGEST_HEX: &str =
-    "ecc2e8564dda27834b8bd53a3eebdc56055d3e2cbdd30b0f96938fb9f04b216e";
-
+    "e02dba26c9c2efd39d9f92660d3440e680e8ffb651e8d7be34d1c70c3015da39";
+/// Canonical chunk-plan SHA3-256 digest (hex).
+pub const SORAFS_GATEWAY_CHUNK_DIGEST_SHA3_256_HEX: &str =
+    "8691566595375437a5bb0dfa28c135ee48a7237e7ef915ef999771a10b75431c";
+/// Canonical detached council-envelope BLAKE3 digest (hex).
+pub const SORAFS_GATEWAY_COUNCIL_ENVELOPE_DIGEST_HEX: &str =
+    "64a286fb3eff2d35ee7d0467bba1eb8b11d29064317e73e74d44709f18a4a226";
 /// Canonical deterministic payload digest (hex).
 pub const SORAFS_GATEWAY_PAYLOAD_DIGEST_HEX: &str =
     "91275991d58858bdc7ce3eb4472b61c5289dec3ecc6cf43c6411db772c1888a8";
-
 /// Canonical CAR payload digest (hex).
 pub const SORAFS_GATEWAY_CAR_DIGEST_HEX: &str =
     "ce50a9aadf84e57559208d39201621262fd1b1887ae490ca54470e2a00153f27";
-
 /// Metadata snapshot describing the canonical gateway fixtures.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GatewayFixtureMetadata {
@@ -43,12 +41,15 @@ pub struct GatewayFixtureMetadata {
     pub fixtures_digest_blake3_hex: &'static str,
     /// BLAKE3 digest of the manifest payload (hex encoded).
     pub manifest_blake3_hex: &'static str,
+    /// SHA3-256 digest of the canonical chunk plan (hex encoded).
+    pub chunk_digest_sha3_256_hex: &'static str,
+    /// BLAKE3 digest of the detached council envelope (hex encoded).
+    pub council_envelope_blake3_hex: &'static str,
     /// BLAKE3 digest of the deterministic payload (hex encoded).
     pub payload_blake3_hex: &'static str,
     /// BLAKE3 digest of the CAR payload (hex encoded).
     pub car_blake3_hex: &'static str,
 }
-
 impl GatewayFixtureMetadata {
     /// Short helper exposing the aggregated digest as `&str`.
     #[must_use]
@@ -56,7 +57,6 @@ impl GatewayFixtureMetadata {
         self.fixtures_digest_blake3_hex
     }
 }
-
 /// Return the canonical gateway fixture metadata.
 #[must_use]
 pub const fn gateway_fixture_metadata() -> GatewayFixtureMetadata {
@@ -66,21 +66,20 @@ pub const fn gateway_fixture_metadata() -> GatewayFixtureMetadata {
         released_at_unix: SORAFS_GATEWAY_FIXTURE_RELEASE_UNIX,
         fixtures_digest_blake3_hex: SORAFS_GATEWAY_FIXTURE_DIGEST_HEX,
         manifest_blake3_hex: SORAFS_GATEWAY_MANIFEST_DIGEST_HEX,
+        chunk_digest_sha3_256_hex: SORAFS_GATEWAY_CHUNK_DIGEST_SHA3_256_HEX,
+        council_envelope_blake3_hex: SORAFS_GATEWAY_COUNCIL_ENVELOPE_DIGEST_HEX,
         payload_blake3_hex: SORAFS_GATEWAY_PAYLOAD_DIGEST_HEX,
         car_blake3_hex: SORAFS_GATEWAY_CAR_DIGEST_HEX,
     }
 }
-
 /// Return the aggregated fixture digest (hex).
 #[must_use]
 pub const fn gateway_fixture_digest_hex() -> &'static str {
     SORAFS_GATEWAY_FIXTURE_DIGEST_HEX
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn metadata_exposes_constants() {
         let metadata = gateway_fixture_metadata();
@@ -91,5 +90,65 @@ mod tests {
             SORAFS_GATEWAY_FIXTURE_RELEASE_UNIX
         );
         assert_eq!(metadata.digest_hex(), SORAFS_GATEWAY_FIXTURE_DIGEST_HEX);
+        assert_eq!(
+            metadata.manifest_blake3_hex,
+            SORAFS_GATEWAY_MANIFEST_DIGEST_HEX
+        );
+        assert_eq!(
+            metadata.chunk_digest_sha3_256_hex,
+            SORAFS_GATEWAY_CHUNK_DIGEST_SHA3_256_HEX
+        );
+        assert_eq!(
+            metadata.council_envelope_blake3_hex,
+            SORAFS_GATEWAY_COUNCIL_ENVELOPE_DIGEST_HEX
+        );
+        assert_eq!(
+            metadata.payload_blake3_hex,
+            SORAFS_GATEWAY_PAYLOAD_DIGEST_HEX
+        );
+        assert_eq!(metadata.car_blake3_hex, SORAFS_GATEWAY_CAR_DIGEST_HEX);
+    }
+
+    #[test]
+    fn metadata_matches_the_published_bundle() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/sorafs_gateway")
+            .join(SORAFS_GATEWAY_FIXTURE_VERSION)
+            .join("metadata.json");
+        let published: norito::json::Value =
+            norito::json::from_slice(&std::fs::read(path).expect("read published metadata"))
+                .expect("parse published metadata");
+        let metadata = gateway_fixture_metadata();
+        for (field, expected) in [
+            ("version", metadata.version),
+            ("profile_version", metadata.profile_version),
+            (
+                "fixtures_digest_blake3_hex",
+                metadata.fixtures_digest_blake3_hex,
+            ),
+            ("manifest_blake3_hex", metadata.manifest_blake3_hex),
+            (
+                "chunk_digest_sha3_256_hex",
+                metadata.chunk_digest_sha3_256_hex,
+            ),
+            (
+                "council_envelope_blake3_hex",
+                metadata.council_envelope_blake3_hex,
+            ),
+            ("payload_blake3_hex", metadata.payload_blake3_hex),
+            ("car_blake3_hex", metadata.car_blake3_hex),
+        ] {
+            assert_eq!(
+                published.get(field).and_then(norito::json::Value::as_str),
+                Some(expected),
+                "{field}"
+            );
+        }
+        assert_eq!(
+            published
+                .get("released_at_unix")
+                .and_then(norito::json::Value::as_u64),
+            Some(metadata.released_at_unix)
+        );
     }
 }

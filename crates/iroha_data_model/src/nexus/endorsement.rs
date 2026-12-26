@@ -1,22 +1,30 @@
 //! Domain endorsement payloads and records.
-
 use iroha_crypto::{Hash, HashOf, PublicKey, Signature};
+use iroha_model_base::domain::DomainId;
+use iroha_model_base::metadata::Metadata;
+use iroha_model_base::topology::DataSpaceId;
 use iroha_schema::IntoSchema;
 use norito::codec::{Decode, Encode};
-
-use crate::{domain::DomainId, nexus::DataSpaceId, prelude::Metadata};
-
 /// Current domain endorsement version.
 pub const DOMAIN_ENDORSEMENT_VERSION_V1: u8 = 1;
-
 /// Scope covered by a domain endorsement (dataspace and optional block window).
 #[derive(
-    Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Default, Encode, Decode, IntoSchema,
+    Debug,
+    Copy,
+    Clone,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Default,
+    Encode,
+    Decode,
+    IntoSchema,
+    crate :: DeriveJsonSerialize,
+    crate :: DeriveJsonDeserialize,
+    norito::NoritoSchema,
 )]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
-)]
+#[norito_schema(name = "iroha_data_model::nexus::endorsement::DomainEndorsementScope")]
 pub struct DomainEndorsementScope {
     /// Optional dataspace the endorsement applies to.
     pub dataspace: Option<DataSpaceId>,
@@ -25,7 +33,6 @@ pub struct DomainEndorsementScope {
     /// Optional ending block height (inclusive).
     pub block_end: Option<u64>,
 }
-
 impl DomainEndorsementScope {
     /// Check whether a block height is covered by this scope.
     #[must_use]
@@ -43,26 +50,44 @@ impl DomainEndorsementScope {
         true
     }
 }
-
 /// Signature over a domain endorsement statement.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Encode, Decode, IntoSchema)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Encode,
+    Decode,
+    IntoSchema,
+    crate :: DeriveJsonSerialize,
+    crate :: DeriveJsonDeserialize,
+    norito::NoritoSchema,
 )]
+#[norito_schema(name = "iroha_data_model::nexus::endorsement::DomainEndorsementSignature")]
 pub struct DomainEndorsementSignature {
     /// Signer's public key (must belong to the configured committee).
     pub signer: PublicKey,
     /// Signature over the statement hash bytes.
     pub signature: Signature,
 }
-
 /// Canonical domain endorsement body covered by signatures.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Encode, Decode, IntoSchema)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Encode,
+    Decode,
+    IntoSchema,
+    crate :: DeriveJsonSerialize,
+    crate :: DeriveJsonDeserialize,
+    norito::NoritoSchema,
 )]
+#[norito_schema(name = "iroha_data_model::nexus::endorsement::DomainEndorsement")]
 pub struct DomainEndorsement {
     /// Version byte for forward evolution.
     pub version: u8,
@@ -83,7 +108,6 @@ pub struct DomainEndorsement {
     /// Optional metadata for audit trails (e.g., proposal ids).
     pub metadata: Metadata,
 }
-
 impl DomainEndorsement {
     /// Compute a hash of the endorsement body (excluding signatures).
     #[must_use]
@@ -93,13 +117,22 @@ impl DomainEndorsement {
         HashOf::new(&body)
     }
 }
-
 /// Committee configuration for a protected domain.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Encode, Decode, IntoSchema)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Encode,
+    Decode,
+    IntoSchema,
+    crate :: DeriveJsonSerialize,
+    crate :: DeriveJsonDeserialize,
+    norito::NoritoSchema,
 )]
+#[norito_schema(name = "iroha_data_model::nexus::endorsement::DomainCommittee")]
 pub struct DomainCommittee {
     /// Stable committee identifier.
     pub committee_id: String,
@@ -110,7 +143,6 @@ pub struct DomainCommittee {
     /// Optional metadata for dashboards.
     pub metadata: Metadata,
 }
-
 impl DomainCommittee {
     /// Validate committee shape (non-empty members and sensible quorum).
     #[must_use]
@@ -119,13 +151,22 @@ impl DomainCommittee {
         !self.members.is_empty() && self.quorum > 0 && self.quorum <= members
     }
 }
-
 /// Endorsement policy bound to a domain.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Encode, Decode, IntoSchema)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Encode,
+    Decode,
+    IntoSchema,
+    crate :: DeriveJsonSerialize,
+    crate :: DeriveJsonDeserialize,
+    norito::NoritoSchema,
 )]
+#[norito_schema(name = "iroha_data_model::nexus::endorsement::DomainEndorsementPolicy")]
 pub struct DomainEndorsementPolicy {
     /// Committee identifier this domain trusts.
     pub committee_id: String,
@@ -134,27 +175,36 @@ pub struct DomainEndorsementPolicy {
     /// Whether an endorsement is required for the domain.
     pub required: bool,
 }
-
 /// Stored endorsement entry used to detect replay and stale use.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Encode, Decode, IntoSchema)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Encode,
+    Decode,
+    IntoSchema,
+    crate :: DeriveJsonSerialize,
+    crate :: DeriveJsonDeserialize,
+    norito::NoritoSchema,
 )]
+#[norito_schema(name = "iroha_data_model::nexus::endorsement::DomainEndorsementRecord")]
 pub struct DomainEndorsementRecord {
     /// Accepted endorsement payload.
     pub endorsement: DomainEndorsement,
     /// Block height when the endorsement was accepted.
     pub accepted_at_height: u64,
 }
-
 #[cfg(test)]
 mod tests {
-    use iroha_crypto::KeyPair;
-
     use super::*;
-    use crate::metadata::Metadata;
-
+    use iroha_crypto::KeyPair;
+    use iroha_model_base::metadata::Metadata;
+    fn checked_random_keypair() -> KeyPair {
+        KeyPair::try_random().expect("test fixture random key generation should succeed")
+    }
     #[test]
     fn scope_height_checks_bounds() {
         let scope = DomainEndorsementScope {
@@ -168,10 +218,9 @@ mod tests {
         assert!(scope.contains_height(20));
         assert!(!scope.contains_height(21));
     }
-
     #[test]
     fn body_hash_stable_without_signatures() {
-        let kp = KeyPair::random();
+        let kp = checked_random_keypair();
         let mut endorsement = DomainEndorsement {
             version: DOMAIN_ENDORSEMENT_VERSION_V1,
             domain_id: DomainId::try_new("wonderland", "universal").expect("domain id"),
@@ -186,15 +235,15 @@ mod tests {
         let baseline = endorsement.body_hash();
         endorsement.signatures.push(DomainEndorsementSignature {
             signer: kp.public_key().clone(),
-            signature: iroha_crypto::Signature::new(kp.private_key(), baseline.as_ref()),
+            signature: iroha_crypto::Signature::try_new(kp.private_key(), baseline.as_ref())
+                .expect("checked domain endorsement fixture signature"),
         });
         let with_sig = endorsement.body_hash();
         assert_eq!(baseline, with_sig);
     }
-
     #[test]
     fn committee_validation_rejects_bad_quorum() {
-        let kp = KeyPair::random();
+        let kp = checked_random_keypair();
         let committee = DomainCommittee {
             committee_id: "c1".to_owned(),
             members: vec![kp.public_key().clone()],
@@ -204,3 +253,6 @@ mod tests {
         assert!(!committee.is_valid());
     }
 }
+
+#[cfg(test)]
+mod captured_endorsement_schema_tests;

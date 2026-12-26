@@ -1,31 +1,35 @@
-#![allow(clippy::all, clippy::pedantic, clippy::nursery, clippy::restriction)]
 //! Telemetry and metrics surface integration tests.
-
-use std::collections::{HashMap, HashSet};
-
 use eyre::ensure;
-use iroha_core::sumeragi::consensus::NPOS_TAG;
-use iroha_data_model::{Level, isi::Log, peer::Peer};
+use iroha_data_model::{Level, isi::Log};
+use iroha_model_base::peer::Peer;
 use iroha_test_network::NetworkBuilder;
-use tokio::runtime::Runtime;
-
+use std::{
+    collections::{HashMap, HashSet},
+    time::Duration,
+};
+use tokio::{runtime::Runtime, time::Instant};
 const TELEMETRY_REQUIRED_KEYS: &[&str] = &[
     "accounts{domain=\"garden_of_live_flowers\"}",
     "accounts{domain=\"genesis\"}",
     "accounts{domain=\"wonderland\"}",
     "block_height",
     "block_height_non_empty",
-    "commit_time_ms_bucket{le=\"+Inf\"}",
-    "commit_time_ms_bucket{le=\"100\"}",
-    "commit_time_ms_bucket{le=\"1600\"}",
-    "commit_time_ms_bucket{le=\"25600\"}",
-    "commit_time_ms_bucket{le=\"400\"}",
-    "commit_time_ms_bucket{le=\"6400\"}",
-    "commit_time_ms_count",
-    "commit_time_ms_sum",
+    "sumeragi_commit_latency_ms_bucket{lane=\"global\",le=\"+Inf\"}",
+    "sumeragi_commit_latency_ms_bucket{lane=\"global\",le=\"100\"}",
+    "sumeragi_commit_latency_ms_bucket{lane=\"global\",le=\"1500\"}",
+    "sumeragi_commit_latency_ms_bucket{lane=\"global\",le=\"30000\"}",
+    "sumeragi_commit_latency_ms_bucket{lane=\"global\",le=\"500\"}",
+    "sumeragi_commit_latency_ms_bucket{lane=\"global\",le=\"5000\"}",
+    "sumeragi_commit_latency_ms_count{lane=\"global\"}",
+    "sumeragi_commit_latency_ms_sum{lane=\"global\"}",
+    "sumeragi_commits_total{lane=\"global\"}",
+    "sumeragi_committed_height{lane=\"global\"}",
+    "sumeragi_applied_height{lane=\"global\"}",
     "connected_peers",
     "domains",
-    "dropped_messages",
+    "sumeragi_dropped_total{lane=\"global\",queue=\"ingress\"}",
+    "sumeragi_dropped_total{lane=\"global\",queue=\"held\"}",
+    "sumeragi_dropped_total{lane=\"global\",queue=\"serve\"}",
     "last_commit_time_ms",
     "queue_size",
     "tx_amount_bucket{le=\"+Inf\"}",
@@ -48,19 +52,14 @@ const TELEMETRY_REQUIRED_KEYS: &[&str] = &[
     "uptime_since_genesis_ms",
     "view_changes",
 ];
-
 fn builder_with_full_telemetry() -> NetworkBuilder {
     NetworkBuilder::new().with_config_layer(|layer| {
-        layer
-            .write("telemetry_enabled", true)
-            .write("telemetry_profile", "full");
+        layer.write("telemetry_profile", "full");
     })
 }
-
 struct MetricsReader {
     map: HashMap<String, f64>,
 }
-
 impl MetricsReader {
     fn new(raw: &str) -> Self {
         let map = raw
@@ -76,49 +75,141 @@ impl MetricsReader {
             .collect();
         Self { map }
     }
-
     fn get(&self, key: impl AsRef<str>) -> f64 {
         let Some(value) = self.map.get(key.as_ref()) else {
             panic!("key \"{}\" does not exist", key.as_ref());
         };
         *value
     }
-
     fn keys(&self) -> impl Iterator<Item = &String> {
         self.map.keys()
     }
 }
 
-use integration_tests::sandbox;
+async fn metrics_text(http: &reqwest::Client, url: &reqwest::Url) -> eyre::Result<String> {
+    let response = http.get(url.clone()).send().await?;
+    ensure!(
+        response.status() == reqwest::StatusCode::OK,
+        "GET {url} returned {}",
+        response.status()
+    );
+    Ok(response.text().await?)
+}
 
+// Kura can have the block before the driver acknowledges BlockApplied and publishes
+// its gauges. Wait only on a valid genesis observation, retaining the whole scrape.
+async fn wait_for_global_apply<F, Fut>(
+    deadline: Instant,
+    mut read: F,
+) -> eyre::Result<MetricsReader>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = eyre::Result<String>>,
+{
+    loop {
+        ensure!(
+            Instant::now() < deadline,
+            "global application metrics deadline elapsed"
+        );
+        let text = tokio::time::timeout_at(deadline, read()).await??;
+        let snapshot = MetricsReader::new(&text);
+        let height = snapshot.get("sumeragi_applied_height{lane=\"global\"}");
+        ensure!(
+            Instant::now() < deadline,
+            "global application metrics deadline elapsed"
+        );
+        ensure!(
+            height.is_finite() && height >= 1.0 && height.fract() == 0.0,
+            "invalid global applied height {height}"
+        );
+        if height >= 2.0 {
+            return Ok(snapshot);
+        }
+        tokio::time::sleep_until(deadline.min(Instant::now() + Duration::from_millis(100))).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn global_apply_waits_for_acknowledgement_and_keeps_the_same_scrape() -> eyre::Result<()> {
+    let start = Instant::now();
+    let mut observations = [1, 2].into_iter();
+    let snapshot = wait_for_global_apply(start + Duration::from_secs(1), || {
+        let applied = observations.next().expect("unexpected metrics read");
+        std::future::ready(Ok(format!(
+            "sumeragi_committed_height{{lane=\"global\"}} 2\nsumeragi_applied_height{{lane=\"global\"}} {applied}\nmarker {applied}"
+        )))
+    }).await?;
+    assert_eq!(observations.len(), 0);
+    assert_eq!(Instant::now() - start, Duration::from_millis(100));
+    assert!(snapshot.get("marker") >= 2.0);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn global_apply_rejects_invalid_reads_and_stops_at_the_shared_deadline() {
+    let start = Instant::now();
+    let deadline = start + Duration::from_millis(50);
+    for failure in [
+        Err(eyre::eyre!("metrics refused")),
+        Ok("sumeragi_applied_height{lane=\"global\"} NaN".to_owned()),
+    ] {
+        let mut failure = Some(failure);
+        let result = wait_for_global_apply(deadline, || {
+            std::future::ready(failure.take().expect("terminal error cannot retry"))
+        })
+        .await;
+        assert!(result.is_err());
+        assert_eq!(Instant::now(), start);
+    }
+    let mut reads = 0;
+    let result = wait_for_global_apply(deadline, || {
+        reads += 1;
+        std::future::ready(Ok("sumeragi_applied_height{lane=\"global\"} 1".to_owned()))
+    })
+    .await;
+    assert!(result.is_err());
+    assert_eq!(reads, 1);
+    assert_eq!(Instant::now(), deadline);
+    let expired = wait_for_global_apply(deadline, || {
+        reads += 1;
+        std::future::ready(Ok("sumeragi_applied_height{lane=\"global\"} 2".to_owned()))
+    })
+    .await;
+    assert!(expired.is_err());
+    assert_eq!(reads, 1);
+}
+
+use integration_tests::sandbox;
 fn start_network(
     builder: NetworkBuilder,
     context: &'static str,
 ) -> eyre::Result<Option<(sandbox::SerializedNetwork, Runtime)>> {
     sandbox::start_network_blocking_or_skip(builder, context)
 }
-
 #[allow(clippy::float_cmp)]
 #[tokio::test]
 async fn telemetry_permissioned_smoke() -> eyre::Result<()> {
     let builder = builder_with_full_telemetry()
         .with_peers(4)
-        .with_pipeline_time(std::time::Duration::from_secs(2));
+        .with_block_cadence(std::time::Duration::from_secs(2));
     let Some(network) =
         sandbox::start_network_async_or_skip(builder, stringify!(telemetry_permissioned_smoke))
             .await?
     else {
         return Ok(());
     };
-
     // misc_measurements (genesis metrics) before submitting extra transactions
-    let metrics = reqwest::get(network.client().torii_url.join("/metrics").unwrap())
-        .await?
-        .text()
-        .await?;
+    let http_client = reqwest::Client::builder()
+        .timeout(integration_tests::http::request_timeout())
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
+    let metrics = metrics_text(
+        &http_client,
+        &network.client().client().endpoint().join("/metrics")?,
+    )
+    .await?;
     println!("{metrics}");
     let metrics = MetricsReader::new(&metrics);
-
     let keys = metrics
         .keys()
         .map(String::as_str)
@@ -129,20 +220,22 @@ async fn telemetry_permissioned_smoke() -> eyre::Result<()> {
             "missing metric key {key}; available keys: {keys:?}"
         );
     }
-
-    assert_eq!(metrics.get("tx_amount_sum"), 7_000_057.0);
-    assert_eq!(metrics.get("tx_amount_count"), 16.0);
+    // The current signed bootstrap includes all four validators' funded stakes
+    // and the reserved system domains, in addition to the sample account assets.
+    assert_eq!(metrics.get("tx_amount_sum"), 15_000_057.0);
+    assert_eq!(metrics.get("tx_amount_count"), 24.0);
     assert_eq!(metrics.get("tx_amount_bucket{le=\"0\"}"), 0.0);
     assert_eq!(metrics.get("tx_amount_bucket{le=\"1000\"}"), 2.0);
-    assert_eq!(metrics.get("domains"), 3.0);
+    assert_eq!(metrics.get("domains"), 8.0);
     assert_eq!(metrics.get("accounts{domain=\"genesis\"}"), 0.0);
     assert_eq!(metrics.get("accounts{domain=\"wonderland\"}"), 0.0);
     assert_eq!(
         metrics.get("accounts{domain=\"garden_of_live_flowers\"}"),
         0.0
     );
-
-    // fetch_online_peers
+    // Genesis readiness does not imply that every P2P handshake has completed.
+    // Share the existing network sync budget across all four signed observations.
+    let peer_deadline = tokio::time::Instant::now() + network.sync_timeout();
     for peer in network.peers() {
         let others: HashSet<_> = network
             .peers()
@@ -150,61 +243,153 @@ async fn telemetry_permissioned_smoke() -> eyre::Result<()> {
             .filter(|x| x.id() != peer.id())
             .map(|x| Peer::new(x.p2p_address(), x.id()))
             .collect();
-
-        let response_body = reqwest::get(peer.client().torii_url.join("/peers").unwrap())
-            .await?
-            .text()
-            .await?;
-        let response: HashSet<Peer> = norito::json::from_str(&response_body)
-            .map_err(|err| eyre::Report::msg(format!("decode peers response: {err}")))?;
-
-        assert_eq!(response, others);
+        let peer_client = peer.client();
+        let operator_key_pair = peer_client
+            .client()
+            .operator_key_pair()
+            .expect("test-network clients carry the peer operator key");
+        let peers_uri: iroha_torii::Uri = "/v1/peers".parse().expect("static peers URI");
+        loop {
+            ensure!(
+                tokio::time::Instant::now() < peer_deadline,
+                "peer discovery deadline elapsed"
+            );
+            // Every observation has a fresh signed nonce; do not replay auth headers.
+            let operator_headers = iroha_torii::operator_signed_request_headers(
+                operator_key_pair,
+                peer_client.client().network_id(),
+                &iroha_torii::Method::GET,
+                &peers_uri,
+                &[],
+            )?;
+            let response = tokio::time::timeout_at(peer_deadline, async {
+                let response = http_client
+                    .get(peer_client.client().endpoint().join("/v1/peers")?)
+                    .headers(operator_headers)
+                    .header("Accept", "application/json")
+                    .send()
+                    .await?;
+                ensure!(
+                    response.status().is_success(),
+                    "signed /v1/peers returned {}",
+                    response.status()
+                );
+                let response_body = response.text().await?;
+                norito::json::from_str::<Vec<Peer>>(&response_body)
+                    .map_err(|err| eyre::eyre!("decode peers response: {err}"))
+            })
+            .await??;
+            ensure!(
+                tokio::time::Instant::now() < peer_deadline,
+                "peer discovery deadline elapsed"
+            );
+            if online_peer_set_is_complete(&response, &others)? {
+                break;
+            }
+            tokio::time::sleep_until(
+                peer_deadline
+                    .min(tokio::time::Instant::now() + std::time::Duration::from_millis(100)),
+            )
+            .await;
+        }
     }
-
-    // commit_time
-    network
-        .client()
-        .submit_blocking(Log::new(Level::INFO, "mewo".to_owned()))?;
+    // Submit outside the Tokio runtime, retaining the SDK's fee quote and finality checks.
+    let client = network.client();
+    integration_tests::sync::run_on_dedicated_thread(move || {
+        client.submit(
+            Log::new(Level::INFO, "mewo".to_owned()),
+            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+        )
+    })
+    .await??;
     network.ensure_blocks_with(|x| x.non_empty >= 2).await?;
-
-    for client in network
-        .peers()
-        .iter()
-        .map(iroha_test_network::NetworkPeer::client)
-    {
-        let status = client.get_status()?;
+    let apply_deadline = Instant::now() + network.sync_timeout();
+    for peer in network.peers() {
+        let url = peer.client().client().endpoint().join("/metrics")?;
+        let snapshot =
+            wait_for_global_apply(apply_deadline, || metrics_text(&http_client, &url)).await?;
+        let status = crate::status_poll::read_until(apply_deadline, || peer.status()).await?;
         assert!(
             status.commit_time_ms > 0,
             "No peer can commit block immediately, even the leader one"
         );
+        assert!(snapshot.get("sumeragi_commits_total{lane=\"global\"}") >= 1.0);
+        assert!(snapshot.get("sumeragi_committed_height{lane=\"global\"}") >= 2.0);
+        assert!(snapshot.get("sumeragi_applied_height{lane=\"global\"}") >= 2.0);
+        assert_eq!(
+            snapshot.get("sumeragi_commit_latency_ms_count{lane=\"global\"}"),
+            snapshot.get("sumeragi_commit_latency_ms_bucket{lane=\"global\",le=\"+Inf\"}")
+        );
     }
-
     Ok(())
 }
-
 #[test]
 fn status_reports_npos_mode_tag_on_start() -> eyre::Result<()> {
     let builder = builder_with_full_telemetry()
         .with_peers(4)
         .with_auto_populated_trusted_peers()
-        .with_config_layer(|layer| {
-            layer.write(["sumeragi", "consensus_mode"], "npos");
-        });
-    let Some((network, _rt)) =
+        .with_npos_consensus();
+    let Some((network, rt)) =
         start_network(builder, stringify!(status_reports_npos_mode_tag_on_start))?
     else {
         return Ok(());
     };
-
-    let status = network.client().get_status()?;
+    let status = crate::status_poll::read_client(&rt, &network.client())?;
     let sumeragi = status
         .sumeragi
         .expect("sumeragi status must be present when telemetry is enabled");
     ensure!(
-        sumeragi.mode_tag == NPOS_TAG,
-        "expected /status mode_tag to be {NPOS_TAG}, got {}",
+        // /status projects the authenticated schedule's mode, not the P2P handshake tag.
+        sumeragi.mode_tag == "npos",
+        "expected /status mode_tag to be npos, got {}",
         sumeragi.mode_tag
     );
+    Ok(())
+}
 
+/// A partial known set may still be handshaking; duplicates and foreign endpoints
+/// are protocol failures, not reasons to retry until the timeout.
+fn online_peer_set_is_complete(observed: &[Peer], expected: &HashSet<Peer>) -> eyre::Result<bool> {
+    let mut identities = HashSet::new();
+    for peer in observed {
+        ensure!(
+            identities.insert(peer.id()),
+            "duplicate online peer {}",
+            peer.id()
+        );
+        let registered = expected
+            .get(peer)
+            .ok_or_else(|| eyre::eyre!("unexpected online peer {}", peer.id()))?;
+        ensure!(
+            peer.address() == registered.address(),
+            "online peer endpoint changed for {}",
+            peer.id()
+        );
+    }
+    Ok(identities.len() == expected.len())
+}
+
+#[test]
+fn online_peer_readiness_requires_all_unique_expected_identities_and_endpoints() -> eyre::Result<()>
+{
+    let peer = |seed: u8| {
+        let key =
+            iroha_crypto::KeyPair::from_seed(vec![seed; 32], iroha_crypto::Algorithm::Ed25519);
+        Peer::new("127.0.0.1:1337".parse().unwrap(), key.public_key().clone())
+    };
+    let a = peer(1);
+    let b = peer(2);
+    let foreign = peer(3);
+    let expected = HashSet::from([a.clone(), b.clone()]);
+    assert!(!online_peer_set_is_complete(&[], &expected)?);
+    assert!(!online_peer_set_is_complete(&[a.clone()], &expected)?);
+    assert!(online_peer_set_is_complete(
+        &[b.clone(), a.clone()],
+        &expected
+    )?);
+    assert!(online_peer_set_is_complete(&[a.clone(), a.clone()], &expected).is_err());
+    assert!(online_peer_set_is_complete(&[a.clone(), foreign], &expected).is_err());
+    let moved = Peer::new("127.0.0.1:1338".parse()?, b.id().clone());
+    assert!(online_peer_set_is_complete(&[a, moved], &expected).is_err());
     Ok(())
 }

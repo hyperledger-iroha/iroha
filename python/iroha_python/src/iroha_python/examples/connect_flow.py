@@ -4,8 +4,7 @@ This example script demonstrates how to:
 
 1. Create a Torii client using the high-level Python SDK.
 2. Open a Connect session and inspect the typed `ConnectSessionInfo`.
-3. Inspect the current Connect runtime status (active sessions, policy limits).
-4. Construct a typed `ConnectControlOpen` frame and optionally post it back to Torii.
+3. Construct a typed `ConnectControlOpen` frame and optionally post it back to Torii.
 
 The script intentionally focuses on developer ergonomics rather than providing a
 complete wallet implementation. It uses the same typed dataclasses that the SDK
@@ -17,8 +16,10 @@ Example usage:
 ```bash
 python -m iroha_python.examples.connect_flow \\
   --base-url http://127.0.0.1:8080 \\
-  --sid demo-session-id \\
-  --chain-id dev-chain \\
+  --network-id '<exact-checksummed-network-id>' \\
+  --sid '<derived-base64url-sid>' \\
+  --app-public-key '<1184-byte-ml-kem-768-encapsulation-key-hex>' \\
+  --nonce '<16-byte-nonce-hex>' \\
   --auth-token admin-token
 ```
 """
@@ -29,7 +30,6 @@ import argparse
 import base64
 import json
 import os
-from dataclasses import asdict
 from importlib import resources
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional
@@ -43,7 +43,7 @@ from iroha_python import (
     ConnectPermissions,
     ConnectPreviewBootstrapResult,
     ConnectSessionInfo,
-    ConnectStatusSnapshot,
+    NetworkId,
     bootstrap_connect_preview_session,
     connect_public_key_from_private,
     create_connect_session_preview,
@@ -56,14 +56,16 @@ _DEFAULT_METHODS = ("SIGN_REQUEST_TX",)
 
 
 def _decode_sid(value: str) -> bytes:
-    """Decode a Connect SID from hex or base64url."""
+    """Decode one canonical unpadded 32-byte Connect SID."""
 
-    value = value.strip()
-    if value.startswith("0x"):
-        return bytes.fromhex(value[2:])
-    # Pad base64url if necessary
+    if not value or value != value.strip() or "=" in value:
+        raise ValueError("SID must be exact unpadded base64url")
     pad = "=" * (-len(value) % 4)
-    return base64.urlsafe_b64decode(value + pad)
+    decoded = base64.urlsafe_b64decode(value + pad)
+    canonical = base64.urlsafe_b64encode(decoded).rstrip(b"=").decode("ascii")
+    if len(decoded) != 32 or canonical != value:
+        raise ValueError("SID must be canonical base64url for exactly 32 bytes")
+    return decoded
 
 
 def _print_session_info(info: ConnectSessionInfo) -> None:
@@ -78,30 +80,6 @@ def _print_session_info(info: ConnectSessionInfo) -> None:
         print(f"  Expires at:    {info.expires_at.isoformat(timespec='seconds')}Z")
 
 
-def _print_connect_status(status: Optional[ConnectStatusSnapshot]) -> None:
-    if status is None:
-        print("Connect status: unavailable (endpoint returned no payload)")
-        return
-    print("Connect status snapshot")
-    print(f"  Enabled:              {status.enabled}")
-    print(f"  Sessions (total/active): {status.sessions_total}/{status.sessions_active}")
-    if status.per_ip_sessions:
-        for entry in status.per_ip_sessions:
-            print(f"    - {entry.ip}: {entry.sessions} session(s)")
-    print(f"  Buffered sessions:    {status.buffered_sessions}")
-    print(f"  Buffer bytes total:   {status.total_buffer_bytes}")
-    print(f"  Dedup cache size:     {status.dedupe_size}")
-    if status.policy:
-        print("  Policy limits:")
-        print(f"    ws_max_sessions:          {status.policy.ws_max_sessions}")
-        print(f"    ws_per_ip_max_sessions:   {status.policy.ws_per_ip_max_sessions}")
-        print(f"    ws_rate_per_ip_per_min:   {status.policy.ws_rate_per_ip_per_min}")
-        print(f"    session_ttl_ms:           {status.policy.session_ttl_ms}")
-        print(f"    frame_max_bytes:          {status.policy.frame_max_bytes}")
-        print(f"    session_buffer_max_bytes: {status.policy.session_buffer_max_bytes}")
-        print(f"    relay_enabled:            {status.policy.relay_enabled}")
-
-
 def _json_safe(value: Any) -> Any:
     if isinstance(value, (bytes, bytearray, memoryview)):
         return base64.b64encode(bytes(value)).decode("ascii")
@@ -112,12 +90,6 @@ def _json_safe(value: Any) -> Any:
     if isinstance(value, tuple):
         return [_json_safe(item) for item in value]
     return value
-
-
-def _status_json_ready(snapshot: ConnectStatusSnapshot) -> Any:
-    payload = asdict(snapshot)
-    payload["per_ip_sessions"].sort(key=lambda entry: entry["ip"])
-    return _json_safe(payload)
 
 
 def _load_app_metadata_from_file(path: str) -> ConnectAppMetadata:
@@ -177,7 +149,7 @@ def _preview_summary_payload(result: ConnectPreviewBootstrapResult) -> Dict[str,
 
     preview = result.preview
     payload: Dict[str, Any] = {
-        "chain_id": preview.chain_id,
+        "network_id": preview.network_id.literal,
         "node": preview.node,
         "sid_base64url": preview.sid_base64url,
         "nonce_hex": preview.nonce.hex(),
@@ -210,7 +182,7 @@ def _print_preview_result(result: ConnectPreviewBootstrapResult) -> None:
 
     preview = result.preview
     print("Connect preview generated:")
-    print(f"  Chain ID:       {preview.chain_id}")
+    print(f"  Network ID:     {preview.network_id.literal}")
     if preview.node:
         print(f"  Node:           {preview.node}")
     print(f"  SID (base64url): {preview.sid_base64url}")
@@ -230,7 +202,7 @@ def build_connect_open_frame(
     session: ConnectSessionInfo,
     *,
     app_public_key: bytes,
-    chain_id: str,
+    network_id: NetworkId,
     methods: List[str],
     events: List[str],
     sequence: int = 1,
@@ -239,9 +211,11 @@ def build_connect_open_frame(
     """Construct a `ConnectFrame` carrying an `Open` control."""
 
     sid_bytes = _decode_sid(session.sid)
+    if app_public_key != session.app_public_key or network_id != session.network_id:
+        raise ValueError("Open inputs must match the registered exact Connect session")
     control = ConnectControlOpen(
         app_public_key=app_public_key,
-        chain_id=chain_id,
+        network_id=network_id,
         permissions=ConnectPermissions(methods=methods, events=events),
         metadata=metadata,
     )
@@ -256,12 +230,14 @@ def build_connect_open_frame(
 def _run_preview_mode(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
     """Handle `--mode preview` flows."""
 
-    if args.status_only:
-        parser.error("--status-only cannot be combined with --mode=preview")
     if args.write_app_metadata_template:
         parser.error("--write-app-metadata-template cannot be combined with --mode=preview")
-    if not args.chain_id:
-        parser.error("--chain-id is required when --mode=preview")
+    if not args.network_id:
+        parser.error("--network-id is required when --mode=preview")
+    try:
+        network_id = NetworkId.parse(args.network_id)
+    except ValueError as exc:
+        parser.error(str(exc))
 
     node = args.preview_node or args.node
     nonce_bytes: Optional[bytes] = None
@@ -281,7 +257,7 @@ def _run_preview_mode(args: argparse.Namespace, parser: argparse.ArgumentParser)
             private_key = _parse_fixed_length_hex(
                 args.preview_app_private_key,
                 field="--preview-app-private-key",
-                expected_length=32,
+                expected_length=2400,
             )
         except ValueError as exc:
             parser.error(str(exc))
@@ -302,7 +278,7 @@ def _run_preview_mode(args: argparse.Namespace, parser: argparse.ArgumentParser)
         )
         result = bootstrap_connect_preview_session(
             client,
-            chain_id=args.chain_id,
+            network_id=network_id,
             node=node,
             nonce=nonce_bytes,
             app_key_pair=app_key_pair,
@@ -311,7 +287,7 @@ def _run_preview_mode(args: argparse.Namespace, parser: argparse.ArgumentParser)
         )
     else:
         preview = create_connect_session_preview(
-            chain_id=args.chain_id,
+            network_id=network_id,
             node=node,
             nonce=nonce_bytes,
             app_key_pair=app_key_pair,
@@ -342,8 +318,9 @@ def main() -> None:
         default="http://127.0.0.1:8080",
         help="Torii base URL (default: %(default)s)",
     )
-    parser.add_argument("--sid", help="Session identifier (hex or base64url)")
-    parser.add_argument("--chain-id", help="Chain identifier for the Connect request")
+    parser.add_argument("--sid", help="Canonical unpadded base64url session identifier")
+    parser.add_argument("--network-id", help="Exact checksummed NetworkId for the deployment")
+    parser.add_argument("--nonce", help="Hex-encoded 16-byte Connect session nonce")
     parser.add_argument(
         "--node",
         default="http://127.0.0.1:8080",
@@ -375,7 +352,7 @@ def main() -> None:
     )
     parser.add_argument(
         "--app-public-key",
-        help="Hex-encoded Ed25519 public key for the application. Defaults to zeros.",
+        help="Hex-encoded 1184-byte ML-KEM-768 encapsulation key for the application.",
     )
     parser.add_argument(
         "--sequence",
@@ -424,15 +401,6 @@ def main() -> None:
         help="Optional path for a JSON serialization of the frame (base64-encodes binary fields).",
     )
     parser.add_argument(
-        "--status-json-output",
-        help="Optional path for a JSON serialization of the Connect status snapshot.",
-    )
-    parser.add_argument(
-        "--status-only",
-        action="store_true",
-        help="Only fetch and print the Connect status (skips session creation and frame construction).",
-    )
-    parser.add_argument(
         "--preview-register",
         action="store_true",
         help="When --mode=preview, also register the session with Torii and record the issued tokens.",
@@ -455,7 +423,7 @@ def main() -> None:
     )
     parser.add_argument(
         "--preview-app-private-key",
-        help="Hex-encoded 32-byte X25519 private key for deterministic preview keypairs (mode=preview).",
+        help="Hex-encoded 2400-byte ML-KEM-768 decapsulation key for deterministic preview keypairs (mode=preview).",
     )
     args = parser.parse_args()
 
@@ -472,32 +440,20 @@ def main() -> None:
             parser.error(str(exc))
         print(f"Metadata template written to {args.write_app_metadata_template}")
         return
-    if args.status_only:
-        if (
-            args.sid
-            or args.chain_id
-            or args.app_public_key
-            or args.app_name
-            or args.app_url
-            or args.app_icon_hash
-            or args.app_metadata_file
-            or args.frame_output
-            or args.frame_json_output
-            or args.send_open
-            or args.sequence != 1
-            or args.methods != list(_DEFAULT_METHODS)
-            or args.events
-        ):
-            parser.error("--status-only cannot be combined with session or frame flags")
-    else:
-        if args.app_metadata_file and (args.app_name or args.app_url or args.app_icon_hash):
-            parser.error("--app-metadata-file cannot be combined with --app-name/--app-url/--app-icon-hash")
-        if (args.app_url or args.app_icon_hash) and not args.app_name:
-            parser.error("--app-name is required when specifying --app-url or --app-icon-hash")
-        if not args.sid:
-            parser.error("--sid is required (provide --sid or use --write-app-metadata-template)")
-        if not args.chain_id:
-            parser.error("--chain-id is required (provide --chain-id or use --write-app-metadata-template)")
+    if args.app_metadata_file and (args.app_name or args.app_url or args.app_icon_hash):
+        parser.error("--app-metadata-file cannot be combined with --app-name/--app-url/--app-icon-hash")
+    if (args.app_url or args.app_icon_hash) and not args.app_name:
+        parser.error("--app-name is required when specifying --app-url or --app-icon-hash")
+    if not args.sid:
+        parser.error("--sid is required (provide --sid or use --write-app-metadata-template)")
+    if not args.network_id:
+        parser.error("--network-id is required")
+    if not args.app_public_key:
+        parser.error("--app-public-key is required")
+    if not args.nonce:
+        parser.error("--nonce is required")
+    if args.sequence != 1:
+        parser.error("Connect Open sequence must be exactly 1")
 
     client = create_torii_client(
         args.base_url,
@@ -505,45 +461,29 @@ def main() -> None:
         api_token=args.api_token,
     )
 
-    status_snapshot = client.get_connect_status_typed()
-
-    _print_connect_status(status_snapshot)
-    if args.status_json_output:
-        destination = Path(args.status_json_output)
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        payload = None if status_snapshot is None else _status_json_ready(status_snapshot)
-        destination.write_text(
-            json.dumps(payload, indent=2, sort_keys=True),
-            encoding="utf-8",
+    try:
+        network_id = NetworkId.parse(args.network_id)
+        app_public_key = _parse_fixed_length_hex(
+            args.app_public_key, field="--app-public-key", expected_length=1184
         )
-        print(f"Status JSON written to {destination}")
-    if args.status_only:
-        return
+        nonce = _parse_fixed_length_hex(args.nonce, field="--nonce", expected_length=16)
+        sid_bytes = _decode_sid(args.sid)
+    except ValueError as exc:
+        parser.error(str(exc))
 
     session_info = client.create_connect_session_info(
         {
             "sid": args.sid,
+            "network_id": network_id.literal,
+            "app_pk": base64.urlsafe_b64encode(app_public_key).rstrip(b"=").decode("ascii"),
+            "nonce": base64.urlsafe_b64encode(nonce).rstrip(b"=").decode("ascii"),
             "node": args.node,
-            "role": "app",
         }
     )
     _print_session_info(session_info)
 
-    _print_connect_status(status_snapshot)
-    if args.status_json_output:
-        destination = Path(args.status_json_output)
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        payload = None if status_snapshot is None else _status_json_ready(status_snapshot)
-        destination.write_text(
-            json.dumps(payload, indent=2, sort_keys=True),
-            encoding="utf-8",
-        )
-        print(f"Status JSON written to {destination}")
-
-    if args.app_public_key:
-        app_public_key = bytes.fromhex(args.app_public_key)
-    else:
-        app_public_key = b"\x00" * 32
+    if _decode_sid(session_info.sid) != sid_bytes:
+        raise RuntimeError("Torii substituted the registered Connect SID")
 
     if args.app_metadata_file:
         try:
@@ -563,7 +503,7 @@ def main() -> None:
     frame = build_connect_open_frame(
         session_info,
         app_public_key=app_public_key,
-        chain_id=args.chain_id,
+        network_id=session_info.network_id,
         methods=list(dict.fromkeys(args.methods)),
         events=list(dict.fromkeys(args.events)),
         sequence=args.sequence,

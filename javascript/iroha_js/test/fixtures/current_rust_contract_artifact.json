@@ -1,0 +1,177 @@
+{
+  "fixture_version": 1,
+  "source": "current_rust_contract_artifact.ko",
+  "artifact_base64": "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",
+  "artifact_length": 1620,
+  "artifact_sha256": "2e69cd4e7e461e181b0430ff63823f3a6bc9a6be503962a2eafb0bb2e3f5e4c3",
+  "manifest": {
+    "seiyaku_name": "BrowserArtifactParity",
+    "code_hash": "hash:6024B156A400FCCC0AE0A29C5FFB880ACC1CB4DF854BF64DB5FD8169605CB33B#ED5B",
+    "abi_hash": "hash:53704F53D8CA5EEF21077F3F678B89DCD3D248A7AD25EB5E33514743DCD72CA5#10A5",
+    "compiler_fingerprint": "kotodama_lang/2.0.0-rc.2.0",
+    "features_bitmap": 0,
+    "access_set_hints": {
+      "read_keys": [
+        "state:counter"
+      ],
+      "write_keys": [
+        "state:counter"
+      ],
+      "dynamic_reads": [],
+      "dynamic_writes": []
+    },
+    "permissions": [
+      {
+        "name": "CanRunBrowserArtifactParity",
+        "scope": {
+          "kind": "Instance",
+          "value": null
+        }
+      }
+    ],
+    "events": [],
+    "entrypoints": [
+      {
+        "name": "hajimari",
+        "kind": {
+          "kind": "Hajimari",
+          "value": null
+        },
+        "params": [],
+        "argument_schema": null,
+        "return_type": "()",
+        "return_schema": {
+          "nodes": [
+            {
+              "kind": "Unit",
+              "value": null
+            }
+          ]
+        },
+        "authorization": {
+          "kind": "RuntimeLifecycle",
+          "value": null
+        },
+        "read_keys": [],
+        "write_keys": [
+          "state:counter"
+        ],
+        "access_hints_complete": true,
+        "access_hints_skipped": [],
+        "triggers": []
+      },
+      {
+        "name": "run",
+        "kind": {
+          "kind": "Kotoage",
+          "value": null
+        },
+        "params": [],
+        "argument_schema": null,
+        "return_type": "()",
+        "return_schema": {
+          "nodes": [
+            {
+              "kind": "Unit",
+              "value": null
+            }
+          ]
+        },
+        "authorization": {
+          "kind": "Permission",
+          "value": "CanRunBrowserArtifactParity"
+        },
+        "read_keys": [],
+        "write_keys": [],
+        "access_hints_complete": true,
+        "access_hints_skipped": [],
+        "triggers": []
+      }
+    ],
+    "states": [
+      {
+        "name": "counter",
+        "type_name": "int"
+      }
+    ],
+    "error_types": [
+      {
+        "identity": "kotodama::ListError",
+        "variants": [
+          {
+            "name": "IndexOutOfBounds",
+            "code": 1
+          },
+          {
+            "name": "CapacityExceeded",
+            "code": 2
+          }
+        ]
+      },
+      {
+        "identity": "kotodama::NumericError",
+        "variants": [
+          {
+            "name": "MantissaOverflow",
+            "code": 1
+          },
+          {
+            "name": "ScaleOverflow",
+            "code": 2
+          },
+          {
+            "name": "DivisionByZero",
+            "code": 3
+          },
+          {
+            "name": "RepeatingDecimal",
+            "code": 4
+          },
+          {
+            "name": "ExactDivisionScaleOverflow",
+            "code": 5
+          },
+          {
+            "name": "InvalidScale",
+            "code": 6
+          },
+          {
+            "name": "InexactConversion",
+            "code": 7
+          },
+          {
+            "name": "NegativeQuantity",
+            "code": 8
+          },
+          {
+            "name": "QuantityUnderflow",
+            "code": 9
+          },
+          {
+            "name": "NegativeSquareRoot",
+            "code": 13
+          }
+        ]
+      }
+    ],
+    "enum_types": [],
+    "error_messages": null,
+    "kotoba": null,
+    "provenance": null
+  },
+  "artifact_semantics": {
+    "code_hash_hex": "6024b156a400fccc0ae0a29c5ffb880acc1cb4df854bf64db5fd8169605cb33b",
+    "abi_hash_hex": "53704f53d8ca5eef21077f3f678b89dcd3d248a7ad25eb5e33514743dcd72ca5",
+    "header_len": 48,
+    "code_offset": 1480,
+    "entrypoint_count": 2
+  },
+  "source_provenance": {
+    "scope": "semantic-worktree-source-closure-v2",
+    "closure_algorithm": "sha256-framed-present-path-and-bytes-v2",
+    "closure_sha256": "db25c653e0dc0cfdb3f22f780374a72503b9d72ab63cc4111809a40fc359db65",
+    "file_count": 4811,
+    "contract_source_git_blob": "92d9de2ad29bd78bb0f764cb675324993b959e0d",
+    "artifact_generator_git_blob": "055d1c3bce61fee3e21111e501235d09fa4d4428"
+  }
+}

@@ -44,7 +44,13 @@ class CastZkBallotInstruction private constructor(
         internal var proofBase64: String? = null
         internal var publicInputsJson: String? = null
 
-        fun setElectionId(electionId: String): Builder { require(electionId.isNotBlank()) { "electionId must not be blank" }; this.electionId = electionId; return this }
+        fun setElectionId(electionId: String): Builder {
+            this.electionId = GovernanceInstructionUtils.requireGovernanceSelectorV1(
+                electionId,
+                "electionId",
+            )
+            return this
+        }
         fun setProofBase64(proofBase64: String): Builder {
             require(proofBase64.isNotBlank()) { "proofBase64 must not be blank" }
             try { Base64.decode(proofBase64) } catch (ex: IllegalArgumentException) { throw IllegalArgumentException("proofBase64 must be valid base64", ex) }
@@ -72,16 +78,10 @@ class CastZkBallotInstruction private constructor(
         @JvmStatic
         fun fromArguments(arguments: Map<String, String>): CastZkBallotInstruction {
             val b = builder()
-                .setElectionId(require(arguments, "election_id"))
-                .setProofBase64(require(arguments, "proof_b64"))
-                .setPublicInputsJson(require(arguments, "public_inputs_json"))
+                .setElectionId(arguments.requiredArgument("election_id"))
+                .setProofBase64(arguments.requiredArgument("proof_b64"))
+                .setPublicInputsJson(arguments.requiredArgument("public_inputs_json"))
             return CastZkBallotInstruction(b.electionId!!, b.proofBase64!!, b.publicInputsJson!!, b.canonicalArguments())
-        }
-
-        private fun require(arguments: Map<String, String>, key: String): String {
-            val value = arguments[key]
-            require(!value.isNullOrBlank()) { "Instruction argument '$key' is required" }
-            return value
         }
 
         @Suppress("UNCHECKED_CAST")

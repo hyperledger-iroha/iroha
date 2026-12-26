@@ -1,0 +1,8 @@
+{
+  "casting_window_ms": 1800000,
+  "max_nonterminal_attempts": 4,
+  "max_verification_reservations_per_block": 3,
+  "max_verifier_input_bytes_per_block": 1277952,
+  "stamp_difficulty_bits": 28,
+  "vote_notice_ms": 60000
+}

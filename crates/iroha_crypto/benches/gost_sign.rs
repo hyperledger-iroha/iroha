@@ -1,14 +1,11 @@
-//! Benchmarks for signature generation and verification across TC26 GOST and baseline curves.
-
-use std::hint::black_box;
-#[cfg(feature = "gost")]
-use std::time::Duration;
-
+//! Benchmarks for the five admitted GOST parameter sets and baseline signature algorithms.
 #[cfg(feature = "gost")]
 use criterion::{BenchmarkId, Criterion};
 #[cfg(feature = "gost")]
-use iroha_crypto::{Algorithm, KeyPair, Signature};
-
+use iroha_crypto::{Algorithm, KeyPair, PrivateKey, Signature};
+use std::hint::black_box;
+#[cfg(feature = "gost")]
+use std::time::Duration;
 /// Seed + metadata for a single benchmark target.
 #[cfg(feature = "gost")]
 struct BenchTarget {
@@ -17,7 +14,6 @@ struct BenchTarget {
     seed: &'static [u8],
     message: &'static [u8],
 }
-
 #[cfg(feature = "gost")]
 const TARGETS: &[BenchTarget] = &[
     BenchTarget {
@@ -63,39 +59,43 @@ const TARGETS: &[BenchTarget] = &[
         message: b"benchmark payload for gost512b",
     },
 ];
-
+#[cfg(feature = "gost")]
+fn checked_signature(private_key: &PrivateKey, message: &[u8]) -> Signature {
+    Signature::try_new(private_key, message).expect("bench signature should succeed")
+}
 /// Benchmark signing and verification throughput across selected algorithms.
 #[cfg(feature = "gost")]
 fn bench_sign_verify(c: &mut Criterion) {
     let mut group = c.benchmark_group("sign_verify");
     group.sample_size(60);
     group.measurement_time(Duration::from_secs(6));
-
     for target in TARGETS {
-        let key_pair = KeyPair::from_seed(target.seed.to_vec(), target.algorithm);
-        let public = key_pair.public_key().clone();
-        let private = key_pair.private_key().clone();
-
-        group.bench_with_input(
-            BenchmarkId::new("sign_verify", target.name),
-            target,
-            move |b, target| {
-                let public = public.clone();
-                let private = private.clone();
-                b.iter(|| {
-                    let message = black_box(target.message);
-                    let signature = Signature::new(&private, message);
-                    signature
-                        .verify(&public, message)
-                        .expect("signature must verify");
-                });
-            },
-        );
+        let key_pair = KeyPair::try_from_seed(target.seed.to_vec(), target.algorithm)
+            .expect("bench seeded keypair should be valid");
+        let public = key_pair.public_key();
+        let private = key_pair.private_key();
+        group.bench_function(BenchmarkId::new("sign_verify", target.name), |b| {
+            b.iter(|| {
+                let message = black_box(target.message);
+                checked_signature(private, message)
+                    .verify(public, message)
+                    .expect("signature must verify");
+            });
+        });
+        let signature = checked_signature(private, target.message);
+        group.bench_function(BenchmarkId::new("sign", target.name), |b| {
+            b.iter(|| checked_signature(private, black_box(target.message)));
+        });
+        group.bench_function(BenchmarkId::new("verify", target.name), |b| {
+            b.iter(|| {
+                signature
+                    .verify(public, black_box(target.message))
+                    .expect("signature must verify")
+            });
+        });
     }
-
     group.finish();
 }
-
 /// Criterion harness entry point used when `gost` is enabled.
 #[cfg(feature = "gost")]
 fn main() {
@@ -103,6 +103,5 @@ fn main() {
     bench_sign_verify(&mut criterion);
     criterion.final_summary();
 }
-
 #[cfg(not(feature = "gost"))]
 fn main() {}

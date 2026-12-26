@@ -2,6 +2,10 @@
 """
 Guardrail that fails when Rust functions change without unit-test coverage
 evidence (crate `tests/` or inline `#[cfg(test)]`/`#[test]` blocks).
+
+Complete files with identical rustfmt output are formatting-only. Rustfmt is
+optional for this exemption: a missing tool, parse failure or timeout retains
+the ordinary coverage requirement. No source files are written.
 """
 
 from __future__ import annotations
@@ -15,7 +19,7 @@ import sys
 from dataclasses import dataclass
 from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
-DEFAULT_BASE_CANDIDATES = ("origin/main", "origin/master", "main", "master")
+FALLBACK_BASE_CANDIDATES = ("origin/main", "origin/master", "main", "master")
 DEFAULT_ROOT = pathlib.Path(__file__).resolve().parent.parent
 
 FUNC_DEF_RE = re.compile(
@@ -42,6 +46,16 @@ def run_git(args: Sequence[str], *, cwd: pathlib.Path, check: bool = False) -> s
     )
 
 
+def default_base_candidates(root: pathlib.Path = DEFAULT_ROOT) -> Tuple[str, ...]:
+    """The configured integration branch first, then the usual default branches."""
+    try:
+        lines = (root / "ci" / "default_base_ref").read_text(encoding="utf-8").splitlines()
+    except OSError:
+        lines = []
+    configured = [value for value in (line.split("#", 1)[0].strip() for line in lines) if value]
+    return (*configured[:1], *FALLBACK_BASE_CANDIDATES)
+
+
 def resolve_base_ref(requested: Optional[str], *, root: pathlib.Path = DEFAULT_ROOT) -> str:
     if requested:
         result = run_git(["rev-parse", "--verify", requested], cwd=root)
@@ -49,7 +63,7 @@ def resolve_base_ref(requested: Optional[str], *, root: pathlib.Path = DEFAULT_R
             return requested
         print(f"warning: AGENTS_BASE_REF={requested} not found; falling back to defaults.", file=sys.stderr)
 
-    for candidate in DEFAULT_BASE_CANDIDATES:
+    for candidate in default_base_candidates(root):
         if run_git(["rev-parse", "--verify", candidate], cwd=root).returncode == 0:
             return candidate
 
@@ -286,6 +300,27 @@ def function_has_test(name: str, test_blob: str) -> bool:
     return bool(TEST_NAME_RE_CACHE[name].search(test_blob))
 
 
+def formatting_only_change(base: str, head: str, *, root: pathlib.Path) -> bool:
+    """Require identical complete rustfmt output; parse/tool failure keeps coverage mandatory."""
+    if not base or not head:
+        return False
+    outputs = []
+    for source in (base, head):
+        try:
+            result = subprocess.run(
+                ["rustfmt", "--edition", "2024", "--emit", "stdout",
+                 "--config", "skip_children=true"],
+                input=source, cwd=root, capture_output=True, text=True,
+                timeout=60, check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return False
+        if result.returncode != 0 or not result.stdout.strip():
+            return False
+        outputs.append(result.stdout)
+    return outputs[0] == outputs[1]
+
+
 def gather_violations(base_commit: str, *, root: pathlib.Path = DEFAULT_ROOT) -> List[Violation]:
     root = root.resolve()
     files = changed_rust_files(base_commit, root=root)
@@ -323,6 +358,12 @@ def gather_violations(base_commit: str, *, root: pathlib.Path = DEFAULT_ROOT) ->
         removed_names = functions_for_lines(removed_lines, base_ranges)
         names.update(name for name in removed_names if name in head_function_names)
 
+        # Whitespace, line wrapping and rustfmt's trailing commas do not
+        # change behavior. Compare complete parsed output, preserving literals,
+        # attributes and tokens; never strip arbitrary whitespace or skip checks
+        # when the formatter is missing or cannot parse either version.
+        if names and formatting_only_change(base_text, head_text, root=root):
+            continue
         if names:
             crate_entry = changed_functions.setdefault(crate, {})
             crate_entry.setdefault(rel_path, set()).update(names)

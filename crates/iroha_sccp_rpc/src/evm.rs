@@ -1,0 +1,1524 @@
+//! EVM JSON-RPC client for Ethereum and BSC (spec §7.1, §7.2, §8).
+//!
+//! [`EvmClient`] issues the `eth_*` calls the builders and wallet flows need:
+//! chain id and head, blocks by number (with transaction hashes), the place and
+//! logs of a mined transaction, receipt and transaction proofs, EIP-1186 proofs,
+//! code, `eth_call`, nonces, the priority fee and raw transaction submission.
+//!
+//! Blocks come back with every header field needed to re-encode the RLP
+//! header, including the London, Shanghai, Cancun and Prague fields when the
+//! block has them. Builders check response consistency and reconstructed trie
+//! roots; source authority and proof inclusion are independently checked by
+//! `iroha_sccp`.
+//!
+//! Hex follows the Ethereum JSON-RPC encoding strictly: quantities are `0x`
+//! followed by at least one digit and no leading zero (`0x0` for zero); data is
+//! `0x` followed by an even number of digits; fixed-size data must have exactly
+//! its size. Anything else is an [`RpcError::InvalidResponse`].
+//!
+//! Every answer is decoded inside its attempt. Buffered requests use the
+//! [route limits](crate::limits). Receipts are never held as a whole: discovery
+//! keeps the selected events, and proofs keep one bounded value at a time.
+
+use std::{
+    fmt,
+    num::NonZeroU32,
+    sync::{Mutex, PoisonError},
+};
+
+use norito::json::{Map, Value};
+
+use crate::http::{
+    HttpTransport, JsonRpcCall, MAX_JSON_RPC_BATCH, RpcError, expect_object, invalid_response,
+    optional, optional_array, optional_str, required_array, required_str,
+};
+use crate::receipt_stream;
+
+mod discovery;
+pub use crate::receipt_stream::ReceiptPosition;
+pub use discovery::{DestinationReceiptCursor, DestinationReceiptPage};
+
+/// Why a hex string was rejected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HexError {
+    /// The `0x` prefix is missing.
+    MissingPrefix,
+    /// A quantity has no digits.
+    Empty,
+    /// Data has an odd number of digits.
+    OddLength,
+    /// A character is not a hex digit.
+    InvalidDigit,
+    /// A quantity has a leading zero.
+    LeadingZero,
+    /// A quantity does not fit the target integer.
+    Overflow,
+    /// Fixed-size data has another length.
+    WrongLength {
+        /// Required byte length.
+        expected: usize,
+        /// Decoded byte length.
+        found: usize,
+    },
+}
+
+impl fmt::Display for HexError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MissingPrefix => formatter.write_str("missing `0x` prefix"),
+            Self::Empty => formatter.write_str("a quantity needs at least one digit"),
+            Self::OddLength => formatter.write_str("data has an odd number of hex digits"),
+            Self::InvalidDigit => formatter.write_str("not a hex digit"),
+            Self::LeadingZero => formatter.write_str("a quantity has a leading zero"),
+            Self::Overflow => formatter.write_str("the quantity is too large"),
+            Self::WrongLength { expected, found } => {
+                write!(formatter, "expected {expected} bytes, found {found}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for HexError {}
+
+fn hex_digits(text: &str) -> Result<&str, HexError> {
+    let digits = text.strip_prefix("0x").ok_or(HexError::MissingPrefix)?;
+    if !digits.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(HexError::InvalidDigit);
+    }
+    Ok(digits)
+}
+
+fn quantity_digits(text: &str, max_digits: usize) -> Result<&str, HexError> {
+    let digits = hex_digits(text)?;
+    if digits.is_empty() {
+        return Err(HexError::Empty);
+    }
+    if digits.len() > 1 && digits.starts_with('0') {
+        return Err(HexError::LeadingZero);
+    }
+    if digits.len() > max_digits {
+        return Err(HexError::Overflow);
+    }
+    Ok(digits)
+}
+
+/// Parses a quantity into a `u64`.
+///
+/// # Errors
+/// [`HexError`] unless `text` is a canonical quantity below `2^64`.
+pub fn parse_quantity_u64(text: &str) -> Result<u64, HexError> {
+    let digits = quantity_digits(text, 16)?;
+    u64::from_str_radix(digits, 16).map_err(|_| HexError::InvalidDigit)
+}
+
+/// Parses a quantity into a `u128`.
+///
+/// # Errors
+/// [`HexError`] unless `text` is a canonical quantity below `2^128`.
+pub fn parse_quantity_u128(text: &str) -> Result<u128, HexError> {
+    let digits = quantity_digits(text, 32)?;
+    u128::from_str_radix(digits, 16).map_err(|_| HexError::InvalidDigit)
+}
+
+/// Parses a quantity into a [`U256`].
+///
+/// # Errors
+/// [`HexError`] unless `text` is a canonical quantity below `2^256`.
+pub fn parse_quantity_u256(text: &str) -> Result<U256, HexError> {
+    let digits = quantity_digits(text, 64)?;
+    left_padded_word(digits).map(U256)
+}
+
+fn left_padded_word(digits: &str) -> Result<[u8; 32], HexError> {
+    let padded = format!("{digits:0>64}");
+    let mut word = [0_u8; 32];
+    hex::decode_to_slice(padded, &mut word).map_err(|_| HexError::InvalidDigit)?;
+    Ok(word)
+}
+
+/// Parses data (`0x` and an even number of hex digits).
+///
+/// # Errors
+/// [`HexError`] unless `text` is canonical data.
+pub fn parse_data(text: &str) -> Result<Vec<u8>, HexError> {
+    let digits = hex_digits(text)?;
+    if !digits.len().is_multiple_of(2) {
+        return Err(HexError::OddLength);
+    }
+    hex::decode(digits).map_err(|_| HexError::InvalidDigit)
+}
+
+/// Parses fixed-size data of exactly `N` bytes.
+///
+/// # Errors
+/// [`HexError`] unless `text` is canonical data of `N` bytes.
+pub fn parse_data_array<const N: usize>(text: &str) -> Result<[u8; N], HexError> {
+    let bytes = parse_data(text)?;
+    let found = bytes.len();
+    bytes
+        .try_into()
+        .map_err(|_| HexError::WrongLength { expected: N, found })
+}
+
+/// Parses an `eth_getProof` storage key: `0x` and 1..=64 digits, as data or as
+/// a quantity (nodes echo either), left-padded to 32 bytes.
+///
+/// # Errors
+/// [`HexError`] for anything else.
+pub fn parse_storage_key(text: &str) -> Result<[u8; 32], HexError> {
+    let digits = hex_digits(text)?;
+    if digits.is_empty() {
+        return Err(HexError::Empty);
+    }
+    if digits.len() > 64 {
+        return Err(HexError::Overflow);
+    }
+    left_padded_word(digits)
+}
+
+/// Formats a quantity.
+pub fn format_quantity(value: u64) -> String {
+    format!("{value:#x}")
+}
+
+/// Formats data.
+pub fn format_data(bytes: &[u8]) -> String {
+    format!("0x{}", hex::encode(bytes))
+}
+
+/// A 256-bit unsigned integer as 32 big-endian bytes.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
+pub struct U256([u8; 32]);
+
+impl U256 {
+    /// Zero.
+    pub const ZERO: Self = Self([0; 32]);
+
+    /// The integer with big-endian bytes `bytes`.
+    pub const fn from_be_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
+    /// Big-endian bytes.
+    pub const fn to_be_bytes(self) -> [u8; 32] {
+        self.0
+    }
+
+    /// Big-endian bytes without leading zeros (empty for zero), as RLP encodes
+    /// integers.
+    pub fn minimal_be_bytes(&self) -> &[u8] {
+        let start = self
+            .0
+            .iter()
+            .position(|byte| *byte != 0)
+            .unwrap_or(self.0.len());
+        &self.0[start..]
+    }
+
+    /// Whether the value is zero.
+    pub fn is_zero(&self) -> bool {
+        self.0 == [0; 32]
+    }
+
+    /// The value as a `u128`, if it fits.
+    pub fn to_u128(self) -> Option<u128> {
+        let (high, low) = self.0.split_at(16);
+        if high.iter().any(|byte| *byte != 0) {
+            return None;
+        }
+        let mut bytes = [0_u8; 16];
+        bytes.copy_from_slice(low);
+        Some(u128::from_be_bytes(bytes))
+    }
+
+    /// The value as a `u64`, if it fits.
+    pub fn to_u64(self) -> Option<u64> {
+        self.to_u128().and_then(|value| u64::try_from(value).ok())
+    }
+
+    /// Formats the value as a quantity.
+    pub fn to_quantity(self) -> String {
+        let digits = hex::encode(self.minimal_be_bytes());
+        let trimmed = digits.trim_start_matches('0');
+        if trimmed.is_empty() {
+            "0x0".to_owned()
+        } else {
+            format!("0x{trimmed}")
+        }
+    }
+}
+
+impl From<u128> for U256 {
+    fn from(value: u128) -> Self {
+        let mut bytes = [0_u8; 32];
+        bytes[16..].copy_from_slice(&value.to_be_bytes());
+        Self(bytes)
+    }
+}
+
+impl From<u64> for U256 {
+    fn from(value: u64) -> Self {
+        Self::from(u128::from(value))
+    }
+}
+
+impl fmt::Debug for U256 {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.to_quantity())
+    }
+}
+
+impl fmt::Display for U256 {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.to_quantity())
+    }
+}
+
+/// A block number or tag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BlockTag {
+    /// A block number.
+    Number(u64),
+    /// `earliest`.
+    Earliest,
+    /// `latest`.
+    Latest,
+    /// `safe`.
+    Safe,
+    /// `finalized`.
+    Finalized,
+    /// `pending`.
+    Pending,
+}
+
+impl BlockTag {
+    /// The JSON-RPC spelling: a quantity or the tag name.
+    pub fn to_param(self) -> String {
+        match self {
+            Self::Number(number) => format_quantity(number),
+            Self::Earliest => "earliest".to_owned(),
+            Self::Latest => "latest".to_owned(),
+            Self::Safe => "safe".to_owned(),
+            Self::Finalized => "finalized".to_owned(),
+            Self::Pending => "pending".to_owned(),
+        }
+    }
+}
+
+impl From<u64> for BlockTag {
+    fn from(number: u64) -> Self {
+        Self::Number(number)
+    }
+}
+
+/// A block for state queries: a number or tag, or a block hash (EIP-1898).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BlockId {
+    /// A number or tag.
+    Tag(BlockTag),
+    /// A block hash.
+    Hash([u8; 32]),
+}
+
+impl BlockId {
+    /// Parameter of state methods (`eth_getProof`, `eth_call`, …): a number or
+    /// tag string, or an EIP-1898 `{"blockHash": …}` object.
+    pub fn to_state_param(self) -> Value {
+        match self {
+            Self::Tag(tag) => Value::from(tag.to_param()),
+            Self::Hash(hash) => {
+                let mut map = Map::new();
+                map.insert("blockHash".to_owned(), Value::from(format_data(&hash)));
+                Value::Object(map)
+            }
+        }
+    }
+}
+
+impl From<BlockTag> for BlockId {
+    fn from(tag: BlockTag) -> Self {
+        Self::Tag(tag)
+    }
+}
+
+impl From<u64> for BlockId {
+    fn from(number: u64) -> Self {
+        Self::Tag(BlockTag::Number(number))
+    }
+}
+
+/// Block header fields, as needed to re-encode the RLP header.
+///
+/// Optional fields exist from the fork that introduced them: `base_fee_per_gas`
+/// (London), `withdrawals_root` (Shanghai), `blob_gas_used`, `excess_blob_gas`
+/// and `parent_beacon_block_root` (Cancun), `requests_hash` (Prague).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EvmHeader {
+    /// Block hash reported by the endpoint.
+    pub hash: [u8; 32],
+    /// `parentHash`.
+    pub parent_hash: [u8; 32],
+    /// `sha3Uncles` (ommers hash).
+    pub ommers_hash: [u8; 32],
+    /// `miner` (beneficiary).
+    pub beneficiary: [u8; 20],
+    /// `stateRoot`.
+    pub state_root: [u8; 32],
+    /// `transactionsRoot`.
+    pub transactions_root: [u8; 32],
+    /// `receiptsRoot`.
+    pub receipts_root: [u8; 32],
+    /// `logsBloom`.
+    pub logs_bloom: [u8; 256],
+    /// `difficulty`.
+    pub difficulty: U256,
+    /// `number`.
+    pub number: u64,
+    /// `gasLimit`.
+    pub gas_limit: u64,
+    /// `gasUsed`.
+    pub gas_used: u64,
+    /// `timestamp` in seconds.
+    pub timestamp: u64,
+    /// `extraData`.
+    pub extra_data: Vec<u8>,
+    /// `mixHash` (`prevRandao` after the merge).
+    pub mix_hash: [u8; 32],
+    /// `nonce`.
+    pub nonce: [u8; 8],
+    /// `baseFeePerGas` (London).
+    pub base_fee_per_gas: Option<U256>,
+    /// `withdrawalsRoot` (Shanghai).
+    pub withdrawals_root: Option<[u8; 32]>,
+    /// `blobGasUsed` (Cancun).
+    pub blob_gas_used: Option<u64>,
+    /// `excessBlobGas` (Cancun).
+    pub excess_blob_gas: Option<u64>,
+    /// `parentBeaconBlockRoot` (Cancun).
+    pub parent_beacon_block_root: Option<[u8; 32]>,
+    /// `requestsHash` (Prague).
+    pub requests_hash: Option<[u8; 32]>,
+}
+
+/// A block returned by `eth_getBlockByNumber`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EvmBlock {
+    /// Header fields.
+    pub header: EvmHeader,
+    /// Transaction hashes.
+    pub transactions: Vec<[u8; 32]>,
+    /// Ommer hashes.
+    pub uncles: Vec<[u8; 32]>,
+    /// `size`, when reported.
+    pub size: Option<u64>,
+}
+
+/// A log of a receipt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EvmLog {
+    /// Emitting contract.
+    pub address: [u8; 20],
+    /// Topics.
+    pub topics: Vec<[u8; 32]>,
+    /// Data.
+    pub data: Vec<u8>,
+    /// Position of the log in the block.
+    pub log_index: Option<u64>,
+    /// Position of the transaction in the block.
+    pub transaction_index: Option<u64>,
+    /// Transaction hash.
+    pub transaction_hash: Option<[u8; 32]>,
+    /// Block hash.
+    pub block_hash: Option<[u8; 32]>,
+    /// Block number.
+    pub block_number: Option<u64>,
+    /// Whether the log was removed by a reorganisation.
+    pub removed: bool,
+}
+
+/// Maximum number of contiguous blocks in one destination log query.
+pub const MAX_DESTINATION_LOG_BLOCKS: u64 = 2_048;
+
+/// Which edge of a destination log query to keep when a response exceeds a limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DestinationLogDirection {
+    /// Start at the requested first block and scan towards the tip.
+    Forward,
+    /// End at the requested last block and scan towards genesis.
+    Backward,
+}
+
+/// One bounded destination response. A pending receipt cursor means the
+/// single named block is still incomplete, including when no logs matched.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DestinationLogPage {
+    /// First block queried.
+    pub from: u64,
+    /// Last block queried.
+    pub through: u64,
+    /// Untrusted discovery data in the order returned by the endpoint.
+    pub logs: Vec<EvmLog>,
+    /// Receipt scan progress when even one block exceeded the log query limits.
+    pub receipts: Option<DestinationReceiptPage>,
+}
+
+/// Decode a published certificate for independent original-state verification.
+/// The endpoint and the decoded signature carry no authority on their own.
+///
+/// # Errors
+/// Refuses removed logs, malformed certificate events and invalid EVM signature points.
+pub fn decode_certificate(
+    log: &EvmLog,
+) -> Result<iroha_data_model::isi::sccp::SubmitSccpForgeryEvidenceV1, RpcError> {
+    use iroha_sccp::v1::{committee::signature_from_evm192, evm_abi::CertificateLogV1};
+
+    if log.removed {
+        return Err(invalid_response("removed SCCP certificate log"));
+    }
+    let certificate = CertificateLogV1::decode(&log.topics, &log.data)
+        .map_err(|error| invalid_response(format!("SCCP certificate log: {error}")))?;
+    let signature = signature_from_evm192(&certificate.signature)
+        .map_err(|error| invalid_response(format!("SCCP certificate signature: {error}")))?;
+    Ok(iroha_data_model::isi::sccp::SubmitSccpForgeryEvidenceV1 {
+        qc: certificate.qc,
+        header: certificate.header,
+        aggregate_signature: signature,
+        anchor: None,
+    })
+}
+
+/// One storage slot of an EIP-1186 proof.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EvmStorageProof {
+    /// Slot key (as requested).
+    pub key: [u8; 32],
+    /// Slot value.
+    pub value: U256,
+    /// RLP trie nodes from the storage root.
+    pub proof: Vec<Vec<u8>>,
+}
+
+/// An EIP-1186 account proof (`eth_getProof`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EvmAccountProof {
+    /// Account address.
+    pub address: [u8; 20],
+    /// Balance.
+    pub balance: U256,
+    /// Code hash.
+    pub code_hash: [u8; 32],
+    /// Nonce.
+    pub nonce: u64,
+    /// Storage root.
+    pub storage_hash: [u8; 32],
+    /// RLP trie nodes from the state root.
+    pub account_proof: Vec<Vec<u8>>,
+    /// Requested storage slots, in request order.
+    pub storage_proof: Vec<EvmStorageProof>,
+}
+
+/// An `eth_call` / `eth_estimateGas` call object.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct EvmCallRequest {
+    /// Sender, when it matters.
+    pub from: Option<[u8; 20]>,
+    /// Called contract.
+    pub to: [u8; 20],
+    /// Call data.
+    pub data: Vec<u8>,
+    /// Transferred value.
+    pub value: Option<U256>,
+    /// Gas limit.
+    pub gas: Option<u64>,
+}
+
+impl EvmCallRequest {
+    /// A call of `to` with `data`.
+    pub fn new(to: [u8; 20], data: Vec<u8>) -> Self {
+        Self {
+            to,
+            data,
+            ..Self::default()
+        }
+    }
+
+    fn to_param(&self) -> Value {
+        let mut map = Map::new();
+        if let Some(from) = self.from {
+            map.insert("from".to_owned(), Value::from(format_data(&from)));
+        }
+        map.insert("to".to_owned(), Value::from(format_data(&self.to)));
+        map.insert("data".to_owned(), Value::from(format_data(&self.data)));
+        if let Some(value) = self.value {
+            map.insert("value".to_owned(), Value::from(value.to_quantity()));
+        }
+        if let Some(gas) = self.gas {
+            map.insert("gas".to_owned(), Value::from(format_quantity(gas)));
+        }
+        Value::Object(map)
+    }
+}
+
+/// Block batches in a row that are answered before a larger one is tried.
+const BATCHES_BEFORE_GROWTH: u32 = 16;
+
+/// The size of block batches the endpoints answer. Endpoints cap batches by
+/// calls, size or cost and report that in many ways, so it is learned: a
+/// failure halves it and a run of answers doubles it. It outlives one request,
+/// because a long catch-up makes many and each would search again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BatchSize {
+    calls: usize,
+    answered: u32,
+}
+
+impl BatchSize {
+    const fn new() -> Self {
+        Self {
+            calls: MAX_JSON_RPC_BATCH,
+            answered: 0,
+        }
+    }
+
+    fn answered(&mut self) {
+        self.answered += 1;
+        if self.answered >= BATCHES_BEFORE_GROWTH {
+            self.calls = (self.calls * 2).min(MAX_JSON_RPC_BATCH);
+            self.answered = 0;
+        }
+    }
+
+    /// `calls` are the ones that failed, which can be fewer than the size.
+    fn failed(&mut self, calls: usize) {
+        self.calls = (calls / 2).max(1);
+        self.answered = 0;
+    }
+}
+
+/// JSON-RPC client of one EVM chain (Ethereum or BSC).
+#[derive(Debug)]
+pub struct EvmClient {
+    transport: HttpTransport,
+    batch: Mutex<BatchSize>,
+}
+
+impl EvmClient {
+    /// A client over `transport`.
+    pub fn new(transport: HttpTransport) -> Self {
+        Self {
+            transport,
+            batch: Mutex::new(BatchSize::new()),
+        }
+    }
+
+    /// The underlying transport.
+    pub fn transport(&self) -> &HttpTransport {
+        &self.transport
+    }
+
+    fn batch(&self) -> std::sync::MutexGuard<'_, BatchSize> {
+        self.batch.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// `eth_chainId`.
+    ///
+    /// # Errors
+    /// Any [`RpcError`].
+    pub fn chain_id(&self) -> Result<u64, RpcError> {
+        self.transport
+            .json_rpc_then("eth_chainId", Vec::new(), |value| {
+                value_hex(&value, "eth_chainId", parse_quantity_u64)
+            })
+    }
+
+    /// `eth_blockNumber`.
+    ///
+    /// # Errors
+    /// Any [`RpcError`].
+    pub fn block_number(&self) -> Result<u64, RpcError> {
+        self.transport
+            .json_rpc_then("eth_blockNumber", Vec::new(), |value| {
+                value_hex(&value, "eth_blockNumber", parse_quantity_u64)
+            })
+    }
+
+    /// Read a bounded destination event range from one contract.
+    ///
+    /// The response is untrusted discovery DATA. Callers authenticate certificate bytes
+    /// against their original Taira state; RPC block positions provide no authority.
+    /// # Errors
+    /// Rejects ranges above 2,048 blocks, more than four selected topics, answers above
+    /// 4,096 logs, and logs outside the exact requested contract, range or event set.
+    pub fn destination_logs(
+        &self,
+        address: [u8; 20],
+        from: u64,
+        through: u64,
+        topics: &[[u8; 32]],
+    ) -> Result<Vec<EvmLog>, RpcError> {
+        self.query_destination_logs(address, from, through, topics, false)?
+            .ok_or_else(|| invalid_response("destination log result exceeds bounds"))
+    }
+
+    /// Read a contiguous page from one edge of an inclusive destination range.
+    ///
+    /// If a response exceeds the log count, byte, JSON or 16-rotation limit,
+    /// or the provider explicitly reports too many results, retry the retained
+    /// half under the same transport budget. At most twelve queries reach a
+    /// single block. If that block is still too large,
+    /// walk its receipts in transaction order. Finish any continuation with
+    /// [`Self::resume_destination_log_page`] before advancing across the block.
+    ///
+    /// # Errors
+    /// Refuses invalid queries, inconsistent or missing receipts, malformed
+    /// answers and spent budgets. A caller-supplied response cap also applies
+    /// to streamed receipts.
+    pub fn destination_log_page(
+        &self,
+        address: [u8; 20],
+        mut from: u64,
+        mut through: u64,
+        topics: &[[u8; 32]],
+        direction: DestinationLogDirection,
+    ) -> Result<DestinationLogPage, RpcError> {
+        loop {
+            match self.query_destination_logs(address, from, through, topics, true) {
+                Ok(Some(logs)) => {
+                    // The monitor checks at most 16 installations on a pass.
+                    // Even a small response can exceed that inspection bound.
+                    let mut rotations = logs.iter().filter(|log| {
+                        log.topics.first()
+                            == Some(&iroha_sccp::v1::destination_abi::TOPIC_COMMITTEE_ROTATED)
+                    });
+                    if rotations.nth(16).is_none() {
+                        return Ok(DestinationLogPage {
+                            from,
+                            through,
+                            logs,
+                            receipts: None,
+                        });
+                    }
+                }
+                Ok(None) => {}
+                // A later unavailable peer must not hide an earlier peer
+                // that could serve a smaller range. Never restart a spent poll.
+                Err(error) if discovery::log_capacity_error(&error) => {}
+                Err(error) => return Err(error),
+            }
+            if from == through {
+                return self.receipt_page(address, topics, from, None, discovery::LOGS_PER_PAGE);
+            }
+            // The difference is bounded and computing it first also works at u64::MAX.
+            let half = (through - from) / 2;
+            match direction {
+                DestinationLogDirection::Forward => through = from + half,
+                DestinationLogDirection::Backward => from = through - half,
+            }
+        }
+    }
+
+    // Only paginated callers can replace an overfull answer with a smaller
+    // query or a receipt walk. Exact requests still refuse inside the attempt.
+    fn query_destination_logs(
+        &self,
+        address: [u8; 20],
+        from: u64,
+        through: u64,
+        topics: &[[u8; 32]],
+        can_narrow: bool,
+    ) -> Result<Option<Vec<EvmLog>>, RpcError> {
+        if through
+            .checked_sub(from)
+            .is_none_or(|range| range >= MAX_DESTINATION_LOG_BLOCKS)
+            || topics.is_empty()
+            || topics.len() > 4
+        {
+            return Err(invalid_response("destination log query exceeds bounds"));
+        }
+        let mut filter = Map::new();
+        filter.insert("address".into(), Value::from(format_data(&address)));
+        filter.insert("fromBlock".into(), Value::from(format_quantity(from)));
+        filter.insert("toBlock".into(), Value::from(format_quantity(through)));
+        filter.insert(
+            "topics".into(),
+            Value::Array(vec![Value::Array(
+                topics
+                    .iter()
+                    .map(|topic| Value::from(format_data(topic)))
+                    .collect(),
+            )]),
+        );
+        self.transport
+            .json_rpc_then("eth_getLogs", vec![Value::Object(filter)], |value| {
+                let values = value
+                    .as_array()
+                    .ok_or_else(|| invalid_response("destination log result exceeds bounds"))?;
+                if values.len() > 4_096 {
+                    return if can_narrow {
+                        Ok(None)
+                    } else {
+                        Err(invalid_response("destination log result exceeds bounds"))
+                    };
+                }
+                values
+                    .iter()
+                    .map(|value| {
+                        let log = parse_log(value)?;
+                        if log.address != address
+                            || !log
+                                .block_number
+                                .is_some_and(|height| (from..=through).contains(&height))
+                            || !log
+                                .topics
+                                .first()
+                                .is_some_and(|topic| topics.contains(topic))
+                            || log.topics.len() > 4
+                            || log.data.len() > discovery::EVENT_DATA_LIMIT
+                            || log.log_index.is_none()
+                            || log.block_hash.is_none()
+                        {
+                            return Err(invalid_response(
+                                "destination log does not match its query",
+                            ));
+                        }
+                        Ok(log)
+                    })
+                    .collect::<Result<_, _>>()
+                    .map(Some)
+            })
+    }
+
+    /// `eth_getBlockByNumber`; `None` if the endpoint does not know the block.
+    ///
+    /// # Errors
+    /// Any [`RpcError`].
+    pub fn block_by_number(&self, block: BlockTag) -> Result<Option<EvmBlock>, RpcError> {
+        self.transport.json_rpc_then(
+            "eth_getBlockByNumber",
+            vec![Value::from(block.to_param()), Value::from(false)],
+            parse_block,
+        )
+    }
+
+    /// `eth_getBlockByNumber` for every one of `numbers`, in request order.
+    ///
+    /// Blocks are read in JSON-RPC batches. A failed batch is halved, down to
+    /// single calls, and the client keeps the size that was answered for later
+    /// calls. Only single calls use the failover rounds.
+    ///
+    /// # Errors
+    /// Any [`RpcError`] of a single call, and a spent poll budget.
+    pub fn blocks_by_number(&self, numbers: &[u64]) -> Result<Vec<Option<EvmBlock>>, RpcError> {
+        let mut blocks = Vec::with_capacity(numbers.len());
+        while let Some(&number) = numbers.get(blocks.len()) {
+            let left = &numbers[blocks.len()..];
+            let size = self.batch().calls;
+            let chunk = &left[..size.min(left.len())];
+            if chunk.len() == 1 {
+                blocks.push(self.block_by_number(BlockTag::Number(number))?);
+                self.batch().answered();
+                continue;
+            }
+            let calls = chunk
+                .iter()
+                .map(|number| {
+                    JsonRpcCall::new(
+                        "eth_getBlockByNumber",
+                        vec![Value::from(format_quantity(*number)), Value::from(false)],
+                    )
+                })
+                .collect();
+            let batch =
+                self.transport
+                    .json_rpc_batch_then(calls, Some(NonZeroU32::MIN), |results| {
+                        results
+                            .into_iter()
+                            .map(|result| result.and_then(parse_block))
+                            .collect::<Result<Vec<_>, _>>()
+                    });
+            match batch {
+                Ok(batch) => {
+                    blocks.extend(batch);
+                    self.batch().answered();
+                }
+                Err(error @ RpcError::BudgetExhausted { .. }) => return Err(error),
+                Err(_) => self.batch().failed(chunk.len()),
+            }
+        }
+        Ok(blocks)
+    }
+
+    /// Where a transaction is mined and whether it succeeded, or `None` if no
+    /// endpoint has its receipt. The logs are skipped as they arrive.
+    ///
+    /// # Errors
+    /// Any [`RpcError`].
+    pub fn receipt_position(&self, hash: &[u8; 32]) -> Result<Option<ReceiptPosition>, RpcError> {
+        self.read_receipt(hash, receipt_stream::position)
+    }
+
+    /// The position of a mined transaction and its logs whose first topic is
+    /// `topic`, each with its index within the receipt. `None` means that no
+    /// endpoint has the receipt. All of it is unauthenticated.
+    ///
+    /// Other logs, and logs with more data than any SCCP event carries, are
+    /// checked and dropped as they arrive, so the size of the receipt does not
+    /// matter. The returned logs alone must fit one
+    /// [proof node](iroha_sccp::ethereum_source::MAX_MPT_NODE_BYTES), because
+    /// no proof can carry a larger receipt.
+    ///
+    /// # Errors
+    /// Any [`RpcError`], including too many selected logs.
+    pub fn transaction_logs(
+        &self,
+        hash: &[u8; 32],
+        topic: [u8; 32],
+    ) -> Result<Option<(ReceiptPosition, Vec<(u32, EvmLog)>)>, RpcError> {
+        self.read_receipt(hash, |input, id, endpoint| {
+            let mut logs = Vec::new();
+            let mut index = 0_u32;
+            let mut room = iroha_sccp::ethereum_source::MAX_MPT_NODE_BYTES;
+            let position = receipt_stream::visit_logs(
+                input,
+                id,
+                endpoint,
+                discovery::EVENT_DATA_LIMIT,
+                |log| {
+                    let here = index;
+                    index = index
+                        .checked_add(1)
+                        .ok_or_else(|| invalid_response("log index overflow"))?;
+                    if log.metadata().topics.first() != Some(&topic) || !log.is_whole() {
+                        return Ok(());
+                    }
+                    let log = log.into_log()?;
+                    // Address and topics without their RLP headers.
+                    let size = 20 + 32 * log.topics.len() + log.data.len();
+                    room = room.checked_sub(size).ok_or_else(|| {
+                        invalid_response("the selected logs exceed what one proof may carry")
+                    })?;
+                    logs.push((here, log));
+                    Ok(())
+                },
+            )?;
+            Ok(position.map(|position| (position, logs)))
+        })
+    }
+
+    /// Stream the receipt of `hash`, asking each endpoint until one has it.
+    fn read_receipt<T>(
+        &self,
+        hash: &[u8; 32],
+        decode: impl Fn(&mut dyn std::io::Read, u64, &str) -> Result<Option<T>, RpcError>,
+    ) -> Result<Option<T>, RpcError> {
+        self.transport.ask_each(|| {
+            self.transport.stream(
+                "eth_getTransactionReceipt",
+                vec![Value::from(format_data(hash))],
+                None,
+                &decode,
+            )
+        })
+    }
+
+    /// Retrieve an exact raw signed envelope with `eth_getRawTransactionByHash`.
+    ///
+    /// `None` means the endpoint does not know the transaction. The response is decoded
+    /// incrementally under any configured whole-body ceiling and the attempt deadline, and
+    /// its Keccak hash must equal `hash`. This alone does not establish block inclusion.
+    /// # Errors
+    /// Any transport or decode error, an empty envelope, or a transaction-hash mismatch.
+    pub fn raw_transaction(&self, hash: &[u8; 32]) -> Result<Option<Vec<u8>>, RpcError> {
+        self.raw_transaction_bounded(hash, usize::MAX)
+    }
+
+    pub(crate) fn raw_transaction_bounded(
+        &self,
+        hash: &[u8; 32],
+        limit: usize,
+    ) -> Result<Option<Vec<u8>>, RpcError> {
+        self.transport.stream(
+            "eth_getRawTransactionByHash",
+            vec![Value::from(format_data(hash))],
+            None,
+            |input, id, endpoint| {
+                let raw = receipt_stream::decode_raw_transaction(input, id, endpoint, limit)?;
+                if raw
+                    .as_ref()
+                    .is_some_and(|raw| iroha_sccp::v1::hashes::keccak256(&[raw]) != *hash)
+                {
+                    return Err(invalid_response(
+                        "raw transaction differs from requested hash",
+                    ));
+                }
+                Ok(raw)
+            },
+        )
+    }
+
+    /// The proof of the receipt at `target` under the receipts root of `block`,
+    /// rebuilt from the receipts of the whole block.
+    ///
+    /// The selected receipt and its path must fit `max_proof_bytes`. All other
+    /// receipts are hashed as they arrive, so neither their size nor that of
+    /// the block is limited. A receipt that one endpoint lacks or misreports is
+    /// asked of the others.
+    ///
+    /// The caller must separately authenticate the header of `block`.
+    ///
+    /// # Errors
+    /// Refuses a target outside the block, receipts that no endpoint serves
+    /// consistently and a selected receipt over the proof limit.
+    /// [`RpcError::Inconsistent`] means that the receipts of no endpoint rebuild
+    /// the root.
+    pub fn block_receipt_proof(
+        &self,
+        block: &EvmBlock,
+        target: u64,
+        max_proof_bytes: usize,
+    ) -> Result<iroha_sccp::ethereum_source::EthereumNativeMptProofV1, RpcError> {
+        crate::block_proof::receipt(self, block, target, max_proof_bytes)
+    }
+
+    /// The proof of the signed transaction at `target` under the transactions
+    /// root of `block`, rebuilt from opaque raw envelopes. Requires
+    /// `eth_getRawTransactionByHash`; there is no fallback that reconstructs a
+    /// transaction from its JSON fields.
+    ///
+    /// The caller must hold an active [`crate::PollBudget`] for the entire
+    /// operation, which is neither extended nor cleared. The selected envelope
+    /// is fetched first and must fit `max_proof_bytes`. The others are fetched
+    /// in batches and released once hashed.
+    ///
+    /// The block header and reconstructed root are checked, but the caller must separately
+    /// authenticate that header and compare the opened target bytes to its submission.
+    /// # Errors
+    /// Refuses missing/expired budgets, unsupported endpoints, incomplete or substituted
+    /// raw transactions, inconsistent block headers/roots, and exceeded resource bounds.
+    pub fn block_transaction_proof(
+        &self,
+        block: &EvmBlock,
+        target: u64,
+        max_proof_bytes: usize,
+    ) -> Result<iroha_sccp::ethereum_source::EthereumNativeMptProofV1, RpcError> {
+        crate::block_proof::transaction(self, block, target, max_proof_bytes)
+    }
+
+    /// `eth_getProof` of `address` and `storage_keys` at `block`.
+    ///
+    /// # Errors
+    /// Any [`RpcError`]; [`RpcError::InvalidResponse`] also if the proof is for
+    /// another address or other slots.
+    pub fn proof(
+        &self,
+        address: &[u8; 20],
+        storage_keys: &[[u8; 32]],
+        block: BlockId,
+    ) -> Result<EvmAccountProof, RpcError> {
+        let keys = storage_keys
+            .iter()
+            .map(|key| Value::from(format_data(key)))
+            .collect();
+        self.transport.json_rpc_then(
+            "eth_getProof",
+            vec![
+                Value::from(format_data(address)),
+                Value::Array(keys),
+                block.to_state_param(),
+            ],
+            |value| {
+                let proof = parse_account_proof(&value)?;
+                if proof.address != *address {
+                    return Err(invalid_response(
+                        "eth_getProof answered for another address",
+                    ));
+                }
+                if proof.storage_proof.len() != storage_keys.len()
+                    || proof
+                        .storage_proof
+                        .iter()
+                        .zip(storage_keys)
+                        .any(|(slot, key)| slot.key != *key)
+                {
+                    return Err(invalid_response(
+                        "eth_getProof answered for other storage keys",
+                    ));
+                }
+                Ok(proof)
+            },
+        )
+    }
+
+    /// `eth_getCode` of `address` at `block`.
+    ///
+    /// # Errors
+    /// Any [`RpcError`].
+    pub fn code(&self, address: &[u8; 20], block: BlockId) -> Result<Vec<u8>, RpcError> {
+        self.transport.json_rpc_then(
+            "eth_getCode",
+            vec![Value::from(format_data(address)), block.to_state_param()],
+            |value| value_hex(&value, "eth_getCode", parse_data),
+        )
+    }
+
+    /// `eth_call` at `block`; returns the return data.
+    ///
+    /// # Errors
+    /// Any [`RpcError`]; a revert is a [`RpcError::JsonRpc`] whose `data`
+    /// carries the revert payload.
+    pub fn call(&self, request: &EvmCallRequest, block: BlockId) -> Result<Vec<u8>, RpcError> {
+        self.transport.json_rpc_then(
+            "eth_call",
+            vec![request.to_param(), block.to_state_param()],
+            |value| value_hex(&value, "eth_call", parse_data),
+        )
+    }
+
+    /// `eth_estimateGas` against the latest state.
+    ///
+    /// # Errors
+    /// Any [`RpcError`].
+    pub fn estimate_gas(&self, request: &EvmCallRequest) -> Result<u64, RpcError> {
+        self.transport
+            .json_rpc_then("eth_estimateGas", vec![request.to_param()], |value| {
+                value_hex(&value, "eth_estimateGas", parse_quantity_u64)
+            })
+    }
+
+    /// `eth_getTransactionCount` (the account nonce) at `block`.
+    ///
+    /// # Errors
+    /// Any [`RpcError`].
+    pub fn transaction_count(&self, address: &[u8; 20], block: BlockId) -> Result<u64, RpcError> {
+        self.transport.json_rpc_then(
+            "eth_getTransactionCount",
+            vec![Value::from(format_data(address)), block.to_state_param()],
+            |value| value_hex(&value, "eth_getTransactionCount", parse_quantity_u64),
+        )
+    }
+
+    /// `eth_maxPriorityFeePerGas`.
+    ///
+    /// # Errors
+    /// Any [`RpcError`].
+    pub fn max_priority_fee_per_gas(&self) -> Result<U256, RpcError> {
+        self.transport
+            .json_rpc_then("eth_maxPriorityFeePerGas", Vec::new(), |value| {
+                value_hex(&value, "eth_maxPriorityFeePerGas", parse_quantity_u256)
+            })
+    }
+
+    /// `eth_sendRawTransaction`; returns the transaction hash the endpoint
+    /// reports (callers compare it with `keccak256(raw)`).
+    ///
+    /// # Errors
+    /// Any [`RpcError`]; rejections are [`RpcError::JsonRpc`].
+    pub fn send_raw_transaction(&self, raw: &[u8]) -> Result<[u8; 32], RpcError> {
+        if raw.is_empty() {
+            return Err(RpcError::InvalidRequest(
+                "a raw transaction must not be empty".to_owned(),
+            ));
+        }
+        self.transport.json_rpc_then(
+            "eth_sendRawTransaction",
+            vec![Value::from(format_data(raw))],
+            |value| value_hex(&value, "eth_sendRawTransaction", parse_data_array::<32>),
+        )
+    }
+}
+
+fn hex_error(what: &str, key: &str, error: HexError) -> RpcError {
+    invalid_response(format!("{what}.{key}: {error}"))
+}
+
+/// A top-level result string parsed with `parse`.
+fn value_hex<T>(
+    value: &Value,
+    what: &str,
+    parse: impl Fn(&str) -> Result<T, HexError>,
+) -> Result<T, RpcError> {
+    let text = value
+        .as_str()
+        .ok_or_else(|| invalid_response(format!("{what} result is not a string")))?;
+    parse(text).map_err(|error| invalid_response(format!("{what} result: {error}")))
+}
+
+fn hex_field<T>(
+    map: &Map,
+    key: &str,
+    what: &str,
+    parse: impl Fn(&str) -> Result<T, HexError>,
+) -> Result<T, RpcError> {
+    parse(required_str(map, key, what)?).map_err(|error| hex_error(what, key, error))
+}
+
+fn optional_hex_field<T>(
+    map: &Map,
+    key: &str,
+    what: &str,
+    parse: impl Fn(&str) -> Result<T, HexError>,
+) -> Result<Option<T>, RpcError> {
+    optional_str(map, key, what)?
+        .map(|text| parse(text).map_err(|error| hex_error(what, key, error)))
+        .transpose()
+}
+
+fn hex_list<T>(
+    values: &[Value],
+    what: &str,
+    parse: impl Fn(&str) -> Result<T, HexError>,
+) -> Result<Vec<T>, RpcError> {
+    values
+        .iter()
+        .enumerate()
+        .map(|(index, value)| {
+            let text = value
+                .as_str()
+                .ok_or_else(|| invalid_response(format!("{what}[{index}] is not a string")))?;
+            parse(text).map_err(|error| invalid_response(format!("{what}[{index}]: {error}")))
+        })
+        .collect()
+}
+
+/// Parses an `eth_getBlockByNumber` result with transaction hashes (`null`
+/// for an unknown block).
+fn parse_block(value: Value) -> Result<Option<EvmBlock>, RpcError> {
+    if value.is_null() {
+        return Ok(None);
+    }
+    let what = "block";
+    let map = expect_object(&value, what)?;
+    let header = parse_header(map)?;
+    let transactions = hex_list(
+        required_array(map, "transactions", what)?,
+        "block.transactions",
+        parse_data_array::<32>,
+    )?;
+    let uncles = hex_list(
+        optional_array(map, "uncles", what)?,
+        "block.uncles",
+        parse_data_array::<32>,
+    )?;
+    let size = optional_hex_field(map, "size", what, parse_quantity_u64)?;
+    Ok(Some(EvmBlock {
+        header,
+        transactions,
+        uncles,
+        size,
+    }))
+}
+
+fn parse_header(map: &Map) -> Result<EvmHeader, RpcError> {
+    let what = "block";
+    Ok(EvmHeader {
+        hash: hex_field(map, "hash", what, parse_data_array::<32>)?,
+        parent_hash: hex_field(map, "parentHash", what, parse_data_array::<32>)?,
+        ommers_hash: hex_field(map, "sha3Uncles", what, parse_data_array::<32>)?,
+        beneficiary: hex_field(map, "miner", what, parse_data_array::<20>)?,
+        state_root: hex_field(map, "stateRoot", what, parse_data_array::<32>)?,
+        transactions_root: hex_field(map, "transactionsRoot", what, parse_data_array::<32>)?,
+        receipts_root: hex_field(map, "receiptsRoot", what, parse_data_array::<32>)?,
+        logs_bloom: hex_field(map, "logsBloom", what, parse_data_array::<256>)?,
+        difficulty: hex_field(map, "difficulty", what, parse_quantity_u256)?,
+        number: hex_field(map, "number", what, parse_quantity_u64)?,
+        gas_limit: hex_field(map, "gasLimit", what, parse_quantity_u64)?,
+        gas_used: hex_field(map, "gasUsed", what, parse_quantity_u64)?,
+        timestamp: hex_field(map, "timestamp", what, parse_quantity_u64)?,
+        extra_data: hex_field(map, "extraData", what, parse_data)?,
+        mix_hash: hex_field(map, "mixHash", what, parse_data_array::<32>)?,
+        nonce: hex_field(map, "nonce", what, parse_data_array::<8>)?,
+        base_fee_per_gas: optional_hex_field(map, "baseFeePerGas", what, parse_quantity_u256)?,
+        withdrawals_root: optional_hex_field(map, "withdrawalsRoot", what, parse_data_array::<32>)?,
+        blob_gas_used: optional_hex_field(map, "blobGasUsed", what, parse_quantity_u64)?,
+        excess_blob_gas: optional_hex_field(map, "excessBlobGas", what, parse_quantity_u64)?,
+        parent_beacon_block_root: optional_hex_field(
+            map,
+            "parentBeaconBlockRoot",
+            what,
+            parse_data_array::<32>,
+        )?,
+        requests_hash: optional_hex_field(map, "requestsHash", what, parse_data_array::<32>)?,
+    })
+}
+
+fn parse_log(value: &Value) -> Result<EvmLog, RpcError> {
+    let what = "log";
+    let map = expect_object(value, what)?;
+    let removed = match optional(map, "removed") {
+        None => false,
+        Some(flag) => flag
+            .as_bool()
+            .ok_or_else(|| invalid_response("log.removed is not a boolean"))?,
+    };
+    Ok(EvmLog {
+        address: hex_field(map, "address", what, parse_data_array::<20>)?,
+        topics: hex_list(
+            required_array(map, "topics", what)?,
+            "log.topics",
+            parse_data_array::<32>,
+        )?,
+        data: hex_field(map, "data", what, parse_data)?,
+        log_index: optional_hex_field(map, "logIndex", what, parse_quantity_u64)?,
+        transaction_index: optional_hex_field(map, "transactionIndex", what, parse_quantity_u64)?,
+        transaction_hash: optional_hex_field(map, "transactionHash", what, parse_data_array::<32>)?,
+        block_hash: optional_hex_field(map, "blockHash", what, parse_data_array::<32>)?,
+        block_number: optional_hex_field(map, "blockNumber", what, parse_quantity_u64)?,
+        removed,
+    })
+}
+
+fn parse_account_proof(value: &Value) -> Result<EvmAccountProof, RpcError> {
+    let what = "proof";
+    let map = expect_object(value, what)?;
+    let storage_proof = required_array(map, "storageProof", what)?
+        .iter()
+        .map(|slot| {
+            let what = "proof.storageProof";
+            let slot = expect_object(slot, what)?;
+            Ok(EvmStorageProof {
+                key: hex_field(slot, "key", what, parse_storage_key)?,
+                value: hex_field(slot, "value", what, parse_quantity_u256)?,
+                proof: hex_list(
+                    required_array(slot, "proof", what)?,
+                    "proof.storageProof.proof",
+                    parse_data,
+                )?,
+            })
+        })
+        .collect::<Result<_, RpcError>>()?;
+    Ok(EvmAccountProof {
+        address: hex_field(map, "address", what, parse_data_array::<20>)?,
+        balance: hex_field(map, "balance", what, parse_quantity_u256)?,
+        code_hash: hex_field(map, "codeHash", what, parse_data_array::<32>)?,
+        nonce: hex_field(map, "nonce", what, parse_quantity_u64)?,
+        storage_hash: hex_field(map, "storageHash", what, parse_data_array::<32>)?,
+        account_proof: hex_list(
+            required_array(map, "accountProof", what)?,
+            "proof.accountProof",
+            parse_data,
+        )?,
+        storage_proof,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(text: &str) -> Value {
+        norito::json::parse_value(text).expect("test JSON")
+    }
+
+    #[test]
+    fn batches_shrink_at_once_and_grow_after_a_run_of_answers() {
+        let mut size = BatchSize::new();
+        assert_eq!(size.calls, MAX_JSON_RPC_BATCH);
+        size.answered();
+        // A failure counts from the calls that failed, and never goes below one.
+        for (failed, left) in [(100, 50), (50, 25), (7, 3), (3, 1), (1, 1)] {
+            size.failed(failed);
+            assert_eq!(
+                size,
+                BatchSize {
+                    calls: left,
+                    answered: 0
+                }
+            );
+        }
+        for grown in [2, 4, 8, 16, 32, 64, 100, 100] {
+            for _ in 1..BATCHES_BEFORE_GROWTH {
+                let before = size.calls;
+                size.answered();
+                assert_eq!(size.calls, before);
+            }
+            size.answered();
+            assert_eq!(size.calls, grown);
+        }
+    }
+
+    #[test]
+    fn certificate_discovery_rejects_removed_and_malformed_logs() {
+        let mut log = EvmLog {
+            address: [2; 20],
+            topics: vec![iroha_sccp::v1::destination_abi::TOPIC_CERTIFICATE],
+            data: Vec::new(),
+            log_index: Some(1),
+            transaction_index: Some(0),
+            transaction_hash: Some([3; 32]),
+            block_hash: Some([4; 32]),
+            block_number: Some(15),
+            removed: true,
+        };
+        assert!(
+            decode_certificate(&log)
+                .unwrap_err()
+                .to_string()
+                .contains("removed")
+        );
+        log.removed = false;
+        assert!(
+            decode_certificate(&log)
+                .unwrap_err()
+                .to_string()
+                .contains("SCCP certificate log")
+        );
+    }
+
+    #[test]
+    fn quantities_are_canonical() {
+        assert_eq!(parse_quantity_u64("0x0"), Ok(0));
+        assert_eq!(parse_quantity_u64("0x18daf08"), Ok(0x18d_af08));
+        assert_eq!(parse_quantity_u64("0xFFFFFFFFFFFFFFFF"), Ok(u64::MAX));
+        assert_eq!(
+            parse_quantity_u64("0x1ffffffffffffffff"),
+            Err(HexError::Overflow)
+        );
+        assert_eq!(parse_quantity_u64("0x01"), Err(HexError::LeadingZero));
+        assert_eq!(parse_quantity_u64("0x"), Err(HexError::Empty));
+        assert_eq!(parse_quantity_u64("1"), Err(HexError::MissingPrefix));
+        assert_eq!(parse_quantity_u64("0X1"), Err(HexError::MissingPrefix));
+        assert_eq!(parse_quantity_u64("0xg"), Err(HexError::InvalidDigit));
+        assert_eq!(parse_quantity_u64("0x+1"), Err(HexError::InvalidDigit));
+        assert_eq!(parse_quantity_u64(" 0x1"), Err(HexError::MissingPrefix));
+        assert_eq!(parse_quantity_u128("0x100000000000000000"), Ok(1 << 68));
+        assert_eq!(
+            parse_quantity_u128(&format!("0x1{}", "0".repeat(32))),
+            Err(HexError::Overflow)
+        );
+    }
+
+    #[test]
+    fn u256_quantities_round_trip() {
+        let value = parse_quantity_u256(
+            "0x4168ab54c50c21f13c2fc36b285fc7666824d3acb7879f56945b73d07338a942",
+        )
+        .expect("256-bit");
+        assert_eq!(
+            value.to_quantity(),
+            "0x4168ab54c50c21f13c2fc36b285fc7666824d3acb7879f56945b73d07338a942"
+        );
+        assert_eq!(value.to_u128(), None);
+        assert_eq!(parse_quantity_u256("0x0").expect("zero"), U256::ZERO);
+        assert!(U256::ZERO.is_zero());
+        assert!(U256::ZERO.minimal_be_bytes().is_empty());
+        assert_eq!(U256::ZERO.to_quantity(), "0x0");
+        let small = U256::from(0x0102_u64);
+        assert_eq!(small.minimal_be_bytes(), &[1, 2]);
+        assert_eq!(small.to_u64(), Some(0x0102));
+        assert_eq!(small.to_quantity(), "0x102");
+        assert_eq!(format!("{small}"), "0x102");
+        assert_eq!(format!("{small:?}"), "0x102");
+        assert_eq!(U256::from_be_bytes(small.to_be_bytes()), small);
+        assert_eq!(
+            parse_quantity_u256(&format!("0x1{}", "0".repeat(64))),
+            Err(HexError::Overflow)
+        );
+    }
+
+    #[test]
+    fn data_is_even_and_sized() {
+        assert_eq!(parse_data("0x"), Ok(Vec::new()));
+        assert_eq!(parse_data("0x00ff"), Ok(vec![0, 0xff]));
+        assert_eq!(parse_data("0xABcd"), Ok(vec![0xab, 0xcd]));
+        assert_eq!(parse_data("0x0"), Err(HexError::OddLength));
+        assert_eq!(parse_data("00"), Err(HexError::MissingPrefix));
+        assert_eq!(parse_data("0xzz"), Err(HexError::InvalidDigit));
+        assert_eq!(parse_data_array::<2>("0x0102"), Ok([1, 2]));
+        assert_eq!(
+            parse_data_array::<20>("0x0102"),
+            Err(HexError::WrongLength {
+                expected: 20,
+                found: 2
+            })
+        );
+        assert_eq!(format_data(&[0, 0xab]), "0x00ab");
+        assert_eq!(format_quantity(0), "0x0");
+        assert_eq!(format_quantity(255), "0xff");
+    }
+
+    #[test]
+    fn storage_keys_accept_data_and_quantity_spellings() {
+        let mut expected = [0_u8; 32];
+        expected[30] = 0x1b;
+        expected[31] = 0x75;
+        assert_eq!(parse_storage_key("0x1b75"), Ok(expected));
+        assert_eq!(
+            parse_storage_key(&format!("0x{}", hex::encode(expected))),
+            Ok(expected)
+        );
+        assert_eq!(parse_storage_key("0x"), Err(HexError::Empty));
+        assert_eq!(
+            parse_storage_key(&format!("0x{}", "1".repeat(65))),
+            Err(HexError::Overflow)
+        );
+        assert_eq!(parse_storage_key("1b75"), Err(HexError::MissingPrefix));
+    }
+
+    #[test]
+    fn block_parameters_are_spelled_as_json_rpc_expects() {
+        assert_eq!(BlockTag::Number(0x018d_af08).to_param(), "0x18daf08");
+        assert_eq!(BlockTag::Finalized.to_param(), "finalized");
+        assert_eq!(BlockTag::Safe.to_param(), "safe");
+        assert_eq!(BlockTag::Earliest.to_param(), "earliest");
+        assert_eq!(BlockTag::Pending.to_param(), "pending");
+        assert_eq!(BlockTag::from(5), BlockTag::Number(5));
+        assert_eq!(BlockId::from(5).to_state_param(), Value::from("0x5"));
+        assert_eq!(
+            BlockId::from(BlockTag::Latest).to_state_param(),
+            Value::from("latest")
+        );
+        let hash = [0xab_u8; 32];
+        assert_eq!(
+            BlockId::Hash(hash).to_state_param(),
+            parse(&format!(r#"{{"blockHash":"{}"}}"#, format_data(&hash)))
+        );
+    }
+
+    #[test]
+    fn call_objects_carry_only_given_fields() {
+        let mut request = EvmCallRequest::new([1; 20], vec![0x95, 0xd8, 0x9b, 0x41]);
+        assert_eq!(
+            request.to_param(),
+            parse(r#"{"to":"0x0101010101010101010101010101010101010101","data":"0x95d89b41"}"#)
+        );
+        request.from = Some([2; 20]);
+        request.value = Some(U256::from(1_u64));
+        request.gas = Some(21_000);
+        let param = request.to_param();
+        assert_eq!(param.get("value").and_then(Value::as_str), Some("0x1"));
+        assert_eq!(param.get("gas").and_then(Value::as_str), Some("0x5208"));
+        assert_eq!(
+            param.get("from").and_then(Value::as_str),
+            Some("0x0202020202020202020202020202020202020202")
+        );
+    }
+
+    #[test]
+    fn block_transactions_are_hashes() {
+        let header = format!(
+            r#""hash":"0x{h}","parentHash":"0x{h}","sha3Uncles":"0x{h}","miner":"0x{a}","stateRoot":"0x{h}","transactionsRoot":"0x{h}","receiptsRoot":"0x{h}","logsBloom":"0x{b}","difficulty":"0x0","number":"0x1","gasLimit":"0x1","gasUsed":"0x0","timestamp":"0x1","extraData":"0x","mixHash":"0x{h}","nonce":"0x0000000000000000","uncles":[]"#,
+            h = "44".repeat(32),
+            a = "55".repeat(20),
+            b = "00".repeat(256),
+        );
+        let hashes = parse(&format!(
+            r#"{{{header},"transactions":["0x{}"]}}"#,
+            "66".repeat(32)
+        ));
+        let block = parse_block(hashes).expect("block").expect("known block");
+        assert_eq!(block.transactions, vec![[0x66; 32]]);
+        assert_eq!(block.header.base_fee_per_gas, None);
+        assert_eq!(block.header.requests_hash, None);
+        let objects = parse(&format!(
+            r#"{{{header},"transactions":[{{"hash":"0x{}"}}]}}"#,
+            "66".repeat(32)
+        ));
+        assert!(parse_block(objects).is_err());
+        assert_eq!(parse_block(Value::Null).expect("null"), None);
+        let bad_nonce = parse(
+            &format!(r#"{{{header},"transactions":[]}}"#)
+                .replace(r#""nonce":"0x0000000000000000""#, r#""nonce":"0x00""#),
+        );
+        assert!(parse_block(bad_nonce).is_err());
+    }
+}

@@ -1,14 +1,15 @@
 [
   {
     "kind": "multisig_propose",
-    "account": "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D",
+    "account": "soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8",
     "transaction_ttl_ms": 3600000,
     "instructions": [
       {
         "kind": "mint_asset",
-        "asset": "6pEP9RjNoZ7beWkT3pLfKoM1dyfi#sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D",
+        "asset": "6pEP9RjNoZ7beWkT3pLfKoM1dyfi#soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8",
         "quantity": "5"
       }
-    ]
+    ],
+    "proposal_nonce": "0707070707070707070707070707070707070707070707070707070707070707"
   }
 ]

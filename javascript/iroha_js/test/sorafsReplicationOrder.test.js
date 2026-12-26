@@ -16,9 +16,12 @@ test("decodeReplicationOrder returns structured replication order", () => {
   assert.equal(order.schemaVersion, 1);
   assert.equal(
     order.orderIdHex,
-    "abababababababababababababababababababababababababababababababab",
+    "2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b",
   );
-  assert.equal(order.manifestCidUtf8, "bafyreplicaexamplecidroot");
+  assert.equal(
+    order.manifestCidHex,
+    "01711f204141414141414141414141414141414141414141414141414141414141414141",
+  );
   assert.equal(
     order.manifestDigestHex,
     "4242424242424242424242424242424242424242424242424242424242424242",
@@ -79,13 +82,12 @@ test("decodeReplicationOrder rejects invalid lane discriminants", () => {
   const needle = Buffer.from("lane-primary", "utf8");
   const laneOffset = bytes.indexOf(needle);
   assert.notEqual(laneOffset, -1, "fixture lane-primary string missing");
-  const discriminantOffset = laneOffset - 17;
+  const discriminantOffset = laneOffset - 3;
   assert.ok(discriminantOffset >= 0, "lane discriminant offset is negative");
+  assert.equal(bytes[discriminantOffset - 1], needle.length + 3);
   assert.equal(bytes[discriminantOffset], 1);
-  const payloadLen = Number(bytes.readBigUInt64LE(discriminantOffset + 1));
-  const stringLen = Number(bytes.readBigUInt64LE(discriminantOffset + 9));
-  assert.equal(stringLen, needle.length);
-  assert.equal(payloadLen, needle.length + 8);
+  assert.equal(bytes[discriminantOffset + 1], needle.length + 1);
+  assert.equal(bytes[discriminantOffset + 2], needle.length);
   const mutated = Buffer.from(bytes);
   mutated[discriminantOffset] = 2;
   assert.throws(

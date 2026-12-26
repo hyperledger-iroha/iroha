@@ -1,0 +1,16 @@
+seiyaku StateMapRuntime {
+                state StateMap<Name, int> flags;
+                fn current() -> int {
+                    return match flags.get(Name::parse("paused")) {
+                        Option::some(value) => value,
+                        Option::none => 0,
+                    };
+                }
+                view fn paused() authorize(anyone) -> int {
+                    let observed = current();
+                    if observed == 0 { return current(); }
+                    return observed;
+                }
+                #[test]
+                fn absent_flag_is_zero() { test::assert(current() == 0); }
+            }

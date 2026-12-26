@@ -4,33 +4,17 @@
 constant ulong FIELD_MODULUS = 0xffffffff00000001UL;
 constant ulong FIELD_GENERATOR = 7UL;
 
+// Exact unsigned 128-bit Goldilocks fold; ulong arithmetic wraps modulo 2^64.
 inline ulong reduce_goldilocks(ulong lo, ulong hi) {
-    uint lo_lo = (uint)(lo & 0xffffffffUL);
-    uint lo_hi = (uint)(lo >> 32);
-    uint hi_lo = (uint)(hi & 0xffffffffUL);
-    uint hi_hi = (uint)(hi >> 32);
-
-    ulong acc = ((ulong)(lo_hi + hi_lo) << 32) + (ulong)(lo_lo);
-
-    ulong sub = (ulong)(hi_lo);
-    if (acc < sub) {
-        acc += FIELD_MODULUS;
-    }
-    acc -= sub;
-
-    sub = (ulong)(hi_hi);
-    if (acc < sub) {
-        acc += FIELD_MODULUS;
-    }
-    acc -= sub;
-
-    if (acc >= FIELD_MODULUS) {
-        acc -= FIELD_MODULUS;
-    }
-    if (acc >= FIELD_MODULUS) {
-        acc -= FIELD_MODULUS;
-    }
-    return acc;
+    const ulong epsilon = 0xffffffffUL;
+    ulong high_high = hi >> 32;
+    ulong low = lo - high_high;
+    bool borrowed = lo < high_high;
+    low = borrowed ? low - epsilon : low;
+    ulong folded = low + (hi & epsilon) * epsilon;
+    bool carried = folded < low;
+    folded = carried ? folded + epsilon : folded;
+    return folded >= FIELD_MODULUS ? folded - FIELD_MODULUS : folded;
 }
 
 inline ulong reduce_goldilocks(ulong2 wide) {
@@ -61,10 +45,10 @@ inline ulong mul_mod(ulong a, ulong b) {
     return reduce_goldilocks(lo, hi);
 }
 
-inline ulong pow5(ulong x) {
+inline ulong pow7(ulong x) {
     ulong x2 = mul_mod(x, x);
     ulong x4 = mul_mod(x2, x2);
-    return mul_mod(x4, x);
+    return mul_mod(mul_mod(x4, x2), x);
 }
 
 inline ulong pow_mod(ulong base, ulong exponent) {

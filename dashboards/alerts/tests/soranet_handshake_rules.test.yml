@@ -2,76 +2,102 @@ rule_files:
   - ../soranet_handshake_rules.yml
 evaluation_interval: 1m
 tests:
-  - interval: 1m
+  - name: two suites in use
+    interval: 1m
     input_series:
       - series: 'sn16_handshake_mode_total{mode="entry",handshake="nk2"}'
-        values: '0 2 4 6 8 10 12 14'
+        values: '0+20x20'
       - series: 'sn16_handshake_mode_total{mode="entry",handshake="nk3"}'
-        values: '0 0 0 0 0 1 2 3'
+        values: '0+2x20'
+      # All clients of the middle relay moved to NK3.
+      - series: 'sn16_handshake_mode_total{mode="middle",handshake="nk2"}'
+        values: '7+0x20'
+      - series: 'sn16_handshake_mode_total{mode="middle",handshake="nk3"}'
+        values: '0+20x20'
+      # The exit relay has seen one suite only.
+      - series: 'sn16_handshake_mode_total{mode="exit",handshake="nk3"}'
+        values: '0+0x20'
     alert_rule_test:
       - alertname: SoranetSn16MixedMode
         eval_time: 3m
         exp_alerts: []
       - alertname: SoranetSn16MixedMode
-        eval_time: 7m
+        eval_time: 12m
         exp_alerts:
           - exp_labels:
               mode: entry
               severity: warning
             exp_annotations:
-              summary: "SoraNet SNNet-16 mixed-mode detected"
+              summary: "SoraNet clients use both handshake suites"
+              description: "Each of the hybrid suites NK2 and NK3 made up more than 5% of the handshakes of the last 5 minutes; find the clients or relays that still prefer the other suite."
   - interval: 1m
     input_series:
       - series: 'sn16_handshake_downgrade_total{mode="entry",reason="downgrade"}'
-        values: '0 0 0 1 2 3 9 9'
+        values: '0 0 0 1 2 3 9 15 21 27 33 39 45'
     alert_rule_test:
       - alertname: SoranetSn16DowngradeSpike
         eval_time: 4m
         exp_alerts: []
       - alertname: SoranetSn16DowngradeSpike
-        eval_time: 7m
+        eval_time: 11m
         exp_alerts:
           - exp_labels:
               mode: entry
               severity: critical
             exp_annotations:
               summary: "SoraNet SNNet-16 downgrade spike"
-  - interval: 1m
+              description: "Clients offered this relay too little more often than expected. A single client can cause this; compare the reasons and the other relays before changing a policy."
+  - name: puzzle verification gets slower
+    interval: 1m
     input_series:
+      # 0.5 s for each verification, then 1 s from minute 20 on.
       - series: 'sn16_puzzle_verify_seconds_sum{mode="entry"}'
-        values: '0 0.2 0.5 0.9 1.4 2.0 2.7 3.5'
+        values: '0+0.5x20 11+1x20'
       - series: 'sn16_puzzle_verify_seconds_count{mode="entry"}'
-        values: '0 1 2 3 4 5 6 7'
-    alert_rule_test:
-      - alertname: SoranetSn16PuzzleLatencyCritical
-        eval_time: 3m
-        exp_alerts: []
-      - alertname: SoranetSn16PuzzleLatencyCritical
-        eval_time: 7m
-        exp_alerts:
-          - exp_labels:
-              mode: entry
-              severity: critical
-            exp_annotations:
-              summary: "SoraNet SNNet-16 puzzle verification slow"
-  - interval: 1m
-    input_series:
-      - series: 'sn16_puzzle_verify_seconds_sum{mode="entry"}'
-        values: '0 0.8 1.6 2.4 3.2 4.0 4.8 5.6 6.4 7.2 8.0 8.8 9.6 10.4'
-      - series: 'sn16_puzzle_verify_seconds_count{mode="entry"}'
-        values: '0 1 2 3 4 5 6 7 8 9 10 11 12 13'
+        values: '0+1x41'
     alert_rule_test:
       - alertname: SoranetSn16PuzzleSlow
         eval_time: 6m
         exp_alerts: []
       - alertname: SoranetSn16PuzzleSlow
-        eval_time: 13m
+        eval_time: 18m
         exp_alerts:
           - exp_labels:
               mode: entry
               severity: warning
             exp_annotations:
-              summary: "SoraNet SNNet-16 puzzle verification degraded"
+              summary: "SoraNet SNNet-16 puzzle verification slow"
+              description: "The average Argon2 verification stayed above 350ms for 10 minutes; check the CPU headroom of the relay."
+      - alertname: SoranetSn16PuzzleLatencyCritical
+        eval_time: 18m
+        exp_alerts: []
+      - alertname: SoranetSn16PuzzleLatencyCritical
+        eval_time: 32m
+        exp_alerts:
+          - exp_labels:
+              mode: entry
+              severity: critical
+            exp_annotations:
+              summary: "SoraNet SNNet-16 puzzle verification critically slow"
+              description: "The average Argon2 verification exceeded 750ms for 3 minutes; the relay admits far fewer clients than it is sized for."
+  - name: full quota table
+    interval: 1m
+    input_series:
+      - series: 'soranet_handshake_untracked_remote_total{mode="entry"}'
+        values: '0+0x5 1+3x15'
+    alert_rule_test:
+      - alertname: SoranetHandshakeQuotaTableFull
+        eval_time: 5m
+        exp_alerts: []
+      - alertname: SoranetHandshakeQuotaTableFull
+        eval_time: 15m
+        exp_alerts:
+          - exp_labels:
+              mode: entry
+              severity: warning
+            exp_annotations:
+              summary: "SoraNet relay admits clients without a quota"
+              description: "The table of client networks is full, so unknown networks only have to solve the puzzle. Check for a flood, or raise pow.quotas.max_entries."
   - interval: 1m
     input_series:
       - series: 'soranet_proxy_policy_queue_depth{mode="entry"}'
@@ -88,3 +114,4 @@ tests:
               severity: warning
             exp_annotations:
               summary: "SoraNet SNNet-16 proxy toggle backlog"
+              description: "Proxy remediation queue has not drained in over 5 minutes; orchestration should pull /policy/proxy-toggle and clear downgrade actions."

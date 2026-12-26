@@ -1,15 +1,30 @@
-use std::{env, fs};
+//! Acceptance checks for complete native Mochi developer runtime bundles.
 
 use assert_cmd::cargo::cargo_bin_cmd;
+use iroha_deploy::managed::NativeBundleLayout;
 use norito::json::{self, Value};
 use sha2::{Digest, Sha256};
+use std::{
+    env, fs,
+    path::Path,
+    sync::{Mutex, MutexGuard, PoisonError},
+};
 use tempfile::TempDir;
+
+/// The bundler retains the exact Cargo executables until publication, and every Cargo build
+/// replaces those files in the shared target directory (macOS copies them into place). A
+/// bundler whose inputs a sibling's build replaced refuses them, so these tests run in turn.
+static BUNDLER: Mutex<()> = Mutex::new(());
+
+fn exclusive_bundler() -> MutexGuard<'static, ()> {
+    BUNDLER.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 #[test]
 fn mochi_bundle_command_generates_manifest() {
+    let _bundler = exclusive_bundler();
     let temp = TempDir::new().expect("temp dir");
     let output_dir = temp.path().join("bundle-output");
-
     cargo_bin_cmd!("xtask")
         .args([
             "mochi-bundle",
@@ -21,7 +36,6 @@ fn mochi_bundle_command_generates_manifest() {
         ])
         .assert()
         .success();
-
     let bundle_name = format!("mochi-{}-{}-debug", env::consts::OS, env::consts::ARCH);
     let bundle_root = output_dir.join(&bundle_name);
     assert!(
@@ -29,7 +43,6 @@ fn mochi_bundle_command_generates_manifest() {
         "expected bundle directory at {}",
         bundle_root.display()
     );
-
     let manifest_path = bundle_root.join("manifest.json");
     let manifest = fs::read_to_string(&manifest_path)
         .unwrap_or_else(|_| panic!("missing manifest {}", manifest_path.display()));
@@ -42,28 +55,86 @@ fn mochi_bundle_command_generates_manifest() {
     let files = manifest_json["files"]
         .as_array()
         .expect("files array in manifest");
-    let executable_name = format!("bin/mochi{}", env::consts::EXE_SUFFIX);
+    let executable_name = NativeBundleLayout::current()
+        .executable(Path::new(""), "mochi")
+        .to_string_lossy()
+        .replace('\\', "/");
     assert!(
         files
             .iter()
             .any(|entry| entry["path"] == Value::String(executable_name.clone())),
         "manifest should list {executable_name}"
     );
-    let kagami_name = format!("bin/kagami{}", env::consts::EXE_SUFFIX);
+    let kagami_name = NativeBundleLayout::current()
+        .executable(Path::new(""), "kagami")
+        .to_string_lossy()
+        .replace('\\', "/");
     assert!(
         files
             .iter()
             .any(|entry| entry["path"] == Value::String(kagami_name.clone())),
         "manifest should list {kagami_name}"
     );
+    let daemon_name = NativeBundleLayout::current()
+        .executable(Path::new(""), "iroha3d")
+        .to_string_lossy()
+        .replace('\\', "/");
+    assert!(
+        files
+            .iter()
+            .any(|entry| entry["path"] == Value::String(daemon_name.clone())),
+        "manifest should list {daemon_name}"
+    );
+    #[cfg(target_os = "macos")]
+    {
+        let plist = bundle_root.join("Mochi.app/Contents/Info.plist");
+        let output = std::process::Command::new("/usr/bin/plutil")
+            .args(["-extract", "CFBundleIconFile", "raw", "-o", "-"])
+            .arg(&plist)
+            .output()
+            .expect("read the real application's icon metadata");
+        assert!(
+            output.status.success(),
+            "packaged Info.plist should name its icon: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8(output.stdout).expect("UTF-8 icon filename"),
+            "Mochi.icns\n"
+        );
+        let icon_relative = "Mochi.app/Contents/Resources/Mochi.icns";
+        let packaged_icon = fs::read(bundle_root.join(icon_relative)).expect("packaged icon");
+        let source_icon = fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .parent()
+                .expect("workspace root")
+                .join("mochi/assets/mochi-icon.icns"),
+        )
+        .expect("source icon");
+        assert_eq!(
+            packaged_icon, source_icon,
+            "packaging must preserve the icon"
+        );
+        let icon_entry = files
+            .iter()
+            .find(|entry| entry["path"].as_str() == Some(icon_relative))
+            .expect("manifest should list the packaged icon");
+        assert_eq!(
+            icon_entry["size"].as_u64(),
+            Some(packaged_icon.len() as u64)
+        );
+        assert_eq!(
+            icon_entry["sha256"].as_str(),
+            Some(hex::encode(Sha256::digest(&packaged_icon)).as_str())
+        );
+    }
 }
-
 #[test]
 fn mochi_bundle_matrix_and_smoke() {
+    let _bundler = exclusive_bundler();
     let temp = TempDir::new().expect("temp dir");
     let output_dir = temp.path().join("bundle-output");
     let matrix_path = temp.path().join("matrix.json");
-
     cargo_bin_cmd!("xtask")
         .args([
             "mochi-bundle",
@@ -78,7 +149,6 @@ fn mochi_bundle_matrix_and_smoke() {
         ])
         .assert()
         .success();
-
     let matrix_contents = fs::read_to_string(&matrix_path)
         .unwrap_or_else(|_| panic!("missing matrix {}", matrix_path.display()));
     let matrix: Value = json::from_str(&matrix_contents).expect("parse matrix");
@@ -109,26 +179,24 @@ fn mochi_bundle_matrix_and_smoke() {
         !entry.contains_key("archive"),
         "archive field must be absent when --no-archive is used"
     );
-
     let manifest_path = output_dir.join(&bundle_name).join("manifest.json");
     let manifest_bytes = fs::read(&manifest_path)
         .unwrap_or_else(|_| panic!("missing manifest {}", manifest_path.display()));
     let mut hasher = Sha256::new();
     hasher.update(&manifest_bytes);
-    let manifest_sha = format!("{:x}", hasher.finalize());
+    let manifest_sha = hex::encode(hasher.finalize());
     assert_eq!(
         entry["manifest_sha256"],
         Value::String(manifest_sha),
         "matrix should include manifest digest"
     );
 }
-
 #[test]
 fn mochi_bundle_stage_directory_copies_bundle() {
+    let _bundler = exclusive_bundler();
     let temp = TempDir::new().expect("temp dir");
     let output_dir = temp.path().join("bundle-output");
     let stage_dir = temp.path().join("stage-output");
-
     cargo_bin_cmd!("xtask")
         .args([
             "mochi-bundle",
@@ -142,7 +210,6 @@ fn mochi_bundle_stage_directory_copies_bundle() {
         ])
         .assert()
         .success();
-
     let bundle_name = format!("mochi-{}-{}-debug", env::consts::OS, env::consts::ARCH);
     let original_bundle = output_dir.join(&bundle_name);
     let staged_bundle = stage_dir.join(&bundle_name);
@@ -151,7 +218,6 @@ fn mochi_bundle_stage_directory_copies_bundle() {
         "expected staged bundle directory at {}",
         staged_bundle.display()
     );
-
     let original_manifest = original_bundle.join("manifest.json");
     let staged_manifest = staged_bundle.join("manifest.json");
     let original_contents = fs::read_to_string(&original_manifest)

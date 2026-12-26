@@ -1,0 +1,327 @@
+{
+  "assumptions": [
+    "Trusted local disassembler labels, native stub names and nonbranch decoding.",
+    "First-action names describe the parsed Rust LSDA encoding only."
+  ],
+  "complete_exception_semantics": false,
+  "complete_native_cost_certificate": false,
+  "complete_stack_certificate": false,
+  "complete_workspace_certificate": false,
+  "excluded": [
+    "Indirect targets and unsupported instructions",
+    "actual unwind and trap behavior",
+    "CFI execution, loaded personalities and landing-pad registers",
+    "native and runtime costs, live allocation bounds and wall time"
+  ],
+  "independent_review": false,
+  "inputs_unchanged": true,
+  "production_qualified": false,
+  "profile_qualified": false,
+  "schema": "parliament-arm64-worker-exceptions-v1",
+  "scope": "Direct control in the retained executable images. Seed all listed landing pads of reached owners, retaining ordinary continuations even after failures.",
+  "tool_sha256": {
+    "check_parliament_ballot_canonical_resources.py": "0f136757bad68bad5b902aa5a88591aabb7827eabeec94bb418da42b8c64d0e3",
+    "parliament_ballot_current_correspondence.py": "3c90c6805dbba9da5b9b1d9beb8fcf612557c815f6f5bbdb8b58602bfc413953",
+    "parliament_ballot_exception_coverage.py": "3693abdecf793fc2d1aac32679cf394c9843c5c3dcbc0befb74510a61db94c4d",
+    "parliament_ballot_worker_exceptions.py": "2dd3af850cf9034e6d18990ad596c01232d4ff169e559051c2f689d13b4d3ef9",
+    "parliament_ballot_worker_tls.py": "0b7a24e8146cb2d15b657095dcffa0f1fd2cb89c20cd0a0a96b2ad166e480f4e"
+  },
+  "worker_executed": false,
+  "workers": {
+    "canonical/accel": {
+      "additional_frontiers": {
+        "function_fallthrough": 175,
+        "indirect_branch": 1,
+        "indirect_call": 10,
+        "native_edge": 199,
+        "trap_or_system_control": 606
+      },
+      "additional_native_sites": {
+        "__Unwind_DeleteException": 1,
+        "__Unwind_Resume": 193,
+        "___error": 1,
+        "_free": 2,
+        "_pthread_mutexattr_destroy": 1,
+        "_write": 1
+      },
+      "binary_sha256": "75a643c9a7f10219a554b33659780c7acfc76b0a8c858fc68653367f514233b4",
+      "build_record_sha256": "6db3a1514c0a252e17ab8c47a26f88870ee6c6f923ebde8ad229ff9b9e0ff266",
+      "fde_count": 1270,
+      "image_binding_sha256": "dae390d88e434c4ec055edc0832ab912a9a3888e3e2d5026f72eb9b3a35c034d",
+      "landing_pad_seeds": 873,
+      "lsda_owners": 516,
+      "ordinary": {
+        "frontiers": {
+          "function_fallthrough": 213,
+          "indirect_branch": 11,
+          "indirect_call": 136,
+          "native_edge": 319,
+          "trap_or_system_control": 786,
+          "unsupported_instruction": 258
+        },
+        "functions": 607,
+        "graph_sha256": "f8e2d741594a47d1de7ebb3f40cbe2dfb06f663ec07b3d557ce0ce155feacb1a",
+        "instructions": 65722
+      },
+      "protected_rows_by_first_action": {
+        "catch": 3,
+        "cleanup": 779,
+        "filter": 246,
+        "none": 597
+      },
+      "raw_sha256": {
+        "disassembly": "191d9532989955704e3b899d6d34680310d173aa3ad9eef9a8abc1409498afb6",
+        "starts": "748df0a0b0476777d16a96f198410053f2061ac65a40b1d953d728b169304beb",
+        "stubs": "ab2d626e61237546c8e20a07ea54b6aa53e9129462f185571dc4776d20680c8c",
+        "unwind": "513fa6fb4f2e8cb6a796e0fcab7bc737513decbcbb2e569dbc77fff8e28d6e34"
+      },
+      "reached_branch_counts": {
+        "b": 2943,
+        "b.cond": 3884,
+        "bl": 4023,
+        "blr": 146,
+        "br": 12,
+        "cbnz": 445,
+        "cbz": 1613,
+        "ret": 621,
+        "tbnz": 222,
+        "tbz": 250
+      },
+      "reached_lsda_owners": 255,
+      "stack_audit_sha256": "944edaee7376e653e4e2dedb6af63899d755a795963a8b4311633e669267492b",
+      "with_landing_pads": {
+        "frontiers": {
+          "function_fallthrough": 388,
+          "indirect_branch": 12,
+          "indirect_call": 146,
+          "native_edge": 518,
+          "trap_or_system_control": 1392,
+          "unsupported_instruction": 258
+        },
+        "functions": 655,
+        "graph_sha256": "872c9596ebe160fc0c108e3fd9b6e5ac854966f1f809951f5611914ab8465505",
+        "instructions": 71351
+      },
+      "worker_address": "0x1000018b0",
+      "worker_root": "canonical_resource_probe::workspace::worker"
+    },
+    "canonical/portable": {
+      "additional_frontiers": {
+        "function_fallthrough": 174,
+        "indirect_branch": 1,
+        "indirect_call": 9,
+        "native_edge": 198,
+        "trap_or_system_control": 606
+      },
+      "additional_native_sites": {
+        "__Unwind_DeleteException": 1,
+        "__Unwind_Resume": 192,
+        "___error": 1,
+        "_free": 2,
+        "_pthread_mutexattr_destroy": 1,
+        "_write": 1
+      },
+      "binary_sha256": "af2b6dc5f85cf86d0aa733f29cf3626d4ce1e07a3aa19018f097a02ae1fe83d3",
+      "build_record_sha256": "6cf8670a19e78983cc9c6595a34056f577ee7eb4162b84ad6c5362fe2824a246",
+      "fde_count": 1279,
+      "image_binding_sha256": "0757c22095be8891ca79460a5189b3410e1d661f793e223970b97fff566f98be",
+      "landing_pad_seeds": 878,
+      "lsda_owners": 515,
+      "ordinary": {
+        "frontiers": {
+          "function_fallthrough": 217,
+          "indirect_branch": 11,
+          "indirect_call": 136,
+          "native_edge": 325,
+          "trap_or_system_control": 850,
+          "unsupported_instruction": 124
+        },
+        "functions": 610,
+        "graph_sha256": "4df8faf907904e26b79f3f11147047625f4bf2fc3eb68bcc4ca121430c120ab9",
+        "instructions": 67786
+      },
+      "protected_rows_by_first_action": {
+        "catch": 3,
+        "cleanup": 779,
+        "filter": 251,
+        "none": 600
+      },
+      "raw_sha256": {
+        "disassembly": "3eea57bde8d62bdfe2ea8a9e7aeaa0be06128c695b0b2ad780c4f63bff240b5e",
+        "starts": "89edeb12c3d65b30dfad7a2b2dfd6e016af666539a9d2dffeb5784ce53e074f7",
+        "stubs": "5194a26ee15e3fe116f98c967ca811e3ca6770f5c074d42e115264f60d2cf2dc",
+        "unwind": "d5f645e56aa8b7df346d54e332ed4351304812e522e57d20b76c790408b13f58"
+      },
+      "reached_branch_counts": {
+        "b": 2942,
+        "b.cond": 3921,
+        "bl": 4064,
+        "blr": 145,
+        "br": 12,
+        "cbnz": 444,
+        "cbz": 1612,
+        "ret": 623,
+        "tbnz": 222,
+        "tbz": 250
+      },
+      "reached_lsda_owners": 254,
+      "stack_audit_sha256": "d74b70f1aa58dad809a022408384280b7e4de961177b058b0672209385deab61",
+      "with_landing_pads": {
+        "frontiers": {
+          "function_fallthrough": 391,
+          "indirect_branch": 12,
+          "indirect_call": 145,
+          "native_edge": 523,
+          "trap_or_system_control": 1456,
+          "unsupported_instruction": 124
+        },
+        "functions": 657,
+        "graph_sha256": "3f6662c052f9045521eab221f163a60a46dcf0f32c03eeb6a6e39f25a4b677fc",
+        "instructions": 73327
+      },
+      "worker_address": "0x1000018b0",
+      "worker_root": "canonical_resource_probe::workspace::worker"
+    },
+    "charged/accel": {
+      "additional_frontiers": {
+        "function_fallthrough": 57,
+        "indirect_call": 1,
+        "native_edge": 65,
+        "trap_or_system_control": 158
+      },
+      "additional_native_sites": {
+        "__Unwind_Resume": 64,
+        "_pthread_mutexattr_destroy": 1
+      },
+      "binary_sha256": "89dc3665c7b9457227590aa797037af6339c50261500e3b4ea3b41fde2cceb32",
+      "build_record_sha256": "b0376cc3a74afe871bcc1232b94925563cc66664ab60d6fe5b77704947c18424",
+      "fde_count": 599,
+      "image_binding_sha256": "20156b9c4776ea280cc1a2eda403ec4a2900ff7002c1cc64e96aa4caaf9aef9d",
+      "landing_pad_seeds": 276,
+      "lsda_owners": 224,
+      "ordinary": {
+        "frontiers": {
+          "function_fallthrough": 105,
+          "indirect_branch": 6,
+          "indirect_call": 37,
+          "native_edge": 180,
+          "trap_or_system_control": 439,
+          "unsupported_instruction": 181
+        },
+        "functions": 267,
+        "graph_sha256": "6f25504b5ce7fabdd2a215d81e25bcbf2e581878bee08d2b6cc8b89438f0d0d8",
+        "instructions": 30225
+      },
+      "protected_rows_by_first_action": {
+        "cleanup": 279,
+        "filter": 44,
+        "none": 188
+      },
+      "raw_sha256": {
+        "disassembly": "07953b728c53958ec0aeeb3ad904d820121176e8fcb5df3d35a4a34b74f693c2",
+        "starts": "d44293cc6b9a45744e98525eb3c7da47efe479f0b94a64cdb3ca8cff8c83fdd4",
+        "stubs": "b884ba991c2b213ba18060ea3c3686dbbaff01da7358d3a6adafc06917b171cb",
+        "unwind": "c9bfaa82edb3262eeb21a2cc0b732a436335121d3c3926fe9142fc12b918fe79"
+      },
+      "reached_branch_counts": {
+        "b": 1074,
+        "b.cond": 1279,
+        "bl": 1564,
+        "blr": 38,
+        "br": 6,
+        "cbnz": 173,
+        "cbz": 692,
+        "ret": 263,
+        "tbnz": 95,
+        "tbz": 85
+      },
+      "reached_lsda_owners": 94,
+      "stack_audit_sha256": "2036a37b62e07a1dff10e405eef1e0963e68d36d43bb9362a0c0a5172e733c34",
+      "with_landing_pads": {
+        "frontiers": {
+          "function_fallthrough": 162,
+          "indirect_branch": 6,
+          "indirect_call": 38,
+          "native_edge": 245,
+          "trap_or_system_control": 597,
+          "unsupported_instruction": 181
+        },
+        "functions": 279,
+        "graph_sha256": "a75d679f993219ff1957990374947d28d4bb4eead1823690c636ad95b0b1cb31",
+        "instructions": 31955
+      },
+      "worker_address": "0x1000026a4",
+      "worker_root": "resource_contract::workspace::worker"
+    },
+    "charged/portable": {
+      "additional_frontiers": {
+        "function_fallthrough": 56,
+        "native_edge": 64,
+        "trap_or_system_control": 176
+      },
+      "additional_native_sites": {
+        "__Unwind_Resume": 63,
+        "_pthread_mutexattr_destroy": 1
+      },
+      "binary_sha256": "cf00059102289b0fb62e9d32a13a32e331cbe82f2731f792418d16daa1085463",
+      "build_record_sha256": "b0376cc3a74afe871bcc1232b94925563cc66664ab60d6fe5b77704947c18424",
+      "fde_count": 608,
+      "image_binding_sha256": "60afcffb4d8964bcbfae4e11b92c13ca3e6832d9ecce589eb1b68f8841453d8b",
+      "landing_pad_seeds": 281,
+      "lsda_owners": 223,
+      "ordinary": {
+        "frontiers": {
+          "function_fallthrough": 109,
+          "indirect_branch": 6,
+          "indirect_call": 37,
+          "native_edge": 186,
+          "trap_or_system_control": 496,
+          "unsupported_instruction": 47
+        },
+        "functions": 270,
+        "graph_sha256": "f033cc89796ee40e5d4cc8a39b7216077f87126d131b07a429d82206fd43050d",
+        "instructions": 32273
+      },
+      "protected_rows_by_first_action": {
+        "cleanup": 279,
+        "filter": 49,
+        "none": 191
+      },
+      "raw_sha256": {
+        "disassembly": "6a3fadfe6613b458aba5842cfc7d44db9e5376514be912653e9a3d07c8282cc1",
+        "starts": "abc338c91c9c456d3434bcad1ee038f224d794154ef2398235501c3d04110787",
+        "stubs": "2356a17f0f1cbbe59eeda9c192286892d5724e88cd6fa6c8191053dee242cdbe",
+        "unwind": "88be046f5a0affa71d08ebb432cf5333ca6de3d82ce36e4a4a845e66bdc67085"
+      },
+      "reached_branch_counts": {
+        "b": 1073,
+        "b.cond": 1316,
+        "bl": 1605,
+        "blr": 37,
+        "br": 6,
+        "cbnz": 172,
+        "cbz": 691,
+        "ret": 265,
+        "tbnz": 95,
+        "tbz": 85
+      },
+      "reached_lsda_owners": 93,
+      "stack_audit_sha256": "66f25d906bb39842ab759e1dcb27c6b847430591a12af647a761a822392c5a47",
+      "with_landing_pads": {
+        "frontiers": {
+          "function_fallthrough": 165,
+          "indirect_branch": 6,
+          "indirect_call": 37,
+          "native_edge": 250,
+          "trap_or_system_control": 672,
+          "unsupported_instruction": 47
+        },
+        "functions": 281,
+        "graph_sha256": "29370c51657ab2c7be24a48e2e77cbf899dd4659817973d905ae816cbebb5a85",
+        "instructions": 33933
+      },
+      "worker_address": "0x1000026a4",
+      "worker_root": "resource_contract::workspace::worker"
+    }
+  }
+}

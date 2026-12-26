@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Peer-transport permissions and features are declared once by the Kotlin
+  client-android library, which this module exposes as an api dependency.
+-->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" />

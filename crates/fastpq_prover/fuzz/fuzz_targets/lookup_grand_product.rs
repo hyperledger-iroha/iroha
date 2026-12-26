@@ -1,7 +1,6 @@
 #![no_main]
 
 use arbitrary::{Arbitrary, Unstructured};
-use fastpq_isi::poseidon;
 use fastpq_prover::compute_lookup_grand_product;
 use libfuzzer_sys::fuzz_target;
 
@@ -44,12 +43,8 @@ impl<'a> Arbitrary<'a> for LookupEntry {
 }
 
 fn add_mod(a: u64, b: u64) -> u64 {
-    let sum = a.wrapping_add(b);
-    if sum >= GOLDILOCKS_MODULUS {
-        sum - GOLDILOCKS_MODULUS
-    } else {
-        sum
-    }
+    let sum = u128::from(a) + u128::from(b);
+    u64::try_from(sum % u128::from(GOLDILOCKS_MODULUS)).expect("mod reduction fits u64")
 }
 
 fn mul_mod(a: u64, b: u64) -> u64 {
@@ -64,16 +59,20 @@ fuzz_target!(|input: LookupInput| {
         .iter()
         .map(|entry| if entry.selector { 1 } else { 0 })
         .collect();
-    let witnesses: Vec<u64> = input.entries.iter().map(|entry| entry.witness).collect();
-    let result = compute_lookup_grand_product(&selectors, &witnesses, input.gamma);
-    let mut acc = 1u64;
-    let mut running = Vec::with_capacity(witnesses.len());
-    for (&selector, &witness) in selectors.iter().zip(witnesses.iter()) {
-        if selector != 0 {
-            acc = mul_mod(acc, add_mod(witness, input.gamma));
-        }
-        running.push(acc);
-    }
-    let expected = poseidon::hash_field_elements(&running);
+    let witnesses: Vec<u64> = input
+        .entries
+        .iter()
+        .map(|entry| entry.witness % GOLDILOCKS_MODULUS)
+        .collect();
+    let gamma = input.gamma % GOLDILOCKS_MODULUS;
+    let result = compute_lookup_grand_product(&selectors, &witnesses, gamma)
+        .expect("fuzz input constructs canonical equal-length lookup columns");
+    let expected = selectors
+        .iter()
+        .zip(witnesses.iter())
+        .filter(|(selector, _)| **selector != 0)
+        .fold(1, |accumulator, (_, witness)| {
+            mul_mod(accumulator, add_mod(*witness, gamma))
+        });
     assert_eq!(result, expected, "lookup accumulator drift");
 });

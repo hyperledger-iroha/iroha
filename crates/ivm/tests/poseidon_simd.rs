@@ -1,66 +1,40 @@
+//! SIMD and scalar parity against the independently selected parameter banks.
 #![cfg(feature = "ivm_zk_tests")]
 use halo2curves::{
     bn256::Fr,
     ff::{Field, PrimeField},
 };
 use ivm::{poseidon2, poseidon2_simd, poseidon6, poseidon6_simd, simd_bits};
-use poseidon_primitives::poseidon::primitives::Spec;
+#[path = "../../../fixtures/poseidon/reader.rs"]
+mod reference;
 
-#[derive(Debug)]
-struct TestSpec;
-
-impl poseidon_primitives::poseidon::primitives::Spec<Fr, 6, 5> for TestSpec {
-    fn full_rounds() -> usize {
-        8
-    }
-    fn partial_rounds() -> usize {
-        56
-    }
-    fn sbox(val: Fr) -> Fr {
-        val.pow_vartime([5])
-    }
-    fn secure_mds() -> usize {
-        0
-    }
+fn captured<const W: usize, const R: usize>(text: &str) -> ([[Fr; W]; R], [[Fr; W]; W]) {
+    let (rounds, mds) = reference::parameters::<W, R>(text);
+    let field = |bytes: [u8; 32]| Fr::from_repr(bytes.into()).expect("canonical reference field");
+    (
+        rounds.map(|row| row.map(field)),
+        mds.map(|row| row.map(field)),
+    )
 }
-
-impl poseidon_primitives::poseidon::primitives::Spec<Fr, 3, 2> for TestSpec {
-    fn full_rounds() -> usize {
-        8
-    }
-    fn partial_rounds() -> usize {
-        56
-    }
-    fn sbox(val: Fr) -> Fr {
-        val.pow_vartime([5])
-    }
-    fn secure_mds() -> usize {
-        0
-    }
-}
-
 fn fr_to_u64(f: Fr) -> u64 {
     let repr = f.to_repr();
     let b = repr.as_ref();
     u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
 }
-
 const POSEIDON2_VECTORS: &[(u64, u64, u64)] = &[
-    (0, 0, 0x541b_c08e_21ea_84d9),
-    (1, 0, 0xf0e5_b216_08c2_4308),
-    (0, 1, 0x70c2_d9e7_d478_7f50),
-    (1, 1, 0x6ce7_51f5_2456_cdf3),
-    (u64::MAX, u64::MAX, 0x2a3b_041a_8625_f023),
+    (0, 0, 0x291e_f55c_ed50_4e95),
+    (1, 0, 0x7e84_e466_0f9c_8602),
+    (0, 1, 0xbe23_3ae4_87cc_493c),
+    (1, 1, 0xc129_be07_2c4b_4483),
+    (u64::MAX, u64::MAX, 0xc389_da81_dbdd_ae68),
 ];
-
 const POSEIDON6_VECTORS: &[([u64; 6], u64)] = &[
-    ([0, 0, 0, 0, 0, 0], 0x6300_6c10_f267_d188),
-    ([1, 2, 3, 4, 5, 6], 0xe56f_9ee6_b038_389a),
-    ([1, 0, 0, 0, 0, 0], 0xd8c9_b0fc_f749_9786),
-    ([0, 1, 0, 0, 0, 0], 0x819b_7cdd_1631_9d0f),
-    ([u64::MAX; 6], 0xe4f4_13ec_7ee9_62ad),
+    ([0, 0, 0, 0, 0, 0], 0xb528_4c49_a2aa_43dd),
+    ([1, 2, 3, 4, 5, 6], 0xea55_3770_3da8_51ec),
+    ([1, 0, 0, 0, 0, 0], 0x4412_6d18_7028_4f85),
+    ([0, 1, 0, 0, 0, 0], 0x741c_dca6_d198_88b3),
+    ([u64::MAX; 6], 0x732e_c89a_4e97_2a38),
 ];
-
 #[test]
 fn test_poseidon2_simd_matches_scalar() {
     if simd_bits() <= 64 {
@@ -72,7 +46,6 @@ fn test_poseidon2_simd_matches_scalar() {
     let scalar = poseidon2(a, b);
     assert_eq!(simd, scalar);
 }
-
 #[test]
 fn test_poseidon6_simd_matches_scalar() {
     if simd_bits() <= 64 {
@@ -83,12 +56,11 @@ fn test_poseidon6_simd_matches_scalar() {
     let scalar = poseidon6(inputs);
     assert_eq!(simd, scalar);
 }
-
 #[test]
 fn test_poseidon6_first_round() {
     use ivm::bn254_vec::{self as field_vec, FieldElem};
     let inputs = [1u64, 2, 3, 4, 5, 6];
-    let (rc, mds, _) = <TestSpec as Spec<Fr, 6, 5>>::constants();
+    let (rc, mds) = captured::<6, 68>(include_str!("../../../fixtures/poseidon/bn254-w6-rp60.hex"));
     let mut st = [
         FieldElem::from_fr(Fr::from(1u64)),
         FieldElem::from_fr(Fr::from(2u64)),
@@ -116,10 +88,9 @@ fn test_poseidon6_first_round() {
         ns[i] = acc;
     }
     st = ns;
-
     let mut scalar = inputs.map(Fr::from);
     for i in 0..6 {
-        scalar[i] = <TestSpec as Spec<Fr, 6, 5>>::sbox(scalar[i] + rc[0][i]);
+        scalar[i] = (scalar[i] + rc[0][i]).pow_vartime([5]);
     }
     let mut ns2 = [Fr::ZERO; 6];
     for i in 0..6 {
@@ -132,14 +103,20 @@ fn test_poseidon6_first_round() {
         assert_eq!(st[i].to_fr(), scalar[i]);
     }
 }
-
 #[test]
 fn test_poseidon6_full_permutation() {
     let inputs = [1u64, 2, 3, 4, 5, 6];
-    let (rc, mds, _) = <TestSpec as Spec<Fr, 6, 5>>::constants();
-    let mut state = inputs.map(Fr::from);
-    let rf_half = <TestSpec as Spec<Fr, 6, 5>>::full_rounds() / 2;
-    let rp = <TestSpec as Spec<Fr, 6, 5>>::partial_rounds();
+    let (rc, mds) = captured::<6, 68>(include_str!("../../../fixtures/poseidon/bn254-w6-rp60.hex"));
+    let mut state = [
+        Fr::from_u128(6_u128 << 64),
+        Fr::from(inputs[0]),
+        Fr::from(inputs[1]),
+        Fr::from(inputs[2]),
+        Fr::from(inputs[3]),
+        Fr::from(inputs[4]),
+    ];
+    let rf_half = 8 / 2;
+    let rp = 60;
     let apply_mds = |s: &mut [Fr; 6]| {
         let mut out = [Fr::ZERO; 6];
         for i in 0..6 {
@@ -149,31 +126,35 @@ fn test_poseidon6_full_permutation() {
         }
         *s = out;
     };
-    for r in 0..rf_half {
-        for i in 0..6 {
-            state[i] = <TestSpec as Spec<Fr, 6, 5>>::sbox(state[i] + rc[r][i]);
+    for block in 0..2 {
+        if block == 1 {
+            state[1] += Fr::from(inputs[5]);
         }
-        apply_mds(&mut state);
-    }
-    for r in 0..rp {
-        let idx = rf_half + r;
-        for i in 0..6 {
-            state[i] += rc[idx][i];
+        for round_constants in rc.iter().take(rf_half) {
+            for i in 0..6 {
+                state[i] = (state[i] + round_constants[i]).pow_vartime([5]);
+            }
+            apply_mds(&mut state);
         }
-        state[0] = <TestSpec as Spec<Fr, 6, 5>>::sbox(state[0]);
-        apply_mds(&mut state);
-    }
-    for r in 0..rf_half {
-        let idx = rf_half + rp + r;
-        for i in 0..6 {
-            state[i] = <TestSpec as Spec<Fr, 6, 5>>::sbox(state[i] + rc[idx][i]);
+        for r in 0..rp {
+            let idx = rf_half + r;
+            for i in 0..6 {
+                state[i] += rc[idx][i];
+            }
+            state[0] = (state[0]).pow_vartime([5]);
+            apply_mds(&mut state);
         }
-        apply_mds(&mut state);
+        for r in 0..rf_half {
+            let idx = rf_half + rp + r;
+            for i in 0..6 {
+                state[i] = (state[i] + rc[idx][i]).pow_vartime([5]);
+            }
+            apply_mds(&mut state);
+        }
     }
-    let expected = fr_to_u64(state[0]);
+    let expected = fr_to_u64(state[1]);
     assert_eq!(poseidon6(inputs), expected);
 }
-
 #[test]
 fn test_poseidon2_vectors() {
     for &(a, b, expected) in POSEIDON2_VECTORS {
@@ -182,16 +163,11 @@ fn test_poseidon2_vectors() {
         assert_eq!(simd, expected);
     }
 }
-
 #[cfg(feature = "cuda")]
 #[test]
 fn test_poseidon2_cuda_vectors() {
     if !ivm::cuda_available() {
         eprintln!("CUDA hardware unavailable; skipping Poseidon2 parity test");
-        return;
-    }
-    if ivm::GpuManager::shared().is_none() {
-        eprintln!("Failed to initialize GpuManager; skipping Poseidon2 CUDA test");
         return;
     }
     for &(a, b, expected) in POSEIDON2_VECTORS {
@@ -204,16 +180,11 @@ fn test_poseidon2_cuda_vectors() {
         }
     }
 }
-
 #[cfg(feature = "cuda")]
 #[test]
 fn test_poseidon6_cuda_vectors() {
     if !ivm::cuda_available() {
         eprintln!("CUDA hardware unavailable; skipping Poseidon6 parity test");
-        return;
-    }
-    if ivm::GpuManager::shared().is_none() {
-        eprintln!("Failed to initialize GpuManager; skipping Poseidon6 CUDA test");
         return;
     }
     for &(inputs, expected) in POSEIDON6_VECTORS {
@@ -226,7 +197,6 @@ fn test_poseidon6_cuda_vectors() {
         }
     }
 }
-
 #[test]
 fn test_poseidon6_vectors() {
     for &(inputs, expected) in POSEIDON6_VECTORS {
@@ -235,13 +205,12 @@ fn test_poseidon6_vectors() {
         assert_eq!(simd, expected);
     }
 }
-
 #[test]
 fn test_poseidon2_first_round() {
     use ivm::bn254_vec::{self as field_vec, FieldElem};
     let a = 1u64;
     let b = 2u64;
-    let (rc, mds, _) = <TestSpec as Spec<Fr, 3, 2>>::constants();
+    let (rc, mds) = captured::<3, 65>(include_str!("../../../fixtures/poseidon/bn254-w3-rp57.hex"));
     let mut st = [
         FieldElem::from_fr(Fr::from(a)),
         FieldElem::from_fr(Fr::from(b)),
@@ -266,10 +235,9 @@ fn test_poseidon2_first_round() {
         ns[i] = acc;
     }
     st = ns;
-
     let mut scalar = [Fr::from(a), Fr::from(b), Fr::ZERO];
     for i in 0..3 {
-        scalar[i] = <TestSpec as Spec<Fr, 3, 2>>::sbox(scalar[i] + rc[0][i]);
+        scalar[i] = (scalar[i] + rc[0][i]).pow_vartime([5]);
     }
     let mut ns2 = [Fr::ZERO; 3];
     for i in 0..3 {
@@ -282,7 +250,6 @@ fn test_poseidon2_first_round() {
         assert_eq!(st[i].to_fr(), scalar[i]);
     }
 }
-
 #[test]
 fn test_poseidon2_many_matches_scalar() {
     let inputs = [
@@ -290,13 +257,13 @@ fn test_poseidon2_many_matches_scalar() {
         (1u64, 2u64),
         (u64::MAX, 0x1234_5678_9abc_def0),
     ];
-    let outputs = ivm::poseidon2_many(&inputs);
+    let mut outputs = [0; 3];
+    assert!(ivm::poseidon2_many_into(&inputs, &mut outputs));
     assert_eq!(outputs.len(), inputs.len());
     for ((a, b), result) in inputs.iter().copied().zip(outputs.iter()) {
         assert_eq!(*result, ivm::poseidon2(a, b));
     }
 }
-
 #[test]
 fn test_poseidon6_many_matches_scalar() {
     let inputs = [
@@ -304,9 +271,21 @@ fn test_poseidon6_many_matches_scalar() {
         [1u64, 2, 3, 4, 5, 6],
         [0x0123_4567_89ab_cdef, 0x0fed_cba9_8765_4321, 7, 8, 9, 10],
     ];
-    let outputs = ivm::poseidon6_many(&inputs);
+    let mut outputs = [0; 3];
+    assert!(ivm::poseidon6_many_into(&inputs, &mut outputs));
     assert_eq!(outputs.len(), inputs.len());
     for (input, result) in inputs.iter().copied().zip(outputs.iter()) {
         assert_eq!(*result, ivm::poseidon6(input));
     }
+}
+
+#[test]
+fn poseidon_batch_shapes_preserve_caller_storage() {
+    let mut untouched = [0xa5];
+    assert!(!ivm::poseidon2_many_into(&[(1, 2); 2], &mut untouched));
+    assert_eq!(untouched, [0xa5]);
+    assert!(!ivm::poseidon6_many_into(&[[1; 6]; 2], &mut untouched));
+    assert_eq!(untouched, [0xa5]);
+    assert!(ivm::poseidon2_many_into(&[], &mut []));
+    assert!(ivm::poseidon6_many_into(&[], &mut []));
 }

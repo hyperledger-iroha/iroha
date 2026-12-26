@@ -1,5 +1,7 @@
 package org.hyperledger.iroha.sdk.client
 
+import org.hyperledger.iroha.sdk.client.transport.HttpTransportScope
+
 import java.io.IOException
 import java.net.URI
 import java.net.URLEncoder
@@ -30,18 +32,23 @@ import org.hyperledger.iroha.sdk.client.transport.TransportResponse
  * implementation) and exposes helper builders for per-request overrides so SDK consumers can issue
  * binary Norito RPC payloads alongside the REST pipeline flows.
  */
-class NoritoRpcClient private constructor(builder: Builder) {
+class NoritoRpcClient private constructor(builder: Builder) : AutoCloseable {
+    /** Cancels this client's calls; an injected executor remains application-owned. */
+    override fun close() { transportExecutor.close() }
+
 
     private val baseUri: URI = builder.baseUri
+    private val allowLocalDevelopmentHttp: Boolean = builder.allowLocalDevelopmentHttp
     private val timeout: Duration? = builder.timeout
     private val defaultHeaders: Map<String, String> = LinkedHashMap(builder.defaultHeaders).toMap()
     private val telemetryOptions: TelemetryOptions = builder.telemetryOptions ?: TelemetryOptions.disabled()
     private val telemetrySink: TelemetrySink? = builder.telemetrySink
     private val networkContextProvider: NetworkContextProvider = builder.networkContextProvider ?: NetworkContextProvider.disabled()
     private val deviceProfileProvider: DeviceProfileProvider = builder.deviceProfileProvider ?: DeviceProfileProvider.disabled()
-    private val transportExecutor: HttpTransportExecutor = builder.transportExecutor ?: PlatformHttpTransportExecutor.createDefault()
+    private val transportExecutor: HttpTransportExecutor = HttpTransportScope.create(builder.transportExecutor)
     private val observers: List<ClientObserver>
     private val flowController: NoritoRpcFlowController = builder.flowController ?: NoritoRpcFlowController.unlimited()
+    private val wireFormatPreference: WireFormatPreference = builder.wireFormatPreference
     private val deviceProfileEmitted = AtomicBoolean(false)
 
     init {
@@ -53,6 +60,8 @@ class NoritoRpcClient private constructor(builder: Builder) {
     }
 
     fun baseUri(): URI = baseUri
+
+    fun wireFormatPreference(): WireFormatPreference = wireFormatPreference
 
     fun call(path: String, payload: ByteArray?): ByteArray = call(path, payload, null)
 
@@ -66,6 +75,7 @@ class NoritoRpcClient private constructor(builder: Builder) {
             target,
             mergedHeaders,
             payload,
+            allowLocalDevelopmentHttp = allowLocalDevelopmentHttp,
         )
         val requestBuilder = TransportRequest.builder().setUri(target).setMethod(resolved.method)
         val requestTimeout = pickTimeout(resolved.timeout)
@@ -85,7 +95,7 @@ class NoritoRpcClient private constructor(builder: Builder) {
                 val elapsedMillis = elapsedMillis(startNano)
                 if (response.statusCode < 200 || response.statusCode >= 300) {
                     val message = "Norito RPC request failed with status ${response.statusCode}" +
-                        if (response.body.isEmpty()) "" else ": ${String(response.body, StandardCharsets.UTF_8)}"
+                        responseBodyDetail(response.body)
                     val error = NoritoRpcException(message)
                     notifyFailure(request, error)
                     emitRpcCallTelemetry(request, response.statusCode, "failure", error.javaClass.simpleName, elapsedMillis)
@@ -185,7 +195,7 @@ class NoritoRpcClient private constructor(builder: Builder) {
         val merged = LinkedHashMap(defaultHeaders)
         options.headers.forEach { (k, v) -> merged[k] = v }
         if (findHeader(merged, "Content-Type") == null) merged["Content-Type"] = DEFAULT_CONTENT_TYPE
-        applyAcceptHeader(merged, options)
+        applyAcceptHeader(merged, options, wireFormatPreference)
         return merged
     }
 
@@ -203,6 +213,7 @@ class NoritoRpcClient private constructor(builder: Builder) {
 
     class Builder internal constructor() {
         internal var baseUri: URI = URI.create("http://localhost:8080")
+        internal var allowLocalDevelopmentHttp: Boolean = false
         internal var timeout: Duration? = Duration.ofSeconds(10)
         internal val defaultHeaders = LinkedHashMap<String, String>()
         internal var telemetryOptions: TelemetryOptions? = TelemetryOptions.disabled()
@@ -212,8 +223,17 @@ class NoritoRpcClient private constructor(builder: Builder) {
         internal var transportExecutor: HttpTransportExecutor? = null
         internal val observers = ArrayList<ClientObserver>()
         internal var flowController: NoritoRpcFlowController? = NoritoRpcFlowController.unlimited()
+        internal var wireFormatPreference: WireFormatPreference = WireFormatPreference.NORITO_PREFERRED
 
         fun setBaseUri(baseUri: URI): Builder { this.baseUri = baseUri; return this }
+
+        /**
+         * Allow credentialed HTTP to the same loopback or private IPv4 origin; disabled by default.
+         * See [ClientConfig.Builder.setAllowLocalDevelopmentHttp] for the allowed address ranges.
+         */
+        fun setAllowLocalDevelopmentHttp(allow: Boolean): Builder = apply {
+            this.allowLocalDevelopmentHttp = allow
+        }
         fun setTimeout(timeout: Duration?): Builder { this.timeout = if (timeout == null) null else if (timeout.isNegative) Duration.ZERO else timeout; return this }
         fun putDefaultHeader(name: String, value: String): Builder { defaultHeaders[name] = value; return this }
         fun defaultHeaders(headers: Map<String, String>?): Builder { defaultHeaders.clear(); headers?.forEach { (k, v) -> putDefaultHeader(k, v) }; return this }
@@ -226,11 +246,12 @@ class NoritoRpcClient private constructor(builder: Builder) {
         fun observers(observers: List<ClientObserver>?): Builder { this.observers.clear(); observers?.forEach { addObserver(it) }; return this }
         fun setFlowController(flowController: NoritoRpcFlowController): Builder { this.flowController = flowController; return this }
         fun setMaxConcurrentRequests(maxConcurrentRequests: Int): Builder { this.flowController = NoritoRpcFlowController.semaphore(maxConcurrentRequests); return this }
+        fun setWireFormatPreference(preference: WireFormatPreference): Builder { this.wireFormatPreference = preference; return this }
         fun build(): NoritoRpcClient = NoritoRpcClient(this)
     }
 
     companion object {
-        const val DEFAULT_ACCEPT = "application/x-norito"
+        @JvmField val DEFAULT_ACCEPT: String = WireFormatPreference.NORITO_PREFERRED.acceptHeader()
         private const val DEFAULT_CONTENT_TYPE = "application/x-norito"
         private const val RPC_CALL_SIGNAL = "android.norito_rpc.call"
         private const val REDACTION_FAILURE_SIGNAL = "android.telemetry.redaction.failure"
@@ -242,10 +263,21 @@ class NoritoRpcClient private constructor(builder: Builder) {
         private fun resolveMethod(request: TransportRequest?): String = request?.method ?: ""
         private fun resolveAuthority(request: TransportRequest?): String {
             if (request == null) return ""
-            val uri = request.uri
-            if (uri != null && uri.authority != null) return uri.authority.trim()
+            val authority = request.uri.authority
+            if (authority != null) return authority.trim()
             val hosts = request.headers["Host"]
             return if (hosts.isNullOrEmpty()) "" else hosts[0].trim()
+        }
+
+        private fun responseBodyDetail(body: ByteArray): String {
+            if (body.isEmpty()) return ""
+            val text = String(body, StandardCharsets.UTF_8).trim()
+            if (text.isNotEmpty() && text.all { !it.isISOControl() || it == '\n' || it == '\r' || it == '\t' }) {
+                return ": $text"
+            }
+            val limit = minOf(body.size, 256)
+            val hex = body.copyOfRange(0, limit).joinToString("") { "%02x".format(it.toInt() and 0xff) }
+            return if (body.size > limit) ": body_hex=$hex..." else ": body_hex=$hex"
         }
 
         private fun findHeader(headers: Map<String, String>, needle: String): String? {
@@ -253,23 +285,31 @@ class NoritoRpcClient private constructor(builder: Builder) {
             return null
         }
 
-        private fun applyAcceptHeader(headers: MutableMap<String, String>, options: NoritoRpcRequestOptions) {
+        private fun applyAcceptHeader(
+            headers: MutableMap<String, String>,
+            options: NoritoRpcRequestOptions,
+            wireFormatPreference: WireFormatPreference
+        ) {
             if (options.acceptConfigured) {
                 val currentKey = findHeader(headers, "Accept")
                 if (options.accept == null) { if (currentKey != null) headers.remove(currentKey) }
                 else { if (currentKey != null) headers[currentKey] = options.accept else headers["Accept"] = options.accept }
                 return
             }
-            if (findHeader(headers, "Accept") == null) headers["Accept"] = DEFAULT_ACCEPT
+            if (findHeader(headers, "Accept") == null) headers["Accept"] = wireFormatPreference.acceptHeader()
         }
 
         private fun appendQueryParameters(target: URI, params: Map<String, String>): URI {
             if (params.isEmpty()) return target
-            val builder = StringBuilder(target.toString())
+            val targetText = target.toString()
+            val fragmentIndex = targetText.indexOf('#').let { if (it >= 0) it else targetText.length }
+            val builder = StringBuilder(targetText.length + 1)
+                .append(targetText, 0, fragmentIndex)
             val query = encodeQuery(params)
-            if (target.query == null || target.query.isEmpty()) builder.append(if (target.toString().contains("?")) "&" else "?")
+            if (target.query == null || target.query.isEmpty()) builder.append(if (builder.indexOf("?") >= 0) "&" else "?")
             else builder.append("&")
             builder.append(query)
+            builder.append(targetText, fragmentIndex, targetText.length)
             return URI.create(builder.toString())
         }
 

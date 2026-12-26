@@ -1,51 +1,141 @@
 {
-  "abi_hash": "hash:BA1786031C3D0CDBD607DEBDAE1CC611A0807BF9CF49ED349A0632855724969F#FBDF",
+  "seiyaku_name": "SmokeTransfer",
+  "code_hash": "hash:8CA34C81BF36FABC28BD6942EE4BD43F682AE55036468FBAB4592D542B201AE9#571B",
+  "abi_hash": "hash:53704F53D8CA5EEF21077F3F678B89DCD3D248A7AD25EB5E33514743DCD72CA5#10A5",
+  "compiler_fingerprint": "kotodama_lang/2.0.0-rc.2.0",
+  "features_bitmap": 0,
   "access_set_hints": {
     "read_keys": [
-      "account:sorauﾛ1Npﾃﾕヱﾇq11pｳﾘ2ｱ5ﾇｦiCJKjRﾔzｷNMNﾆｹﾕPCｳﾙFvｵE9LBLB",
-      "account:34mSYnDgbaJM58rbLoif4Tkp7G8X4sSLRQ1VuDM4Xa7fZaxbUxK4ydX8eWfvieLgT3j8iJF4K",
-      "61CtjvNd9T3THAR65GsMVHr82Bjc",
-      "61CtjvNd9T3THAR65GsMVHr82Bjc#34mSYnDgbaJM58rbLoif4Tkp7G8X4sSLRQ1VuDM4Xa7fZaxbUxK4ydX8eWfvieLgT3j8iJF4K",
-      "asset_def:61CtjvNd9T3THAR65GsMVHr82Bjc",
-      "domain:wonderland"
+      "account:soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
+      "account:soraQﾌaHｲﾇｷﾀZQMｻDA6aﾔｸ7ｹｾBCBwL87ﾂﾋyﾙ8vDﾚAmrbXP4QﾙｻSｹｦﾗxﾅS56rVb7KCP25P",
+      "asset:*",
+      "asset:61CtjvNd9T3THAR65GsMVHr82Bjc#soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
+      "asset:61CtjvNd9T3THAR65GsMVHr82Bjc#soraQﾌaHｲﾇｷﾀZQMｻDA6aﾔｸ7ｹｾBCBwL87ﾂﾋyﾙ8vDﾚAmrbXP4QﾙｻSｹｦﾗxﾅS56rVb7KCP25P",
+      "asset_def:*",
+      "asset_def:61CtjvNd9T3THAR65GsMVHr82Bjc"
     ],
     "write_keys": [
-      "61CtjvNd9T3THAR65GsMVHr82Bjc",
-      "61CtjvNd9T3THAR65GsMVHr82Bjc#34mSYnDgbaJM58rbLoif4Tkp7G8X4sSLRQ1VuDM4Xa7fZaxbUxK4ydX8eWfvieLgT3j8iJF4K"
-    ]
+      "asset:*",
+      "asset:61CtjvNd9T3THAR65GsMVHr82Bjc#soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
+      "asset:61CtjvNd9T3THAR65GsMVHr82Bjc#soraQﾌaHｲﾇｷﾀZQMｻDA6aﾔｸ7ｹｾBCBwL87ﾂﾋyﾙ8vDﾚAmrbXP4QﾙｻSｹｦﾗxﾅS56rVb7KCP25P"
+    ],
+    "dynamic_reads": [],
+    "dynamic_writes": []
   },
-  "code_hash": "hash:C380105D1E36B2C00052E51B829FC1226C8769FA134B4C58BAEAB7B3AD458929#18E6",
-  "compiler_fingerprint": null,
+  "permissions": [
+    {
+      "name": "Admin",
+      "scope": {
+        "kind": "Instance",
+        "value": null
+      }
+    }
+  ],
+  "events": [],
   "entrypoints": [
     {
-      "access_hints_complete": true,
-      "access_hints_skipped": [
-        
-      ],
+      "name": "main",
       "kind": {
-        "kind": "Public",
+        "kind": "Kotoage",
         "value": null
       },
-      "name": "main",
-      "permission": "Admin",
+      "params": [],
+      "argument_schema": null,
+      "return_type": "()",
+      "return_schema": {
+        "nodes": [
+          {
+            "kind": "Unit",
+            "value": null
+          }
+        ]
+      },
+      "authorization": {
+        "kind": "Permission",
+        "value": "Admin"
+      },
       "read_keys": [
-        "61CtjvNd9T3THAR65GsMVHr82Bjc",
-        "account:sorauﾛ1Npﾃﾕヱﾇq11pｳﾘ2ｱ5ﾇｦiCJKjRﾔzｷNMNﾆｹﾕPCｳﾙFvｵE9LBLB",
-        "domain:wonderland",
+        "asset:*",
+        "asset:61CtjvNd9T3THAR65GsMVHr82Bjc#soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
+        "account:soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
+        "asset_def:*",
         "asset_def:61CtjvNd9T3THAR65GsMVHr82Bjc",
-        "61CtjvNd9T3THAR65GsMVHr82Bjc#34mSYnDgbaJM58rbLoif4Tkp7G8X4sSLRQ1VuDM4Xa7fZaxbUxK4ydX8eWfvieLgT3j8iJF4K",
-        "account:34mSYnDgbaJM58rbLoif4Tkp7G8X4sSLRQ1VuDM4Xa7fZaxbUxK4ydX8eWfvieLgT3j8iJF4K"
-      ],
-      "triggers": [
-        
+        "asset:61CtjvNd9T3THAR65GsMVHr82Bjc#soraQﾌaHｲﾇｷﾀZQMｻDA6aﾔｸ7ｹｾBCBwL87ﾂﾋyﾙ8vDﾚAmrbXP4QﾙｻSｹｦﾗxﾅS56rVb7KCP25P",
+        "account:soraQﾌaHｲﾇｷﾀZQMｻDA6aﾔｸ7ｹｾBCBwL87ﾂﾋyﾙ8vDﾚAmrbXP4QﾙｻSｹｦﾗxﾅS56rVb7KCP25P"
       ],
       "write_keys": [
-        "61CtjvNd9T3THAR65GsMVHr82Bjc",
-        "61CtjvNd9T3THAR65GsMVHr82Bjc#34mSYnDgbaJM58rbLoif4Tkp7G8X4sSLRQ1VuDM4Xa7fZaxbUxK4ydX8eWfvieLgT3j8iJF4K"
+        "asset:*",
+        "asset:61CtjvNd9T3THAR65GsMVHr82Bjc#soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
+        "asset:61CtjvNd9T3THAR65GsMVHr82Bjc#soraQﾌaHｲﾇｷﾀZQMｻDA6aﾔｸ7ｹｾBCBwL87ﾂﾋyﾙ8vDﾚAmrbXP4QﾙｻSｹｦﾗxﾅS56rVb7KCP25P"
+      ],
+      "access_hints_complete": true,
+      "access_hints_skipped": [],
+      "triggers": []
+    }
+  ],
+  "states": [],
+  "error_types": [
+    {
+      "identity": "kotodama::ListError",
+      "variants": [
+        {
+          "name": "IndexOutOfBounds",
+          "code": 1
+        },
+        {
+          "name": "CapacityExceeded",
+          "code": 2
+        }
+      ]
+    },
+    {
+      "identity": "kotodama::NumericError",
+      "variants": [
+        {
+          "name": "MantissaOverflow",
+          "code": 1
+        },
+        {
+          "name": "ScaleOverflow",
+          "code": 2
+        },
+        {
+          "name": "DivisionByZero",
+          "code": 3
+        },
+        {
+          "name": "RepeatingDecimal",
+          "code": 4
+        },
+        {
+          "name": "ExactDivisionScaleOverflow",
+          "code": 5
+        },
+        {
+          "name": "InvalidScale",
+          "code": 6
+        },
+        {
+          "name": "InexactConversion",
+          "code": 7
+        },
+        {
+          "name": "NegativeQuantity",
+          "code": 8
+        },
+        {
+          "name": "QuantityUnderflow",
+          "code": 9
+        },
+        {
+          "name": "NegativeSquareRoot",
+          "code": 13
+        }
       ]
     }
   ],
-  "features_bitmap": null,
+  "enum_types": [],
+  "error_messages": null,
   "kotoba": null,
   "provenance": null
 }

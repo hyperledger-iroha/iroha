@@ -1,0 +1,396 @@
+{
+  "host": "Apple M4 Max, 16 CPU cores, 128 GiB RAM",
+  "rustc": "1.99.1",
+  "daemon_profile": "dev",
+  "harness_profile": "test",
+  "observed_checkout_head": "b96fa159fced424a8d989529ddcef5823b8ddd39",
+  "daemon_sha256": "19ac38ac864d85f443d5cb2625812f4451a3b2d60370eb88329cb244f01b24fc",
+  "cli_sha256": "b9d88c0aa284b6939bb7cc16158a9366d8834dcc4267346ddae64328746912c3",
+  "functional": {
+    "harness_sha256": "7a96d3d8d55e47db36c3654defbf3f2f388eee076bd3218927d1f09852c3a47e",
+    "certified": {
+      "height": 3,
+      "block": "718a38947885eb9b14cf03a169307389392f807b3235b8ddddf953445267c9f3",
+      "k": 4,
+      "width": 6,
+      "stripes": 1
+    },
+    "held": {
+      "height": 3,
+      "block": "718a38947885eb9b14cf03a169307389392f807b3235b8ddddf953445267c9f3",
+      "pid": 66955,
+      "acquisition": 1,
+      "k": 4,
+      "stripes": 1,
+      "admitted": 3,
+      "withheld_index": 4
+    },
+    "recovered": {
+      "height": 3,
+      "block": "718a38947885eb9b14cf03a169307389392f807b3235b8ddddf953445267c9f3",
+      "pid": 66955,
+      "acquisition": 1,
+      "prefix_rows": 3,
+      "released_index": 4,
+      "release_to_applied_us": 385729
+    },
+    "events": [
+      {
+        "message": "sumeragi payload row admitted",
+        "acquisition": 1,
+        "index": 0
+      },
+      {
+        "message": "sumeragi payload row admitted",
+        "acquisition": 1,
+        "index": 1
+      },
+      {
+        "message": "sumeragi payload row admitted",
+        "acquisition": 1,
+        "index": 2
+      },
+      {
+        "message": "sumeragi payload row admitted",
+        "acquisition": 1,
+        "index": 4
+      },
+      {
+        "message": "sumeragi payload custody verified",
+        "acquisition": 1
+      },
+      {
+        "message": "sumeragi block applied"
+      }
+    ],
+    "transcript_sha256": "937737bd883fe115ec693eed5d2781284ed7bbcb6e26772b007c2e51123c1540",
+    "observer_log_sha256": "948627fc4dc77f8a5e0c748ee220ba116828dce0d08e30a8570a87ab31b0b7b0"
+  },
+  "limits": {
+    "repairs": 8,
+    "p95_release_to_applied_us": 10000000,
+    "per_process_rss_bytes": 8589934592,
+    "sample_interval_ms": 250,
+    "max_sample_gap_ms": 1000
+  },
+  "workloads": [
+    {
+      "harness_sha256": "7a96d3d8d55e47db36c3654defbf3f2f388eee076bd3218927d1f09852c3a47e",
+      "sampler": "Darwin ps",
+      "observer_pid": 72232,
+      "observer_run": 2,
+      "blocks": [
+        {
+          "height": 3,
+          "block": "1d70f57243334a6b12a4acba211bda2fb1de881408bd18f928a17d898ecb32e1",
+          "metadata_bytes": 16384,
+          "metadata_blake3": "3397f82d19103c563a88a2a2ed8a30c6925e39fbe667b6a54678de4d0c799a4a",
+          "payload_bytes": 17925,
+          "k": 4,
+          "width": 6,
+          "stripes": 1,
+          "terminal_row_bytes": 4482,
+          "acquisition": 1,
+          "release_to_applied_us": 311937
+        },
+        {
+          "height": 4,
+          "block": "27749bbc0e5ca963fe3a2ae18bd86527c84c7b902f95794d279a60bd191c7f37",
+          "metadata_bytes": 16384,
+          "metadata_blake3": "3f4609de1f12809331e887c8c32cd7b1f84f788c3df1b4233554de4b7a5839ec",
+          "payload_bytes": 17925,
+          "k": 4,
+          "width": 6,
+          "stripes": 1,
+          "terminal_row_bytes": 4482,
+          "acquisition": 2,
+          "release_to_applied_us": 354465
+        },
+        {
+          "height": 5,
+          "block": "2e6a62e016f5f6d4613f66529b15a15ecc014348013949bb979db7f96aa0ed55",
+          "metadata_bytes": 16384,
+          "metadata_blake3": "900610c1e251aeecf77298bcacffed2a882bef27f2fa99ef1f3cfe091280d82c",
+          "payload_bytes": 17925,
+          "k": 4,
+          "width": 6,
+          "stripes": 1,
+          "terminal_row_bytes": 4482,
+          "acquisition": 3,
+          "release_to_applied_us": 310879
+        },
+        {
+          "height": 6,
+          "block": "5168aca71df7be626836ce338cae4de8e0113739824b57b3f6c4c14f2a290747",
+          "metadata_bytes": 16384,
+          "metadata_blake3": "c34e4319d3a7183ce6bbb0006c87409113c70a434c570d7615108eda31a3f9f4",
+          "payload_bytes": 17925,
+          "k": 4,
+          "width": 6,
+          "stripes": 1,
+          "terminal_row_bytes": 4482,
+          "acquisition": 4,
+          "release_to_applied_us": 428978
+        },
+        {
+          "height": 7,
+          "block": "8127eca1a59940c7257a684fa45b1575fe9ed921dcade8d8d63885d2323738fb",
+          "metadata_bytes": 16384,
+          "metadata_blake3": "d69be7e376b8852f1be99471a92ad5cbda402a238127cc964047907c2be5c414",
+          "payload_bytes": 17925,
+          "k": 4,
+          "width": 6,
+          "stripes": 1,
+          "terminal_row_bytes": 4482,
+          "acquisition": 5,
+          "release_to_applied_us": 413224
+        },
+        {
+          "height": 8,
+          "block": "4fffad539df71ae28bd2ae90e2275e34626aa2352118d3f243f18dcf7179ce3b",
+          "metadata_bytes": 16384,
+          "metadata_blake3": "0e7b2738d43aaf7a4218169c3d5aee745c9faabf456042f529b960a80ffaa8dd",
+          "payload_bytes": 17925,
+          "k": 4,
+          "width": 6,
+          "stripes": 1,
+          "terminal_row_bytes": 4482,
+          "acquisition": 6,
+          "release_to_applied_us": 346984
+        },
+        {
+          "height": 9,
+          "block": "2a03c217f45e1959f598c5c95386315c0587b21645c419fe2924114bc46c2439",
+          "metadata_bytes": 16384,
+          "metadata_blake3": "d99c2f547301c9e8cea89f17ec197251a3dc5daf5332f30fe8520d4aa7e353f9",
+          "payload_bytes": 17925,
+          "k": 4,
+          "width": 6,
+          "stripes": 1,
+          "terminal_row_bytes": 4482,
+          "acquisition": 7,
+          "release_to_applied_us": 318302
+        },
+        {
+          "height": 10,
+          "block": "4d0c4c34c05d7c04ad6197f65120679ac2a0eab1f1e5e74b3e6631b4a2b6de29",
+          "metadata_bytes": 16384,
+          "metadata_blake3": "72ef1ba76293c4407f0f2abe7a78b821c79a44148502cde7e8fa656828b18bdc",
+          "payload_bytes": 17925,
+          "k": 4,
+          "width": 6,
+          "stripes": 1,
+          "terminal_row_bytes": 4482,
+          "acquisition": 8,
+          "release_to_applied_us": 333826
+        }
+      ],
+      "p95_release_to_applied_us": 428978,
+      "longest_observed_gap_ms": 359,
+      "process_rss": [
+        {
+          "pid": 67594,
+          "role": "validator",
+          "run": 1,
+          "observations": 91,
+          "peak_bytes": 3803512832
+        },
+        {
+          "pid": 67597,
+          "role": "validator",
+          "run": 1,
+          "observations": 91,
+          "peak_bytes": 3790684160
+        },
+        {
+          "pid": 67598,
+          "role": "validator",
+          "run": 1,
+          "observations": 91,
+          "peak_bytes": 3791011840
+        },
+        {
+          "pid": 67599,
+          "role": "validator",
+          "run": 1,
+          "observations": 91,
+          "peak_bytes": 3655303168
+        },
+        {
+          "pid": 70947,
+          "role": "observer",
+          "run": 1,
+          "observations": 10,
+          "peak_bytes": 3174711296
+        },
+        {
+          "pid": 72232,
+          "role": "observer",
+          "run": 2,
+          "observations": 117,
+          "peak_bytes": 3858497536
+        }
+      ],
+      "transcript_sha256": "696f398a0a04a2b2a8a213a591f2e9bdbd93f04b4a6c4e03fa1a14047ceb2936"
+    },
+    {
+      "harness_sha256": "14320625dffcce4b80968336c9d435ca8d03a2367e96dd1c5ce529e58385b78a",
+      "sampler": "Darwin libproc",
+      "observer_pid": 76039,
+      "observer_run": 2,
+      "blocks": [
+        {
+          "height": 3,
+          "block": "1db9b6dec3bbef5da90b0779d7ab8b545cdcb0c8cb6254571a539b2727225ac3",
+          "metadata_bytes": 16384,
+          "metadata_blake3": "3397f82d19103c563a88a2a2ed8a30c6925e39fbe667b6a54678de4d0c799a4a",
+          "payload_bytes": 17925,
+          "k": 4,
+          "width": 6,
+          "stripes": 1,
+          "terminal_row_bytes": 4482,
+          "acquisition": 1,
+          "release_to_applied_us": 406726
+        },
+        {
+          "height": 4,
+          "block": "c4d0d361db3b3c96db2aa7cf0e9c9558ccdf3af0f8dfdec750b9f9887f7e82a3",
+          "metadata_bytes": 16384,
+          "metadata_blake3": "3f4609de1f12809331e887c8c32cd7b1f84f788c3df1b4233554de4b7a5839ec",
+          "payload_bytes": 17925,
+          "k": 4,
+          "width": 6,
+          "stripes": 1,
+          "terminal_row_bytes": 4482,
+          "acquisition": 2,
+          "release_to_applied_us": 320716
+        },
+        {
+          "height": 5,
+          "block": "0de7763bf9c711d5126e2357921588073cc3ee231b8e044bc06b0b8c5fd073a7",
+          "metadata_bytes": 16384,
+          "metadata_blake3": "900610c1e251aeecf77298bcacffed2a882bef27f2fa99ef1f3cfe091280d82c",
+          "payload_bytes": 17925,
+          "k": 4,
+          "width": 6,
+          "stripes": 1,
+          "terminal_row_bytes": 4482,
+          "acquisition": 3,
+          "release_to_applied_us": 398962
+        },
+        {
+          "height": 6,
+          "block": "1a381af33ed03670f76276c50124c7265fd4bed7c81d8047bafc08b18b0d1aa1",
+          "metadata_bytes": 16384,
+          "metadata_blake3": "c34e4319d3a7183ce6bbb0006c87409113c70a434c570d7615108eda31a3f9f4",
+          "payload_bytes": 17925,
+          "k": 4,
+          "width": 6,
+          "stripes": 1,
+          "terminal_row_bytes": 4482,
+          "acquisition": 4,
+          "release_to_applied_us": 328839
+        },
+        {
+          "height": 7,
+          "block": "850e2cb0dd914e259e6d02e3288f7a8d5f8366fae46a8bef8788ab20e438057d",
+          "metadata_bytes": 16384,
+          "metadata_blake3": "d69be7e376b8852f1be99471a92ad5cbda402a238127cc964047907c2be5c414",
+          "payload_bytes": 17925,
+          "k": 4,
+          "width": 6,
+          "stripes": 1,
+          "terminal_row_bytes": 4482,
+          "acquisition": 5,
+          "release_to_applied_us": 333079
+        },
+        {
+          "height": 8,
+          "block": "f93314215855c42decc695bb8051f42c09f9b9e8ef7f269cfe89bdadd0c19eab",
+          "metadata_bytes": 16384,
+          "metadata_blake3": "0e7b2738d43aaf7a4218169c3d5aee745c9faabf456042f529b960a80ffaa8dd",
+          "payload_bytes": 17925,
+          "k": 4,
+          "width": 6,
+          "stripes": 1,
+          "terminal_row_bytes": 4482,
+          "acquisition": 6,
+          "release_to_applied_us": 367201
+        },
+        {
+          "height": 9,
+          "block": "3466e1c27695deb23d46c0fe62c2236540c1448e2e2ef61f9d6b9e45f2fd636f",
+          "metadata_bytes": 16384,
+          "metadata_blake3": "d99c2f547301c9e8cea89f17ec197251a3dc5daf5332f30fe8520d4aa7e353f9",
+          "payload_bytes": 17925,
+          "k": 4,
+          "width": 6,
+          "stripes": 1,
+          "terminal_row_bytes": 4482,
+          "acquisition": 7,
+          "release_to_applied_us": 360461
+        },
+        {
+          "height": 10,
+          "block": "d30e70b0cf0f51333a033adb0ed3395abd1bc57091d209b541482980cc6fe807",
+          "metadata_bytes": 16384,
+          "metadata_blake3": "72ef1ba76293c4407f0f2abe7a78b821c79a44148502cde7e8fa656828b18bdc",
+          "payload_bytes": 17925,
+          "k": 4,
+          "width": 6,
+          "stripes": 1,
+          "terminal_row_bytes": 4482,
+          "acquisition": 8,
+          "release_to_applied_us": 341697
+        }
+      ],
+      "p95_release_to_applied_us": 406726,
+      "longest_observed_gap_ms": 263,
+      "process_rss": [
+        {
+          "pid": 75882,
+          "role": "validator",
+          "run": 1,
+          "observations": 122,
+          "peak_bytes": 4470702080
+        },
+        {
+          "pid": 75883,
+          "role": "validator",
+          "run": 1,
+          "observations": 122,
+          "peak_bytes": 4466802688
+        },
+        {
+          "pid": 75884,
+          "role": "validator",
+          "run": 1,
+          "observations": 122,
+          "peak_bytes": 4533583872
+        },
+        {
+          "pid": 75885,
+          "role": "validator",
+          "run": 1,
+          "observations": 122,
+          "peak_bytes": 4528996352
+        },
+        {
+          "pid": 75935,
+          "role": "observer",
+          "run": 1,
+          "observations": 10,
+          "peak_bytes": 3180396544
+        },
+        {
+          "pid": 76039,
+          "role": "observer",
+          "run": 2,
+          "observations": 124,
+          "peak_bytes": 3788931072
+        }
+      ],
+      "transcript_sha256": "bdcd929f1bd9036c7bebabaae224b5294f5c30be19ed397b7170c20b02d8822a"
+    }
+  ]
+}

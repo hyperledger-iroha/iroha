@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 
 from scripts.fastpq import rollout_manifest_summary
+from scripts.fastpq.tests.report_fixtures import complete_flat_report, add_synthetic_raw_copy, flat_report
 
 
 def _write_bundle(root: Path, name: str, payload: dict) -> Path:
@@ -27,19 +28,8 @@ def test_build_rollout_summary_preserves_filter_scope_and_device_labels(tmp_path
                 "gpu_model": "Apple M4 GPU",
             },
         },
-        "benchmarks": {
-            "rows": 20_000,
-            "padded_rows": 32_768,
-            "gpu_backend": "metal",
-            "gpu_available": True,
-            "operation_filter": "all",
-            "column_count": 16,
-            "operations": [
-                {"operation": "fft"},
-                {"operation": "lde"},
-                {"operation": "poseidon_hash_columns"},
-            ],
-        },
+        "producer_schema": "metal_flat",
+        "benchmarks": complete_flat_report("metal", rows=20_000, columns=16, iterations=5, warmups=1),
     }
     cuda_bundle = {
         "metadata": {
@@ -53,19 +43,12 @@ def test_build_rollout_summary_preserves_filter_scope_and_device_labels(tmp_path
                 "gpu_model": "NVIDIA A100",
             },
         },
-        "benchmarks": {
-            "rows": 20_000,
-            "padded_rows": 32_768,
-            "gpu_backend": "cuda",
-            "gpu_available": True,
-            "operation_filter": "lde",
-            "column_count": 16,
-            "operations": [
-                {"operation": "lde"},
-            ],
-        },
+        "producer_schema": "cuda_nested",
+        "benchmarks": flat_report(rows=20_000, columns=16, iterations=5, warmups=1),
     }
 
+    add_synthetic_raw_copy(metal_bundle)
+    add_synthetic_raw_copy(cuda_bundle)
     _write_bundle(tmp_path, "fastpq_metal_bench_probe.json", metal_bundle)
     _write_bundle(tmp_path, "fastpq_cuda_bench_probe.json", cuda_bundle)
     manifest_path = _write_bundle(
@@ -90,7 +73,7 @@ def test_build_rollout_summary_preserves_filter_scope_and_device_labels(tmp_path
                         "iterations": 5,
                         "warmups": 1,
                         "operation_filter": "all",
-                        "matrix_operation_filters": ["all", "poseidon_hash_columns"],
+                        "matrix_operation_filters": ["all", "bn254_poseidon_words"],
                         "gpu_backend": "metal",
                         "gpu_available": True,
                         "metadata": {"host": "mac-lab", "platform": "macOS", "machine": "arm64"},
@@ -103,7 +86,7 @@ def test_build_rollout_summary_preserves_filter_scope_and_device_labels(tmp_path
                         "iterations": 5,
                         "warmups": 1,
                         "operation_filter": "lde",
-                        "matrix_operation_filters": ["fft", "lde", "poseidon_hash_columns"],
+                        "matrix_operation_filters": ["fft", "lde", "bn254_poseidon_words"],
                         "gpu_backend": "cuda",
                         "gpu_available": True,
                         "metadata": {"host": "sm80-lab", "platform": "linux", "machine": "x86_64"},
@@ -129,7 +112,7 @@ def test_build_rollout_summary_preserves_filter_scope_and_device_labels(tmp_path
     cuda_entry = next(bench for bench in summary["benches"] if bench["label"] == "cuda")
     assert cuda_entry["resolved_bench_path"] == "fastpq_cuda_bench_probe.json"
     assert cuda_entry["operation_filter"] == "lde"
-    assert cuda_entry["matrix_operation_filters"] == ["fft", "lde", "poseidon_hash_columns"]
+    assert cuda_entry["matrix_operation_filters"] == ["fft", "lde", "bn254_poseidon_words"]
     assert cuda_entry["device_class"] == "xeon-rtx-sm80"
     assert cuda_entry["gpu_kind"] == "discrete"
     assert cuda_entry["available_operations"] == ["lde"]
@@ -187,3 +170,33 @@ def test_resolve_bench_path_falls_back_to_bundle_basename(tmp_path: Path) -> Non
     )
 
     assert resolved == bench_path.resolve()
+
+
+def test_optional_matrix_filter_absence_remains_absent(tmp_path):
+    for additional in ({}, {"matrix_operation_filters": None}):
+        entry = {"label": "missing", "operation_filter": "fft", **additional}
+        summary = rollout_manifest_summary.summarize_bench_entry(entry, bundle_dir=tmp_path, repo_root=tmp_path)
+        assert summary["matrix_operation_filters"] is None
+        assert "Matrix filters:" not in rollout_manifest_summary.render_markdown({"benches": [summary]})
+
+
+def test_rollout_summary_rejects_noncanonical_matrix_arrays_before_file_access(tmp_path, monkeypatch):
+    import pytest
+    def unexpected_resolution(*args, **kwargs):
+        raise AssertionError("invalid matrix array reached filesystem resolution")
+    monkeypatch.setattr(rollout_manifest_summary, "resolve_bench_path", unexpected_resolution)
+    for filters in ([], ["lde", "fft"], ["fft", "fft"], ["fft", "all"], ["ALL"], ["poseidon_merkle_pairs"], "fft"):
+        entry = {"label": "device", "operation_filter": "fft", "matrix_operation_filters": filters}
+        with pytest.raises(ValueError):
+            rollout_manifest_summary.summarize_bench_entry(entry, bundle_dir=tmp_path, repo_root=tmp_path)
+        with pytest.raises(ValueError):
+            rollout_manifest_summary.render_markdown({"benches": [entry]})
+
+
+def test_rollout_summary_preserves_complete_canonical_matrix_inventory(tmp_path):
+    from scripts.fastpq.benchmark_operations import CANONICAL_FILTER_ORDER
+    filters = list(CANONICAL_FILTER_ORDER)
+    entry = {"label": "missing", "operation_filter": "fft", "matrix_operation_filters": filters}
+    summary = rollout_manifest_summary.summarize_bench_entry(entry, bundle_dir=tmp_path, repo_root=tmp_path)
+    assert summary["matrix_operation_filters"] == filters
+    assert "Matrix filters: " + ", ".join(f"`{name}`" for name in filters) in rollout_manifest_summary.render_markdown({"benches": [summary]})

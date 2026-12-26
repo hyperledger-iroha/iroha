@@ -1,0 +1,5 @@
+
+seiyaku CompactBackend { permission Entry;
+  fn literal() -> Name { return Name::parse("counter"); }
+  kotoage fn main() authorize(Entry) -> Name { return literal(); }
+}

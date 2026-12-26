@@ -1,5 +1,6 @@
 [package]
 name = "iroha_data_model_derive"
+autotests = false
 
 edition.workspace = true
 version.workspace = true
@@ -11,9 +12,7 @@ license.workspace = true
 workspace = true
 
 [features]
-std = []
 trybuild-tests = ["dep:trybuild"]
-bench = []
 transparent_api = []
 
 [lib]
@@ -30,15 +29,14 @@ trybuild = { workspace = true, optional = true }
 
 [dev-dependencies]
 criterion = { workspace = true }
-norito = {workspace = true}
+norito = { workspace = true, default-features = false, features = ["base-codec"] }
 iroha_schema = { workspace = true }
-derive_more = { workspace = true }
-iroha_data_model = { workspace = true }
+iroha_data_model = { workspace = true, default-features = false, features = ["application-model"] }
 
 [[bench]]
 name = "expansion"
 harness = false
 
 [[test]]
-name = "ui"
-required-features = ["trybuild-tests"]
+name = "derive_integration"
+path = "tests/derive_integration.rs"

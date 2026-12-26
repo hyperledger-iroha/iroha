@@ -1,0 +1,4263 @@
+{
+ "schema_version": 1,
+ "historical_rust_preimage_sha256": "1273686f98de21c686573d399d511be7606155b9d09de21869a8c060436242b4",
+ "descriptors": [
+  {
+   "function": "iroha_connect_ws_ticket_tool",
+   "name": "iroha.connect.ws.ticket",
+   "effect": "read",
+   "description": "Build Connect WebSocket join metadata (URL + auth headers/protocol token).",
+   "method": "GET",
+   "path_template": "/v1/connect/ws",
+   "input_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "sid",
+     "role",
+     "node_url"
+    ],
+    "anyOf": [
+     {
+      "required": [
+       "token"
+      ]
+     },
+     {
+      "properties": {
+       "role": {
+        "const": "app"
+       }
+      },
+      "required": [
+       "token_app"
+      ]
+     },
+     {
+      "properties": {
+       "role": {
+        "const": "wallet"
+       }
+      },
+      "required": [
+       "token_wallet"
+      ]
+     }
+    ],
+    "properties": {
+     "sid": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{43}$"
+     },
+     "role": {
+      "type": "string",
+      "enum": [
+       "app",
+       "wallet"
+      ]
+     },
+     "token": {
+      "type": "string",
+      "minLength": 43,
+      "maxLength": 43,
+      "pattern": "^[A-Za-z0-9_-]{43}$",
+      "description": "Explicit token for the selected role."
+     },
+     "token_app": {
+      "type": "string",
+      "minLength": 43,
+      "maxLength": 43,
+      "pattern": "^[A-Za-z0-9_-]{43}$",
+      "description": "Token alias used when `role=app` and `token` is omitted."
+     },
+     "token_wallet": {
+      "type": "string",
+      "minLength": 43,
+      "maxLength": 43,
+      "pattern": "^[A-Za-z0-9_-]{43}$",
+      "description": "Token alias used when `role=wallet` and `token` is omitted."
+     },
+     "node_url": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Explicit trusted node URL. Torii never derives a credential-bearing destination from request forwarding headers."
+     }
+    },
+    "description": "Provide the canonical `sid`, selected `role`, and an explicit trusted node URL."
+   }
+  },
+  {
+   "function": "iroha_connect_session_create_tool",
+   "name": "iroha.connect.session.create",
+   "effect": "write",
+   "description": "Create an Iroha Connect session and return app/wallet tokens.",
+   "method": "POST",
+   "path_template": "/v1/connect/session",
+   "input_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "network_id",
+     "app_pk",
+     "nonce"
+    ],
+    "properties": {
+     "network_id": {
+      "type": "string",
+      "pattern": "^hash:[0-9A-F]{64}#[0-9A-F]{4}$",
+      "description": "Canonical checksummed genesis-derived NetworkId."
+     },
+     "app_pk": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1579}$",
+      "description": "Canonical unpadded base64url ML-KEM-768 application encapsulation key (1184 bytes)."
+     },
+     "nonce": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{22}$",
+      "description": "Canonical unpadded base64url fresh session nonce (16 bytes)."
+     },
+     "node": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Optional exact node hint included in both Connect deep links."
+     },
+     "headers": {
+      "type": "object",
+      "additionalProperties": {
+       "type": "string"
+      }
+     },
+     "accept": {
+      "type": "string"
+     }
+    }
+   }
+  },
+  {
+   "function": "iroha_connect_session_delete_tool",
+   "name": "iroha.connect.session.delete",
+   "effect": "write",
+   "description": "Delete/purge an Iroha Connect session by SID using the management token or an Authorization header.",
+   "method": "DELETE",
+   "path_template": "/v1/connect/session/{sid}",
+   "input_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "sid"
+    ],
+    "properties": {
+     "sid": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{43}$"
+     },
+     "token_management": {
+      "type": "string",
+      "description": "Management bearer token returned by `iroha.connect.session.create`; the dispatcher maps this to `Authorization: Bearer ...`."
+     },
+     "headers": {
+      "type": "object",
+      "additionalProperties": {
+       "type": "string"
+      }
+     },
+     "accept": {
+      "type": "string"
+     }
+    },
+    "description": "Provide the canonical flat `sid`."
+   }
+  },
+  {
+   "function": "iroha_node_query_projection_shard_catalog_tool",
+   "name": "iroha.node.query_projection_shard_catalog",
+   "effect": "read",
+   "description": "Enumerate the live query projection shard catalog for one resource family (`/v1/node/query/projection/catalog/{resource}`).",
+   "method": "GET",
+   "path_template": "/v1/node/query/projection/catalog/{resource}",
+   "input_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "resource"
+    ],
+    "properties": {
+     "resource": {
+      "type": "string",
+      "description": "Projection resource family (`accounts`, `account_assets`, `asset_holders`, `asset_definitions`, or `domains`)."
+     },
+     "asset_definition_id": {
+      "type": "string",
+      "description": "Optional canonical or alias asset-definition selector used to narrow `asset_holders` entries."
+     },
+     "offset": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Stable entry offset within the canonical ordered catalog."
+     },
+     "limit": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Maximum number of entries to return."
+     },
+     "headers": {
+      "type": "object",
+      "additionalProperties": {
+       "type": "string"
+      }
+     },
+     "accept": {
+      "type": "string"
+     }
+    }
+   }
+  },
+  {
+   "function": "iroha_da_manifests_get_tool",
+   "name": "iroha.da.manifests.get",
+   "effect": "read",
+   "description": "Fetch DA manifest payload by canonical `path.ticket` (`/v1/da/manifests/{ticket}`).",
+   "method": "GET",
+   "path_template": "/v1/da/manifests/{ticket}",
+   "input_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "path"
+    ],
+    "properties": {
+     "path": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+       "ticket"
+      ],
+      "properties": {
+       "ticket": {
+        "type": "string"
+       }
+      }
+     },
+     "headers": {
+      "type": "object",
+      "additionalProperties": {
+       "type": "string"
+      }
+     },
+     "accept": {
+      "type": "string"
+     }
+    }
+   }
+  },
+  {
+   "function": "iroha_runtime_upgrades_cancel_tool",
+   "name": "iroha.runtime.upgrades.cancel",
+   "effect": "write",
+   "description": "Draft the Parliament proposal that withdraws a scheduled runtime change set by canonical `path.id` (`/v1/runtime/upgrades/cancel/{id}`).",
+   "method": "POST",
+   "path_template": "/v1/runtime/upgrades/cancel/{id}",
+   "input_schema": {
+    "type": "object",
+    "additionalProperties": true,
+    "required": [
+     "path",
+     "body"
+    ],
+    "properties": {
+     "path": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+       "id"
+      ],
+      "properties": {
+       "id": {
+        "type": "string"
+       }
+      }
+     },
+     "body": {
+      "type": "object",
+      "additionalProperties": true,
+      "description": "Cancellation request payload."
+     },
+     "headers": {
+      "type": "object",
+      "additionalProperties": {
+       "type": "string"
+      }
+     },
+     "accept": {
+      "type": "string"
+     }
+    }
+   }
+  },
+  {
+   "function": "iroha_bridge_finality_proof_tool",
+   "name": "iroha.bridge.finality.proof",
+   "effect": "read",
+   "description": "Fetch bridge finality proof by canonical `path.height` (`/v1/bridge/finality/{height}`).",
+   "method": "GET",
+   "path_template": "/v1/bridge/finality/{height}",
+   "input_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "path"
+    ],
+    "properties": {
+     "path": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+       "height"
+      ],
+      "properties": {
+       "height": {
+        "type": "integer"
+       }
+      }
+     },
+     "headers": {
+      "type": "object",
+      "additionalProperties": {
+       "type": "string"
+      }
+     },
+     "accept": {
+      "type": "string"
+     }
+    }
+   }
+  },
+  {
+   "function": "iroha_bridge_finality_bundle_tool",
+   "name": "iroha.bridge.finality.bundle",
+   "effect": "read",
+   "description": "Fetch bridge finality commitment+justification bundle by canonical `path.height` (`/v1/bridge/finality/bundle/{height}`).",
+   "method": "GET",
+   "path_template": "/v1/bridge/finality/bundle/{height}",
+   "input_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "path"
+    ],
+    "properties": {
+     "path": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+       "height"
+      ],
+      "properties": {
+       "height": {
+        "type": "integer"
+       }
+      }
+     },
+     "headers": {
+      "type": "object",
+      "additionalProperties": {
+       "type": "string"
+      }
+     },
+     "accept": {
+      "type": "string"
+     }
+    }
+   }
+  },
+  {
+   "function": "iroha_gov_contract_get_tool",
+   "name": "iroha.gov.contract.get",
+   "effect": "read",
+   "description": "Read the governance binding for canonical `path.contract_address` (`/v1/gov/contracts/{contract_address}`).",
+   "method": "GET",
+   "path_template": "/v1/gov/contracts/{contract_address}",
+   "input_schema": {
+    "type": "object",
+    "additionalProperties": true,
+    "required": [
+     "path"
+    ],
+    "properties": {
+     "path": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+       "contract_address"
+      ],
+      "properties": {
+       "contract_address": {
+        "type": "string"
+       }
+      }
+     },
+     "headers": {
+      "type": "object",
+      "additionalProperties": {
+       "type": "string"
+      }
+     },
+     "accept": {
+      "type": "string"
+     }
+    }
+   }
+  },
+  {
+   "function": "iroha_aliases_resolve_tool",
+   "name": "iroha.aliases.resolve",
+   "effect": "read",
+   "description": "Resolve an alias to its account binding (`/v1/aliases/resolve`).",
+   "method": "POST",
+   "path_template": "/v1/aliases/resolve",
+   "input_schema": {
+    "type": "object",
+    "additionalProperties": true,
+    "required": [
+     "body"
+    ],
+    "properties": {
+     "body": {
+      "type": "object",
+      "additionalProperties": true,
+      "description": "Raw alias resolve payload."
+     },
+     "headers": {
+      "type": "object",
+      "additionalProperties": {
+       "type": "string"
+      }
+     },
+     "accept": {
+      "type": "string"
+     }
+    }
+   }
+  },
+  {
+   "function": "iroha_aliases_resolve_index_tool",
+   "name": "iroha.aliases.resolve_index",
+   "effect": "read",
+   "description": "Resolve an alias index to its account binding (`/v1/aliases/resolve-index`).",
+   "method": "POST",
+   "path_template": "/v1/aliases/resolve-index",
+   "input_schema": {
+    "type": "object",
+    "additionalProperties": true,
+    "required": [
+     "body"
+    ],
+    "properties": {
+     "body": {
+      "type": "object",
+      "additionalProperties": true,
+      "description": "Raw alias-index resolve payload."
+     },
+     "headers": {
+      "type": "object",
+      "additionalProperties": {
+       "type": "string"
+      }
+     },
+     "accept": {
+      "type": "string"
+     }
+    }
+   }
+  },
+  {
+   "function": "iroha_aliases_by_account_tool",
+   "name": "iroha.aliases.by_account",
+   "effect": "read",
+   "description": "List aliases bound to an account (`/v1/aliases/by-account`).",
+   "method": "POST",
+   "path_template": "/v1/aliases/by-account",
+   "input_schema": {
+    "type": "object",
+    "additionalProperties": true,
+    "required": [
+     "body"
+    ],
+    "properties": {
+     "body": {
+      "type": "object",
+      "additionalProperties": true,
+      "description": "Raw alias-by-account payload."
+     },
+     "headers": {
+      "type": "object",
+      "additionalProperties": {
+       "type": "string"
+      }
+     },
+     "accept": {
+      "type": "string"
+     }
+    }
+   }
+  },
+  {
+   "function": "iroha_contracts_code_get_tool",
+   "name": "iroha.contracts.code.get",
+   "effect": "read",
+   "description": "Read one account-authorized contract artifact by exact network and dataspace scope; path.dataspace_id is a canonical decimal u64 string and path.code_hash is a canonical Iroha hash: 64 lowercase hexadecimal characters ending in an odd digit.",
+   "method": "GET",
+   "path_template": "/v1/contracts/artifacts/{dataspace_id}/{code_hash}",
+   "input_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "path"
+    ],
+    "properties": {
+     "path": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+       "dataspace_id",
+       "code_hash"
+      ],
+      "properties": {
+       "dataspace_id": {
+        "type": "string",
+        "pattern": "^(0|[1-9][0-9]{0,19})$"
+       },
+       "code_hash": {
+        "type": "string",
+        "pattern": "^[0-9a-f]{63}[13579bdf]$"
+       }
+      }
+     },
+     "headers": {
+      "type": "object",
+      "additionalProperties": {
+       "type": "string"
+      }
+     },
+     "accept": {
+      "type": "string"
+     }
+    }
+   }
+  },
+  {
+   "function": "iroha_contracts_code_bytes_get_tool",
+   "name": "iroha.contracts.code.bytes.get",
+   "effect": "read",
+   "description": "Read one account-authorized contract artifact by exact network and dataspace scope; path.dataspace_id is a canonical decimal u64 string and path.code_hash is a canonical Iroha hash: 64 lowercase hexadecimal characters ending in an odd digit.",
+   "method": "GET",
+   "path_template": "/v1/contracts/artifacts/{dataspace_id}/{code_hash}/bytes",
+   "input_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "path"
+    ],
+    "properties": {
+     "path": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+       "dataspace_id",
+       "code_hash"
+      ],
+      "properties": {
+       "dataspace_id": {
+        "type": "string",
+        "pattern": "^(0|[1-9][0-9]{0,19})$"
+       },
+       "code_hash": {
+        "type": "string",
+        "pattern": "^[0-9a-f]{63}[13579bdf]$"
+       }
+      }
+     },
+     "headers": {
+      "type": "object",
+      "additionalProperties": {
+       "type": "string"
+      }
+     },
+     "accept": {
+      "type": "string"
+     }
+    }
+   }
+  },
+  {
+   "function": "iroha_contracts_call_and_wait_tool",
+   "name": "iroha.contracts.call_and_wait",
+   "effect": "write",
+   "description": "Call a deployed contract instance and poll exact global pipeline status until state-resolved Applied; state-resolved Rejected and Expired fail. Status polling decodes only exact HTTP 200 payloads, treats only HTTP 404 as pending, and rejects every other HTTP status. The Applied result has exactly status, hash, terminal_kind, attempts, elapsed_ms, optional submit, and final.",
+   "method": "POST",
+   "path_template": "/v1/contracts/call",
+   "input_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "body"
+    ],
+    "properties": {
+     "body": {
+      "type": "object",
+      "additionalProperties": true,
+      "description": "Exact contract-call request payload. Wait controls are never forwarded into this body."
+     },
+     "hash": {
+      "type": "string",
+      "minLength": 64,
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{63}[13579bdf]$",
+      "description": "Optional exact canonical Iroha transaction hash override."
+     },
+     "timeout_ms": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 600000,
+      "description": "Polling timeout in milliseconds (default 30000, max 600000)."
+     },
+     "poll_interval_ms": {
+      "type": "integer",
+      "minimum": 50,
+      "description": "Polling interval in milliseconds (default 500, minimum 50)."
+     },
+     "status_accept": {
+      "type": "string",
+      "description": "Optional Accept header for status polling calls (defaults to application/json)."
+     },
+     "headers": {
+      "type": "object",
+      "additionalProperties": {
+       "type": "string"
+      }
+     },
+     "accept": {
+      "type": "string"
+     }
+    }
+   }
+  },
+  {
+   "function": "iroha_contracts_state_get_tool",
+   "name": "iroha.contracts.state.get",
+   "effect": "read",
+   "description": "Read contract state (`/v1/contracts/state`) using path/paths/prefix query modes.",
+   "method": "GET",
+   "path_template": "/v1/contracts/state",
+   "input_schema": {
+    "type": "object",
+    "additionalProperties": true,
+    "properties": {
+     "query": {
+      "type": "object",
+      "additionalProperties": true
+     },
+     "path": {
+      "type": "string"
+     },
+     "paths": {
+      "type": "string"
+     },
+     "prefix": {
+      "type": "string"
+     },
+     "include_value": {
+      "type": "boolean"
+     },
+     "offset": {
+      "type": "integer"
+     },
+     "limit": {
+      "type": "integer"
+     },
+     "headers": {
+      "type": "object",
+      "additionalProperties": {
+       "type": "string"
+      }
+     },
+     "accept": {
+      "type": "string"
+     }
+    }
+   }
+  },
+  {
+   "function": "iroha_accounts_list_tool",
+   "name": "iroha.accounts.list",
+   "effect": "read",
+   "description": "List accounts (`GET /v1/accounts`). Fields: `id`, `label`, `uaid` (sortable) and `metadata.<key>`; default order `id`. Example: {\"filter\": \"metadata.tier >= 2\", \"sort\": \"-id\", \"limit\": 20}. Each page is {items, next_cursor}: pass `next_cursor` as `cursor` until it is null.",
+   "method": "GET",
+   "path_template": "/v1/accounts",
+   "input_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "x-iroha-mcp-collection-query": "get",
+    "properties": {
+     "headers": {
+      "type": "object",
+      "additionalProperties": {
+       "type": "string"
+      }
+     },
+     "accept": {
+      "type": "string"
+     }
+    }
+   }
+  },
+  {
+   "function": "iroha_accounts_get_tool",
+   "name": "iroha.accounts.get",
+   "effect": "read",
+   "description": "Fetch canonical account detail from `path.account_id`. Defaults to JSON; set accept=application/x-norito for typed Norito.",
+   "method": "GET",
+   "path_template": "/v1/accounts/{account_id}",
+   "input_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "path"
+    ],
+    "properties": {
+     "path": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+       "account_id"
+      ],
+      "properties": {
+       "account_id": {
+        "type": "string"
+       }
+      }
+     },
+     "headers": {
+      "type": "object",
+      "additionalProperties": {
+       "type": "string"
+      }
+     },
+     "accept": {
+      "type": "string"
+     }
+    }
+   }
+  },
+  {
+   "function": "iroha_accounts_qr_tool",
+   "name": "iroha.accounts.qr",
+   "effect": "read",
+   "description": "Fetch explorer account QR code by canonical `path.account_id`.",
+   "method": "GET",
+   "path_template": "/v1/explorer/accounts/{account_id}/qr",
+   "input_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "path"
+    ],
+    "properties": {
+     "path": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+       "account_id"
+      ],
+      "properties": {
+       "account_id": {
+        "type": "string"
+       }
+      }
+     },
+     "headers": {
+      "type": "object",
+      "additionalProperties": {
+       "type": "string"
+      }
+     },
+     "accept": {
+      "type": "string"
+     }
+    }
+   }
+  },
+  {
+   "function": "iroha_accounts_query_tool",
+   "name": "iroha.accounts.query",
+   "effect": "read",
+   "description": "Query accounts (`POST /v1/accounts/query`) with the same controls as `iroha.accounts.list`, `aggregate` for grouped metrics, or one complete query in `body`. Fields: `id`, `label`, `uaid` (sortable) and `metadata.<key>`. Example: {\"filter\": \"uaid is not null\", \"select\": [\"id\", \"uaid\"], \"limit\": 50}. Each page is {items, next_cursor}: pass `next_cursor` as `cursor` until it is null.",
+   "method": "POST",
+   "path_template": "/v1/accounts/query",
+   "input_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "x-iroha-mcp-collection-query": "post",
+    "properties": {
+     "headers": {
+      "type": "object",
+      "additionalProperties": {
+       "type": "string"
+      }
+     },
+     "accept": {
+      "type": "string"
+     }
+    }
+   }
+  },
+  {
+   "function": "iroha_accounts_onboard_plan_tool",
+   "name": "iroha.accounts.onboard.plan",
+   "effect": "read",
+   "description": "Plan sponsored onboarding without mutating state. Send the dedicated token only as the outer MCP X-Iroha-Onboarding-Token header.",
+   "method": "POST",
+   "path_template": "/v1/accounts/onboard/plan",
+   "input_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "body"
+    ],
+    "properties": {
+     "body": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+       "version",
+       "alias",
+       "account_id",
+       "permissions"
+      ],
+      "properties": {
+       "version": {
+        "type": "integer",
+        "const": 1
+       },
+       "alias": {
+        "type": "string"
+       },
+       "account_id": {
+        "type": "string"
+       },
+       "permissions": {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "headers": {
+      "type": "object",
+      "additionalProperties": {
+       "type": "string"
+      },
+      "description": "Non-authentication headers only; the onboarding token must be sent on the outer MCP request."
+     },
+     "accept": {
+      "type": "string"
+     }
+    }
+   }
+  },
+  {
+   "function": "iroha_accounts_onboard_prepare_tool",
+   "name": "iroha.accounts.onboard.prepare",
+   "effect": "write",
+   "description": "Revalidate a signed onboarding receipt and return an authenticated exact transaction envelope without submitting it. The onboarding token is accepted only from the outer MCP request.",
+   "method": "POST",
+   "path_template": "/v1/accounts/onboard/prepare",
+   "input_schema": {
+    "type": "object",
+    "x-iroha-mcp-strict-body": true,
+    "additionalProperties": false,
+    "required": [
+     "body"
+    ],
+    "properties": {
+     "body": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+       "schema",
+       "binding",
+       "receipt",
+       "fee_payment"
+      ],
+      "properties": {
+       "schema": {
+        "type": "string",
+        "const": "iroha.accounts.onboard.prepare.v1"
+       },
+       "binding": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+         "schema",
+         "semantic_hash_hex",
+         "kind",
+         "request_id",
+         "execution_expires_at_unix_ms"
+        ],
+        "properties": {
+         "schema": {
+          "type": "string",
+          "const": "iroha.prepared-operation.binding.v1"
+         },
+         "kind": {
+          "type": "string",
+          "const": "onboarding"
+         },
+         "execution_expires_at_unix_ms": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 18446744073709551615,
+          "description": "Positive absolute deadline; onboarding cannot outlive its signed receipt."
+         },
+         "semantic_hash_hex": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "description": "Hash of the exact signed onboarding receipt or solved faucet claim."
+         },
+         "request_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "description": "Caller-owned 64-hex operation identity, persisted across retries; not a server deduplication guarantee."
+         }
+        }
+       },
+       "receipt": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+         "body",
+         "plan_hash",
+         "signature"
+        ],
+        "properties": {
+         "body": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+           "version",
+           "request",
+           "authority",
+           "network_id",
+           "anchor",
+           "resource",
+           "acquisition",
+           "quote_guard",
+           "instructions",
+           "owner_auto_renew_instruction",
+           "valid_until_ms"
+          ],
+          "properties": {
+           "version": {
+            "type": "integer",
+            "const": 1
+           },
+           "request": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+             "version",
+             "alias",
+             "account_id",
+             "permissions"
+            ],
+            "properties": {
+             "version": {
+              "type": "integer",
+              "const": 1
+             },
+             "alias": {
+              "type": "string",
+              "minLength": 3,
+              "maxLength": 255
+             },
+             "account_id": {
+              "type": "string",
+              "minLength": 8
+             },
+             "permissions": {
+              "type": "array",
+              "uniqueItems": true,
+              "items": {
+               "type": "string",
+               "minLength": 1,
+               "maxLength": 255
+              }
+             }
+            }
+           },
+           "authority": {
+            "type": "string",
+            "minLength": 8
+           },
+           "network_id": {
+            "type": "string",
+            "pattern": "^hash:[0-9A-F]{64}#[0-9A-F]{4}$"
+           },
+           "anchor": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+             "block_height",
+             "block_hash"
+            ],
+            "properties": {
+             "block_height": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 18446744073709551615
+             },
+             "block_hash": {
+              "type": "string",
+              "pattern": "^hash:[0-9A-F]{64}#[0-9A-F]{4}$"
+             }
+            }
+           },
+           "resource": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+             "intent",
+             "disposition",
+             "quote",
+             "instruction_index"
+            ],
+            "properties": {
+             "intent": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+               "kind",
+               "intent"
+              ],
+              "properties": {
+               "kind": {
+                "type": "string",
+                "const": "account_alias"
+               },
+               "intent": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                 "alias",
+                 "target_account",
+                 "provision",
+                 "role"
+                ],
+                "properties": {
+                 "alias": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                   "canonical_name",
+                   "dataspace_id"
+                  ],
+                  "properties": {
+                   "canonical_name": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                     "label",
+                     "domain",
+                     "dataspace"
+                    ],
+                    "properties": {
+                     "label": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 255
+                     },
+                     "domain": {
+                      "oneOf": [
+                       {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 255
+                       },
+                       {
+                        "type": "null"
+                       }
+                      ]
+                     },
+                     "dataspace": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 255
+                     }
+                    }
+                   },
+                   "dataspace_id": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 18446744073709551615
+                   }
+                  }
+                 },
+                 "target_account": {
+                  "type": "string",
+                  "minLength": 8
+                 },
+                 "provision": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                   "kind",
+                   "value"
+                  ],
+                  "properties": {
+                   "kind": {
+                    "type": "string",
+                    "const": "create"
+                   },
+                   "value": {
+                    "type": "null"
+                   }
+                  }
+                 },
+                 "role": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                   "kind",
+                   "value"
+                  ],
+                  "properties": {
+                   "kind": {
+                    "type": "string",
+                    "const": "primary"
+                   },
+                   "value": {
+                    "type": "null"
+                   }
+                  }
+                 }
+                }
+               }
+              }
+             },
+             "disposition": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+               "kind",
+               "value"
+              ],
+              "properties": {
+               "kind": {
+                "type": "string",
+                "enum": [
+                 "no_op",
+                 "repair",
+                 "create",
+                 "conflict"
+                ]
+               },
+               "value": {
+                "type": "null"
+               }
+              }
+             },
+             "quote": {
+              "oneOf": [
+               {
+                "type": "null"
+               },
+               {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                 "target",
+                 "pricing_class",
+                 "exact_amount",
+                 "guard",
+                 "expires_at_ms",
+                 "grace_expires_at_ms",
+                 "redemption_expires_at_ms"
+                ],
+                "properties": {
+                 "target": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                   "kind",
+                   "resource"
+                  ],
+                  "properties": {
+                   "kind": {
+                    "type": "string",
+                    "const": "account_alias"
+                   },
+                   "resource": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                     "canonical_name",
+                     "dataspace_id"
+                    ],
+                    "properties": {
+                     "canonical_name": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                       "label",
+                       "domain",
+                       "dataspace"
+                      ],
+                      "properties": {
+                       "label": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 255
+                       },
+                       "domain": {
+                        "oneOf": [
+                         {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 255
+                         },
+                         {
+                          "type": "null"
+                         }
+                        ]
+                       },
+                       "dataspace": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 255
+                       }
+                      }
+                     },
+                     "dataspace_id": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 18446744073709551615
+                     }
+                    }
+                   }
+                  }
+                 },
+                 "pricing_class": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 255
+                 },
+                 "exact_amount": {
+                  "type": "string",
+                  "maxLength": 155,
+                  "pattern": "^(?:0|[1-9][0-9]{0,153}|(?:0|[1-9][0-9]*)\\.[0-9]{0,27}[1-9])$"
+                 },
+                 "guard": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                   "expected_policy_version",
+                   "expected_payment_asset",
+                   "max_amount",
+                   "valid_until_ms"
+                  ],
+                  "properties": {
+                   "expected_policy_version": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 65535
+                   },
+                   "expected_payment_asset": {
+                    "type": "string",
+                    "pattern": "^[1-9A-HJ-NP-Za-km-z]{28}$"
+                   },
+                   "max_amount": {
+                    "type": "string",
+                    "maxLength": 155,
+                    "pattern": "^(?:0|[1-9][0-9]{0,153}|(?:0|[1-9][0-9]*)\\.[0-9]{0,27}[1-9])$"
+                   },
+                   "valid_until_ms": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 18446744073709551615
+                   }
+                  }
+                 },
+                 "expires_at_ms": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 18446744073709551615
+                 },
+                 "grace_expires_at_ms": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 18446744073709551615
+                 },
+                 "redemption_expires_at_ms": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 18446744073709551615
+                 }
+                }
+               }
+              ]
+             },
+             "instruction_index": {
+              "oneOf": [
+               {
+                "type": "integer",
+                "const": 0
+               },
+               {
+                "type": "null"
+               }
+              ]
+             }
+            }
+           },
+           "acquisition": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+             "term_years",
+             "pricing_class_hint"
+            ],
+            "properties": {
+             "term_years": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 255
+             },
+             "pricing_class_hint": {
+              "oneOf": [
+               {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 255
+               },
+               {
+                "type": "null"
+               }
+              ]
+             }
+            }
+           },
+           "quote_guard": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+             "expected_policy_version",
+             "expected_payment_asset",
+             "max_amount",
+             "valid_until_ms"
+            ],
+            "properties": {
+             "expected_policy_version": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 65535
+             },
+             "expected_payment_asset": {
+              "type": "string",
+              "pattern": "^[1-9A-HJ-NP-Za-km-z]{28}$"
+             },
+             "max_amount": {
+              "type": "string",
+              "maxLength": 155,
+              "pattern": "^(?:0|[1-9][0-9]{0,153}|(?:0|[1-9][0-9]*)\\.[0-9]{0,27}[1-9])$"
+             },
+             "valid_until_ms": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 18446744073709551615
+             }
+            }
+           },
+           "instructions": {
+            "type": "array",
+            "items": {
+             "type": "object",
+             "additionalProperties": false,
+             "required": [
+              "wire_id",
+              "framed_payload"
+             ],
+             "properties": {
+              "wire_id": {
+               "type": "string",
+               "minLength": 1
+              },
+              "framed_payload": {
+               "type": "array",
+               "minItems": 1,
+               "items": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 255
+               }
+              }
+             }
+            }
+           },
+           "owner_auto_renew_instruction": {
+            "oneOf": [
+             {
+              "type": "null"
+             },
+             {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+               "wire_id",
+               "framed_payload"
+              ],
+              "properties": {
+               "wire_id": {
+                "type": "string",
+                "const": "iroha.alias.auto_renew.configure"
+               },
+               "framed_payload": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                 "type": "integer",
+                 "minimum": 0,
+                 "maximum": 255
+                }
+               }
+              }
+             }
+            ]
+           },
+           "valid_until_ms": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 18446744073709551615
+           }
+          }
+         },
+         "plan_hash": {
+          "type": "string",
+          "pattern": "^hash:[0-9A-F]{64}#[0-9A-F]{4}$"
+         },
+         "signature": {
+          "type": "string",
+          "minLength": 2,
+          "pattern": "^(?!0+$)(?:[0-9A-F]{2})+$"
+         }
+        }
+       },
+       "fee_payment": {
+        "oneOf": [
+         {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+           "payer",
+           "value"
+          ],
+          "properties": {
+           "payer": {
+            "type": "string",
+            "const": "authority"
+           },
+           "value": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+             "charge_limits",
+             "gas_limit"
+            ],
+            "properties": {
+             "charge_limits": {
+              "type": "array",
+              "maxItems": 2,
+              "items": {
+               "type": "object",
+               "additionalProperties": false,
+               "required": [
+                "kind",
+                "asset_definition_id",
+                "max_amount"
+               ],
+               "properties": {
+                "kind": {
+                 "type": "object",
+                 "additionalProperties": false,
+                 "required": [
+                  "kind",
+                  "value"
+                 ],
+                 "properties": {
+                  "kind": {
+                   "type": "string",
+                   "enum": [
+                    "nexus",
+                    "pipeline_gas"
+                   ]
+                  },
+                  "value": {
+                   "type": "null"
+                  }
+                 }
+                },
+                "asset_definition_id": {
+                 "type": "string",
+                 "pattern": "^[1-9A-HJ-NP-Za-km-z]{28}$"
+                },
+                "max_amount": {
+                 "type": "string",
+                 "maxLength": 155,
+                 "pattern": "^(?:[1-9][0-9]{0,153}|(?:0|[1-9][0-9]*)\\.[0-9]{0,27}[1-9])$"
+                }
+               }
+              }
+             },
+             "gas_limit": {
+              "oneOf": [
+               {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 18446744073709551615
+               },
+               {
+                "type": "null"
+               }
+              ]
+             }
+            }
+           }
+          }
+         },
+         {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+           "payer",
+           "value"
+          ],
+          "properties": {
+           "payer": {
+            "type": "string",
+            "const": "sponsor"
+           },
+           "value": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+             "program_id",
+             "program_revision",
+             "charge_limits",
+             "gas_limit"
+            ],
+            "properties": {
+             "program_id": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+               "sponsor",
+               "name"
+              ],
+              "properties": {
+               "sponsor": {
+                "type": "string",
+                "minLength": 8
+               },
+               "name": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 255
+               }
+              }
+             },
+             "program_revision": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 18446744073709551615
+             },
+             "charge_limits": {
+              "type": "array",
+              "maxItems": 2,
+              "items": {
+               "type": "object",
+               "additionalProperties": false,
+               "required": [
+                "kind",
+                "asset_definition_id",
+                "max_amount"
+               ],
+               "properties": {
+                "kind": {
+                 "type": "object",
+                 "additionalProperties": false,
+                 "required": [
+                  "kind",
+                  "value"
+                 ],
+                 "properties": {
+                  "kind": {
+                   "type": "string",
+                   "enum": [
+                    "nexus",
+                    "pipeline_gas"
+                   ]
+                  },
+                  "value": {
+                   "type": "null"
+                  }
+                 }
+                },
+                "asset_definition_id": {
+                 "type": "string",
+                 "pattern": "^[1-9A-HJ-NP-Za-km-z]{28}$"
+                },
+                "max_amount": {
+                 "type": "string",
+                 "maxLength": 155,
+                 "pattern": "^(?:[1-9][0-9]{0,153}|(?:0|[1-9][0-9]*)\\.[0-9]{0,27}[1-9])$"
+                }
+               }
+              }
+             },
+             "gas_limit": {
+              "oneOf": [
+               {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 18446744073709551615
+               },
+               {
+                "type": "null"
+               }
+              ]
+             }
+            }
+           }
+          }
+         }
+        ]
+       }
+      }
+     },
+     "headers": {
+      "type": "object",
+      "additionalProperties": {
+       "type": "string"
+      },
+      "description": "Non-authentication headers only; the onboarding token must be sent on the outer MCP request."
+     },
+     "accept": {
+      "type": "string"
+     }
+    }
+   }
+  },
+  {
+   "function": "iroha_accounts_onboard_submit_tool",
+   "name": "iroha.accounts.onboard.submit",
+   "effect": "write",
+   "description": "Submit only the exact authenticated transaction envelope returned by iroha.accounts.onboard.prepare. The onboarding token is accepted only from the outer MCP request.",
+   "method": "POST",
+   "path_template": "/v1/accounts/onboard",
+   "input_schema": {
+    "type": "object",
+    "x-iroha-mcp-strict-body": true,
+    "additionalProperties": false,
+    "required": [
+     "body"
+    ],
+    "properties": {
+     "body": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+       "schema",
+       "binding",
+       "operation",
+       "receipt",
+       "semantic_hash_hex",
+       "account_id",
+       "alias",
+       "disposition",
+       "transaction_hash_hex",
+       "signed_transaction_wire_hex",
+       "signed_transaction_wire_sha256",
+       "fee_payment",
+       "server_signature"
+      ],
+      "properties": {
+       "schema": {
+        "type": "string",
+        "const": "iroha.prepared-transaction.v1"
+       },
+       "binding": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+         "schema",
+         "semantic_hash_hex",
+         "kind",
+         "request_id",
+         "execution_expires_at_unix_ms"
+        ],
+        "properties": {
+         "schema": {
+          "type": "string",
+          "const": "iroha.prepared-operation.binding.v1"
+         },
+         "kind": {
+          "type": "string",
+          "const": "onboarding"
+         },
+         "execution_expires_at_unix_ms": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 18446744073709551615,
+          "description": "Positive absolute deadline; onboarding cannot outlive its signed receipt."
+         },
+         "semantic_hash_hex": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "description": "Hash of the exact signed onboarding receipt or solved faucet claim."
+         },
+         "request_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "description": "Caller-owned 64-hex operation identity, persisted across retries; not a server deduplication guarantee."
+         }
+        }
+       },
+       "operation": {
+        "type": "string",
+        "const": "onboarding"
+       },
+       "receipt": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+         "body",
+         "plan_hash",
+         "signature"
+        ],
+        "properties": {
+         "body": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+           "version",
+           "request",
+           "authority",
+           "network_id",
+           "anchor",
+           "resource",
+           "acquisition",
+           "quote_guard",
+           "instructions",
+           "owner_auto_renew_instruction",
+           "valid_until_ms"
+          ],
+          "properties": {
+           "version": {
+            "type": "integer",
+            "const": 1
+           },
+           "request": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+             "version",
+             "alias",
+             "account_id",
+             "permissions"
+            ],
+            "properties": {
+             "version": {
+              "type": "integer",
+              "const": 1
+             },
+             "alias": {
+              "type": "string",
+              "minLength": 3,
+              "maxLength": 255
+             },
+             "account_id": {
+              "type": "string",
+              "minLength": 8
+             },
+             "permissions": {
+              "type": "array",
+              "uniqueItems": true,
+              "items": {
+               "type": "string",
+               "minLength": 1,
+               "maxLength": 255
+              }
+             }
+            }
+           },
+           "authority": {
+            "type": "string",
+            "minLength": 8
+           },
+           "network_id": {
+            "type": "string",
+            "pattern": "^hash:[0-9A-F]{64}#[0-9A-F]{4}$"
+           },
+           "anchor": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+             "block_height",
+             "block_hash"
+            ],
+            "properties": {
+             "block_height": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 18446744073709551615
+             },
+             "block_hash": {
+              "type": "string",
+              "pattern": "^hash:[0-9A-F]{64}#[0-9A-F]{4}$"
+             }
+            }
+           },
+           "resource": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+             "intent",
+             "disposition",
+             "quote",
+             "instruction_index"
+            ],
+            "properties": {
+             "intent": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+               "kind",
+               "intent"
+              ],
+              "properties": {
+               "kind": {
+                "type": "string",
+                "const": "account_alias"
+               },
+               "intent": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                 "alias",
+                 "target_account",
+                 "provision",
+                 "role"
+                ],
+                "properties": {
+                 "alias": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                   "canonical_name",
+                   "dataspace_id"
+                  ],
+                  "properties": {
+                   "canonical_name": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                     "label",
+                     "domain",
+                     "dataspace"
+                    ],
+                    "properties": {
+                     "label": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 255
+                     },
+                     "domain": {
+                      "oneOf": [
+                       {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 255
+                       },
+                       {
+                        "type": "null"
+                       }
+                      ]
+                     },
+                     "dataspace": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 255
+                     }
+                    }
+                   },
+                   "dataspace_id": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 18446744073709551615
+                   }
+                  }
+                 },
+                 "target_account": {
+                  "type": "string",
+                  "minLength": 8
+                 },
+                 "provision": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                   "kind",
+                   "value"
+                  ],
+                  "properties": {
+                   "kind": {
+                    "type": "string",
+                    "const": "create"
+                   },
+                   "value": {
+                    "type": "null"
+                   }
+                  }
+                 },
+                 "role": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                   "kind",
+                   "value"
+                  ],
+                  "properties": {
+                   "kind": {
+                    "type": "string",
+                    "const": "primary"
+                   },
+                   "value": {
+                    "type": "null"
+                   }
+                  }
+                 }
+                }
+               }
+              }
+             },
+             "disposition": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+               "kind",
+               "value"
+              ],
+              "properties": {
+               "kind": {
+                "type": "string",
+                "enum": [
+                 "no_op",
+                 "repair",
+                 "create",
+                 "conflict"
+                ]
+               },
+               "value": {
+                "type": "null"
+               }
+              }
+             },
+             "quote": {
+              "oneOf": [
+               {
+                "type": "null"
+               },
+               {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                 "target",
+                 "pricing_class",
+                 "exact_amount",
+                 "guard",
+                 "expires_at_ms",
+                 "grace_expires_at_ms",
+                 "redemption_expires_at_ms"
+                ],
+                "properties": {
+                 "target": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                   "kind",
+                   "resource"
+                  ],
+                  "properties": {
+                   "kind": {
+                    "type": "string",
+                    "const": "account_alias"
+                   },
+                   "resource": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                     "canonical_name",
+                     "dataspace_id"
+                    ],
+                    "properties": {
+                     "canonical_name": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                       "label",
+                       "domain",
+                       "dataspace"
+                      ],
+                      "properties": {
+                       "label": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 255
+                       },
+                       "domain": {
+                        "oneOf": [
+                         {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 255
+                         },
+                         {
+                          "type": "null"
+                         }
+                        ]
+                       },
+                       "dataspace": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 255
+                       }
+                      }
+                     },
+                     "dataspace_id": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 18446744073709551615
+                     }
+                    }
+                   }
+                  }
+                 },
+                 "pricing_class": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 255
+                 },
+                 "exact_amount": {
+                  "type": "string",
+                  "maxLength": 155,
+                  "pattern": "^(?:0|[1-9][0-9]{0,153}|(?:0|[1-9][0-9]*)\\.[0-9]{0,27}[1-9])$"
+                 },
+                 "guard": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                   "expected_policy_version",
+                   "expected_payment_asset",
+                   "max_amount",
+                   "valid_until_ms"
+                  ],
+                  "properties": {
+                   "expected_policy_version": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 65535
+                   },
+                   "expected_payment_asset": {
+                    "type": "string",
+                    "pattern": "^[1-9A-HJ-NP-Za-km-z]{28}$"
+                   },
+                   "max_amount": {
+                    "type": "string",
+                    "maxLength": 155,
+                    "pattern": "^(?:0|[1-9][0-9]{0,153}|(?:0|[1-9][0-9]*)\\.[0-9]{0,27}[1-9])$"
+                   },
+                   "valid_until_ms": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 18446744073709551615
+                   }
+                  }
+                 },
+                 "expires_at_ms": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 18446744073709551615
+                 },
+                 "grace_expires_at_ms": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 18446744073709551615
+                 },
+                 "redemption_expires_at_ms": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 18446744073709551615
+                 }
+                }
+               }
+              ]
+             },
+             "instruction_index": {
+              "oneOf": [
+               {
+                "type": "integer",
+                "const": 0
+               },
+               {
+                "type": "null"
+               }
+              ]
+             }
+            }
+           },
+           "acquisition": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+             "term_years",
+             "pricing_class_hint"
+            ],
+            "properties": {
+             "term_years": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 255
+             },
+             "pricing_class_hint": {
+              "oneOf": [
+               {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 255
+               },
+               {
+                "type": "null"
+               }
+              ]
+             }
+            }
+           },
+           "quote_guard": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+             "expected_policy_version",
+             "expected_payment_asset",
+             "max_amount",
+             "valid_until_ms"
+            ],
+            "properties": {
+             "expected_policy_version": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 65535
+             },
+             "expected_payment_asset": {
+              "type": "string",
+              "pattern": "^[1-9A-HJ-NP-Za-km-z]{28}$"
+             },
+             "max_amount": {
+              "type": "string",
+              "maxLength": 155,
+              "pattern": "^(?:0|[1-9][0-9]{0,153}|(?:0|[1-9][0-9]*)\\.[0-9]{0,27}[1-9])$"
+             },
+             "valid_until_ms": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 18446744073709551615
+             }
+            }
+           },
+           "instructions": {
+            "type": "array",
+            "items": {
+             "type": "object",
+             "additionalProperties": false,
+             "required": [
+              "wire_id",
+              "framed_payload"
+             ],
+             "properties": {
+              "wire_id": {
+               "type": "string",
+               "minLength": 1
+              },
+              "framed_payload": {
+               "type": "array",
+               "minItems": 1,
+               "items": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 255
+               }
+              }
+             }
+            }
+           },
+           "owner_auto_renew_instruction": {
+            "oneOf": [
+             {
+              "type": "null"
+             },
+             {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+               "wire_id",
+               "framed_payload"
+              ],
+              "properties": {
+               "wire_id": {
+                "type": "string",
+                "const": "iroha.alias.auto_renew.configure"
+               },
+               "framed_payload": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                 "type": "integer",
+                 "minimum": 0,
+                 "maximum": 255
+                }
+               }
+              }
+             }
+            ]
+           },
+           "valid_until_ms": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 18446744073709551615
+           }
+          }
+         },
+         "plan_hash": {
+          "type": "string",
+          "pattern": "^hash:[0-9A-F]{64}#[0-9A-F]{4}$"
+         },
+         "signature": {
+          "type": "string",
+          "minLength": 2,
+          "pattern": "^(?!0+$)(?:[0-9A-F]{2})+$"
+         }
+        }
+       },
+       "semantic_hash_hex": {
+        "type": "string",
+        "pattern": "^[0-9a-f]{64}$"
+       },
+       "account_id": {
+        "type": "string",
+        "minLength": 8
+       },
+       "alias": {
+        "type": "string",
+        "minLength": 3,
+        "maxLength": 255
+       },
+       "disposition": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+         "kind",
+         "value"
+        ],
+        "properties": {
+         "kind": {
+          "type": "string",
+          "enum": [
+           "no_op",
+           "repair",
+           "create"
+          ]
+         },
+         "value": {
+          "type": "null"
+         }
+        }
+       },
+       "transaction_hash_hex": {
+        "type": "string",
+        "pattern": "^[0-9a-f]{64}$"
+       },
+       "signed_transaction_wire_hex": {
+        "type": "string",
+        "pattern": "^(?:[0-9a-f]{2})+$"
+       },
+       "signed_transaction_wire_sha256": {
+        "type": "string",
+        "pattern": "^[0-9a-f]{64}$"
+       },
+       "fee_payment": {
+        "oneOf": [
+         {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+           "payer",
+           "value"
+          ],
+          "properties": {
+           "payer": {
+            "type": "string",
+            "const": "authority"
+           },
+           "value": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+             "charge_limits",
+             "gas_limit"
+            ],
+            "properties": {
+             "charge_limits": {
+              "type": "array",
+              "maxItems": 2,
+              "items": {
+               "type": "object",
+               "additionalProperties": false,
+               "required": [
+                "kind",
+                "asset_definition_id",
+                "max_amount"
+               ],
+               "properties": {
+                "kind": {
+                 "type": "object",
+                 "additionalProperties": false,
+                 "required": [
+                  "kind",
+                  "value"
+                 ],
+                 "properties": {
+                  "kind": {
+                   "type": "string",
+                   "enum": [
+                    "nexus",
+                    "pipeline_gas"
+                   ]
+                  },
+                  "value": {
+                   "type": "null"
+                  }
+                 }
+                },
+                "asset_definition_id": {
+                 "type": "string",
+                 "pattern": "^[1-9A-HJ-NP-Za-km-z]{28}$"
+                },
+                "max_amount": {
+                 "type": "string",
+                 "maxLength": 155,
+                 "pattern": "^(?:[1-9][0-9]{0,153}|(?:0|[1-9][0-9]*)\\.[0-9]{0,27}[1-9])$"
+                }
+               }
+              }
+             },
+             "gas_limit": {
+              "oneOf": [
+               {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 18446744073709551615
+               },
+               {
+                "type": "null"
+               }
+              ]
+             }
+            }
+           }
+          }
+         },
+         {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+           "payer",
+           "value"
+          ],
+          "properties": {
+           "payer": {
+            "type": "string",
+            "const": "sponsor"
+           },
+           "value": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+             "program_id",
+             "program_revision",
+             "charge_limits",
+             "gas_limit"
+            ],
+            "properties": {
+             "program_id": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+               "sponsor",
+               "name"
+              ],
+              "properties": {
+               "sponsor": {
+                "type": "string",
+                "minLength": 8
+               },
+               "name": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 255
+               }
+              }
+             },
+             "program_revision": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 18446744073709551615
+             },
+             "charge_limits": {
+              "type": "array",
+              "maxItems": 2,
+              "items": {
+               "type": "object",
+               "additionalProperties": false,
+               "required": [
+                "kind",
+                "asset_definition_id",
+                "max_amount"
+               ],
+               "properties": {
+                "kind": {
+                 "type": "object",
+                 "additionalProperties": false,
+                 "required": [
+                  "kind",
+                  "value"
+                 ],
+                 "properties": {
+                  "kind": {
+                   "type": "string",
+                   "enum": [
+                    "nexus",
+                    "pipeline_gas"
+                   ]
+                  },
+                  "value": {
+                   "type": "null"
+                  }
+                 }
+                },
+                "asset_definition_id": {
+                 "type": "string",
+                 "pattern": "^[1-9A-HJ-NP-Za-km-z]{28}$"
+                },
+                "max_amount": {
+                 "type": "string",
+                 "maxLength": 155,
+                 "pattern": "^(?:[1-9][0-9]{0,153}|(?:0|[1-9][0-9]*)\\.[0-9]{0,27}[1-9])$"
+                }
+               }
+              }
+             },
+             "gas_limit": {
+              "oneOf": [
+               {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 18446744073709551615
+               },
+               {
+                "type": "null"
+               }
+              ]
+             }
+            }
+           }
+          }
+         }
+        ]
+       },
+       "server_signature": {
+        "type": "string",
+        "minLength": 2,
+        "pattern": "^(?!0+$)(?:[0-9A-F]{2})+$"
+       }
+      }
+     },
+     "headers": {
+      "type": "object",
+      "additionalProperties": {
+       "type": "string"
+      },
+      "description": "Non-authentication headers only; the onboarding token must be sent on the outer MCP request."
+     },
+     "accept": {
+      "type": "string"
+     }
+    }
+   }
+  },
+  {
+   "function": "iroha_account_transactions_tool",
+   "name": "iroha.accounts.transactions",
+   "effect": "read",
+   "description": "List committed transactions that canonical `path.account_id` signed or that reference it (`GET /v1/accounts/{account_id}/transactions`), newest first. Fields: `entrypoint_hash`, `block_hash`, `authority`, `entrypoint_kind`, `block_height`, `block_index`, `timestamp_ms`, `result_ok`, `asset_ids`, `asset_definition_ids` and `metadata.<key>`; `block_height` bounds in the filter's top-level `and` also bound the scan. Example: {\"path\": {\"account_id\": \"sorau…\"}, \"filter\": \"block_height >= 1200 and result_ok = true\", \"limit\": 20}. The order is fixed (no `sort`, `include_total` or `aggregate`), and a page may hold fewer than `limit` rows, even none, while `next_cursor` is set: keep passing `next_cursor` as `cursor` until it is null.",
+   "method": "GET",
+   "path_template": "/v1/accounts/{account_id}/transactions",
+   "input_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "x-iroha-mcp-collection-query": "history_get",
+    "required": [
+     "path"
+    ],
+    "properties": {
+     "path": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+       "account_id"
+      ],
+      "properties": {
+       "account_id": {
+        "type": "string"
+       }
+      }
+     },
+     "headers": {
+      "type": "object",
+      "additionalProperties": {
+       "type": "string"
+      }
+     },
+     "accept": {
+      "type": "string"
+     }
+    }
+   }
+  },
+  {
+   "function": "iroha_account_history_tool",
+   "name": "iroha.accounts.history",
+   "effect": "read",
+   "description": "Query account movements, newest first (descending block_height, block_index, movement_index). Fields: id, source, type, status, result_ok, direction, account_id, counterparty_account_id, asset_id, asset_definition_id, amount, tx_hash, timestamp_ms, block_height, block_index, movement_index, operation_id, expires_at_ms, finalized_at_ms, requesting_fi_id, nexus_fee_receipt. A matching debit appears only on the first outgoing or self transfer of the charged asset in transaction order. Use filter, select, limit, cursor; sort, include_total, aggregate are rejected. Example: {\"path\":{\"account_id\":\"<I105 account id>\"},\"filter\":\"direction = 'incoming'\"}. Page: {items, next_cursor}; pass `next_cursor` as `cursor` until null, even after empty pages.",
+   "method": "GET",
+   "path_template": "/v1/accounts/{account_id}/history",
+   "input_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "x-iroha-mcp-collection-query": "history_get",
+    "required": [
+     "path"
+    ],
+    "properties": {
+     "path": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+       "account_id"
+      ],
+      "properties": {
+       "account_id": {
+        "type": "string"
+       }
+      }
+     },
+     "headers": {
+      "type": "object",
+      "additionalProperties": {
+       "type": "string"
+      }
+     },
+     "accept": {
+      "type": "string"
+     }
+    }
+   }
+  },
+  {
+   "function": "iroha_account_history_query_tool",
+   "name": "iroha.accounts.history.query",
+   "effect": "read",
+   "description": "Query account movements, newest first (descending block_height, block_index, movement_index). Fields: id, source, type, status, result_ok, direction, account_id, counterparty_account_id, asset_id, asset_definition_id, amount, tx_hash, timestamp_ms, block_height, block_index, movement_index, operation_id, expires_at_ms, finalized_at_ms, requesting_fi_id, nexus_fee_receipt. A matching debit appears only on the first outgoing or self transfer of the charged asset in transaction order. Use filter, select, limit, cursor; sort, include_total, aggregate are rejected. Example: {\"path\":{\"account_id\":\"<I105 account id>\"},\"filter\":\"direction = 'incoming'\"}. Page: {items, next_cursor}; pass `next_cursor` as `cursor` until null, even after empty pages.",
+   "method": "POST",
+   "path_template": "/v1/accounts/{account_id}/history/query",
+   "input_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "x-iroha-mcp-collection-query": "history_post",
+    "required": [
+     "path"
+    ],
+    "properties": {
+     "path": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+       "account_id"
+      ],
+      "properties": {
+       "account_id": {
+        "type": "string"
+       }
+      }
+     },
+     "headers": {
+      "type": "object",
+      "additionalProperties": {
+       "type": "string"
+      }
+     },
+     "accept": {
+      "type": "string"
+     }
+    }
+   }
+  },
+  {
+   "function": "iroha_contracts_activity_query_tool",
+   "name": "iroha.contracts.activity.query",
+   "effect": "read",
+   "description": "Query committed top-level ContractCall transactions (contract_alias and contract_payload only for successful calls), newest first (descending block_height, block_index). Fields: authority, entrypoint_hash, contract_address, contract_alias, contract_entrypoint, timestamp_ms, block_height, block_index, result_ok, contract_payload, fee_payment. Use filter, select, limit, cursor; sort, include_total, aggregate are rejected. Example: {\"filter\":\"result_ok = true\",\"select\":[\"entrypoint_hash\",\"contract_entrypoint\"]}. Page: {items, next_cursor}; pass `next_cursor` as `cursor` until null, even after empty pages.",
+   "method": "POST",
+   "path_template": "/v1/contracts/activity/query",
+   "input_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "x-iroha-mcp-collection-query": "history_post",
+    "properties": {
+     "headers": {
+      "type": "object",
+      "additionalProperties": {
+       "type": "string"
+      }
+     },
+     "accept": {
+      "type": "string"
+     }
+    }
+   }
+  },
+  {
+   "function": "iroha_contracts_events_query_tool",
+   "name": "iroha.contracts.events.query",
+   "effect": "read",
+   "description": "Query call-derived contract events (one per committed top-level ContractCall; provenance is always derived, contracts emit none), newest first (descending block_height, block_index). Fields: event_id, provenance, authority, tx_hash_hex, block_hash_hex, contract_address, contract_alias, module, event_kind, schema_version, timestamp_ms, block_height, block_index, result_ok, participants, asset_ids, numeric_fields, payload, fee_payment. Use filter, select, limit, cursor; sort, include_total, aggregate are rejected. Example: {\"filter\":\"result_ok = true\",\"select\":[\"event_id\",\"event_kind\"]}. Page: {items, next_cursor}; pass `next_cursor` as `cursor` until null, even after empty pages.",
+   "method": "POST",
+   "path_template": "/v1/contracts/events/query",
+   "input_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "x-iroha-mcp-collection-query": "history_post",
+    "properties": {
+     "headers": {
+      "type": "object",
+      "additionalProperties": {
+       "type": "string"
+      }
+     },
+     "accept": {
+      "type": "string"
+     }
+    }
+   }
+  },
+  {
+   "function": "iroha_explorer_accounts_query_tool",
+   "name": "iroha.explorer.accounts.query",
+   "effect": "read",
+   "description": "Query Explorer accounts. Fields: id, network_prefix, owned_domains, owned_assets, owned_nfts, metadata.*. Fixed bounded order: canonical index order; default limit 25, maximum 100. Use filter, select, limit, cursor; sort, include_total, aggregate are rejected. Filter-only selectors domain, with_asset require one string equality in the outer conjunction. Example: {\"filter\":\"owned_assets > 0\",\"select\":[\"id\",\"owned_assets\"]}. Page: {items, next_cursor}; pass `next_cursor` as `cursor` until null, even after empty pages.",
+   "method": "POST",
+   "path_template": "/v1/explorer/accounts/query",
+   "input_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "x-iroha-mcp-collection-query": "history_post",
+    "properties": {
+     "headers": {
+      "type": "object",
+      "additionalProperties": {
+       "type": "string"
+      }
+     },
+     "accept": {
+      "type": "string"
+     }
+    }
+   }
+  },
+  {
+   "function": "iroha_explorer_domains_query_tool",
+   "name": "iroha.explorer.domains.query",
+   "effect": "read",
+   "description": "Query Explorer domains. Fields: id, logo, owned_by, accounts, assets, nfts, metadata.*. Fixed bounded order: canonical index order; default limit 25, maximum 100. Use filter, select, limit, cursor; sort, include_total, aggregate are rejected. Example: {\"filter\":\"accounts > 0\",\"select\":[\"id\",\"accounts\"]}. Page: {items, next_cursor}; pass `next_cursor` as `cursor` until null, even after empty pages.",
+   "method": "POST",
+   "path_template": "/v1/explorer/domains/query",
+   "input_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "x-iroha-mcp-collection-query": "history_post",
+    "properties": {
+     "headers": {
+      "type": "object",
+      "additionalProperties": {
+       "type": "string"
+      }
+     },
+     "accept": {
+      "type": "string"
+     }
+    }
+   }
+  },
+  {
+   "function": "iroha_explorer_asset_definitions_query_tool",
+   "name": "iroha.explorer.asset_definitions.query",
+   "effect": "read",
+   "description": "Query Explorer asset_definitions. Fields: id, owning_domain, mintable, logo, owned_by, assets, total_quantity, locked_quantity, circulating_quantity, metadata.*. Fixed bounded order: canonical index order; default limit 25, maximum 100. Use filter, select, limit, cursor; sort, include_total, aggregate are rejected. Example: {\"filter\":\"total_quantity > 0\",\"select\":[\"id\",\"total_quantity\"]}. Page: {items, next_cursor}; pass `next_cursor` as `cursor` until null, even after empty pages.",
+   "method": "POST",
+   "path_template": "/v1/explorer/asset-definitions/query",
+   "input_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "x-iroha-mcp-collection-query": "history_post",
+    "properties": {
+     "headers": {
+      "type": "object",
+      "additionalProperties": {
+       "type": "string"
+      }
+     },
+     "accept": {
+      "type": "string"
+     }
+    }
+   }
+  },
+  {
+   "function": "iroha_explorer_assets_query_tool",
+   "name": "iroha.explorer.assets.query",
+   "effect": "read",
+   "description": "Query Explorer assets. Fields: id, definition_id, account_id, value. Fixed bounded order: canonical index order; default limit 25, maximum 100. Use filter, select, limit, cursor; sort, include_total, aggregate are rejected. Example: {\"filter\":\"value > 0\",\"select\":[\"id\",\"value\"]}. Page: {items, next_cursor}; pass `next_cursor` as `cursor` until null, even after empty pages.",
+   "method": "POST",
+   "path_template": "/v1/explorer/assets/query",
+   "input_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "x-iroha-mcp-collection-query": "history_post",
+    "properties": {
+     "headers": {
+      "type": "object",
+      "additionalProperties": {
+       "type": "string"
+      }
+     },
+     "accept": {
+      "type": "string"
+     }
+    }
+   }
+  },
+  {
+   "function": "iroha_explorer_nfts_query_tool",
+   "name": "iroha.explorer.nfts.query",
+   "effect": "read",
+   "description": "Query Explorer nfts. Fields: id, owned_by, metadata.*. Fixed bounded order: canonical index order; default limit 25, maximum 100. Use filter, select, limit, cursor; sort, include_total, aggregate are rejected. Filter-only selectors domain require one string equality in the outer conjunction. Example: {\"select\":[\"id\",\"owned_by\"],\"limit\":10}. Page: {items, next_cursor}; pass `next_cursor` as `cursor` until null, even after empty pages.",
+   "method": "POST",
+   "path_template": "/v1/explorer/nfts/query",
+   "input_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "x-iroha-mcp-collection-query": "history_post",
+    "properties": {
+     "headers": {
+      "type": "object",
+      "additionalProperties": {
+       "type": "string"
+      }
+     },
+     "accept": {
+      "type": "string"
+     }
+    }
+   }
+  },
+  {
+   "function": "iroha_explorer_rwas_query_tool",
+   "name": "iroha.explorer.rwas.query",
+   "effect": "read",
+   "description": "Query Explorer rwas. Fields: id, owned_by, quantity, held_quantity, primary_reference, status, is_frozen, parents, metadata.*. Fixed bounded order: canonical index order; default limit 25, maximum 100. Use filter, select, limit, cursor; sort, include_total, aggregate are rejected. Filter-only selectors domain require one string equality in the outer conjunction. Example: {\"filter\":\"is_frozen = false\",\"select\":[\"id\",\"quantity\"]}. Page: {items, next_cursor}; pass `next_cursor` as `cursor` until null, even after empty pages.",
+   "method": "POST",
+   "path_template": "/v1/explorer/rwas/query",
+   "input_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "x-iroha-mcp-collection-query": "history_post",
+    "properties": {
+     "headers": {
+      "type": "object",
+      "additionalProperties": {
+       "type": "string"
+      }
+     },
+     "accept": {
+      "type": "string"
+     }
+    }
+   }
+  },
+  {
+   "function": "iroha_explorer_blocks_query_tool",
+   "name": "iroha.explorer.blocks.query",
+   "effect": "read",
+   "description": "Query Explorer blocks. Fields: hash, height, created_at, prev_block_hash, transactions_hash, transactions_rejected, transactions_total. Fixed bounded order: newest first; default limit 25, maximum 1,000 (fixed-size block summaries). Use filter, select, limit, cursor; sort, include_total, aggregate are rejected. Example: {\"filter\":\"height >= 1200\",\"select\":[\"hash\",\"height\"]}. Page: {items, next_cursor}; pass `next_cursor` as `cursor` until null, even after empty pages.",
+   "method": "POST",
+   "path_template": "/v1/explorer/blocks/query",
+   "input_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "x-iroha-mcp-collection-query": "history_post",
+    "properties": {
+     "headers": {
+      "type": "object",
+      "additionalProperties": {
+       "type": "string"
+      }
+     },
+     "accept": {
+      "type": "string"
+     }
+    }
+   }
+  },
+  {
+   "function": "iroha_explorer_transactions_query_tool",
+   "name": "iroha.explorer.transactions.query",
+   "effect": "read",
+   "description": "Query Explorer transactions. Fields: authority, hash, block, created_at, executable, status. Fixed bounded order: newest first; default limit 25, maximum 100. Use filter, select, limit, cursor; sort, include_total, aggregate are rejected. Filter-only selectors asset_id require one string equality in the outer conjunction. Example: {\"filter\":\"block >= 1200\",\"select\":[\"hash\",\"status\"]}. Page: {items, next_cursor}; pass `next_cursor` as `cursor` until null, even after empty pages.",
+   "method": "POST",
+   "path_template": "/v1/explorer/transactions/query",
+   "input_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "x-iroha-mcp-collection-query": "history_post",
+    "properties": {
+     "headers": {
+      "type": "object",
+      "additionalProperties": {
+       "type": "string"
+      }
+     },
+     "accept": {
+      "type": "string"
+     }
+    }
+   }
+  },
+  {
+   "function": "iroha_explorer_transactions_latest_query_tool",
+   "name": "iroha.explorer.transactions.latest.query",
+   "effect": "read",
+   "description": "Query Explorer transactions.latest. Fields: authority, hash, block, created_at, executable, status. Fixed bounded order: newest first; default limit 25, maximum 100. Use filter, select, limit, cursor; sort, include_total, aggregate are rejected. Filter-only selectors asset_id require one string equality in the outer conjunction. Example: {\"filter\":\"block >= 1200\",\"select\":[\"hash\",\"status\"]}. Page: {items, next_cursor}; pass `next_cursor` as `cursor` until null, even after empty pages.",
+   "method": "POST",
+   "path_template": "/v1/explorer/transactions/latest/query",
+   "input_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "x-iroha-mcp-collection-query": "history_post",
+    "properties": {
+     "headers": {
+      "type": "object",
+      "additionalProperties": {
+       "type": "string"
+      }
+     },
+     "accept": {
+      "type": "string"
+     }
+    }
+   }
+  },
+  {
+   "function": "iroha_explorer_instructions_query_tool",
+   "name": "iroha.explorer.instructions.query",
+   "effect": "read",
+   "description": "Query Explorer instructions. Fields: authority, created_at, kind, box, box.wire_id, box.framed_sha256, box.instruction, transaction_hash, transaction_status, block, index. Fixed bounded order: newest first; default limit 25, maximum 100. Use filter, select, limit, cursor; sort, include_total, aggregate are rejected. Filter-only selectors account, asset_id require one string equality in the outer conjunction. Example: {\"filter\":\"block >= 1200\",\"select\":[\"transaction_hash\",\"kind\"]}. Page: {items, next_cursor}; pass `next_cursor` as `cursor` until null, even after empty pages.",
+   "method": "POST",
+   "path_template": "/v1/explorer/instructions/query",
+   "input_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "x-iroha-mcp-collection-query": "history_post",
+    "properties": {
+     "headers": {
+      "type": "object",
+      "additionalProperties": {
+       "type": "string"
+      }
+     },
+     "accept": {
+      "type": "string"
+     }
+    }
+   }
+  },
+  {
+   "function": "iroha_explorer_instructions_latest_query_tool",
+   "name": "iroha.explorer.instructions.latest.query",
+   "effect": "read",
+   "description": "Query Explorer instructions.latest. Fields: authority, created_at, kind, box, box.wire_id, box.framed_sha256, box.instruction, transaction_hash, transaction_status, block, index. Fixed bounded order: newest first; default limit 25, maximum 100. Use filter, select, limit, cursor; sort, include_total, aggregate are rejected. Filter-only selectors account, asset_id require one string equality in the outer conjunction. Example: {\"filter\":\"block >= 1200\",\"select\":[\"transaction_hash\",\"kind\"]}. Page: {items, next_cursor}; pass `next_cursor` as `cursor` until null, even after empty pages.",
+   "method": "POST",
+   "path_template": "/v1/explorer/instructions/latest/query",
+   "input_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "x-iroha-mcp-collection-query": "history_post",
+    "properties": {
+     "headers": {
+      "type": "object",
+      "additionalProperties": {
+       "type": "string"
+      }
+     },
+     "accept": {
+      "type": "string"
+     }
+    }
+   }
+  },
+  {
+   "function": "iroha_account_transactions_query_tool",
+   "name": "iroha.accounts.transactions.query",
+   "effect": "read",
+   "description": "Query committed transactions that canonical `path.account_id` signed or that reference it (`POST /v1/accounts/{account_id}/transactions/query`), newest first, with the same controls as `iroha.accounts.transactions` or one complete query in `body`. Fields: `entrypoint_hash`, `block_hash`, `authority`, `entrypoint_kind`, `block_height`, `block_index`, `timestamp_ms`, `result_ok`, `asset_ids`, `asset_definition_ids` and `metadata.<key>`; `block_height` bounds in the filter's top-level `and` also bound the scan. Example: {\"path\": {\"account_id\": \"sorau…\"}, \"filter\": \"asset_definition_ids = '<asset definition id>'\", \"select\": [\"entrypoint_hash\", \"block_height\", \"result_ok\"]}. The order is fixed (no `sort`, `include_total` or `aggregate`), and a page may hold fewer than `limit` rows, even none, while `next_cursor` is set: keep passing `next_cursor` as `cursor` until it is null.",
+   "method": "POST",
+   "path_template": "/v1/accounts/{account_id}/transactions/query",
+   "input_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "x-iroha-mcp-collection-query": "history_post",
+    "required": [
+     "path"
+    ],
+    "properties": {
+     "path": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+       "account_id"
+      ],
+      "properties": {
+       "account_id": {
+        "type": "string"
+       }
+      }
+     },
+     "headers": {
+      "type": "object",
+      "additionalProperties": {
+       "type": "string"
+      }
+     },
+     "accept": {
+      "type": "string"
+     }
+    }
+   }
+  },
+  {
+   "function": "iroha_account_assets_tool",
+   "name": "iroha.accounts.assets",
+   "effect": "read",
+   "description": "List the asset balances of canonical `path.account_id` (`GET /v1/accounts/{account_id}/assets`). Fields: `asset`, `asset_name`, `asset_alias`, `scope`, `account_id`, `quantity` (all sortable); default order `asset`, `scope`. Example: {\"path\": {\"account_id\": \"sorau…\"}, \"filter\": \"quantity > 0\", \"sort\": \"-quantity\"}. Each page is {items, next_cursor}: pass `next_cursor` as `cursor` until it is null.",
+   "method": "GET",
+   "path_template": "/v1/accounts/{account_id}/assets",
+   "input_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "x-iroha-mcp-collection-query": "get",
+    "required": [
+     "path"
+    ],
+    "properties": {
+     "path": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+       "account_id"
+      ],
+      "properties": {
+       "account_id": {
+        "type": "string"
+       }
+      }
+     },
+     "headers": {
+      "type": "object",
+      "additionalProperties": {
+       "type": "string"
+      }
+     },
+     "accept": {
+      "type": "string"
+     }
+    }
+   }
+  },
+  {
+   "function": "iroha_account_assets_query_tool",
+   "name": "iroha.accounts.assets.query",
+   "effect": "read",
+   "description": "Query the asset balances of canonical `path.account_id` (`POST /v1/accounts/{account_id}/assets/query`) with the same controls as `iroha.accounts.assets`, `aggregate` for grouped metrics, or one complete query in `body`. Fields: `asset`, `asset_name`, `asset_alias`, `scope`, `account_id`, `quantity` (all sortable). Example: {\"path\": {\"account_id\": \"sorau…\"}, \"filter\": \"quantity >= 10.5\", \"select\": [\"asset\", \"quantity\"]}. Each page is {items, next_cursor}: pass `next_cursor` as `cursor` until it is null.",
+   "method": "POST",
+   "path_template": "/v1/accounts/{account_id}/assets/query",
+   "input_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "x-iroha-mcp-collection-query": "post",
+    "required": [
+     "path"
+    ],
+    "properties": {
+     "path": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+       "account_id"
+      ],
+      "properties": {
+       "account_id": {
+        "type": "string"
+       }
+      }
+     },
+     "headers": {
+      "type": "object",
+      "additionalProperties": {
+       "type": "string"
+      }
+     },
+     "accept": {
+      "type": "string"
+     }
+    }
+   }
+  },
+  {
+   "function": "iroha_account_permissions_tool",
+   "name": "iroha.accounts.permissions",
+   "effect": "read",
+   "description": "List effective direct and role permissions. Fields: name, payload; default order name then payload. Use filter, sort, select, limit, cursor, include_total. Example: {\"path\":{\"account_id\":\"<I105 account id>\"},\"select\":\"name\"}. Page: {items, next_cursor}; pass `next_cursor` as `cursor` until null, even after empty pages.",
+   "method": "GET",
+   "path_template": "/v1/accounts/{account_id}/permissions",
+   "input_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "path"
+    ],
+    "properties": {
+     "path": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+       "account_id"
+      ],
+      "properties": {
+       "account_id": {
+        "type": "string"
+       }
+      }
+     },
+     "headers": {
+      "type": "object",
+      "additionalProperties": {
+       "type": "string"
+      }
+     },
+     "accept": {
+      "type": "string"
+     }
+    },
+    "x-iroha-mcp-collection-query": "get"
+   }
+  },
+  {
+   "function": "iroha_account_permissions_query_tool",
+   "name": "iroha.accounts.permissions.query",
+   "effect": "read",
+   "description": "Query effective direct and role permissions. Fields: name, payload; default order name then payload. Use filter, sort, select, limit, cursor, include_total. POST also accepts aggregate or one complete query in body. Example: {\"path\":{\"account_id\":\"<I105 account id>\"},\"select\":\"name\"}. Page: {items, next_cursor}; pass `next_cursor` as `cursor` until null, even after empty pages.",
+   "method": "POST",
+   "path_template": "/v1/accounts/{account_id}/permissions/query",
+   "input_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "path"
+    ],
+    "properties": {
+     "path": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+       "account_id"
+      ],
+      "properties": {
+       "account_id": {
+        "type": "string"
+       }
+      }
+     },
+     "headers": {
+      "type": "object",
+      "additionalProperties": {
+       "type": "string"
+      }
+     },
+     "accept": {
+      "type": "string"
+     }
+    },
+    "x-iroha-mcp-collection-query": "post"
+   }
+  },
+  {
+   "function": "iroha_subscriptions_plans_query_tool",
+   "name": "iroha.subscriptions.plans.query",
+   "effect": "read",
+   "description": "Query subscription plans. Fields: id, provider, billing, pricing; default order id. Use filter, sort, select, limit, cursor, include_total. POST also accepts aggregate or one complete query in body. Example: {\"select\":\"id,provider\",\"limit\":10}. Page: {items, next_cursor}; pass `next_cursor` as `cursor` until null, even after empty pages.",
+   "method": "POST",
+   "path_template": "/v1/subscriptions/plans/query",
+   "input_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+     "headers": {
+      "type": "object",
+      "additionalProperties": {
+       "type": "string"
+      }
+     },
+     "accept": {
+      "type": "string"
+     }
+    },
+    "x-iroha-mcp-collection-query": "post"
+   }
+  },
+  {
+   "function": "iroha_subscriptions_query_tool",
+   "name": "iroha.subscriptions.query",
+   "effect": "read",
+   "description": "Query subscriptions. Fields: id, owned_by, plan_id, provider, subscriber, status, billing_trigger_id, current_period_start_ms, current_period_end_ms, next_charge_ms, cancel_at_ms, failure_count, cancel_at_period_end, usage_accumulated, invoice, plan; default order id. Use filter, sort, select, limit, cursor, include_total. POST also accepts aggregate or one complete query in body. Example: {\"filter\":\"status = 'active'\",\"select\":\"id,status\"}. Page: {items, next_cursor}; pass `next_cursor` as `cursor` until null, even after empty pages.",
+   "method": "POST",
+   "path_template": "/v1/subscriptions/query",
+   "input_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+     "headers": {
+      "type": "object",
+      "additionalProperties": {
+       "type": "string"
+      }
+     },
+     "accept": {
+      "type": "string"
+     }
+    },
+    "x-iroha-mcp-collection-query": "post"
+   }
+  },
+  {
+   "function": "iroha_uaid_manifests_tool",
+   "name": "iroha.space_directory.manifests",
+   "effect": "read",
+   "description": "List manifests for path.uaid. Fields: dataspace_id, dataspace_alias, manifest_hash, status, manifest, lifecycle, accounts; default order dataspace_id. Use filter, sort, select, limit, cursor, include_total. Example: {\"path\":{\"uaid\":\"<UAID>\"},\"filter\":\"status = 'Active'\"}. Page: {items, next_cursor}; pass `next_cursor` as `cursor` until null, even after empty pages.",
+   "method": "GET",
+   "path_template": "/v1/space-directory/uaids/{uaid}/manifests",
+   "input_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "path"
+    ],
+    "properties": {
+     "path": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+       "uaid"
+      ],
+      "properties": {
+       "uaid": {
+        "type": "string",
+        "description": "Canonical uaid:<64-lowercase-hex>."
+       }
+      }
+     },
+     "headers": {
+      "type": "object",
+      "additionalProperties": {
+       "type": "string"
+      }
+     },
+     "accept": {
+      "type": "string"
+     }
+    },
+    "x-iroha-mcp-collection-query": "get"
+   }
+  },
+  {
+   "function": "iroha_uaid_manifests_query_tool",
+   "name": "iroha.space_directory.manifests.query",
+   "effect": "read",
+   "description": "Query manifests for path.uaid. Fields: dataspace_id, dataspace_alias, manifest_hash, status, manifest, lifecycle, accounts; default order dataspace_id. Use filter, sort, select, limit, cursor, include_total. POST also accepts aggregate or one complete query in body. Example: {\"path\":{\"uaid\":\"<UAID>\"},\"filter\":\"status = 'Active'\"}. Page: {items, next_cursor}; pass `next_cursor` as `cursor` until null, even after empty pages.",
+   "method": "POST",
+   "path_template": "/v1/space-directory/uaids/{uaid}/manifests/query",
+   "input_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "path"
+    ],
+    "properties": {
+     "path": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+       "uaid"
+      ],
+      "properties": {
+       "uaid": {
+        "type": "string",
+        "description": "Canonical uaid:<64-lowercase-hex>."
+       }
+      }
+     },
+     "headers": {
+      "type": "object",
+      "additionalProperties": {
+       "type": "string"
+      }
+     },
+     "accept": {
+      "type": "string"
+     }
+    },
+    "x-iroha-mcp-collection-query": "post"
+   }
+  },
+  {
+   "function": "iroha_account_portfolio_tool",
+   "name": "iroha.accounts.portfolio",
+   "effect": "read",
+   "description": "Fetch a UAID portfolio snapshot by canonical `path.uaid`.",
+   "method": "GET",
+   "path_template": "/v1/accounts/{uaid}/portfolio",
+   "input_schema": {
+    "type": "object",
+    "additionalProperties": true,
+    "required": [
+     "path"
+    ],
+    "properties": {
+     "path": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+       "uaid"
+      ],
+      "properties": {
+       "uaid": {
+        "type": "string"
+       }
+      }
+     },
+     "query": {
+      "type": "object",
+      "additionalProperties": true
+     },
+     "asset_id": {
+      "type": "string",
+      "description": "Optional asset-id filter."
+     },
+     "headers": {
+      "type": "object",
+      "additionalProperties": {
+       "type": "string"
+      }
+     },
+     "accept": {
+      "type": "string"
+     }
+    }
+   }
+  },
+  {
+   "function": "iroha_domains_list_tool",
+   "name": "iroha.domains.list",
+   "effect": "read",
+   "description": "List domains (`GET /v1/domains`). Fields: `id`, `owned_by` (sortable), `logo` and `metadata.<key>`; default order `id`. Example: {\"filter\": \"owned_by = 'sorau…'\", \"select\": \"id,logo\"}. Each page is {items, next_cursor}: pass `next_cursor` as `cursor` until it is null.",
+   "method": "GET",
+   "path_template": "/v1/domains",
+   "input_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "x-iroha-mcp-collection-query": "get",
+    "properties": {
+     "headers": {
+      "type": "object",
+      "additionalProperties": {
+       "type": "string"
+      }
+     },
+     "accept": {
+      "type": "string"
+     }
+    }
+   }
+  },
+  {
+   "function": "iroha_domains_get_tool",
+   "name": "iroha.domains.get",
+   "effect": "read",
+   "description": "Fetch explorer domain detail by canonical `path.domain_id`.",
+   "method": "GET",
+   "path_template": "/v1/explorer/domains/{domain_id}",
+   "input_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "path"
+    ],
+    "properties": {
+     "path": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+       "domain_id"
+      ],
+      "properties": {
+       "domain_id": {
+        "type": "string"
+       }
+      }
+     },
+     "headers": {
+      "type": "object",
+      "additionalProperties": {
+       "type": "string"
+      }
+     },
+     "accept": {
+      "type": "string"
+     }
+    }
+   }
+  },
+  {
+   "function": "iroha_domains_query_tool",
+   "name": "iroha.domains.query",
+   "effect": "read",
+   "description": "Query domains (`POST /v1/domains/query`) with the same controls as `iroha.domains.list`, `aggregate` for grouped metrics, or one complete query in `body`. Fields: `id`, `owned_by` (sortable), `logo` and `metadata.<key>`. Example: {\"aggregate\": {\"group_by\": [\"owned_by\"], \"metrics\": [{\"alias\": \"domains\", \"fn\": \"count\"}]}, \"sort\": [\"-domains\"], \"limit\": 10}. Each page is {items, next_cursor}: pass `next_cursor` as `cursor` until it is null.",
+   "method": "POST",
+   "path_template": "/v1/domains/query",
+   "input_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "x-iroha-mcp-collection-query": "post",
+    "properties": {
+     "headers": {
+      "type": "object",
+      "additionalProperties": {
+       "type": "string"
+      }
+     },
+     "accept": {
+      "type": "string"
+     }
+    }
+   }
+  },
+  {
+   "function": "iroha_subscriptions_plans_list_tool",
+   "name": "iroha.subscriptions.plans.list",
+   "effect": "read",
+   "description": "List subscription plans. Fields: id, provider, billing, pricing; default order id. Use filter, sort, select, limit, cursor, include_total. Example: {\"select\":\"id,provider\",\"limit\":10}. Page: {items, next_cursor}; pass `next_cursor` as `cursor` until null, even after empty pages.",
+   "method": "GET",
+   "path_template": "/v1/subscriptions/plans",
+   "input_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+     "headers": {
+      "type": "object",
+      "additionalProperties": {
+       "type": "string"
+      }
+     },
+     "accept": {
+      "type": "string"
+     }
+    },
+    "x-iroha-mcp-collection-query": "get"
+   }
+  },
+  {
+   "function": "iroha_subscriptions_plans_create_tool",
+   "name": "iroha.subscriptions.plans.create",
+   "effect": "write",
+   "description": "Create a subscription plan (`body` payload).",
+   "method": "POST",
+   "path_template": "/v1/subscriptions/plans",
+   "input_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+     "body": {
+      "type": "object",
+      "additionalProperties": true,
+      "description": "Subscription plan payload. When omitted, `{}` is submitted."
+     },
+     "headers": {
+      "type": "object",
+      "additionalProperties": {
+       "type": "string"
+      }
+     },
+     "accept": {
+      "type": "string"
+     }
+    }
+   }
+  },
+  {
+   "function": "iroha_subscriptions_list_tool",
+   "name": "iroha.subscriptions.list",
+   "effect": "read",
+   "description": "List subscriptions. Fields: id, owned_by, plan_id, provider, subscriber, status, billing_trigger_id, current_period_start_ms, current_period_end_ms, next_charge_ms, cancel_at_ms, failure_count, cancel_at_period_end, usage_accumulated, invoice, plan; default order id. Use filter, sort, select, limit, cursor, include_total. Example: {\"filter\":\"status = 'active'\",\"select\":\"id,status\"}. Page: {items, next_cursor}; pass `next_cursor` as `cursor` until null, even after empty pages.",
+   "method": "GET",
+   "path_template": "/v1/subscriptions",
+   "input_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+     "headers": {
+      "type": "object",
+      "additionalProperties": {
+       "type": "string"
+      }
+     },
+     "accept": {
+      "type": "string"
+     }
+    },
+    "x-iroha-mcp-collection-query": "get"
+   }
+  },
+  {
+   "function": "iroha_subscriptions_create_tool",
+   "name": "iroha.subscriptions.create",
+   "effect": "write",
+   "description": "Build an unsigned subscription creation draft for local signing (`body` required).",
+   "method": "POST",
+   "path_template": "/v1/subscriptions",
+   "input_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "body"
+    ],
+    "properties": {
+     "body": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+       "authority",
+       "subscription_id",
+       "plan_id"
+      ],
+      "properties": {
+       "authority": {
+        "type": "string",
+        "minLength": 1
+       },
+       "subscription_id": {
+        "type": "string",
+        "minLength": 1
+       },
+       "plan_id": {
+        "type": "string",
+        "minLength": 1
+       },
+       "billing_trigger_id": {
+        "type": "string",
+        "minLength": 1
+       },
+       "usage_trigger_id": {
+        "type": "string",
+        "minLength": 1
+       },
+       "first_charge_ms": {
+        "type": "integer",
+        "minimum": 0
+       },
+       "grant_usage_to_provider": {
+        "type": "boolean"
+       }
+      },
+      "description": "Exact first-release subscription creation draft request. Private keys are forbidden."
+     },
+     "headers": {
+      "type": "object",
+      "additionalProperties": {
+       "type": "string"
+      }
+     },
+     "accept": {
+      "type": "string"
+     }
+    }
+   }
+  },
+  {
+   "function": "iroha_subscriptions_get_tool",
+   "name": "iroha.subscriptions.get",
+   "effect": "read",
+   "description": "Fetch subscription detail by canonical `path.subscription_id`.",
+   "method": "GET",
+   "path_template": "/v1/subscriptions/{subscription_id}",
+   "input_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "path"
+    ],
+    "properties": {
+     "path": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+       "subscription_id"
+      ],
+      "properties": {
+       "subscription_id": {
+        "type": "string"
+       }
+      }
+     },
+     "headers": {
+      "type": "object",
+      "additionalProperties": {
+       "type": "string"
+      }
+     },
+     "accept": {
+      "type": "string"
+     }
+    }
+   }
+  },
+  {
+   "function": "iroha_asset_definitions_tool",
+   "name": "iroha.assets.definitions",
+   "effect": "read",
+   "description": "List asset definitions (`GET /v1/assets/definitions`). Fields: `id`, `name`, `alias`, `owned_by`, `owning_domain` (sortable), `mintable`, `alias_binding.alias`, `alias_binding.status`, `alias_binding.lease_expiry_ms`, `alias_binding.grace_until_ms`, `alias_binding.bound_at_ms` (the last three sortable) and `metadata.<key>`; default order `id`. Example: {\"filter\": \"owning_domain = 'wonderland'\", \"sort\": \"name\"}. Each page is {items, next_cursor}: pass `next_cursor` as `cursor` until it is null.",
+   "method": "GET",
+   "path_template": "/v1/assets/definitions",
+   "input_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "x-iroha-mcp-collection-query": "get",
+    "properties": {
+     "headers": {
+      "type": "object",
+      "additionalProperties": {
+       "type": "string"
+      }
+     },
+     "accept": {
+      "type": "string"
+     }
+    }
+   }
+  },
+  {
+   "function": "iroha_asset_definitions_get_tool",
+   "name": "iroha.assets.definitions.get",
+   "effect": "read",
+   "description": "Fetch explorer asset definition detail by canonical `path.definition_id`.",
+   "method": "GET",
+   "path_template": "/v1/explorer/asset-definitions/{definition_id}",
+   "input_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "path"
+    ],
+    "properties": {
+     "path": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+       "definition_id"
+      ],
+      "properties": {
+       "definition_id": {
+        "type": "string"
+       }
+      }
+     },
+     "headers": {
+      "type": "object",
+      "additionalProperties": {
+       "type": "string"
+      }
+     },
+     "accept": {
+      "type": "string"
+     }
+    }
+   }
+  },
+  {
+   "function": "iroha_asset_definitions_query_tool",
+   "name": "iroha.assets.definitions.query",
+   "effect": "read",
+   "description": "Query asset definitions (`POST /v1/assets/definitions/query`) with the same controls as `iroha.assets.definitions`, `aggregate` for grouped metrics, or one complete query in `body`. Fields: `id`, `name`, `alias`, `owned_by`, `owning_domain` (sortable), `mintable`, `alias_binding.alias`, `alias_binding.status`, `alias_binding.lease_expiry_ms`, `alias_binding.grace_until_ms`, `alias_binding.bound_at_ms` (the last three sortable) and `metadata.<key>`. Example: {\"filter\": \"owned_by = 'sorau…'\", \"select\": [\"id\", \"name\", \"alias\"], \"limit\": 50}. Each page is {items, next_cursor}: pass `next_cursor` as `cursor` until it is null.",
+   "method": "POST",
+   "path_template": "/v1/assets/definitions/query",
+   "input_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "x-iroha-mcp-collection-query": "post",
+    "properties": {
+     "headers": {
+      "type": "object",
+      "additionalProperties": {
+       "type": "string"
+      }
+     },
+     "accept": {
+      "type": "string"
+     }
+    }
+   }
+  },
+  {
+   "function": "iroha_asset_holders_tool",
+   "name": "iroha.assets.holders",
+   "effect": "read",
+   "description": "List the holders of canonical `path.definition_id` (`GET /v1/assets/{definition_id}/holders`). Fields: `account_id`, `asset`, `asset_alias`, `scope`, `quantity` (all sortable); default order `account_id`, `scope`. Example: {\"path\": {\"definition_id\": \"<asset definition id>\"}, \"sort\": \"-quantity\", \"limit\": 10}. Each page is {items, next_cursor}: pass `next_cursor` as `cursor` until it is null.",
+   "method": "GET",
+   "path_template": "/v1/assets/{definition_id}/holders",
+   "input_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "x-iroha-mcp-collection-query": "get",
+    "required": [
+     "path"
+    ],
+    "properties": {
+     "path": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+       "definition_id"
+      ],
+      "properties": {
+       "definition_id": {
+        "type": "string"
+       }
+      }
+     },
+     "headers": {
+      "type": "object",
+      "additionalProperties": {
+       "type": "string"
+      }
+     },
+     "accept": {
+      "type": "string"
+     }
+    }
+   }
+  },
+  {
+   "function": "iroha_asset_holders_query_tool",
+   "name": "iroha.assets.holders.query",
+   "effect": "read",
+   "description": "Query the holders of canonical `path.definition_id` (`POST /v1/assets/{definition_id}/holders/query`) with the same controls as `iroha.assets.holders`, `aggregate` for grouped metrics, or one complete query in `body`. Fields: `account_id`, `asset`, `asset_alias`, `scope`, `quantity` (all sortable). Example: {\"path\": {\"definition_id\": \"<asset definition id>\"}, \"filter\": \"quantity > 0\", \"aggregate\": {\"group_by\": [\"scope\"], \"metrics\": [{\"alias\": \"holders\", \"fn\": \"count\"}, {\"alias\": \"supply\", \"fn\": \"sum\", \"field\": \"quantity\"}]}}. Each page is {items, next_cursor}: pass `next_cursor` as `cursor` until it is null.",
+   "method": "POST",
+   "path_template": "/v1/assets/{definition_id}/holders/query",
+   "input_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "x-iroha-mcp-collection-query": "post",
+    "required": [
+     "path"
+    ],
+    "properties": {
+     "path": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+       "definition_id"
+      ],
+      "properties": {
+       "definition_id": {
+        "type": "string"
+       }
+      }
+     },
+     "headers": {
+      "type": "object",
+      "additionalProperties": {
+       "type": "string"
+      }
+     },
+     "accept": {
+      "type": "string"
+     }
+    }
+   }
+  },
+  {
+   "function": "iroha_assets_list_tool",
+   "name": "iroha.assets.list",
+   "effect": "read",
+   "description": "List visible Explorer assets (`GET /v1/explorer/assets`). Fields: id, definition_id, account_id, value. Fixed bounded order: canonical index order; default limit 25, maximum 100. Use filter, select, limit, cursor; sort, include_total, aggregate are rejected. Example: {\"filter\":\"account_id = \\\"sorau…\\\" and value > 0\",\"select\":[\"id\",\"value\"]}. Optional canonical target authentication expands the anonymous public-dataspace view. Page: {items, next_cursor}; pass `next_cursor` as `cursor` until null, even after empty pages.",
+   "method": "GET",
+   "path_template": "/v1/explorer/assets",
+   "input_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "x-iroha-mcp-collection-query": "history_get",
+    "properties": {
+     "headers": {
+      "type": "object",
+      "additionalProperties": {
+       "type": "string"
+      }
+     },
+     "accept": {
+      "type": "string"
+     }
+    }
+   }
+  },
+  {
+   "function": "iroha_assets_get_tool",
+   "name": "iroha.assets.get",
+   "effect": "read",
+   "description": "Fetch explorer asset detail by canonical `path.asset_id`.",
+   "method": "GET",
+   "path_template": "/v1/explorer/assets/{asset_id}",
+   "input_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "path"
+    ],
+    "properties": {
+     "path": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+       "asset_id"
+      ],
+      "properties": {
+       "asset_id": {
+        "type": "string"
+       }
+      }
+     },
+     "headers": {
+      "type": "object",
+      "additionalProperties": {
+       "type": "string"
+      }
+     },
+     "accept": {
+      "type": "string"
+     }
+    }
+   }
+  },
+  {
+   "function": "iroha_nfts_list_tool",
+   "name": "iroha.nfts.list",
+   "effect": "read",
+   "description": "List visible Explorer NFTs (`GET /v1/explorer/nfts`). Fields: id, owned_by, metadata.*. Fixed bounded order: canonical index order; default limit 25, maximum 100. Use filter, select, limit, cursor; sort, include_total, aggregate are rejected. Filter-only selectors domain require one string equality in the outer conjunction. Example: {\"filter\":\"domain = \\\"wonderland.universal\\\"\",\"select\":[\"id\",\"owned_by\"]}. Optional canonical target authentication expands the anonymous public-dataspace view. Page: {items, next_cursor}; pass `next_cursor` as `cursor` until null, even after empty pages.",
+   "method": "GET",
+   "path_template": "/v1/explorer/nfts",
+   "input_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "x-iroha-mcp-collection-query": "history_get",
+    "properties": {
+     "headers": {
+      "type": "object",
+      "additionalProperties": {
+       "type": "string"
+      }
+     },
+     "accept": {
+      "type": "string"
+     }
+    }
+   }
+  },
+  {
+   "function": "iroha_nfts_get_tool",
+   "name": "iroha.nfts.get",
+   "effect": "read",
+   "description": "Fetch explorer NFT detail by canonical `path.nft_id`.",
+   "method": "GET",
+   "path_template": "/v1/explorer/nfts/{nft_id}",
+   "input_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "path"
+    ],
+    "properties": {
+     "path": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+       "nft_id"
+      ],
+      "properties": {
+       "nft_id": {
+        "type": "string"
+       }
+      }
+     },
+     "headers": {
+      "type": "object",
+      "additionalProperties": {
+       "type": "string"
+      }
+     },
+     "accept": {
+      "type": "string"
+     }
+    }
+   }
+  },
+  {
+   "function": "iroha_nfts_query_tool",
+   "name": "iroha.nfts.query",
+   "effect": "read",
+   "description": "Query NFTs (`POST /v1/nfts/query`) with the same controls as `iroha.nfts.chain.list`, `aggregate` for grouped metrics, or one complete query in `body`. Fields: `id`, `owned_by` (sortable) and `metadata.<key>` (the NFT content). Example: {\"aggregate\": {\"group_by\": [\"owned_by\"], \"metrics\": [{\"alias\": \"nfts\", \"fn\": \"count\"}]}, \"sort\": [\"-nfts\"], \"limit\": 10}. Each page is {items, next_cursor}: pass `next_cursor` as `cursor` until it is null.",
+   "method": "POST",
+   "path_template": "/v1/nfts/query",
+   "input_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "x-iroha-mcp-collection-query": "post",
+    "properties": {
+     "headers": {
+      "type": "object",
+      "additionalProperties": {
+       "type": "string"
+      }
+     },
+     "accept": {
+      "type": "string"
+     }
+    }
+   }
+  },
+  {
+   "function": "iroha_rwas_list_tool",
+   "name": "iroha.rwas.list",
+   "effect": "read",
+   "description": "List visible Explorer RWA lots (`GET /v1/explorer/rwas`). Fields: id, owned_by, quantity, held_quantity, primary_reference, status, is_frozen, parents, metadata.*. Fixed bounded order: canonical index order; default limit 25, maximum 100. Use filter, select, limit, cursor; sort, include_total, aggregate are rejected. Filter-only selectors domain require one string equality in the outer conjunction. Example: {\"filter\":\"is_frozen = false\",\"select\":[\"id\",\"quantity\"]}. Optional canonical target authentication expands the anonymous public-dataspace view. Page: {items, next_cursor}; pass `next_cursor` as `cursor` until null, even after empty pages.",
+   "method": "GET",
+   "path_template": "/v1/explorer/rwas",
+   "input_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "x-iroha-mcp-collection-query": "history_get",
+    "properties": {
+     "headers": {
+      "type": "object",
+      "additionalProperties": {
+       "type": "string"
+      }
+     },
+     "accept": {
+      "type": "string"
+     }
+    }
+   }
+  },
+  {
+   "function": "iroha_rwas_get_tool",
+   "name": "iroha.rwas.get",
+   "effect": "read",
+   "description": "Fetch explorer RWA detail by canonical `path.rwa_id`.",
+   "method": "GET",
+   "path_template": "/v1/explorer/rwas/{rwa_id}",
+   "input_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "path"
+    ],
+    "properties": {
+     "path": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+       "rwa_id"
+      ],
+      "properties": {
+       "rwa_id": {
+        "type": "string"
+       }
+      }
+     },
+     "headers": {
+      "type": "object",
+      "additionalProperties": {
+       "type": "string"
+      }
+     },
+     "accept": {
+      "type": "string"
+     }
+    }
+   }
+  },
+  {
+   "function": "iroha_rwas_query_tool",
+   "name": "iroha.rwas.query",
+   "effect": "read",
+   "description": "Query RWA lots (`POST /v1/rwas/query`) with the same controls as `iroha.rwas.chain.list`, `aggregate` for grouped metrics, or one complete query in `body`. Fields: `id`, `owned_by`, `primary_reference`, `status`, `quantity` (sortable), `is_frozen` and `metadata.<key>`. Example: {\"aggregate\": {\"group_by\": [\"status\"], \"metrics\": [{\"alias\": \"lots\", \"fn\": \"count\"}, {\"alias\": \"total\", \"fn\": \"sum\", \"field\": \"quantity\"}]}}. Each page is {items, next_cursor}: pass `next_cursor` as `cursor` until it is null.",
+   "method": "POST",
+   "path_template": "/v1/rwas/query",
+   "input_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "x-iroha-mcp-collection-query": "post",
+    "properties": {
+     "headers": {
+      "type": "object",
+      "additionalProperties": {
+       "type": "string"
+      }
+     },
+     "accept": {
+      "type": "string"
+     }
+    }
+   }
+  },
+  {
+   "function": "iroha_transactions_list_tool",
+   "name": "iroha.transactions.list",
+   "effect": "read",
+   "description": "List visible Explorer transactions (`GET /v1/explorer/transactions`). Fields: authority, hash, block, created_at, executable, status (`Committed` or `Rejected`). Fixed bounded order: newest first; default limit 25, maximum 100. Use filter, select, limit, cursor; sort, include_total, aggregate are rejected. Filter-only selectors asset_id require one string equality in the outer conjunction. Example: {\"filter\":\"status = \\\"Rejected\\\" and block >= 1200\",\"select\":[\"hash\",\"block\"],\"limit\":10}. Optional canonical target authentication expands the anonymous public-dataspace view. Page: {items, next_cursor}; pass `next_cursor` as `cursor` until null, even after empty pages.",
+   "method": "GET",
+   "path_template": "/v1/explorer/transactions",
+   "input_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "x-iroha-mcp-collection-query": "history_get",
+    "properties": {
+     "headers": {
+      "type": "object",
+      "additionalProperties": {
+       "type": "string"
+      }
+     },
+     "accept": {
+      "type": "string"
+     }
+    }
+   }
+  },
+  {
+   "function": "iroha_transactions_get_tool",
+   "name": "iroha.transactions.get",
+   "effect": "read",
+   "description": "Fetch explorer transaction detail by canonical `path.hash`.",
+   "method": "GET",
+   "path_template": "/v1/explorer/transactions/{hash}",
+   "input_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "path"
+    ],
+    "properties": {
+     "path": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+       "hash"
+      ],
+      "properties": {
+       "hash": {
+        "type": "string"
+       }
+      }
+     },
+     "headers": {
+      "type": "object",
+      "additionalProperties": {
+       "type": "string"
+      }
+     },
+     "accept": {
+      "type": "string"
+     }
+    }
+   }
+  },
+  {
+   "function": "iroha_instructions_list_tool",
+   "name": "iroha.instructions.list",
+   "effect": "read",
+   "description": "List visible Explorer instructions (`GET /v1/explorer/instructions`). Fields: authority, created_at, kind, box, box.wire_id, box.framed_sha256, box.instruction, transaction_hash, transaction_status, block, index; `kind` is the instruction name such as `Transfer`, `Mint` or `Log`, and `transaction_status` is `Committed` or `Rejected`. Fixed bounded order: newest first; default limit 25, maximum 100. Use filter, select, limit, cursor; sort, include_total, aggregate are rejected. Filter-only selectors account, asset_id require one string equality in the outer conjunction. Example: {\"filter\":\"kind = \\\"Transfer\\\" and block >= 1200\",\"select\":[\"transaction_hash\",\"index\",\"kind\"]}. Optional canonical target authentication expands the anonymous public-dataspace view. Page: {items, next_cursor}; pass `next_cursor` as `cursor` until null, even after empty pages.",
+   "method": "GET",
+   "path_template": "/v1/explorer/instructions",
+   "input_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "x-iroha-mcp-collection-query": "history_get",
+    "properties": {
+     "headers": {
+      "type": "object",
+      "additionalProperties": {
+       "type": "string"
+      }
+     },
+     "accept": {
+      "type": "string"
+     }
+    }
+   }
+  },
+  {
+   "function": "iroha_instructions_get_tool",
+   "name": "iroha.instructions.get",
+   "effect": "read",
+   "description": "Fetch explorer instruction detail by canonical `path.hash` and `path.index`.",
+   "method": "GET",
+   "path_template": "/v1/explorer/instructions/{hash}/{index}",
+   "input_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "path"
+    ],
+    "properties": {
+     "path": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+       "hash",
+       "index"
+      ],
+      "properties": {
+       "hash": {
+        "type": "string"
+       },
+       "index": {
+        "type": "integer"
+       }
+      }
+     },
+     "headers": {
+      "type": "object",
+      "additionalProperties": {
+       "type": "string"
+      }
+     },
+     "accept": {
+      "type": "string"
+     }
+    }
+   }
+  },
+  {
+   "function": "iroha_blocks_list_tool",
+   "name": "iroha.blocks.list",
+   "effect": "read",
+   "description": "List visible Explorer block summaries (`GET /v1/explorer/blocks`). Fields: hash, height, created_at, prev_block_hash, transactions_hash, transactions_rejected, transactions_total. Fixed bounded order: newest first; default limit 25, maximum 1,000 (fixed-size block summaries); `height` bounds in the filter's top-level `and` also bound the walk. Use filter, select, limit, cursor; sort, include_total, aggregate are rejected. Example: {\"filter\":\"height >= 901 and height <= 1000\",\"select\":[\"height\",\"hash\"],\"limit\":100}. Optional canonical target authentication expands the anonymous public-dataspace view. Page: {items, next_cursor}; pass `next_cursor` as `cursor` until null, even after empty pages.",
+   "method": "GET",
+   "path_template": "/v1/explorer/blocks",
+   "input_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "x-iroha-mcp-collection-query": "history_get",
+    "properties": {
+     "headers": {
+      "type": "object",
+      "additionalProperties": {
+       "type": "string"
+      }
+     },
+     "accept": {
+      "type": "string"
+     }
+    }
+   }
+  },
+  {
+   "function": "iroha_blocks_get_tool",
+   "name": "iroha.blocks.get",
+   "effect": "read",
+   "description": "Fetch explorer block detail by canonical `path.identifier` (hash or height).",
+   "method": "GET",
+   "path_template": "/v1/explorer/blocks/{identifier}",
+   "input_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "path"
+    ],
+    "properties": {
+     "path": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+       "identifier"
+      ],
+      "properties": {
+       "identifier": {}
+      }
+     },
+     "headers": {
+      "type": "object",
+      "additionalProperties": {
+       "type": "string"
+      }
+     },
+     "accept": {
+      "type": "string"
+     }
+    }
+   }
+  },
+  {
+   "function": "iroha_transactions_wait_tool",
+   "name": "iroha.transactions.wait",
+   "effect": "read",
+   "description": "Poll exact global pipeline status for an existing transaction hash until state-resolved Applied; state-resolved Rejected and Expired fail. Status polling decodes only exact HTTP 200 payloads, treats only HTTP 404 as pending, and rejects every other HTTP status. The Applied result has exactly status, hash, terminal_kind, attempts, elapsed_ms, and final.",
+   "method": "GET",
+   "path_template": "/v1/pipeline/transactions/status",
+   "input_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "query"
+    ],
+    "properties": {
+     "query": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+       "hash"
+      ],
+      "properties": {
+       "hash": {
+        "type": "string",
+        "minLength": 64,
+        "maxLength": 64,
+        "pattern": "^[0-9a-f]{63}[13579bdf]$"
+       }
+      }
+     },
+     "timeout_ms": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 600000,
+      "description": "Polling timeout in milliseconds (default 30000, max 600000)."
+     },
+     "poll_interval_ms": {
+      "type": "integer",
+      "minimum": 50,
+      "description": "Polling interval in milliseconds (default 500, minimum 50)."
+     },
+     "status_accept": {
+      "type": "string",
+      "description": "Optional Accept header for status polling calls (defaults to application/json)."
+     },
+     "headers": {
+      "type": "object",
+      "additionalProperties": {
+       "type": "string"
+      }
+     },
+     "accept": {
+      "type": "string"
+     }
+    }
+   }
+  },
+  {
+   "function": "iroha_transactions_status_tool",
+   "name": "iroha.transactions.status",
+   "effect": "read",
+   "description": "Get the latest typed pipeline status for canonical `query.hash`. Defaults to JSON; set accept=application/x-norito for typed Norito.",
+   "method": "GET",
+   "path_template": "/v1/pipeline/transactions/status",
+   "input_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "query"
+    ],
+    "properties": {
+     "query": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+       "hash"
+      ],
+      "properties": {
+       "hash": {
+        "type": "string",
+        "minLength": 64,
+        "maxLength": 64,
+        "pattern": "^[0-9a-f]{63}[13579bdf]$"
+       }
+      }
+     },
+     "headers": {
+      "type": "object",
+      "additionalProperties": {
+       "type": "string"
+      }
+     },
+     "accept": {
+      "type": "string"
+     }
+    }
+   }
+  }
+ ]
+}

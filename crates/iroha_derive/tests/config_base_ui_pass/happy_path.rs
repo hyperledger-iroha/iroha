@@ -1,5 +1,4 @@
 use iroha_config_base::{ReadConfig, WithOrigin};
-
 #[derive(ReadConfig)]
 struct Test {
     required: u64,
@@ -16,11 +15,16 @@ struct Test {
     nested: Nested,
     #[config(env = "TEST", default = "true")]
     with_default_expr_and_env: bool,
+    named_parameter: u64,
+    #[config(nested)]
+    named_nested: Nested,
+    #[config(default)]
+    __reader: bool,
+    #[config(default)]
+    after_reader: bool,
 }
-
 #[derive(ReadConfig)]
 struct Nested {
     foo: Option<u32>,
 }
-
 pub fn main() {}

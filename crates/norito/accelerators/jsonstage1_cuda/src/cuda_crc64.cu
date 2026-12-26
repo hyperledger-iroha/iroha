@@ -3,6 +3,7 @@
 #include <chrono>
 #include <stdint.h>
 #include <stddef.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 #include <thread>
@@ -12,7 +13,8 @@ enum {
     RC_INVALID = 1,
     RC_NO_SPACE = 2,
     RC_GPU_UNAVAILABLE = 3,
-    RC_CUDA = 4,
+    RC_BACKEND_ERROR = 4,
+    RC_CUDA = RC_BACKEND_ERROR,
 };
 
 // CRC64-XZ polynomial (reflected ECMA) and helper constants.
@@ -21,6 +23,12 @@ static constexpr uint64_t CRC64_INIT = 0xFFFFFFFFFFFFFFFFULL;
 static constexpr uint64_t CRC64_XOR_OUT = 0xFFFFFFFFFFFFFFFFULL;
 static constexpr uint64_t CRC64_CHUNK_SIZE = 16ULL * 1024ULL;
 static constexpr auto CUDA_COMMAND_TIMEOUT = std::chrono::seconds(120);
+static constexpr uint8_t FLAG_COMPACT_LEN = 0x02U;
+
+struct NoritoSequenceSpanCuda {
+    size_t start;
+    size_t end;
+};
 
 extern "C" __global__ void classify_json_kernel(const uint8_t* input,
                                                  uint32_t* out_structural,
@@ -82,6 +90,123 @@ extern "C" __global__ void crc64_chunks_kernel(const uint8_t* input,
         crc = crc64_update(crc, input[idx]);
     }
     out_chunks[gid] = crc;
+}
+
+__device__ __forceinline__ bool read_u64_le_device(const uint8_t* input,
+                                                   size_t input_len,
+                                                   size_t offset,
+                                                   uint64_t* out) {
+    if (offset > input_len || input_len - offset < 8ULL) {
+        return false;
+    }
+    uint64_t value = 0;
+    #pragma unroll
+    for (uint32_t i = 0; i < 8U; ++i) {
+        value |= ((uint64_t)input[offset + i]) << (8U * i);
+    }
+    *out = value;
+    return true;
+}
+
+__device__ __forceinline__ size_t varint_len_device(uint64_t value) {
+    size_t len = 1;
+    while (value >= 0x80U) {
+        value >>= 7U;
+        len += 1U;
+    }
+    return len;
+}
+
+__device__ bool read_value_len_device(const uint8_t* input,
+                                      size_t input_len,
+                                      size_t offset,
+                                      uint8_t flags,
+                                      uint64_t* len,
+                                      size_t* header_len) {
+    if ((flags & FLAG_COMPACT_LEN) == 0U) {
+        if (!read_u64_le_device(input, input_len, offset, len)) {
+            return false;
+        }
+        *header_len = 8ULL;
+        return true;
+    }
+
+    uint64_t result = 0;
+    uint32_t shift = 0;
+    for (size_t idx = 0; idx < 10ULL; ++idx) {
+        if (offset + idx >= input_len) {
+            return false;
+        }
+        uint8_t byte = input[offset + idx];
+        uint64_t payload = (uint64_t)(byte & 0x7fU);
+        if (shift == 63U && payload > 1U) {
+            return false;
+        }
+        result |= payload << shift;
+        if ((byte & 0x80U) == 0U) {
+            size_t used = idx + 1U;
+            if (used != varint_len_device(result)) {
+                return false;
+            }
+            *len = result;
+            *header_len = used;
+            return true;
+        }
+        shift += 7U;
+    }
+    return false;
+}
+
+extern "C" __global__ void sequence_length_prefixed_kernel(const uint8_t* input,
+                                                            size_t input_len,
+                                                            size_t count,
+                                                            uint8_t flags,
+                                                            NoritoSequenceSpanCuda* spans,
+                                                            size_t* used,
+                                                            uint32_t* status) {
+    if (blockIdx.x != 0U || threadIdx.x != 0U) {
+        return;
+    }
+    size_t offset = 8ULL;
+    for (size_t idx = 0; idx < count; ++idx) {
+        uint64_t elem_len64 = 0;
+        size_t header_len = 0;
+        if (!read_value_len_device(input, input_len, offset, flags, &elem_len64, &header_len)) {
+            *status = (uint32_t)RC_INVALID;
+            return;
+        }
+        if (elem_len64 > (uint64_t)SIZE_MAX || header_len > input_len - offset) {
+            *status = (uint32_t)RC_INVALID;
+            return;
+        }
+        size_t start = offset + header_len;
+        size_t elem_len = (size_t)elem_len64;
+        if (start > input_len || elem_len > input_len - start) {
+            *status = (uint32_t)RC_INVALID;
+            return;
+        }
+        size_t end = start + elem_len;
+        spans[idx].start = start;
+        spans[idx].end = end;
+        offset = end;
+    }
+    *used = offset;
+    *status = (uint32_t)RC_OK;
+}
+
+static bool read_u64_le_host(const uint8_t* input,
+                             size_t input_len,
+                             size_t offset,
+                             uint64_t* out) {
+    if (offset > input_len || input_len - offset < 8ULL) {
+        return false;
+    }
+    uint64_t value = 0;
+    for (uint32_t i = 0; i < 8U; ++i) {
+        value |= ((uint64_t)input[offset + i]) << (8U * i);
+    }
+    *out = value;
+    return true;
 }
 
 static uint64_t gf2_matrix_times(const uint64_t* mat, uint64_t vec) {
@@ -421,6 +546,187 @@ cleanup:
     }
     if (free_host_buffers && h_backslash) {
         cudaFreeHost(h_backslash);
+    }
+    return ret;
+}
+
+extern "C" int norito_sequence_plan_cuda_impl(const uint8_t* input_ptr,
+                                               size_t input_len,
+                                               uint8_t flags,
+                                               NoritoSequenceSpanCuda* out_spans,
+                                               size_t out_capacity,
+                                               size_t* out_count,
+                                               size_t* out_used) {
+    if (input_ptr == nullptr || out_count == nullptr || out_used == nullptr) {
+        return RC_INVALID;
+    }
+    if (out_capacity > 0 && out_spans == nullptr) {
+        return RC_INVALID;
+    }
+
+    uint64_t count64 = 0;
+    if (!read_u64_le_host(input_ptr, input_len, 0, &count64) || count64 > (uint64_t)SIZE_MAX) {
+        return RC_INVALID;
+    }
+    size_t count = (size_t)count64;
+    if (count > SIZE_MAX / sizeof(NoritoSequenceSpanCuda)) {
+        return RC_INVALID;
+    }
+    *out_count = count;
+    *out_used = 0;
+    if (count > out_capacity) {
+        return RC_NO_SPACE;
+    }
+
+    int device_rc = ensure_cuda_device();
+    if (device_rc != RC_OK) {
+        return device_rc;
+    }
+
+    if (count == 0) {
+        *out_used = 8ULL;
+        return RC_OK;
+    }
+    if (input_len < 8ULL) {
+        return RC_INVALID;
+    }
+    size_t payload_len = input_len - 8ULL;
+    size_t min_encoded_len = (flags & FLAG_COMPACT_LEN) == 0U ? 8ULL : 1ULL;
+    if (count > payload_len / min_encoded_len) {
+        return RC_INVALID;
+    }
+
+    uint8_t* d_input = nullptr;
+    NoritoSequenceSpanCuda* d_spans = nullptr;
+    uint32_t* d_status = nullptr;
+    size_t* d_used = nullptr;
+    cudaStream_t stream = nullptr;
+    cudaEvent_t event = nullptr;
+    cudaError_t err;
+    uint32_t status = RC_BACKEND_ERROR;
+    int ret = RC_OK;
+    bool free_device_buffers = true;
+    bool destroy_stream_resources = true;
+
+    err = cudaMalloc(reinterpret_cast<void**>(&d_input), input_len);
+    if (err != cudaSuccess) {
+        return RC_BACKEND_ERROR;
+    }
+    err = cudaMalloc(reinterpret_cast<void**>(&d_spans), count * sizeof(NoritoSequenceSpanCuda));
+    if (err != cudaSuccess) {
+        ret = RC_BACKEND_ERROR;
+        goto cleanup;
+    }
+    err = cudaMalloc(reinterpret_cast<void**>(&d_status), sizeof(uint32_t));
+    if (err != cudaSuccess) {
+        ret = RC_BACKEND_ERROR;
+        goto cleanup;
+    }
+    err = cudaMalloc(reinterpret_cast<void**>(&d_used), sizeof(size_t));
+    if (err != cudaSuccess) {
+        ret = RC_BACKEND_ERROR;
+        goto cleanup;
+    }
+    err = cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking);
+    if (err != cudaSuccess) {
+        ret = RC_BACKEND_ERROR;
+        goto cleanup;
+    }
+    err = cudaEventCreateWithFlags(&event, cudaEventDisableTiming);
+    if (err != cudaSuccess) {
+        ret = RC_BACKEND_ERROR;
+        goto cleanup;
+    }
+    err = cudaMemcpyAsync(d_input, input_ptr, input_len, cudaMemcpyHostToDevice, stream);
+    if (err != cudaSuccess) {
+        ret = RC_BACKEND_ERROR;
+        goto cleanup;
+    }
+    status = RC_OK;
+    err = cudaMemcpyAsync(d_status, &status, sizeof(uint32_t), cudaMemcpyHostToDevice, stream);
+    if (err != cudaSuccess) {
+        ret = RC_BACKEND_ERROR;
+        goto cleanup;
+    }
+    err = cudaMemcpyAsync(d_used, out_used, sizeof(size_t), cudaMemcpyHostToDevice, stream);
+    if (err != cudaSuccess) {
+        ret = RC_BACKEND_ERROR;
+        goto cleanup;
+    }
+
+    sequence_length_prefixed_kernel<<<1, 1, 0, stream>>>(
+        d_input, input_len, count, flags, d_spans, d_used, d_status);
+    err = cudaGetLastError();
+    if (err != cudaSuccess) {
+        ret = RC_BACKEND_ERROR;
+        goto cleanup;
+    }
+    err = cudaEventRecord(event, stream);
+    if (err != cudaSuccess) {
+        ret = RC_BACKEND_ERROR;
+        goto cleanup;
+    }
+    err = wait_for_event(event);
+    if (err != cudaSuccess) {
+        ret = RC_BACKEND_ERROR;
+        free_device_buffers = err != cudaErrorLaunchTimeout;
+        destroy_stream_resources = err != cudaErrorLaunchTimeout;
+        goto cleanup;
+    }
+    err = cudaMemcpyAsync(&status, d_status, sizeof(uint32_t), cudaMemcpyDeviceToHost, stream);
+    if (err != cudaSuccess) {
+        ret = RC_BACKEND_ERROR;
+        goto cleanup;
+    }
+    err = cudaMemcpyAsync(out_used, d_used, sizeof(size_t), cudaMemcpyDeviceToHost, stream);
+    if (err != cudaSuccess) {
+        ret = RC_BACKEND_ERROR;
+        goto cleanup;
+    }
+    err = cudaStreamSynchronize(stream);
+    if (err != cudaSuccess) {
+        ret = RC_BACKEND_ERROR;
+        goto cleanup;
+    }
+    if (status != RC_OK) {
+        ret = RC_INVALID;
+        *out_used = 0;
+        goto cleanup;
+    }
+    err = cudaMemcpyAsync(out_spans,
+                          d_spans,
+                          count * sizeof(NoritoSequenceSpanCuda),
+                          cudaMemcpyDeviceToHost,
+                          stream);
+    if (err != cudaSuccess) {
+        ret = RC_BACKEND_ERROR;
+        goto cleanup;
+    }
+    err = cudaStreamSynchronize(stream);
+    if (err != cudaSuccess) {
+        ret = RC_BACKEND_ERROR;
+        goto cleanup;
+    }
+    ret = RC_OK;
+
+cleanup:
+    if (destroy_stream_resources && event != nullptr) {
+        cudaEventDestroy(event);
+    }
+    if (destroy_stream_resources && stream != nullptr) {
+        cudaStreamDestroy(stream);
+    }
+    if (free_device_buffers && d_input != nullptr) {
+        cudaFree(d_input);
+    }
+    if (free_device_buffers && d_spans != nullptr) {
+        cudaFree(d_spans);
+    }
+    if (free_device_buffers && d_status != nullptr) {
+        cudaFree(d_status);
+    }
+    if (free_device_buffers && d_used != nullptr) {
+        cudaFree(d_used);
     }
     return ret;
 }

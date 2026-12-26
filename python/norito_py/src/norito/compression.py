@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from typing import Final, Optional, Tuple
 
-from .errors import UnsupportedCompressionError
+from .errors import DecodeError, LengthMismatchError, UnsupportedCompressionError
 
 _COMPRESSION_ZSTD: Final[int] = 1
 _ZSTD_MIN_LEVEL: Final[int] = 1
@@ -24,8 +24,7 @@ _LEVEL_PROFILES: Final[
         (512 * 1024, 4 * 1024 * 1024, 3),
         (4 * 1024 * 1024, None, 4),
     ),
-    # Matches the current Rust defaults: favour good compression while keeping
-    # encode cost reasonable for mid-sized manifests (< 4 MiB).
+    # Balance compression ratio and encode cost for mid-sized manifests.
     "balanced": (
         (0, 64 * 1024, 3),
         (64 * 1024, 512 * 1024, 5),
@@ -90,10 +89,9 @@ def resolve_zstd_level(
 ) -> int:
     """Resolve the effective Zstandard compression level.
 
-    Preference order:
-    1. Explicit *level* provided by the caller.
-    2. Profile-based selection via ``select_zstd_level``.
-    3. Legacy default (level 3).
+    Use the explicit level when provided, otherwise select a level by
+    profile and payload size. With neither option, use level 3. The public
+    encoder rejects requests that specify both options.
     """
 
     if level is not None:
@@ -136,9 +134,15 @@ def decompress_zstd(data: bytes, *, target_size: Optional[int] = None) -> bytes:
     if _zstd is None:
         raise UnsupportedCompressionError(_COMPRESSION_ZSTD)
     decompressor = _zstd.ZstdDecompressor()
-    if target_size is None:
-        return decompressor.decompress(data)
-    return decompressor.decompress(data, max_output_size=target_size)
+    try:
+        payload = decompressor.decompress(
+            data, max_output_size=target_size or 0, allow_extra_data=False
+        )
+    except _zstd.ZstdError as exc:
+        raise DecodeError("invalid Zstandard payload", cause=exc) from exc
+    if target_size is not None and len(payload) != target_size:
+        raise LengthMismatchError(target_size, len(payload))
+    return payload
 
 
 __all__ = [

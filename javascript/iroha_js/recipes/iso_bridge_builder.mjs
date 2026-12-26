@@ -4,19 +4,21 @@
  *
  * Demonstrates how to construct pacs.008 or pacs.009 payloads via the SDK
  * builder helpers so Node callers do not need to hand-write XML strings. The
- * template pulls identifier defaults from the ISO field mapping guide and can
- * merge overrides from environment variables or a JSON config file.
+ * template requires a payer-retained UETR and exact native settlement terms;
+ * envelope fields can come from environment variables or a JSON config file.
  *
  * Usage:
- *   ISO_KIND=pacs.009 ISO_AMOUNT=1250.50 ISO_CURRENCY=USD ISO_SUBMIT=1 \
- *     TORII_URL=http://localhost:8080 node ./recipes/iso_bridge_builder.mjs
+ *   ISO_BUILDER_CONFIG=/path/to/retained-payment.json \
+ *     node ./recipes/iso_bridge_builder.mjs
  *
  * Provide ISO_BUILDER_CONFIG=/path/to/options.json to merge structured fields
  * (shape documented in BuildPacs008Options / BuildPacs009Options).
  */
 
 import { readFile } from "node:fs/promises";
-import { buildPacs008Message, buildPacs009Message, ToriiClient } from "../src/index.js";
+import { buildPacs008Message, buildPacs009Message } from "../dist/index.js";
+
+import { nativeIntentFromEnvironment, parseConfiguredNativeIntent, createIsoOperatorClient } from "./iso_bridge_context.mjs";
 
 const TORII_URL = process.env.TORII_URL ?? "http://localhost:8080";
 const ISO_KIND = (process.env.ISO_KIND ?? "pacs.008").toLowerCase();
@@ -69,26 +71,24 @@ function agentFromEnv(prefix) {
 function baseOptions() {
   const now = Date.now();
   return {
+    ...nativeIntentFromEnvironment(),
     messageId: env("ISO_MESSAGE_ID") ?? `iso-builder-${now}`,
     creationDateTime: env("ISO_CREATION_TIME") ?? new Date(now).toISOString(),
     instructionId: env("ISO_INSTRUCTION_ID") ?? `instr-${now}`,
     endToEndId: env("ISO_END_TO_END_ID"),
     transactionId: env("ISO_TRANSACTION_ID"),
     businessMessageId: env("ISO_BUSINESS_MESSAGE_ID"),
+    businessService: env("ISO_BUSINESS_SERVICE"),
+    fromBic: env("ISO_FROM_BIC"),
+    toBic: env("ISO_TO_BIC"),
     messageDefinitionId: env("ISO_MESSAGE_DEFINITION_ID"),
     settlementDate: env("ISO_SETTLEMENT_DATE"),
     amount: {
-      currency: env("ISO_CURRENCY") ?? "EUR",
-      value: env("ISO_AMOUNT") ?? "100.00",
+      currency: env("ISO_CURRENCY"),
+      value: env("ISO_AMOUNT"),
     },
-    instigatingAgent: {
-      bic: env("ISO_INSTG_BIC") ?? "DEUTDEFF",
-      lei: env("ISO_INSTG_LEI"),
-    },
-    instructedAgent: {
-      bic: env("ISO_INSTD_BIC") ?? "COBADEFF",
-      lei: env("ISO_INSTD_LEI"),
-    },
+    instigatingAgent: agentFromEnv("ISO_INSTG"),
+    instructedAgent: agentFromEnv("ISO_INSTD"),
     debtorAgent: agentFromEnv("ISO_DEBTOR_AGENT"),
     creditorAgent: agentFromEnv("ISO_CREDITOR_AGENT"),
     debtor: partyFromEnv("ISO_DEBTOR"),
@@ -119,9 +119,14 @@ async function loadConfigOverrides() {
 }
 
 function mergeOptions(base, overrides) {
+  // Keep currency and value together. A partial amount must fail validation.
+  // JSON.parse may already have rounded a number before the SDK sees it.
+  if (typeof overrides.amount?.value === "number") {
+    throw new TypeError("ISO_BUILDER_CONFIG amount.value must be a decimal string");
+  }
   const merged = { ...base, ...overrides };
-  if (overrides.amount) {
-    merged.amount = { ...base.amount, ...overrides.amount };
+  if (overrides.nexusSettlement) {
+    merged.nexusSettlement = { ...base.nexusSettlement, ...overrides.nexusSettlement };
   }
   if (overrides.instigatingAgent) {
     merged.instigatingAgent = { ...base.instigatingAgent, ...overrides.instigatingAgent };
@@ -155,15 +160,15 @@ function mergeOptions(base, overrides) {
 
 async function main() {
   const overrides = await loadConfigOverrides();
-  const options = mergeOptions(baseOptions(), overrides);
-  const xml =
-    ISO_KIND === "pacs.009" ? buildPacs009Message(options) : buildPacs008Message(options);
-
+  if (!["pacs.008", "pacs.009"].includes(ISO_KIND)) {
+    throw new TypeError("ISO_KIND must be pacs.008 or pacs.009");
+  }
+  const options = parseConfiguredNativeIntent(mergeOptions(baseOptions(), overrides));
   if (!ISO_SUBMIT || ISO_DRY_RUN) {
+    const xml =
+      ISO_KIND === "pacs.009" ? buildPacs009Message(options) : buildPacs008Message(options);
     console.log(xml);
-    if (!ISO_SUBMIT) {
-      return;
-    }
+    return;
   }
 
   const waitOptions = {
@@ -177,14 +182,16 @@ async function main() {
     },
   };
 
-  const client = new ToriiClient(TORII_URL);
-  const usePacs009 = ISO_KIND === "pacs.009";
-  const response = usePacs009
-    ? await client.submitIsoPacs009AndWait(xml, { wait: waitOptions })
-    : await client.submitIsoPacs008AndWait(xml, { wait: waitOptions });
+  const client = await createIsoOperatorClient(TORII_URL, options.nexusSettlement.networkId);
+  const response = await client.submitIsoMessage(options, {
+    kind: ISO_KIND,
+    profile: env("ISO_PROFILE"),
+    wait: waitOptions,
+  });
+  // This observation is not an independently verified monetary receipt.
   const txHash = response.transaction_hash ?? "<pending>";
   console.log(
-    `[iso-builder] ${ISO_KIND} ${response.message_id} resolved as ${
+    `[iso-builder] ${ISO_KIND} ${response.message_id} node-reported status ${
       response.status ?? "unknown"
     } tx=${txHash}`,
   );

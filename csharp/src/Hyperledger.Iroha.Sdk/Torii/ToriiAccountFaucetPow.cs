@@ -3,6 +3,7 @@ using System.Buffers.Binary;
 using System.Numerics;
 using System.Security.Cryptography;
 using System.Text;
+using Hyperledger.Iroha.Address;
 
 namespace Hyperledger.Iroha.Torii;
 
@@ -10,7 +11,7 @@ public sealed class ToriiAccountFaucetSolveOptions
 {
     public ulong StartNonce { get; init; }
 
-    public int MaxAttempts { get; init; } = 100_000;
+    public int MaxAttempts { get; init; } = 1_000_000;
 
     public int NonceByteCount { get; init; } = sizeof(ulong);
 }
@@ -31,14 +32,9 @@ public sealed record class ToriiAccountFaucetSolution
 
     public int Attempts { get; init; }
 
-    public ToriiAccountFaucetRequest ToRequest()
+    public ToriiAccountFaucetClaimV1 ToClaim()
     {
-        return new ToriiAccountFaucetRequest
-        {
-            AccountId = AccountId,
-            PowAnchorHeight = DifficultyBits == 0 ? null : AnchorHeight,
-            PowNonceHex = DifficultyBits == 0 ? null : NonceHex,
-        };
+        return new ToriiAccountFaucetClaimV1(AccountId, AnchorHeight, NonceHex);
     }
 }
 
@@ -46,34 +42,56 @@ public static class ToriiAccountFaucetPow
 {
     public const string Algorithm = "scrypt-leading-zero-bits-v1";
 
-    private static readonly byte[] DomainSeparator = Encoding.ASCII.GetBytes("iroha:accounts:faucet:pow:v2");
+    internal const long MaxScryptRomixMemoryBytes = 64L * 1024 * 1024;
+    internal const uint MaxScryptParallelization = 16;
+
+    private static readonly byte[] DomainSeparator = Encoding.ASCII.GetBytes("iroha:accounts:faucet:pow:v1");
 
     public static byte[] ComputeChallenge(
         string accountId,
+        NetworkId networkId,
+        ushort chainDiscriminant,
         ulong anchorHeight,
         string anchorBlockHashHex,
         string? challengeSaltHex = null)
     {
-        if (string.IsNullOrWhiteSpace(accountId))
-        {
-            throw new ArgumentException("Account id cannot be null or whitespace.", nameof(accountId));
-        }
-
+        ArgumentNullException.ThrowIfNull(networkId);
+        var exactAccountId = RequireExactAccountId(
+            accountId,
+            nameof(accountId),
+            chainDiscriminant);
         if (anchorHeight == 0)
         {
             throw new ArgumentOutOfRangeException(nameof(anchorHeight), "Anchor height must be positive.");
         }
 
-        var anchorHash = Convert.FromHexString(NormalizeHex(anchorBlockHashHex, nameof(anchorBlockHashHex)));
-        var challengeSalt = string.IsNullOrWhiteSpace(challengeSaltHex)
+        var anchorHash = Convert.FromHexString(
+            ToriiExplorerDirectMetadata.RequireExactSizedHex(
+                anchorBlockHashHex,
+                nameof(anchorBlockHashHex),
+                32));
+        var challengeSalt = challengeSaltHex is null
             ? Array.Empty<byte>()
-            : Convert.FromHexString(NormalizeHex(challengeSaltHex, nameof(challengeSaltHex)));
-        var accountBytes = Encoding.UTF8.GetBytes(accountId.Trim());
-        var payload = new byte[DomainSeparator.Length + accountBytes.Length + sizeof(ulong) + anchorHash.Length + challengeSalt.Length];
+            : Convert.FromHexString(
+                ToriiExplorerDirectMetadata.RequireExactSizedHex(
+                    challengeSaltHex,
+                    nameof(challengeSaltHex),
+                    32));
+        var accountBytes = Encoding.UTF8.GetBytes(exactAccountId);
+        var payload = new byte[
+            DomainSeparator.Length
+            + NetworkId.ByteLength
+            + accountBytes.Length
+            + sizeof(ulong)
+            + anchorHash.Length
+            + challengeSalt.Length];
         var offset = 0;
 
         DomainSeparator.CopyTo(payload, offset);
         offset += DomainSeparator.Length;
+
+        networkId.AsSpan().CopyTo(payload.AsSpan(offset, NetworkId.ByteLength));
+        offset += NetworkId.ByteLength;
 
         accountBytes.CopyTo(payload, offset);
         offset += accountBytes.Length;
@@ -91,7 +109,13 @@ public static class ToriiAccountFaucetPow
     public static byte[] ComputeChallenge(string accountId, ToriiAccountFaucetPuzzle puzzle)
     {
         ArgumentNullException.ThrowIfNull(puzzle);
-        return ComputeChallenge(accountId, puzzle.AnchorHeight, puzzle.AnchorBlockHashHex, puzzle.ChallengeSaltHex);
+        return ComputeChallenge(
+            accountId,
+            puzzle.NetworkId,
+            puzzle.ChainDiscriminant,
+            puzzle.AnchorHeight,
+            puzzle.AnchorBlockHashHex,
+            puzzle.ChallengeSaltHex);
     }
 
     public static byte[] ComputeDigest(
@@ -111,13 +135,7 @@ public static class ToriiAccountFaucetPow
             throw new ArgumentException("Challenge cannot be empty.", nameof(challenge));
         }
 
-        var n = CheckedWorkFactor(scryptLogN);
-        var r = checked((int)scryptR);
-        var p = checked((int)scryptP);
-        if (r <= 0 || p <= 0)
-        {
-            throw new ArgumentOutOfRangeException(nameof(scryptR), "Scrypt parameters must be positive.");
-        }
+        var (n, r, p) = CheckedScryptParameters(scryptLogN, scryptR, scryptP);
 
         return ManagedScrypt.DeriveKey(nonceBytes, challenge, n, r, p, dkLen: 32);
     }
@@ -147,7 +165,8 @@ public static class ToriiAccountFaucetPow
         out int leadingZeroBits)
     {
         ArgumentNullException.ThrowIfNull(puzzle);
-        var normalizedNonce = NormalizeHex(nonceHex, nameof(nonceHex));
+        RequirePositiveDifficulty(puzzle);
+        var normalizedNonce = RequireExactHex(nonceHex, nameof(nonceHex));
         var nonceBytes = Convert.FromHexString(normalizedNonce);
         var challenge = ComputeChallenge(accountId, puzzle);
         var digest = ComputeDigest(nonceBytes, challenge, puzzle.ScryptLogN, puzzle.ScryptR, puzzle.ScryptP);
@@ -162,15 +181,14 @@ public static class ToriiAccountFaucetPow
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(puzzle);
-        if (!string.Equals(puzzle.Algorithm, Algorithm, StringComparison.Ordinal))
-        {
-            throw new NotSupportedException($"Unsupported faucet PoW algorithm `{puzzle.Algorithm}`.");
-        }
-
-        if (string.IsNullOrWhiteSpace(accountId))
-        {
-            throw new ArgumentException("Account id cannot be null or whitespace.", nameof(accountId));
-        }
+        RequireSupportedAlgorithm(
+            puzzle.Algorithm,
+            $"{nameof(puzzle)}.{nameof(ToriiAccountFaucetPuzzle.Algorithm)}");
+        RequirePositiveDifficulty(puzzle);
+        var exactAccountId = RequireExactAccountId(
+            accountId,
+            nameof(accountId),
+            puzzle.ChainDiscriminant);
 
         options ??= new ToriiAccountFaucetSolveOptions();
         if (options.MaxAttempts <= 0)
@@ -183,19 +201,15 @@ public static class ToriiAccountFaucetPow
             throw new ArgumentOutOfRangeException(nameof(options.NonceByteCount), "NonceByteCount must be between 1 and 32.");
         }
 
-        if (puzzle.DifficultyBits == 0)
+        var maxAttemptOffset = (ulong)(options.MaxAttempts - 1);
+        if (options.StartNonce > ulong.MaxValue - maxAttemptOffset)
         {
-            return new ToriiAccountFaucetSolution
-            {
-                AccountId = accountId.Trim(),
-                AnchorHeight = puzzle.AnchorHeight,
-                DifficultyBits = puzzle.DifficultyBits,
-                Attempts = 0,
-            };
+            throw new ArgumentOutOfRangeException(
+                nameof(options.MaxAttempts),
+                "MaxAttempts must not advance the nonce past UInt64.MaxValue from StartNonce.");
         }
 
-        var normalizedAccountId = accountId.Trim();
-        var challenge = ComputeChallenge(normalizedAccountId, puzzle);
+        var challenge = ComputeChallenge(exactAccountId, puzzle);
         var nonceBytes = new byte[options.NonceByteCount];
 
         for (var attempt = 0; attempt < options.MaxAttempts; attempt++)
@@ -213,7 +227,7 @@ public static class ToriiAccountFaucetPow
 
             return new ToriiAccountFaucetSolution
             {
-                AccountId = normalizedAccountId,
+                AccountId = exactAccountId,
                 AnchorHeight = puzzle.AnchorHeight,
                 NonceHex = Convert.ToHexString(nonceBytes).ToLowerInvariant(),
                 DigestHex = Convert.ToHexString(digest).ToLowerInvariant(),
@@ -235,24 +249,157 @@ public static class ToriiAccountFaucetPow
         nonceBuffer[^destination.Length..].CopyTo(destination);
     }
 
-    private static int CheckedWorkFactor(byte logN)
+    private static void RequirePositiveDifficulty(ToriiAccountFaucetPuzzle puzzle)
     {
-        if (logN >= 31)
+        if (puzzle.DifficultyBits == 0)
         {
-            throw new ArgumentOutOfRangeException(nameof(logN), "Scrypt logN must be less than 31.");
+            throw new ArgumentOutOfRangeException(
+                $"{nameof(puzzle)}.{nameof(ToriiAccountFaucetPuzzle.DifficultyBits)}",
+                "Faucet PoW difficulty must be positive.");
         }
-
-        return 1 << logN;
     }
 
-    private static string NormalizeHex(string? value, string paramName)
+    private static int CheckedWorkFactor(byte scryptLogN)
+    {
+        if (scryptLogN == 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(scryptLogN), "Scrypt logN must be positive.");
+        }
+
+        if (scryptLogN >= 31)
+        {
+            throw new ArgumentOutOfRangeException(nameof(scryptLogN), "Scrypt logN must be less than 31.");
+        }
+
+        return 1 << scryptLogN;
+    }
+
+    internal static (int N, int R, int P) CheckedScryptParameters(
+        byte scryptLogN,
+        uint scryptR,
+        uint scryptP)
+    {
+        var n = CheckedWorkFactor(scryptLogN);
+        if (scryptR == 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(scryptR), "Scrypt r must be positive.");
+        }
+        if (scryptR > int.MaxValue)
+        {
+            throw new ArgumentOutOfRangeException(nameof(scryptR), "Scrypt r is too large.");
+        }
+        if (scryptP == 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(scryptP), "Scrypt p must be positive.");
+        }
+        if (scryptP > MaxScryptParallelization)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(scryptP),
+                $"Scrypt p must be at most {MaxScryptParallelization}.");
+        }
+        if (scryptP > int.MaxValue)
+        {
+            throw new ArgumentOutOfRangeException(nameof(scryptP), "Scrypt p is too large.");
+        }
+
+        var r = (int)scryptR;
+        var p = (int)scryptP;
+        var romixMemoryBytes = checked(128L * r * n);
+        if (romixMemoryBytes > MaxScryptRomixMemoryBytes)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(scryptLogN),
+                $"Scrypt N and r require at most {MaxScryptRomixMemoryBytes} bytes of ROMix memory.");
+        }
+
+        return (n, r, p);
+    }
+
+    internal static string RequireExactAccountId(string? value, string paramName)
+    {
+        return RequireExactAccountId(value, paramName, chainDiscriminant: null);
+    }
+
+    internal static string RequireExactAccountId(
+        string? value,
+        string paramName,
+        ushort? chainDiscriminant)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            throw new ArgumentException("Account id cannot be null or whitespace.", paramName);
+        }
+
+        if (value.Any(char.IsWhiteSpace))
+        {
+            throw new ArgumentException("Account id must not contain whitespace.", paramName);
+        }
+
+        if (value.Any(char.IsControl))
+        {
+            throw new ArgumentException("Account id must not contain control characters.", paramName);
+        }
+
+        try
+        {
+            var address = AccountAddress.Parse(value, chainDiscriminant);
+            return chainDiscriminant.HasValue
+                ? address.ToI105(chainDiscriminant.Value)
+                : value;
+        }
+        catch (AccountAddressException exception)
+        {
+            throw new ArgumentException("Account id must be a canonical I105 account id.", paramName, exception);
+        }
+    }
+
+    internal static string RequireExactHex(string? value, string paramName)
     {
         if (string.IsNullOrWhiteSpace(value))
         {
             throw new ArgumentException("Hex value cannot be null or whitespace.", paramName);
         }
 
-        return value.Trim();
+        if (value.Any(char.IsWhiteSpace))
+        {
+            throw new ArgumentException("Hex value must not contain whitespace.", paramName);
+        }
+
+        if (value.Any(char.IsControl))
+        {
+            throw new ArgumentException("Hex value must not contain control characters.", paramName);
+        }
+
+        if ((value.Length & 1) != 0 || !value.All(Uri.IsHexDigit))
+        {
+            throw new ArgumentException("Hex value must contain an even number of hexadecimal characters.", paramName);
+        }
+
+        return value;
+    }
+
+    private static void RequireSupportedAlgorithm(string? value, string paramName)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            throw new ArgumentException("Faucet PoW algorithm cannot be null or whitespace.", paramName);
+        }
+
+        if (value.Any(char.IsWhiteSpace))
+        {
+            throw new ArgumentException("Faucet PoW algorithm must not contain whitespace.", paramName);
+        }
+
+        if (value.Any(char.IsControl))
+        {
+            throw new ArgumentException("Faucet PoW algorithm must not contain control characters.", paramName);
+        }
+
+        if (!string.Equals(value, Algorithm, StringComparison.Ordinal))
+        {
+            throw new NotSupportedException($"Unsupported faucet PoW algorithm `{value}`.");
+        }
     }
 
     private static class ManagedScrypt

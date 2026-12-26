@@ -1,0 +1,70 @@
+{
+  "schema": "iroha.sccp.contract-compiler-lock.v1",
+  "compilers": {
+    "evm": {
+      "identity": "solc-0.8.38+commit.1835d247",
+      "banner": "solc, the solidity compiler commandline interface",
+      "reported_version": "0.8.38+commit.1835d247",
+      "artifacts": {
+        "linux-amd64": {
+          "url": "https://github.com/argotorg/solidity/releases/download/v0.8.38/solc-static-linux",
+          "sha256": "65c3180a336eabb6bdc4bbd49cc405aeb233976964ae6c11fba2a6c8be8f3243",
+          "format": "elf-x86-64",
+          "reported_version": "0.8.38+commit.1835d247.Linux.g++"
+        },
+        "linux-arm64": {
+          "url": "https://github.com/argotorg/solidity/releases/download/v0.8.38/solc-static-linux-arm",
+          "sha256": "7a986c8f85945fec780d2cbb352cdd85959b7222dd33830a7563c2af4bc1fca0",
+          "format": "elf-aarch64",
+          "reported_version": "0.8.38+commit.1835d247.Linux.g++"
+        },
+        "macos-universal": {
+          "url": "https://github.com/argotorg/solidity/releases/download/v0.8.38/solc-macos",
+          "sha256": "b18ac1d1f48394c71ca9aefbf0fb94fef24c87b358f48578de5941e234e0a2a9",
+          "format": "macho-universal-arm64-x86-64",
+          "reported_version": "0.8.38+commit.1835d247.Darwin.appleclang"
+        }
+      }
+    }
+  },
+  "settings": {
+    "evmVersion": "cancun",
+    "metadata": {
+      "appendCBOR": false,
+      "bytecodeHash": "none"
+    },
+    "optimizer": {
+      "enabled": true,
+      "runs": 200
+    },
+    "outputSelection": {
+      "*": {
+        "": [
+          "ast"
+        ],
+        "*": [
+          "abi",
+          "metadata",
+          "evm.bytecode.object",
+          "evm.bytecode.linkReferences",
+          "evm.deployedBytecode.object",
+          "evm.deployedBytecode.immutableReferences",
+          "evm.deployedBytecode.linkReferences"
+        ]
+      }
+    },
+    "viaIR": false
+  },
+  "sources": {
+    "evm": [
+      "contracts/evm/sccp/SccpTairaXor.sol",
+      "contracts/evm/sccp/lib/BLS12_381.sol"
+    ]
+  },
+  "size_limits": {
+    "evm": {
+      "creation_bytecode_bytes": 49152,
+      "runtime_bytecode_bytes": 24576
+    }
+  }
+}

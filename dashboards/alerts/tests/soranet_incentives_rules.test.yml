@@ -19,15 +19,132 @@ tests:
         exp_alerts:
           - exp_labels:
               relay: 0xrelay
+              severity: critical
             exp_annotations:
               summary: Relay dropped below minimum bond
+              description: >
+                Relay 0xrelay reported insufficient-bond skips in the last 10m. Freeze payouts
+                until exit bonds meet the configured policy.
       - alertname: SoranetRewardPayoutAnomaly
-        eval_time: 6m
+        eval_time: 5m
         exp_alerts: []
       - alertname: SoranetRewardPayoutAnomaly
         eval_time: 15m
         exp_alerts:
           - exp_labels:
               relay: 0xrelay
+              severity: warning
             exp_annotations:
               summary: Reward payouts below 0.1 XOR floor
+              description: >
+                Relay 0xrelay minted less than 0.1 XOR over the last 15m despite reward events.
+                Investigate measurement inputs and treasury reconciliation before enabling automated payouts.
+  # A daemon whose first collected sample already counts an underfunded relay still alerts.
+  - interval: 1m
+    input_series:
+      - series: 'soranet_reward_skips_total{relay="0xborn",reason="insufficient_bond"}'
+        values: '1x15'
+      - series: 'soranet_reward_textfile_timestamp_seconds'
+        values: '0+60x15'
+    alert_rule_test:
+      - alertname: SoranetRelayBondDeficit
+        eval_time: 3m
+        exp_alerts:
+          - exp_labels:
+              relay: 0xborn
+              severity: critical
+            exp_annotations:
+              summary: Relay dropped below minimum bond
+              description: >
+                Relay 0xborn reported insufficient-bond skips in the last 10m. Freeze payouts
+                until exit bonds meet the configured policy.
+      - alertname: SoranetRewardMetricsStale
+        eval_time: 15m
+        exp_alerts: []
+  - interval: 1m
+    input_series:
+      - series: 'soranet_reward_textfile_timestamp_seconds'
+        values: '0x30'
+    alert_rule_test:
+      - alertname: SoranetRewardMetricsStale
+        eval_time: 10m
+        exp_alerts: []
+      - alertname: SoranetRewardMetricsStale
+        eval_time: 20m
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+            exp_annotations:
+              summary: Relay reward metrics are missing or stale
+              description: >
+                The payout daemon has not refreshed its metrics textfile for 15m, or nothing collects it.
+                The other relay reward alerts cannot fire until this clears.
+  # The same refused file is counted once per poll. Another reason stays quiet.
+  - interval: 1m
+    input_series:
+      - series: 'soranet_reward_refused_inputs{reason="unconfigured_relay"}'
+        values: '0 0 2x30'
+      - series: 'soranet_reward_refused_inputs{reason="unusable_bond"}'
+        values: '0x32'
+      - series: 'soranet_reward_refused_inputs{reason="rejected_report"}'
+        values: '0 0 1x5 0x25'
+    alert_rule_test:
+      - alertname: SoranetRewardInputsRefused
+        eval_time: 10m
+        exp_alerts: []
+      - alertname: SoranetRewardInputsRefused
+        eval_time: 20m
+        exp_alerts:
+          - exp_labels:
+              reason: unconfigured_relay
+              severity: warning
+            exp_annotations:
+              summary: Closed relay epochs wait without a payout
+              description: >
+                The payout daemon refuses 2 input(s) with reason unconfigured_relay. These relay
+                epochs stay unpaid until the daemon configuration, the bond entry or the report is corrected.
+                The daemon log names each file.
+  - interval: 1m
+    input_series:
+      - series: 'soranet_reward_halted'
+        values: '0 0 1x10 0x5'
+    alert_rule_test:
+      - alertname: SoranetRewardPayoutsHalted
+        eval_time: 5m
+        exp_alerts: []
+      - alertname: SoranetRewardPayoutsHalted
+        eval_time: 10m
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+            exp_annotations:
+              summary: Relay payouts are halted
+              description: >
+                An operator stopped every payout command with `service halt`. No relay is paid until
+                `service resume`. The ledger holds the reason.
+      - alertname: SoranetRewardPayoutsHalted
+        eval_time: 15m
+        exp_alerts: []
+  # Epoch 7 is written by the first retry. Epoch 8 stays in memory.
+  - interval: 1m
+    input_series:
+      - series: 'soranet_relay_incentive_snapshots_unwritten{mode="entry",relay="0xdisk",epoch="7"}'
+        values: '1 0x30'
+      - series: 'soranet_relay_incentive_snapshots_unwritten{mode="entry",relay="0xdisk",epoch="8"}'
+        values: '_x15 1x15'
+    alert_rule_test:
+      - alertname: SoranetIncentiveSnapshotUnwritten
+        eval_time: 14m
+        exp_alerts: []
+      - alertname: SoranetIncentiveSnapshotUnwritten
+        eval_time: 28m
+        exp_alerts:
+          - exp_labels:
+              relay: 0xdisk
+              severity: critical
+            exp_annotations:
+              summary: Relay cannot store its incentive evidence
+              description: >
+                Relay 0xdisk holds 1 epoch snapshot(s) in memory only. Free or repair the
+                disk of incentives.spool_dir. A restart loses them, and so does the end of
+                incentives.max_active_epochs.

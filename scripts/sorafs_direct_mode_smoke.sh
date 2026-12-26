@@ -12,9 +12,162 @@ abs_path() {
   fi
 }
 
+abs_output_path() {
+  local input="$1"
+  if [[ "$input" = /* ]]; then
+    printf '%s\n' "$input"
+  else
+    printf '%s/%s\n' "$(pwd -P)" "$input"
+  fi
+}
+
+reject_symlinked_output_parent() {
+  local label="$1"
+  local target="$2"
+  local parent
+  parent="$(dirname "$target")"
+  local current="/"
+  local rest="${parent#/}"
+  local component
+  IFS='/' read -r -a components <<< "$rest"
+  for component in "${components[@]}"; do
+    [[ -z "$component" || "$component" == "." ]] && continue
+    if [[ "$component" == ".." ]]; then
+      echo "error: ${label} parent must not contain parent-directory segments" >&2
+      exit 1
+    fi
+    if [[ "$current" == "/" ]]; then
+      current="/${component}"
+    else
+      current="${current}/${component}"
+    fi
+    if [[ -L "$current" ]]; then
+      echo "error: ${label} parent must not be a symlink: ${current}" >&2
+      exit 1
+    fi
+    if [[ -e "$current" && ! -d "$current" ]]; then
+      echo "error: ${label} parent component must be a directory: ${current}" >&2
+      exit 1
+    fi
+    if [[ ! -e "$current" ]]; then
+      break
+    fi
+  done
+}
+
+validate_output_file_path() {
+  local label="$1"
+  local target="$2"
+  if [[ -z "$target" ]]; then
+    echo "error: ${label} path must not be empty" >&2
+    exit 1
+  fi
+  if [[ -L "$target" ]]; then
+    echo "error: ${label} must not be a symlink: ${target}" >&2
+    exit 1
+  fi
+  if [[ -e "$target" && ! -f "$target" ]]; then
+    echo "error: ${label} must be a regular file path: ${target}" >&2
+    exit 1
+  fi
+  reject_symlinked_output_parent "$label" "$target"
+}
+
+prepare_output_file_path() {
+  local label="$1"
+  local target="$2"
+  validate_output_file_path "$label" "$target"
+  mkdir -p "$(dirname "$target")"
+  validate_output_file_path "$label" "$target"
+}
+
+validate_provider_spec() {
+  local spec="$1"
+  local name=""
+  local provider_id=""
+  local gateway_key=""
+  local base_url=""
+  local stream_token=""
+  local pair key value
+  local -a fields=()
+
+  IFS=',' read -r -a fields <<< "$spec"
+  for pair in "${fields[@]}"; do
+    if [[ "$pair" != *"="* ]]; then
+      echo "error: --provider entries must be comma-separated key=value pairs" >&2
+      exit 1
+    fi
+    key="${pair%%=*}"
+    value="${pair#*=}"
+    case "$key" in
+      name) name="$value" ;;
+      provider-id) provider_id="$value" ;;
+      gateway-key) gateway_key="$value" ;;
+      base-url) base_url="$value" ;;
+      stream-token) stream_token="$value" ;;
+      privacy-url) ;;
+      *)
+        echo "error: unknown --provider key '$key'; expected name, provider-id, gateway-key, base-url, stream-token, privacy-url" >&2
+        exit 1
+        ;;
+    esac
+  done
+
+  if [[ -z "$name" ]]; then
+    echo "error: --provider requires name=<alias>" >&2
+    exit 1
+  fi
+  if [[ ! "$provider_id" =~ ^[0-9A-Fa-f]{64}$ ]]; then
+    echo "error: --provider provider-id must be 32-byte hex" >&2
+    exit 1
+  fi
+  if [[ ! "$gateway_key" =~ ^[0-9A-Fa-f]{64}$ ]]; then
+    echo "error: --provider requires gateway-key=<32-byte Ed25519 public key hex>" >&2
+    exit 1
+  fi
+  if [[ -z "$stream_token" ]]; then
+    echo "error: --provider requires stream-token=<base64>" >&2
+    exit 1
+  fi
+  if [[ "$base_url" != https://* ]]; then
+    echo "error: --provider base-url must use https://" >&2
+    exit 1
+  fi
+  if [[ "$base_url" == *"@"* || "$base_url" == *"?"* || "$base_url" == *"#"* ]]; then
+    echo "error: --provider base-url must not contain credentials, a query, or a fragment" >&2
+    exit 1
+  fi
+  local authority_and_path="${base_url#https://}"
+  if [[ -z "$authority_and_path" ]]; then
+    echo "error: --provider base-url must include a host" >&2
+    exit 1
+  fi
+  if [[ "$authority_and_path" == */* && "${authority_and_path#*/}" != "" ]]; then
+    echo "error: --provider base-url must use the root path" >&2
+    exit 1
+  fi
+}
+
+redact_provider_spec() {
+  local spec="$1"
+  local pair
+  local -a fields=()
+  local -a redacted=()
+  IFS=',' read -r -a fields <<< "$spec"
+  for pair in "${fields[@]}"; do
+    case "$pair" in
+      stream-token=*|stream_token=*) redacted+=("stream-token=<redacted>") ;;
+      *) redacted+=("$pair") ;;
+    esac
+  done
+  local joined
+  joined="$(IFS=,; printf '%s' "${redacted[*]}")"
+  printf '%s\n' "$joined"
+}
+
 usage() {
   cat <<'USAGE'
-sorafs_direct_mode_smoke.sh [--plan PATH] [--manifest-id HEX] --provider name=ALIAS,provider-id=HEX,base-url=URL,stream-token=BASE64 [...]
+sorafs_direct_mode_smoke.sh [--plan PATH] [--manifest-id HEX] --provider name=ALIAS,provider-id=HEX,gateway-key=HEX,base-url=HTTPS_URL,stream-token=BASE64 [...]
 
 Runs a direct-mode fetch against Torii gateways using `sorafs_cli fetch`. The helper wires the
 direct-mode orchestrator policy JSON, captures the summary, and ensures scoreboard persistence for
@@ -25,18 +178,19 @@ Required:
   --plan PATH                     Chunk plan JSON consumed by sorafs_cli fetch.
   --manifest-id HEX               32-byte manifest hash in lowercase hex.
   --provider SPEC                 Provider advert (may be repeated). Format:
-                                  name=ALIAS,provider-id=HEX,base-url=URL,stream-token=BASE64
+                                  name=ALIAS,provider-id=HEX,gateway-key=HEX,base-url=HTTPS_URL,stream-token=BASE64
 
 Optional:
   --config PATH                   Config file with key=value entries (plan, manifest_id, provider,
                                   policy, output, summary, workspace, cli).
-  --policy PATH                   Orchestrator policy JSON (defaults to docs/examples/...).
+  --policy PATH                   Orchestrator policy JSON (defaults to fixtures/documentation/...).
   --output PATH                   Output payload path (default: <workspace>/artifacts/sorafs_direct_mode/payload.bin).
   --summary PATH                  JSON summary path (default: alongside output).
   --adoption-report PATH          Adoption report path (default: alongside summary).
   --min-providers N               Require at least N eligible providers when running the adoption gate (default: provider count).
   --require-telemetry             Fail the adoption gate when telemetry metadata is missing.
-  --skip-adoption-check           Skip the adoption gate (not recommended; use only for local diagnostics).
+  --skip-adoption-check           Skip the adoption gate only when
+                                  SORAFS_DIRECT_MODE_ALLOW_ADOPTION_SKIP=local-diagnostic.
   --workspace PATH                Repository root (default: current directory).
   --cli PATH                      Explicit sorafs_cli binary to use.
   --help                          Show this help message.
@@ -44,8 +198,8 @@ Optional:
 Config file format:
   plan=relative/or/absolute/path.json
   manifest_id=hexstring
-  provider=name=...,provider-id=...,base-url=...,stream-token=...
-  policy=docs/examples/sorafs_direct_mode_policy.json
+  provider=name=...,provider-id=...,gateway-key=...,base-url=https://gateway.example/,stream-token=...
+  policy=fixtures/documentation/sorafs_direct_mode_policy.json
   output=artifacts/sorafs_direct_mode/payload.bin
   summary=artifacts/sorafs_direct_mode/fetch_summary.json
   workspace=/path/to/repo
@@ -223,48 +377,144 @@ if [[ ! "$manifest_id" =~ ^[0-9a-f]{64}$ ]]; then
   exit 1
 fi
 
-policy_path="${policy_path:-${workspace}/docs/examples/sorafs_direct_mode_policy.json}"
+policy_path="${policy_path:-${workspace}/fixtures/documentation/sorafs_direct_mode_policy.json}"
 policy_path="$(abs_path "$policy_path")"
 if [[ ! -f "$policy_path" ]]; then
   echo "error: orchestrator policy JSON not found at ${policy_path}" >&2
   exit 1
 fi
 
-providers=("${providers_config[@]}" "${providers_cli[@]}")
+providers=()
+if (( ${#providers_config[@]} )); then
+  providers+=("${providers_config[@]}")
+fi
+if (( ${#providers_cli[@]} )); then
+  providers+=("${providers_cli[@]}")
+fi
 if [[ "${#providers[@]}" -eq 0 ]]; then
   echo "error: at least one --provider specification is required" >&2
   exit 1
 fi
+for provider in "${providers[@]}"; do
+  validate_provider_spec "$provider"
+done
 if [[ -n "$min_providers_override" ]]; then
   if [[ ! "$min_providers_override" =~ ^[0-9]+$ || "$min_providers_override" -lt 1 ]]; then
     echo "error: --min-providers must be a positive integer" >&2
     exit 1
   fi
 fi
+if [[ ${skip_adoption_check} -eq 1 && "${SORAFS_DIRECT_MODE_ALLOW_ADOPTION_SKIP:-}" != "local-diagnostic" ]]; then
+  echo "error: --skip-adoption-check requires SORAFS_DIRECT_MODE_ALLOW_ADOPTION_SKIP=local-diagnostic" >&2
+  exit 1
+fi
+
+declare -a ADOPTION_FLAGS=()
+if [[ ${skip_adoption_check} -eq 0 && -n "${XTASK_SORAFS_ADOPTION_FLAGS:-}" ]]; then
+  if ! command -v python3 >/dev/null 2>&1; then
+    echo "error: python3 is required to parse XTASK_SORAFS_ADOPTION_FLAGS" >&2
+    exit 1
+  fi
+  while IFS= read -r flag; do
+    if [[ -n "$flag" ]]; then
+      ADOPTION_FLAGS+=("$flag")
+    fi
+  done < <(
+    XTASK_SORAFS_ADOPTION_FLAGS_INPUT="${XTASK_SORAFS_ADOPTION_FLAGS}" python3 <<'PY'
+import os
+import shlex
+
+flags = os.environ.get("XTASK_SORAFS_ADOPTION_FLAGS_INPUT", "")
+try:
+    parts = shlex.split(flags)
+except ValueError as exc:
+    raise SystemExit(f"error: failed to parse XTASK_SORAFS_ADOPTION_FLAGS: {exc}") from exc
+for part in parts:
+    print(part)
+PY
+  )
+fi
+relaxing_adoption_override=0
+if (( ${#ADOPTION_FLAGS[@]} )); then
+  for flag in "${ADOPTION_FLAGS[@]}"; do
+    case "$flag" in
+      --allow-single-source|--allow-zero-weight)
+        relaxing_adoption_override=1
+        ;;
+    esac
+  done
+fi
+if [[ ${relaxing_adoption_override} -eq 1 ]]; then
+  if [[ -z "${SORAFS_ADOPTION_OVERRIDE_ID:-}" ]]; then
+    echo "error: relaxing XTASK_SORAFS_ADOPTION_FLAGS require SORAFS_ADOPTION_OVERRIDE_ID" >&2
+    exit 1
+  fi
+  if [[ ! "${SORAFS_ADOPTION_OVERRIDE_ID}" =~ ^[A-Za-z0-9][A-Za-z0-9._:@+-]{2,127}$ ]]; then
+    echo "error: SORAFS_ADOPTION_OVERRIDE_ID must be 3-128 characters of [A-Za-z0-9._:@+-] and start with alphanumeric" >&2
+    exit 1
+  fi
+  adoption_override_flag_present=0
+  for flag in "${ADOPTION_FLAGS[@]}"; do
+    if [[ "$flag" == "--adoption-override-id" || "$flag" == "--override-id" ]]; then
+      adoption_override_flag_present=1
+      break
+    fi
+  done
+  if [[ ${adoption_override_flag_present} -eq 0 ]]; then
+    ADOPTION_FLAGS+=("--adoption-override-id" "${SORAFS_ADOPTION_OVERRIDE_ID}")
+  fi
+fi
 
 if [[ -z "$output_path" ]]; then
   output_path="${workspace}/artifacts/sorafs_direct_mode/payload.bin"
 fi
+output_path="$(abs_output_path "$output_path")"
 if [[ -z "$summary_path" ]]; then
-  summary_path="$(dirname "$(abs_path "$output_path")")/fetch_summary.json"
+  summary_path="$(dirname "$output_path")/fetch_summary.json"
 else
-  summary_path="$(abs_path "$summary_path")"
+  summary_path="$(abs_output_path "$summary_path")"
 fi
-output_path="$(abs_path "$output_path")"
-mkdir -p "$(dirname "$output_path")"
-mkdir -p "$(dirname "$summary_path")"
 if [[ -n "$adoption_report_path" ]] ; then
-  adoption_report_path="$(abs_path "$adoption_report_path")"
+  adoption_report_path="$(abs_output_path "$adoption_report_path")"
+elif [[ ${skip_adoption_check} -eq 0 ]]; then
+  adoption_report_path="$(dirname "$summary_path")/adoption_report.json"
+fi
+prepare_output_file_path "payload output" "$output_path"
+prepare_output_file_path "summary JSON report" "$summary_path"
+if [[ -n "$adoption_report_path" ]] ; then
+  prepare_output_file_path "adoption report" "$adoption_report_path"
 fi
 
 persist_path=""
 if command -v python3 >/dev/null 2>&1; then
   persist_path="$(python3 - "$policy_path" <<'PY'
-import json, sys
+import json
+import os
+import stat
+import sys
+
 path = sys.argv[1]
+
+def read_open_flags() -> int:
+    return os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+
 try:
-    with open(path, 'r', encoding='utf-8') as fh:
-        data = json.load(fh)
+    if os.path.islink(path):
+        raise OSError("policy path must not be a symlink")
+    path_stat = os.lstat(path)
+    if not stat.S_ISREG(path_stat.st_mode):
+        raise OSError("policy path must be a regular file")
+    fd = os.open(path, read_open_flags())
+    try:
+        descriptor_stat = os.fstat(fd)
+        if not stat.S_ISREG(descriptor_stat.st_mode):
+            raise OSError("policy path must be a regular file")
+        with os.fdopen(fd, "r", encoding="utf-8") as fh:
+            fd = -1
+            data = json.load(fh)
+    finally:
+        if fd >= 0:
+            os.close(fd)
     persist = data.get("scoreboard", {}).get("persist_path")
     if isinstance(persist, str) and persist.strip():
         print(persist.strip())
@@ -278,7 +528,8 @@ if [[ -n "$persist_path" ]]; then
   if [[ "$persist_path" != /* ]]; then
     persist_path="${workspace}/${persist_path}"
   fi
-  mkdir -p "$(dirname "$persist_path")"
+  persist_path="$(abs_output_path "$persist_path")"
+  prepare_output_file_path "scoreboard output" "$persist_path"
 fi
 
 if [[ -n "$cli_path" ]]; then
@@ -306,7 +557,7 @@ echo " plan:      ${plan_path}"
 echo " manifest:  ${manifest_id}"
 echo " policy:    ${policy_path}"
 for provider in "${providers[@]}"; do
-  echo " provider:  ${provider}"
+  echo " provider:  $(redact_provider_spec "$provider")"
 done
 echo " output:    ${output_path}"
 echo " summary:   ${summary_path}"
@@ -353,40 +604,9 @@ if [[ ${skip_adoption_check} -eq 0 ]]; then
     min_providers_effective="${#providers[@]}"
   fi
   if [[ -z "$min_providers_effective" || "$min_providers_effective" -lt 1 ]]; then
-    min_providers_effective=1
+  min_providers_effective=1
   fi
-  if [[ -z "$adoption_report_path" ]]; then
-    adoption_report_path="$(dirname "$summary_path")/adoption_report.json"
-  fi
-  mkdir -p "$(dirname "$adoption_report_path")"
-
   echo "Running cargo xtask sorafs-adoption-check (min providers: ${min_providers_effective})"
-  # shellcheck disable=SC2206
-  ADOPTION_FLAGS=()
-  if [[ -n "${XTASK_SORAFS_ADOPTION_FLAGS:-}" ]]; then
-    if ! command -v python3 >/dev/null 2>&1; then
-      echo "error: python3 is required to parse XTASK_SORAFS_ADOPTION_FLAGS" >&2
-      exit 1
-    fi
-    while IFS= read -r flag; do
-      if [[ -n "$flag" ]]; then
-        ADOPTION_FLAGS+=("$flag")
-      fi
-    done < <(
-      XTASK_SORAFS_ADOPTION_FLAGS_INPUT="${XTASK_SORAFS_ADOPTION_FLAGS}" python3 <<'PY'
-import os
-import shlex
-
-flags = os.environ.get("XTASK_SORAFS_ADOPTION_FLAGS_INPUT", "")
-try:
-    parts = shlex.split(flags)
-except ValueError as exc:
-    raise SystemExit(f"error: failed to parse XTASK_SORAFS_ADOPTION_FLAGS: {exc}") from exc
-for part in parts:
-    print(part)
-PY
-    )
-  fi
   if [[ ${require_telemetry} -eq 1 ]]; then
     needs_flag=1
     if (( ${#ADOPTION_FLAGS[@]} )); then

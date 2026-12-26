@@ -1,0 +1,12 @@
+--- a/src/plonk/tensor/mod.rs
++++ b/src/plonk/tensor/mod.rs
+@@ -115,7 +115,8 @@
+ }
+
+ impl<T: Copy> Plan<T> {
+-    fn functional(&self, i: usize) -> (usize, usize, &[T]) {
++    /// Inspect one row for the isolated padded evaluation experiment.
++    pub fn functional(&self, i: usize) -> (usize, usize, &[T]) {
+         let row = &self.rows[i];
+         (row.block.batch, row.block.start, &row.weights)
+     }

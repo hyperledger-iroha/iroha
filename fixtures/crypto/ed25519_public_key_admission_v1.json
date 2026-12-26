@@ -1,0 +1,63 @@
+{
+  "schema_version": 1,
+  "vector_set": "ed25519-public-key-admission-v1",
+  "vectors": [
+    {
+      "name": "valid-seed-0",
+      "valid": true,
+      "key_hex": "3B6A27BCCEB6A42D62A3A8D02A6F0D73653215771DE243A63AC048A18B59DA29",
+      "single_canonical_hex": "0401A9A2D97233DE9A92A96FCCD8D51904AF8743CA86CF36F9F370D169A9188D4E4391BF0B84C0C0848C38BD935E4B034A5B",
+      "single_i105": "soraQﾌﾛﾇ5ﾊ1r8LﾋNyZﾎtヰEﾈﾀﾜヰﾍﾚﾜｹｸ3kDNBﾏﾊ3wﾘﾘpﾄﾈﾆBAﾜEbtﾔﾐDTﾗpnｳ3ｴDSWJ6B3"
+    },
+    {
+      "name": "wrong-length-31",
+      "valid": false,
+      "key_hex": "6A27BCCEB6A42D62A3A8D02A6F0D73653215771DE243A63AC048A18B59DA29",
+      "single_canonical_hex": "04012600F8BAF06FEEA414CF233A1DBDD2E907D00D801C45322FCF06830E9799054AD63DC01F14F4FA6767BFF40C9B626C0C",
+      "single_i105": "soraQｹZｵ7ヱdﾔﾊﾒﾈdﾓ87aﾆﾗBｿpｽｻﾂfﾜﾕfｶ7ﾇｱJg14FﾆipjPﾗTtｿﾕｼtdｽｷﾈﾓﾖﾖｴヱsKLV18P"
+    },
+    {
+      "name": "all-zero",
+      "valid": false,
+      "key_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+      "single_canonical_hex": "04015BF73DC5E40687C56865CC55DE6D17E1D5E0F2E88A1D8ECD97DD9845D8CE7F8964272662E70A4093EBA549BA2A0DC132",
+      "single_i105": "soraQｹﾔｹﾕｱｲﾙS1ﾂｶﾆﾁﾆｳrSX7ｾｿﾖAmSjﾉﾇDCﾇﾁﾉﾃｺyvﾋmﾕﾙ5TyﾘRBﾜﾎﾁﾁkt46RUEUMVMBD"
+    },
+    {
+      "name": "small-order-identity",
+      "valid": false,
+      "key_hex": "0100000000000000000000000000000000000000000000000000000000000000",
+      "single_canonical_hex": "040108E67147F539F8469F72963E7FAF2997F579E6366D6502C3AA7669A15AFAAC5DBCD08141011B59C4A80B7A550C17EB8F",
+      "single_i105": "soraQｹ4ﾙkjｴﾍｽw3ﾕmヰMMMvﾍﾗﾒヰﾘYｼVyKｹjeﾑｽｺGﾗﾍｷpjhｴNﾔoｶｿﾑｿｲVpzBwｾﾋgﾄ2LR3XP"
+    },
+    {
+      "name": "noncanonical-identity",
+      "valid": false,
+      "key_hex": "EEFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF7F",
+      "single_canonical_hex": "04016AF1303D9E4D490501875A40AF340CDA19FD6EE3E2CC2162640E96A1914E1CD595C082E47A6D93F4D4BA5ECF485B6D1B",
+      "single_i105": "soraQｹﾋｹｻ5kiﾍWt1kﾚﾅQR6ﾚStHｹﾁLoｦJniﾒiuﾔEALｶｻU1w6ｺaﾀacxｾGWｲヱﾜNﾙ8SPN5YCY"
+    },
+    {
+      "name": "invalid-compressed",
+      "valid": false,
+      "key_hex": "0202020202020202020202020202020202020202020202020202020202020202",
+      "single_canonical_hex": "04018127840591712910BCF025CF1DE74151F2027271CF270A58E4203162DD5E9D9E3E1EBDE4908EF660D22061EDA8972369",
+      "single_i105": "soraQﾌLAﾔDbﾂﾓpcｲConfMｿUL1ﾉﾉmｻﾕpﾉDrﾎd4ｳﾖTｹeﾊNjvｲﾅNｳRﾉﾅ6Fﾓvﾄﾖ2bﾜﾖE2UANP"
+    },
+    {
+      "name": "mixed-torsion-repeated-11",
+      "valid": false,
+      "key_hex": "1111111111111111111111111111111111111111111111111111111111111111",
+      "single_canonical_hex": "0401FD4EA86FDC7CB54E95CC3BB56A2F97D5175FF685D9C675FE5AA28B5FE4094414B52A63C2EDFAE68DE73B6AFA0DC01FE3",
+      "single_i105": "soraQｺfoRMETｦﾈKmtﾙﾓﾆﾌヰ5ﾃGRﾓｹdヰﾘｷVﾜCRyｾ5Bヱｳpﾃr8ｼﾛNUL9ﾅﾛw7pBy7ﾅｴsUSEV9C",
+      "malformed_i105": "soraQｺfoRMETｦﾈKmtﾙﾓﾆﾌヰ5ﾃGRﾓｹdヰﾘｷVﾜCRyｾ5Bヱｳpﾃr8ｼﾛNUL9ﾅﾛw7pBy7ﾅｴsUSEV91"
+    },
+    {
+      "name": "mixed-torsion-base-plus-torsion",
+      "valid": false,
+      "key_hex": "6AEBC0B955CE4A2F1344029986B775E6EA5C40F93F1112B86EC51678EB9DC0FB",
+      "single_canonical_hex": "04015598670089B9286F64DCEEA3973C1F7239919FB5469DF09E8569C40BA4F45D9D05959DE30000AD7E55665842A2B78E57",
+      "single_i105": "soraQｹﾑqﾓｹﾓrqkｾfhｿﾑﾊﾙﾍ5ｺxaｵｶN2ｼｺ1ﾋｱﾍ9WhﾇrｴJｸLq5ｾExBqEｺ7ﾎ7ﾛ4kﾉｻﾇECY854"
+    }
+  ]
+}

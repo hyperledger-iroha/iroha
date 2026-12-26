@@ -1,47 +1,7 @@
 import XCTest
 @testable import IrohaSwift
 
-private final class QueueStubPipelineClient: ToriiTransactionSubmitting {
-    var submitted: [Data] = []
-    var queuedResults: [Swift.Result<ToriiSubmitTransactionResponse?, Error>] = []
-    var defaultResult: Swift.Result<ToriiSubmitTransactionResponse?, Error> =
-        .success(QueueStubPipelineClient.makeReceipt())
-
-    private static func makeReceipt() -> ToriiSubmitTransactionResponse {
-        ToriiSubmitTransactionResponse(
-            payload: .init(txHash: "abc", submittedAtMs: 1, submittedAtHeight: 2, signer: "signer"),
-            signature: "deadbeef"
-        )
-    }
-
-    func submitTransaction(data: Data,
-                           mode: PipelineEndpointMode,
-                           idempotencyKey: String?) async throws -> ToriiSubmitTransactionResponse? {
-        submitted.append(data)
-        if !queuedResults.isEmpty {
-            let next = queuedResults.removeFirst()
-            switch next {
-            case .success(let response):
-                return response
-            case .failure(let error):
-                throw error
-            }
-        }
-        switch defaultResult {
-        case .success(let response):
-            return response
-        case .failure(let error):
-            throw error
-        }
-    }
-}
-
 final class PendingTransactionQueueTests: XCTestCase {
-    private func requireNativeEncoder() throws {
-        try XCTSkipIf(!NoritoNativeBridge.shared.supportsTransactions(using: .ed25519),
-                      "Native transaction encoder unavailable")
-    }
-
     private func makeEnvelope() -> SignedTransactionEnvelope {
         let payload = Data([0x00, 0x01, 0x02])
         let signed = Data([0xAA, 0xBB])
@@ -49,11 +9,11 @@ final class PendingTransactionQueueTests: XCTestCase {
         return SignedTransactionEnvelope(norito: payload, signedTransaction: signed, payload: nil, transactionHash: hash)
     }
 
-    private func makeQueueURL(_ name: String = UUID().uuidString) -> URL {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("irohaSwiftQueueTests", isDirectory: true)
-        let url = directory.appendingPathComponent("\(name).queue")
-        try? FileManager.default.removeItem(at: url)
-        return url
+    private func makeQueueURL(_ name: String = "pending") -> URL {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
+        return directory.appendingPathComponent("\(name).queue")
     }
 
     func testFileQueueRoundTrip() throws {
@@ -68,6 +28,118 @@ final class PendingTransactionQueueTests: XCTestCase {
         XCTAssertEqual(drained.first?.envelope.norito, envelope.norito)
         XCTAssertEqual(drained.first?.envelope.transactionHash, envelope.transactionHash)
         XCTAssertEqual(try queue.size(), 0)
+    }
+
+    func testEnqueueUsesCurrentTimeAndPreservesExplicitReplayTime() throws {
+        let queue = try FilePendingTransactionQueue(fileURL: makeQueueURL())
+        let envelope = makeEnvelope()
+        let before = UInt64(Date().timeIntervalSince1970 * 1_000)
+        try queue.enqueue(envelope)
+        let after = UInt64((Date().timeIntervalSince1970 * 1_000).rounded(.up))
+        let record = try XCTUnwrap(queue.drain().first)
+        XCTAssertGreaterThanOrEqual(record.enqueuedAtMs, before)
+        XCTAssertLessThanOrEqual(record.enqueuedAtMs, after)
+
+        try queue.enqueue(PendingTransactionRecord(envelope: envelope, enqueuedAtMs: UInt64.max))
+        try queue.enqueue(record)
+        XCTAssertEqual(try queue.drain().map(\.enqueuedAtMs), [UInt64.max, record.enqueuedAtMs])
+    }
+
+    func testAppendAfterMissingNewlineRespectsExactByteBudget() throws {
+        let url = makeQueueURL()
+        let first = PendingTransactionRecord(envelope: makeEnvelope(), enqueuedAtMs: 2)
+        let second = PendingTransactionRecord(envelope: makeEnvelope(), enqueuedAtMs: 1)
+        try FilePendingTransactionQueue(fileURL: url).enqueue(first)
+        let line = try Data(contentsOf: url)
+        let truncated = Data(line.dropLast())
+        try truncated.write(to: url)
+        let limit = 2 * line.count
+        let small = try FilePendingTransactionQueue(fileURL: url, configuration: .init(maxBytes: limit - 1))
+        XCTAssertThrowsError(try small.enqueue(second)) { error in
+            guard case FilePendingTransactionQueueError.overflowBytes = error else {
+                return XCTFail("Unexpected error \(error)")
+            }
+        }
+        XCTAssertEqual(try Data(contentsOf: url), truncated)
+        let exact = try FilePendingTransactionQueue(fileURL: url, configuration: .init(maxBytes: limit))
+        try exact.enqueue(second)
+        XCTAssertEqual(try Data(contentsOf: url).count, limit)
+        XCTAssertEqual(try exact.drain().map(\.enqueuedAtMs), [2, 1])
+    }
+
+    func testMalformedTailDoesNotConsumeEarlierRecordsOrAcceptMoreWrites() throws {
+        let url = makeQueueURL()
+        let queue = try FilePendingTransactionQueue(fileURL: url)
+        try queue.enqueue(makeEnvelope())
+        let first = try Data(contentsOf: url)
+        for torn in [Data(first.dropLast(5)), Data("%%%".utf8), Data("{}".utf8).base64EncodedData()] {
+            let damaged = first + torn
+            try damaged.write(to: url)
+            XCTAssertThrowsError(try queue.enqueue(makeEnvelope())) { error in
+                guard case FilePendingTransactionQueueError.corruptedEntry(index: 1) = error else {
+                    return XCTFail("Unexpected error \(error)")
+                }
+            }
+            XCTAssertEqual(try Data(contentsOf: url), damaged)
+            XCTAssertThrowsError(try queue.drain())
+            XCTAssertEqual(try Data(contentsOf: url), damaged)
+        }
+    }
+
+    func testDrainingThroughSymlinkDoesNotReplayTheTarget() throws {
+        let url = makeQueueURL()
+        let queue = try FilePendingTransactionQueue(fileURL: url)
+        let alias = url.appendingPathExtension("alias")
+        try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: url)
+        try queue.enqueue(makeEnvelope())
+        let other = try FilePendingTransactionQueue(fileURL: alias)
+        XCTAssertEqual(try other.drain().count, 1)
+        XCTAssertTrue(try queue.drain().isEmpty)
+        try other.enqueue(makeEnvelope())
+        XCTAssertEqual(try queue.size(), 1)
+        try other.clear()
+        XCTAssertEqual(try queue.size(), 0)
+    }
+
+    func testHardLinkedQueueEntriesAreDrainedOnlyOnce() throws {
+        let url = makeQueueURL()
+        let queue = try FilePendingTransactionQueue(fileURL: url)
+        let alias = url.appendingPathExtension("link")
+        try FileManager.default.linkItem(at: url, to: alias)
+        let other = try FilePendingTransactionQueue(fileURL: alias)
+        try queue.enqueue(makeEnvelope())
+        XCTAssertEqual(try other.drain().count, 1)
+        XCTAssertTrue(try queue.drain().isEmpty)
+    }
+
+    func testSeparateHandlesRetainEveryConcurrentEnqueue() throws {
+        let url = makeQueueURL()
+        let envelope = makeEnvelope()
+        let queue = try FilePendingTransactionQueue(fileURL: url)
+        DispatchQueue.concurrentPerform(iterations: 64) { index in
+            do {
+                let other = try FilePendingTransactionQueue(fileURL: url)
+                try other.enqueue(PendingTransactionRecord(envelope: envelope, enqueuedAtMs: UInt64(index)))
+            } catch {
+                XCTFail("Failed to enqueue \(index): \(error)")
+            }
+        }
+        XCTAssertEqual(try queue.drain().map(\.enqueuedAtMs).sorted(), Array(UInt64(0)..<64))
+    }
+
+    func testInitializerRejectsDirectoryAsQueueFile() throws {
+        let url = makeQueueURL()
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        XCTAssertThrowsError(try FilePendingTransactionQueue(fileURL: url))
+    }
+
+    func testClearRecreatesAnExternallyRemovedArchive() throws {
+        let url = makeQueueURL()
+        let queue = try FilePendingTransactionQueue(fileURL: url)
+        try FileManager.default.removeItem(at: url)
+        try queue.clear()
+        try queue.enqueue(makeEnvelope())
+        XCTAssertEqual(try queue.drain().count, 1)
     }
 
     func testDrainRejectsOversizeFile() throws {
@@ -134,58 +206,4 @@ final class PendingTransactionQueueTests: XCTestCase {
         }
     }
 
-    @available(iOS 15.0, macOS 12.0, *)
-    func testSdkQueuesAfterRetryExhaustion() async throws {
-        try requireNativeEncoder()
-        let stub = QueueStubPipelineClient()
-        stub.defaultResult = .failure(ToriiClientError.transport(URLError(.notConnectedToInternet)))
-        let sdk = IrohaSDK(toriiClient: stub, baseURL: URL(string: "https://example.test")!)
-        sdk.pipelineSubmitOptions = PipelineSubmitOptions(maxRetries: 0)
-        let queueURL = makeQueueURL("retry-exhausted")
-        sdk.pendingTransactionQueue = try FilePendingTransactionQueue(fileURL: queueURL)
-
-        let keypair = try Keypair.generate()
-        let transfer = TransferRequest(chainId: "chain",
-                                       authority: AccountId.make(publicKey: keypair.publicKey),
-                                       assetDefinitionId: "62Fk4FPcMuLvW5QjDGNF2a4jAmjM",
-                                       quantity: "1",
-                                       destination: AccountId.make(publicKey: keypair.publicKey),
-                                       description: nil,
-                                       ttlMs: nil)
-        do {
-            try await sdk.submit(transfer: transfer, keypair: keypair)
-            XCTFail("Expected submit to throw")
-        } catch {
-            // Expected
-        }
-        let queued = try sdk.pendingTransactionQueue?.drain()
-        XCTAssertEqual(queued?.count, 1)
-    }
-
-    @available(iOS 15.0, macOS 12.0, *)
-    func testQueuedTransactionsFlushBeforeNewSubmission() async throws {
-        try requireNativeEncoder()
-        let stub = QueueStubPipelineClient()
-        stub.queuedResults = [.success(nil), .success(nil)]
-        let sdk = IrohaSDK(toriiClient: stub, baseURL: URL(string: "https://example.test")!)
-        let tempQueue = try FilePendingTransactionQueue(fileURL: makeQueueURL("flush"))
-        sdk.pendingTransactionQueue = tempQueue
-
-        // Queue a manual envelope.
-        let manualEnvelope = makeEnvelope()
-        try tempQueue.enqueue(manualEnvelope)
-
-        let keypair = try Keypair.generate()
-        let transfer = TransferRequest(chainId: "chain",
-                                       authority: AccountId.make(publicKey: keypair.publicKey),
-                                       assetDefinitionId: "62Fk4FPcMuLvW5QjDGNF2a4jAmjM",
-                                       quantity: "1",
-                                       destination: AccountId.make(publicKey: keypair.publicKey),
-                                       description: nil,
-                                       ttlMs: nil)
-        try await sdk.submit(transfer: transfer, keypair: keypair)
-
-        XCTAssertEqual(stub.submitted.count, 2)
-        XCTAssertEqual(try tempQueue.size(), 0)
-    }
 }

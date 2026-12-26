@@ -1,0 +1,2 @@
+{"timestamp_ms":1700000000000,"state":"healthy","app_to_wallet_depth":0,"wallet_to_app_depth":0,"reason":null}
+{"timestamp_ms":1700000000001,"state":"throttled","app_to_wallet_depth":1,"wallet_to_app_depth":0,"reason":"disk_watermark"}

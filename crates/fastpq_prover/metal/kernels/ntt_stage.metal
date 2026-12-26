@@ -28,6 +28,27 @@ inline void bit_reverse_in_place(device ulong *data, ulong len, uint log_len) {
     }
 }
 
+inline void bit_reverse_in_place_parallel(
+    device ulong *data,
+    ulong len,
+    uint log_len,
+    uint lane,
+    uint lanes
+) {
+    if (len <= 1UL) {
+        return;
+    }
+    ulong lane_stride = (ulong)max(lanes, 1U);
+    for (ulong i = (ulong)lane; i < len; i += lane_stride) {
+        ulong j = bit_reverse_index(i, log_len);
+        if (i < j) {
+            ulong tmp = data[i];
+            data[i] = data[j];
+            data[j] = tmp;
+        }
+    }
+}
+
 inline void fft_apply_stage_range(
     device ulong *data,
     ulong len,
@@ -156,7 +177,8 @@ inline void lde_eval(
 }
 
 constant uint FFT_THREADGROUP_CAPACITY = 256U;
-constant uint FFT_TILE_STAGE_CAP = 32U;
+// Radix-2 stage 8 has a 512-word butterfly and cannot execute inside this tile.
+constant uint FFT_TILE_STAGE_CAP = 8U;
 
 inline void apply_stage_tile(
     threadgroup ulong *tile,
@@ -252,10 +274,10 @@ inline void process_tile_stage_range(
             );
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
-        if (lane < chunk_len) {
-            column[base + lane] = tile[lane];
+        for (ulong chunk_offset = lane; chunk_offset < chunk_len; chunk_offset += lane_stride) {
+            column[base + chunk_offset] = tile[chunk_offset];
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup_barrier(mem_flags::mem_device);
     }
 }
 
@@ -352,8 +374,8 @@ kernel void fastpq_fft_columns(
     uint3 threadgroup_pos [[ threadgroup_position_in_grid ]],
     uint3 thread_pos [[ thread_position_in_threadgroup ]]
 ) {
-    uint column_idx = threadgroup_pos.x + args.column_offset;
-    if (column_idx >= args.column_count) {
+    ulong column_idx = (ulong)threadgroup_pos.x + (ulong)args.column_offset;
+    if (column_idx >= (ulong)args.column_count) {
         return;
     }
     uint lane = thread_pos.x;
@@ -362,10 +384,8 @@ kernel void fastpq_fft_columns(
     device ulong *column = columns + (ulong)column_idx * len;
     threadgroup ulong tile[FFT_THREADGROUP_CAPACITY];
 
-    if (lane == 0U) {
-        bit_reverse_in_place(column, len, args.log_len);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    bit_reverse_in_place_parallel(column, len, args.log_len, lane, lanes);
+    threadgroup_barrier(mem_flags::mem_device);
 
     uint capped_limit = min(args.local_stage_limit, FFT_TILE_STAGE_CAP);
     uint local_limit = min(args.log_len, capped_limit);
@@ -401,7 +421,7 @@ kernel void fastpq_fft_columns(
         processed += 1U;
     }
 
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup_barrier(mem_flags::mem_device);
     if ((processed >= args.log_len) && (args.inverse != 0U)) {
         ulong inv_len = multiplicative_inverse(len);
         ulong lane_stride = (ulong)lanes;
@@ -419,8 +439,8 @@ kernel void fastpq_lde_columns(
     uint3 threadgroup_pos [[ threadgroup_position_in_grid ]],
     uint3 thread_pos [[ thread_position_in_threadgroup ]]
 ) {
-    uint column_idx = threadgroup_pos.x + args.column_offset;
-    if (column_idx >= args.column_count) {
+    ulong column_idx = (ulong)threadgroup_pos.x + (ulong)args.column_offset;
+    if (column_idx >= (ulong)args.column_count) {
         return;
     }
 
@@ -434,15 +454,16 @@ kernel void fastpq_lde_columns(
     threadgroup ulong tile[FFT_THREADGROUP_CAPACITY];
 
     ulong lane_stride = (ulong)lanes;
+    ulong coset_power = pow_mod(args.coset, (ulong)lane);
+    ulong coset_stride = pow_mod(args.coset, lane_stride);
     for (ulong idx = (ulong)lane; idx < trace_len; idx += lane_stride) {
-        column[idx] = column_coeffs[idx];
+        column[idx] = mul_mod(column_coeffs[idx], coset_power);
+        coset_power = mul_mod(coset_power, coset_stride);
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup_barrier(mem_flags::mem_device);
 
-    if (lane == 0U) {
-        bit_reverse_in_place(column, eval_len, eval_log);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    bit_reverse_in_place_parallel(column, eval_len, eval_log, lane, lanes);
+    threadgroup_barrier(mem_flags::mem_device);
 
     uint capped_limit = min(args.local_stage_limit, FFT_TILE_STAGE_CAP);
     uint local_limit = min(eval_log, capped_limit);
@@ -455,7 +476,7 @@ kernel void fastpq_lde_columns(
             2U,
             eval_log,
             stage_twiddles,
-            args.coset,
+            1UL,
             tile,
             lane,
             lanes
@@ -470,7 +491,7 @@ kernel void fastpq_lde_columns(
             1U,
             eval_log,
             stage_twiddles,
-            args.coset,
+            1UL,
             tile,
             lane,
             lanes
@@ -478,7 +499,7 @@ kernel void fastpq_lde_columns(
         processed += 1U;
     }
 
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup_barrier(mem_flags::mem_device);
 }
 
 kernel void fastpq_fft_post_tiling(
@@ -491,8 +512,8 @@ kernel void fastpq_fft_post_tiling(
     if (args.stage_start >= args.log_len) {
         return;
     }
-    uint column_idx = threadgroup_pos.x + args.column_offset;
-    if (column_idx >= args.column_count) {
+    ulong column_idx = (ulong)threadgroup_pos.x + (ulong)args.column_offset;
+    if (column_idx >= (ulong)args.column_count) {
         return;
     }
     uint lane = thread_pos.x;

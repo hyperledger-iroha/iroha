@@ -1,359 +1,413 @@
 //! Handshake caps (consensus) tests: accept match, reject mismatch.
-
-use std::num::NonZeroUsize;
-
-use iroha_config::parameters::actual::{
-    Network as Config, SoranetHandshake as ActualSoranetHandshake,
-};
-use iroha_config_base::WithOrigin;
-use iroha_crypto::KeyPair;
-use iroha_data_model::prelude::ChainId;
+#![allow(
+    clippy::clone_on_copy,
+    clippy::redundant_closure_for_method_calls,
+    clippy::too_many_lines
+)]
+use iroha_config::parameters::actual::Network as Config;
+use iroha_config::parameters::defaults::network::TRUST_GOSSIP;
+use iroha_data_model::block::consensus::ConsensusMode;
 use iroha_futures::supervisor::ShutdownSignal;
+use iroha_model_base::peer::PeerId;
 use iroha_p2p::{
     ConfidentialFeatureDigest, ConfidentialHandshakeCaps, ConsensusConfigCaps,
-    ConsensusHandshakeCaps,
-    CryptoHandshakeCaps, NetworkHandle, network::message::*,
+    ConsensusHandshakeCaps, CryptoHandshakeCaps, NetworkHandle, network::message::*,
 };
-use iroha_primitives::addr::socket_addr;
 use norito::codec::{Decode, Encode};
+use std::{collections::HashSet, num::NonZeroUsize};
 use tokio::time::Duration;
-
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_p2p::tests::integration::p2p_consensus_caps::Dummy")]
 #[derive(Clone, Debug, Decode, Encode)]
 struct Dummy;
-
-impl iroha_p2p::network::message::ClassifyTopic for Dummy {}
-
-fn sample_consensus_config_caps() -> ConsensusConfigCaps {
-    ConsensusConfigCaps {
-        collectors_k: 1,
-        redundant_send_r: iroha_config::parameters::defaults::sumeragi::COLLECTORS_REDUNDANT_SEND_R,
-        da_enabled: true,
-        rbc_chunk_max_bytes: 65_536,
-        rbc_encoding: iroha_data_model::block::consensus::RbcEncoding::Plain,
-        rbc_rs16_data_shards: 0,
-        rbc_rs16_parity_shards: 0,
-        rbc_session_ttl_ms: 120_000,
-        rbc_store_max_sessions: 1_024,
-        rbc_store_soft_sessions: 768,
-        rbc_store_max_bytes: 536_870_912,
-        rbc_store_soft_bytes: 402_653_184,
+impl ClassifyTopic for Dummy {
+    fn inbound_topic(payload: &[u8], flags: u8) -> Result<Option<Topic>, norito::core::Error> {
+        norito::core::validate_header_flags(flags)?;
+        // Bound the unit-struct probe before decoding it.
+        if payload.len() > 8 {
+            return Err(norito::core::Error::LengthMismatch);
+        }
+        let _flags = norito::core::DecodeFlagsGuard::enter(flags);
+        let (value, used) = norito::core::decode_field_canonical::<Self>(payload)?;
+        if used != payload.len() {
+            return Err(norito::core::Error::LengthMismatch);
+        }
+        Ok(Some(value.topic()))
     }
 }
-
+impl<'a> norito::core::DecodeFromSlice<'a> for Dummy {
+    fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
+        norito::core::decode_field_canonical::<Self>(bytes)
+    }
+}
+fn sample_consensus_config_caps() -> ConsensusConfigCaps {
+    ConsensusConfigCaps {
+        execution_policy_hash: [0xB4; 32],
+        nexus_policy_digest: [0xA5; 32],
+        native_config_fingerprint: [0xC3; 32],
+        host_profiles: iroha_p2p::HostProfileSet::new([[0xE7; 32]]).expect("one profile"),
+    }
+}
+#[test]
+fn consensus_config_caps_wire_roundtrip_preserves_admission_digests() {
+    let expected = sample_consensus_config_caps();
+    let encoded = expected.encode();
+    let mut cursor = encoded.as_slice();
+    let decoded = ConsensusConfigCaps::decode(&mut cursor).expect("decode consensus config caps");
+    assert!(
+        cursor.is_empty(),
+        "decoder must consume the complete caps wire payload"
+    );
+    assert_eq!(decoded, expected);
+    assert_eq!(decoded.execution_policy_hash, [0xB4; 32]);
+    assert_eq!(decoded.nexus_policy_digest, [0xA5; 32]);
+    assert_eq!(decoded.native_config_fingerprint, [0xC3; 32]);
+    assert_eq!(decoded.host_profiles.as_slice(), &[[0xE7; 32]]);
+}
 fn cfg(addr: iroha_primitives::addr::SocketAddr) -> Config {
+    // Keep admission inexpensive so these tests continue to measure consensus
+    // capability matching. `test_network_config` isolates replay state.
+    let soranet_handshake = super::low_cost_test_soranet_handshake();
     Config {
-        address: WithOrigin::inline(addr.clone()),
-        public_address: WithOrigin::inline(addr),
-        soranet_handshake: ActualSoranetHandshake::default(),
-        idle_timeout: Duration::from_millis(1000),
-        prefer_ws_fallback: false,
         happy_eyeballs_stagger: Duration::from_millis(10),
-        addr_ipv6_first: false,
-        dns_refresh_interval: None,
-        dns_refresh_ttl: None,
-        quic_enabled: false,
-        quic_datagrams_enabled: iroha_config::parameters::defaults::network::QUIC_DATAGRAMS_ENABLED,
-        quic_datagram_max_payload_bytes: iroha_config::parameters::defaults::network::QUIC_DATAGRAM_MAX_PAYLOAD_BYTES.get(),
-        quic_datagram_receive_buffer_bytes: iroha_config::parameters::defaults::network::QUIC_DATAGRAM_RECEIVE_BUFFER_BYTES.get(),
-        quic_datagram_send_buffer_bytes: iroha_config::parameters::defaults::network::QUIC_DATAGRAM_SEND_BUFFER_BYTES.get(),
-        tls_enabled: false,
-        tls_listen_address: None,
         p2p_queue_cap_high: NonZeroUsize::new(128).unwrap(),
         p2p_queue_cap_low: NonZeroUsize::new(128).unwrap(),
         p2p_post_queue_cap: NonZeroUsize::new(64).unwrap(),
-        p2p_subscriber_queue_cap: iroha_config::parameters::defaults::network::P2P_SUBSCRIBER_QUEUE_CAP,
-        max_incoming: None,
-        max_total_connections: None,
-        accept_rate_per_ip_per_sec: None,
-        accept_burst_per_ip: None,
-        max_accept_buckets: iroha_config::parameters::defaults::network::MAX_ACCEPT_BUCKETS,
-        accept_bucket_idle: iroha_config::parameters::defaults::network::ACCEPT_BUCKET_IDLE,
-        accept_prefix_v4_bits: iroha_config::parameters::defaults::network::ACCEPT_PREFIX_V4_BITS,
-        accept_prefix_v6_bits: iroha_config::parameters::defaults::network::ACCEPT_PREFIX_V6_BITS,
-        accept_rate_per_prefix_per_sec: None,
-        accept_burst_per_prefix: None,
-        low_priority_rate_per_sec: None,
-        low_priority_burst: None,
-        low_priority_bytes_per_sec: None,
-        low_priority_bytes_burst: None,
-        allowlist_only: false,
-        allow_keys: vec![],
-        deny_keys: vec![],
-        allow_cidrs: vec![],
-        deny_cidrs: vec![],
-        disconnect_on_post_overflow: true,
-        max_frame_bytes: 1_048_576,
-        tcp_nodelay: true,
-        tcp_keepalive: None,
+        // These capability-only pairs need at most two live connection tenures
+        // during replacement. Bound the fixture to four connections instead of
+        // inheriting the 97-connection Core profile with only 128 actor ranks.
+        // This reduces source ownership; no queue or byte ceiling is increased.
+        max_total_connections: NonZeroUsize::new(4),
+        ..super::test_network_config(
+            addr.clone(),
+            addr,
+            Duration::from_millis(1000),
+            soranet_handshake,
+            TRUST_GOSSIP,
+        )
     }
 }
-
+const MATCH_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const MISMATCH_OBSERVATION: Duration = Duration::from_secs(1);
+async fn assert_peer_connects(network: &NetworkHandle<Dummy>, expected: &PeerId) {
+    let mut online = network.online_peers_receiver();
+    tokio::time::timeout(
+        MATCH_CONNECT_TIMEOUT,
+        online.wait_for(|peers| peers.iter().any(|peer| peer.id() == expected)),
+    )
+    .await
+    .expect("matching peer did not connect before the deadline")
+    .expect("online peers channel closed while waiting for a matching peer");
+}
+async fn assert_peer_stays_offline(network: &NetworkHandle<Dummy>, forbidden: &PeerId) {
+    let mut online = network.online_peers_receiver();
+    match tokio::time::timeout(
+        MISMATCH_OBSERVATION,
+        online.wait_for(|peers| peers.iter().any(|peer| peer.id() == forbidden)),
+    )
+    .await
+    {
+        Err(_) => {}
+        Ok(Ok(_)) => panic!("mismatched peer entered the online set"),
+        Ok(Err(error)) => panic!("online peers channel closed unexpectedly: {error}"),
+    }
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn zero_delay_initial_trusted_sources_precede_authenticated_handshake() {
+    let chain = super::test_network_id("initial-source-authority-test");
+    let kp1 = super::random_node_key_pair();
+    let kp2 = super::random_node_key_pair();
+    let id1 = PeerId::from(kp1.public_key().clone());
+    let id2 = PeerId::from(kp2.public_key().clone());
+    let addr1 = super::next_addr();
+    let addr2 = super::next_addr();
+    let mut cfg1 = cfg(addr1.clone());
+    let mut cfg2 = cfg(addr2.clone());
+    cfg1.connect_startup_delay = Duration::ZERO;
+    cfg2.connect_startup_delay = Duration::ZERO;
+    cfg1.max_total_connections = NonZeroUsize::new(1);
+    cfg2.max_total_connections = NonZeroUsize::new(1);
+    let (net1, _child1) = match Box::pin(
+        NetworkHandle::<Dummy>::start_with_crypto_and_initial_trusted_sources(
+            super::p2p_identity_keys(kp1),
+            cfg1,
+            chain.clone(),
+            iroha_p2p::network::HandshakeCapabilities {
+                consensus: None,
+                confidential: None,
+                crypto: None,
+            },
+            HashSet::from([id2.clone()]),
+            ShutdownSignal::new(),
+        ),
+    )
+    .await
+    {
+        Ok(started) => started,
+        Err(error) => panic!("capability fixture failed before its required assertion: {error:?}"),
+    };
+    let (net2, _child2) = match Box::pin(
+        NetworkHandle::<Dummy>::start_with_crypto_and_initial_trusted_sources(
+            super::p2p_identity_keys(kp2),
+            cfg2,
+            chain,
+            iroha_p2p::network::HandshakeCapabilities {
+                consensus: None,
+                confidential: None,
+                crypto: None,
+            },
+            HashSet::from([id1.clone()]),
+            ShutdownSignal::new(),
+        ),
+    )
+    .await
+    {
+        Ok(started) => started,
+        Err(error) => panic!("capability fixture failed before its required assertion: {error:?}"),
+    };
+    net2.update_topology(UpdateTopology(HashSet::from([id1.clone()])));
+    // Deliberately publish no asynchronous trusted-peer update: source
+    // authority must already exist when the zero-delay connection authenticates.
+    net1.update_topology(UpdateTopology(HashSet::from([id2.clone()])));
+    net1.update_peers_addresses(UpdatePeers(vec![(id2.clone(), addr2)]));
+    assert_peer_connects(&net1, &id2).await;
+    assert_peer_connects(&net2, &id1).await;
+}
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn consensus_caps_match_connects() {
-    let chain = ChainId::from("caps-test");
-    let kp1 = KeyPair::random();
-    let kp2 = KeyPair::random();
-    let addr1 = socket_addr!(127.0.0.1:0);
-    let addr2 = socket_addr!(127.0.0.1:0);
+    let chain = super::test_network_id("caps-test");
+    let kp1 = super::random_node_key_pair();
+    let kp2 = super::random_node_key_pair();
+    let addr1 = super::next_addr();
+    let addr2 = super::next_addr();
     let config_caps = sample_consensus_config_caps();
-
     let caps = ConsensusHandshakeCaps {
-        mode_tag: "iroha2-consensus::permissioned-sumeragi@v1".to_string(),
-        proto_version: 1,
+        mode: ConsensusMode::Permissioned,
+        proto_version: 2,
         consensus_fingerprint: [1u8; 32],
         config: config_caps.clone(),
+        required_host_profiles: None,
     };
-
     let (net1, _ch1) = match NetworkHandle::<Dummy>::start(
-        kp1.clone(),
+        super::p2p_identity_keys(kp1.clone()),
         cfg(addr1.clone()),
-        Some(chain.clone()),
+        chain.clone(),
         Some(caps.clone()),
-        None,
         None,
         ShutdownSignal::new(),
     )
     .await
     {
         Ok(ok) => ok,
-        Err(_e) => return, // Skip if sockets unavailable
+        Err(error) => panic!("capability fixture must start: {error:?}"),
     };
     let (net2, _ch2) = match NetworkHandle::<Dummy>::start(
-        kp2.clone(),
+        super::p2p_identity_keys(kp2.clone()),
         cfg(addr2.clone()),
-        Some(chain.clone()),
+        chain.clone(),
         Some(caps.clone()),
-        None,
         None,
         ShutdownSignal::new(),
     )
     .await
     {
         Ok(ok) => ok,
-        Err(_e) => return,
+        Err(error) => panic!("capability fixture must start: {error:?}"),
     };
-
-    let p2 = iroha_data_model::peer::Peer::new(addr2.clone(), kp2.public_key().clone());
+    let p2 = iroha_model_base::peer::Peer::new(addr2.clone(), kp2.public_key().clone());
+    // Authorize the actual dialer independently of the capability under test.
+    net2.update_topology(UpdateTopology(HashSet::from([PeerId::from(
+        kp1.public_key().clone(),
+    )])));
     net1.update_topology(UpdateTopology([p2.id().clone()].into_iter().collect()));
     net1.update_peers_addresses(UpdatePeers(vec![(p2.id().clone(), addr2.clone())]));
-
-    // Wait a bit; in constrained env this may not connect, but test still compiles
-    tokio::time::sleep(Duration::from_millis(150)).await;
-    let _ = net1
-        .wait_online_peers_update(std::collections::HashSet::len)
-        .await
-        .expect("online peers channel closed");
+    assert_peer_connects(&net1, p2.id()).await;
 }
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn consensus_caps_mismatch_rejected() {
-    let chain = ChainId::from("caps-test");
-    let kp1 = KeyPair::random();
-    let kp2 = KeyPair::random();
-    let addr1 = socket_addr!(127.0.0.1:0);
-    let addr2 = socket_addr!(127.0.0.1:0);
+    let chain = super::test_network_id("caps-test");
+    let kp1 = super::random_node_key_pair();
+    let kp2 = super::random_node_key_pair();
+    let addr1 = super::next_addr();
+    let addr2 = super::next_addr();
     let config_caps = sample_consensus_config_caps();
-
     let caps_ok = ConsensusHandshakeCaps {
-        mode_tag: "iroha2-consensus::permissioned-sumeragi@v1".to_string(),
-        proto_version: 1,
+        mode: ConsensusMode::Permissioned,
+        proto_version: 2,
         consensus_fingerprint: [2u8; 32],
         config: config_caps.clone(),
+        required_host_profiles: None,
     };
     let caps_bad = ConsensusHandshakeCaps {
-        mode_tag: "iroha2-consensus::npos-sumeragi@v1".to_string(), // mismatch
-        proto_version: 1,
+        mode: ConsensusMode::Npos, // mismatch
+        proto_version: 2,
         consensus_fingerprint: [2u8; 32],
         config: config_caps,
+        required_host_profiles: None,
     };
-
     let (net1, _ch1) = match NetworkHandle::<Dummy>::start(
-        kp1.clone(),
+        super::p2p_identity_keys(kp1.clone()),
         cfg(addr1.clone()),
-        Some(chain.clone()),
+        chain.clone(),
         Some(caps_ok.clone()),
         None,
-        None,
         ShutdownSignal::new(),
     )
     .await
     {
         Ok(ok) => ok,
-        Err(_e) => return,
+        Err(error) => panic!("capability fixture must start: {error:?}"),
     };
     let (net2, _ch2) = match NetworkHandle::<Dummy>::start(
-        kp2.clone(),
+        super::p2p_identity_keys(kp2.clone()),
         cfg(addr2.clone()),
-        Some(chain.clone()),
+        chain.clone(),
         Some(caps_bad.clone()),
-        None,
         None,
         ShutdownSignal::new(),
     )
     .await
     {
         Ok(ok) => ok,
-        Err(_e) => return,
+        Err(error) => panic!("capability fixture must start: {error:?}"),
     };
-
-    let p2 = iroha_data_model::peer::Peer::new(addr2.clone(), kp2.public_key().clone());
+    let p2 = iroha_model_base::peer::Peer::new(addr2.clone(), kp2.public_key().clone());
+    // Authorize the actual dialer independently of the capability under test.
+    net2.update_topology(UpdateTopology(HashSet::from([PeerId::from(
+        kp1.public_key().clone(),
+    )])));
     net1.update_topology(UpdateTopology([p2.id().clone()].into_iter().collect()));
     net1.update_peers_addresses(UpdatePeers(vec![(p2.id().clone(), addr2.clone())]));
-
-    tokio::time::sleep(Duration::from_millis(150)).await;
-    let online = net1.online_peers(std::collections::HashSet::len);
-    // Either zero or still zero in constrained env; mismatch must not establish a connection.
-    assert!(
-        online == 0 || online == 1,
-        "env-dependent; mismatch must not connect"
-    );
+    assert_peer_stays_offline(&net1, p2.id()).await;
 }
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn consensus_config_caps_mismatch_rejected() {
-    let chain = ChainId::from("caps-config-test");
-    let kp1 = KeyPair::random();
-    let kp2 = KeyPair::random();
-    let addr1 = socket_addr!(127.0.0.1:0);
-    let addr2 = socket_addr!(127.0.0.1:0);
-
-    let mut config_caps = sample_consensus_config_caps();
+    let chain = super::test_network_id("caps-config-test");
+    let kp1 = super::random_node_key_pair();
+    let kp2 = super::random_node_key_pair();
+    let addr1 = super::next_addr();
+    let addr2 = super::next_addr();
+    let config_caps = sample_consensus_config_caps();
     let mut mismatched = config_caps.clone();
-    mismatched.collectors_k = 2;
-
+    mismatched.native_config_fingerprint = [0xD4; 32];
     let caps_ok = ConsensusHandshakeCaps {
-        mode_tag: "iroha2-consensus::permissioned-sumeragi@v1".to_string(),
-        proto_version: 1,
+        mode: ConsensusMode::Permissioned,
+        proto_version: 2,
         consensus_fingerprint: [3u8; 32],
         config: config_caps,
+        required_host_profiles: None,
     };
     let caps_bad = ConsensusHandshakeCaps {
-        mode_tag: "iroha2-consensus::permissioned-sumeragi@v1".to_string(),
-        proto_version: 1,
+        mode: ConsensusMode::Permissioned,
+        proto_version: 2,
         consensus_fingerprint: [3u8; 32],
         config: mismatched,
+        required_host_profiles: None,
     };
-
     let (net1, _ch1) = match NetworkHandle::<Dummy>::start(
-        kp1.clone(),
+        super::p2p_identity_keys(kp1.clone()),
         cfg(addr1.clone()),
-        Some(chain.clone()),
+        chain.clone(),
         Some(caps_ok.clone()),
         None,
-        None,
         ShutdownSignal::new(),
     )
     .await
     {
         Ok(ok) => ok,
-        Err(_e) => return,
+        Err(error) => panic!("capability fixture must start: {error:?}"),
     };
     let (net2, _ch2) = match NetworkHandle::<Dummy>::start(
-        kp2.clone(),
+        super::p2p_identity_keys(kp2.clone()),
         cfg(addr2.clone()),
-        Some(chain.clone()),
+        chain.clone(),
         Some(caps_bad.clone()),
-        None,
         None,
         ShutdownSignal::new(),
     )
     .await
     {
         Ok(ok) => ok,
-        Err(_e) => return,
+        Err(error) => panic!("capability fixture must start: {error:?}"),
     };
-
-    let p2 = iroha_data_model::peer::Peer::new(addr2.clone(), kp2.public_key().clone());
+    let p2 = iroha_model_base::peer::Peer::new(addr2.clone(), kp2.public_key().clone());
+    // Authorize the actual dialer independently of the capability under test.
+    net2.update_topology(UpdateTopology(HashSet::from([PeerId::from(
+        kp1.public_key().clone(),
+    )])));
     net1.update_topology(UpdateTopology([p2.id().clone()].into_iter().collect()));
     net1.update_peers_addresses(UpdatePeers(vec![(p2.id().clone(), addr2.clone())]));
-
-    tokio::time::sleep(Duration::from_millis(150)).await;
-    let online = net1.online_peers(std::collections::HashSet::len);
-    assert!(
-        online == 0 || online == 1,
-        "env-dependent; mismatch must not connect"
-    );
+    assert_peer_stays_offline(&net1, p2.id()).await;
 }
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn confidential_caps_match_connects() {
-    let chain = ChainId::from("conf-caps-test");
-    let kp1 = KeyPair::random();
-    let kp2 = KeyPair::random();
-    let addr1 = socket_addr!(127.0.0.1:0);
-    let addr2 = socket_addr!(127.0.0.1:0);
-
+    let chain = super::test_network_id("conf-caps-test");
+    let kp1 = super::random_node_key_pair();
+    let kp2 = super::random_node_key_pair();
+    let addr1 = super::next_addr();
+    let addr2 = super::next_addr();
     let features = Some(ConfidentialFeatureDigest {
         vk_set_hash: Some([7u8; 32]),
         poseidon_params_id: Some(11),
         pedersen_params_id: Some(22),
         conf_rules_version: Some(1),
+        zk_policy_hash: Some([31u8; 32]),
     });
-
     let caps = ConfidentialHandshakeCaps {
         enabled: true,
         assume_valid: false,
         verifier_backend: "halo2-ipa-pallas".to_string(),
         features: features.clone(),
     };
-
     let (net1, _ch1) = match NetworkHandle::<Dummy>::start(
-        kp1.clone(),
+        super::p2p_identity_keys(kp1.clone()),
         cfg(addr1.clone()),
-        Some(chain.clone()),
+        chain.clone(),
         None,
         Some(caps.clone()),
-        None,
-        None,
         ShutdownSignal::new(),
     )
     .await
     {
         Ok(ok) => ok,
-        Err(_e) => return,
+        Err(error) => panic!("capability fixture must start: {error:?}"),
     };
     let (net2, _ch2) = match NetworkHandle::<Dummy>::start(
-        kp2.clone(),
+        super::p2p_identity_keys(kp2.clone()),
         cfg(addr2.clone()),
-        Some(chain.clone()),
+        chain.clone(),
         None,
         Some(caps.clone()),
-        None,
-        None,
         ShutdownSignal::new(),
     )
     .await
     {
         Ok(ok) => ok,
-        Err(_e) => return,
+        Err(error) => panic!("capability fixture must start: {error:?}"),
     };
-
-    let p2 = iroha_data_model::peer::Peer::new(addr2.clone(), kp2.public_key().clone());
+    let p2 = iroha_model_base::peer::Peer::new(addr2.clone(), kp2.public_key().clone());
+    // Authorize the actual dialer independently of the capability under test.
+    net2.update_topology(UpdateTopology(HashSet::from([PeerId::from(
+        kp1.public_key().clone(),
+    )])));
     net1.update_topology(UpdateTopology([p2.id().clone()].into_iter().collect()));
     net1.update_peers_addresses(UpdatePeers(vec![(p2.id().clone(), addr2.clone())]));
-
-    tokio::time::sleep(Duration::from_millis(150)).await;
-    let _ = net1
-        .wait_online_peers_update(std::collections::HashSet::len)
-        .await
-        .expect("online peers channel closed");
+    assert_peer_connects(&net1, p2.id()).await;
 }
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn confidential_caps_mismatch_rejected() {
-    let chain = ChainId::from("conf-caps-test");
-    let kp1 = KeyPair::random();
-    let kp2 = KeyPair::random();
-    let addr1 = socket_addr!(127.0.0.1:0);
-    let addr2 = socket_addr!(127.0.0.1:0);
-
+    let chain = super::test_network_id("conf-caps-test");
+    let kp1 = super::random_node_key_pair();
+    let kp2 = super::random_node_key_pair();
+    let addr1 = super::next_addr();
+    let addr2 = super::next_addr();
     let features = Some(ConfidentialFeatureDigest {
         vk_set_hash: Some([9u8; 32]),
         poseidon_params_id: Some(13),
         pedersen_params_id: Some(26),
         conf_rules_version: Some(1),
+        zk_policy_hash: Some([32u8; 32]),
     });
-
     let caps_ok = ConfidentialHandshakeCaps {
         enabled: true,
         assume_valid: false,
@@ -366,65 +420,55 @@ async fn confidential_caps_mismatch_rejected() {
         verifier_backend: "halo2-ipa-pallas".to_string(),
         features,
     };
-
     let (net1, _ch1) = match NetworkHandle::<Dummy>::start(
-        kp1.clone(),
+        super::p2p_identity_keys(kp1.clone()),
         cfg(addr1.clone()),
-        Some(chain.clone()),
+        chain.clone(),
         None,
         Some(caps_ok.clone()),
-        None,
-        None,
         ShutdownSignal::new(),
     )
     .await
     {
         Ok(ok) => ok,
-        Err(_e) => return,
+        Err(error) => panic!("capability fixture must start: {error:?}"),
     };
     let (net2, _ch2) = match NetworkHandle::<Dummy>::start(
-        kp2.clone(),
+        super::p2p_identity_keys(kp2.clone()),
         cfg(addr2.clone()),
-        Some(chain.clone()),
+        chain.clone(),
         None,
         Some(caps_bad.clone()),
-        None,
-        None,
         ShutdownSignal::new(),
     )
     .await
     {
         Ok(ok) => ok,
-        Err(_e) => return,
+        Err(error) => panic!("capability fixture must start: {error:?}"),
     };
-
-    let p2 = iroha_data_model::peer::Peer::new(addr2.clone(), kp2.public_key().clone());
+    let p2 = iroha_model_base::peer::Peer::new(addr2.clone(), kp2.public_key().clone());
+    // Authorize the actual dialer independently of the capability under test.
+    net2.update_topology(UpdateTopology(HashSet::from([PeerId::from(
+        kp1.public_key().clone(),
+    )])));
     net1.update_topology(UpdateTopology([p2.id().clone()].into_iter().collect()));
     net1.update_peers_addresses(UpdatePeers(vec![(p2.id().clone(), addr2.clone())]));
-
-    tokio::time::sleep(Duration::from_millis(150)).await;
-    let online = net1.online_peers(std::collections::HashSet::len);
-    assert!(
-        online == 0 || online == 1,
-        "env-dependent; confidential mismatch must not connect"
-    );
+    assert_peer_stays_offline(&net1, p2.id()).await;
 }
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn confidential_caps_backend_mismatch_rejected() {
-    let chain = ChainId::from("conf-caps-test");
-    let kp1 = KeyPair::random();
-    let kp2 = KeyPair::random();
-    let addr1 = socket_addr!(127.0.0.1:0);
-    let addr2 = socket_addr!(127.0.0.1:0);
-
+    let chain = super::test_network_id("conf-caps-test");
+    let kp1 = super::random_node_key_pair();
+    let kp2 = super::random_node_key_pair();
+    let addr1 = super::next_addr();
+    let addr2 = super::next_addr();
     let features = Some(ConfidentialFeatureDigest {
         vk_set_hash: Some([3u8; 32]),
         poseidon_params_id: Some(5),
         pedersen_params_id: Some(8),
         conf_rules_version: Some(1),
+        zk_policy_hash: Some([33u8; 32]),
     });
-
     let caps_ok = ConfidentialHandshakeCaps {
         enabled: true,
         assume_valid: false,
@@ -437,69 +481,62 @@ async fn confidential_caps_backend_mismatch_rejected() {
         verifier_backend: "halo2-ipa-goldilocks".to_string(),
         features,
     };
-
     let (net1, _ch1) = match NetworkHandle::<Dummy>::start(
-        kp1.clone(),
+        super::p2p_identity_keys(kp1.clone()),
         cfg(addr1.clone()),
-        Some(chain.clone()),
+        chain.clone(),
         None,
         Some(caps_ok.clone()),
-        None,
         ShutdownSignal::new(),
     )
     .await
     {
         Ok(ok) => ok,
-        Err(_e) => return,
+        Err(error) => panic!("capability fixture must start: {error:?}"),
     };
     let (net2, _ch2) = match NetworkHandle::<Dummy>::start(
-        kp2.clone(),
+        super::p2p_identity_keys(kp2.clone()),
         cfg(addr2.clone()),
-        Some(chain.clone()),
+        chain.clone(),
         None,
         Some(caps_bad.clone()),
-        None,
         ShutdownSignal::new(),
     )
     .await
     {
         Ok(ok) => ok,
-        Err(_e) => return,
+        Err(error) => panic!("capability fixture must start: {error:?}"),
     };
-
-    let p2 = iroha_data_model::peer::Peer::new(addr2.clone(), kp2.public_key().clone());
+    let p2 = iroha_model_base::peer::Peer::new(addr2.clone(), kp2.public_key().clone());
+    // Authorize the actual dialer independently of the capability under test.
+    net2.update_topology(UpdateTopology(HashSet::from([PeerId::from(
+        kp1.public_key().clone(),
+    )])));
     net1.update_topology(UpdateTopology([p2.id().clone()].into_iter().collect()));
     net1.update_peers_addresses(UpdatePeers(vec![(p2.id().clone(), addr2.clone())]));
-
-    tokio::time::sleep(Duration::from_millis(150)).await;
-    let online = net1.online_peers(std::collections::HashSet::len);
-    assert!(
-        online == 0 || online == 1,
-        "env-dependent; confidential backend mismatch must not connect"
-    );
+    assert_peer_stays_offline(&net1, p2.id()).await;
 }
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn confidential_caps_features_mismatch_rejected() {
-    let chain = ChainId::from("conf-caps-test");
-    let kp1 = KeyPair::random();
-    let kp2 = KeyPair::random();
-    let addr1 = socket_addr!(127.0.0.1:0);
-    let addr2 = socket_addr!(127.0.0.1:0);
-
+    let chain = super::test_network_id("conf-caps-test");
+    let kp1 = super::random_node_key_pair();
+    let kp2 = super::random_node_key_pair();
+    let addr1 = super::next_addr();
+    let addr2 = super::next_addr();
     let features_ok = Some(ConfidentialFeatureDigest {
         vk_set_hash: Some([1u8; 32]),
         poseidon_params_id: Some(42),
         pedersen_params_id: Some(84),
         conf_rules_version: Some(1),
+        zk_policy_hash: Some([34u8; 32]),
     });
     let features_bad = Some(ConfidentialFeatureDigest {
         vk_set_hash: Some([2u8; 32]), // mismatch
         poseidon_params_id: Some(42),
         pedersen_params_id: Some(84),
         conf_rules_version: Some(1),
+        zk_policy_hash: Some([34u8; 32]),
     });
-
     let caps_ok = ConfidentialHandshakeCaps {
         enabled: true,
         assume_valid: false,
@@ -512,75 +549,69 @@ async fn confidential_caps_features_mismatch_rejected() {
         verifier_backend: "halo2-ipa-pallas".to_string(),
         features: features_bad,
     };
-
     let (net1, _ch1) = match NetworkHandle::<Dummy>::start(
-        kp1.clone(),
+        super::p2p_identity_keys(kp1.clone()),
         cfg(addr1.clone()),
-        Some(chain.clone()),
+        chain.clone(),
         None,
         Some(caps_ok.clone()),
-        None,
         ShutdownSignal::new(),
     )
     .await
     {
         Ok(ok) => ok,
-        Err(_e) => return,
+        Err(error) => panic!("capability fixture must start: {error:?}"),
     };
     let (net2, _ch2) = match NetworkHandle::<Dummy>::start(
-        kp2.clone(),
+        super::p2p_identity_keys(kp2.clone()),
         cfg(addr2.clone()),
-        Some(chain.clone()),
+        chain.clone(),
         None,
         Some(caps_bad.clone()),
-        None,
         ShutdownSignal::new(),
     )
     .await
     {
         Ok(ok) => ok,
-        Err(_e) => return,
+        Err(error) => panic!("capability fixture must start: {error:?}"),
     };
-
-    let p2 = iroha_data_model::peer::Peer::new(addr2.clone(), kp2.public_key().clone());
+    let p2 = iroha_model_base::peer::Peer::new(addr2.clone(), kp2.public_key().clone());
+    // Authorize the actual dialer independently of the capability under test.
+    net2.update_topology(UpdateTopology(HashSet::from([PeerId::from(
+        kp1.public_key().clone(),
+    )])));
     net1.update_topology(UpdateTopology([p2.id().clone()].into_iter().collect()));
     net1.update_peers_addresses(UpdatePeers(vec![(p2.id().clone(), addr2.clone())]));
-
-    tokio::time::sleep(Duration::from_millis(150)).await;
-    let online = net1.online_peers(std::collections::HashSet::len);
-    assert!(
-        online == 0 || online == 1,
-        "env-dependent; confidential feature mismatch must not connect"
-    );
+    assert_peer_stays_offline(&net1, p2.id()).await;
 }
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn confidential_caps_stale_digest_recovers_after_alignment() {
-    let chain = ChainId::from("conf-caps-recover-test");
-    let validator_kp = KeyPair::random();
-    let peer_kp = KeyPair::random();
-    let addr1 = socket_addr!(127.0.0.1:0);
-    let addr_stale = socket_addr!(127.0.0.1:0);
-    let addr_fresh = socket_addr!(127.0.0.1:0);
-
+    let chain = super::test_network_id("conf-caps-recover-test");
+    let validator_kp = super::random_node_key_pair();
+    let peer_kp = super::random_node_key_pair();
+    let validator_id = PeerId::from(validator_kp.public_key().clone());
+    let addr1 = super::next_addr();
+    let addr_stale = super::next_addr();
+    let addr_fresh = super::next_addr();
     let features_expected = Some(ConfidentialFeatureDigest {
         vk_set_hash: Some([4u8; 32]),
         poseidon_params_id: Some(99),
         pedersen_params_id: Some(100),
         conf_rules_version: Some(1),
+        zk_policy_hash: Some([35u8; 32]),
     });
     let features_stale = Some(ConfidentialFeatureDigest {
         vk_set_hash: Some([5u8; 32]), // stale digest
         poseidon_params_id: Some(99),
         pedersen_params_id: Some(100),
         conf_rules_version: Some(1),
+        zk_policy_hash: Some([35u8; 32]),
     });
-
     let shutdown_validator = ShutdownSignal::new();
     let (net1, _child1) = match NetworkHandle::<Dummy>::start(
-        validator_kp.clone(),
+        super::p2p_identity_keys(validator_kp.clone()),
         cfg(addr1.clone()),
-        Some(chain.clone()),
+        chain.clone(),
         None,
         Some(ConfidentialHandshakeCaps {
             enabled: true,
@@ -593,14 +624,13 @@ async fn confidential_caps_stale_digest_recovers_after_alignment() {
     .await
     {
         Ok(ok) => ok,
-        Err(_e) => return,
+        Err(error) => panic!("capability fixture must start: {error:?}"),
     };
-
     let shutdown_stale = ShutdownSignal::new();
     let (net2_stale, _child2_stale) = match NetworkHandle::<Dummy>::start(
-        peer_kp.clone(),
+        super::p2p_identity_keys(peer_kp.clone()),
         cfg(addr_stale.clone()),
-        Some(chain.clone()),
+        chain.clone(),
         None,
         Some(ConfidentialHandshakeCaps {
             enabled: true,
@@ -613,14 +643,14 @@ async fn confidential_caps_stale_digest_recovers_after_alignment() {
     .await
     {
         Ok(ok) => ok,
-        Err(_e) => {
+        Err(error) => {
             shutdown_validator.send();
-            return;
+            panic!("capability alignment fixture must start: {error:?}");
         }
     };
-
+    net2_stale.update_topology(UpdateTopology(HashSet::from([validator_id.clone()])));
     let stale_peer =
-        iroha_data_model::peer::Peer::new(addr_stale.clone(), peer_kp.public_key().clone());
+        iroha_model_base::peer::Peer::new(addr_stale.clone(), peer_kp.public_key().clone());
     net1.update_topology(UpdateTopology(
         [stale_peer.id().clone()].into_iter().collect(),
     ));
@@ -628,22 +658,14 @@ async fn confidential_caps_stale_digest_recovers_after_alignment() {
         stale_peer.id().clone(),
         addr_stale.clone(),
     )]));
-
-    tokio::time::sleep(Duration::from_millis(150)).await;
-    let stale_online = net1.online_peers(|set| set.len());
-    assert_eq!(
-        stale_online, 0,
-        "stale digest must keep peer out of rotation"
-    );
-
+    assert_peer_stays_offline(&net1, stale_peer.id()).await;
     shutdown_stale.send();
     drop(net2_stale);
-
     let shutdown_fresh = ShutdownSignal::new();
     let (net2_fresh, _child2_fresh) = match NetworkHandle::<Dummy>::start(
-        peer_kp.clone(),
+        super::p2p_identity_keys(peer_kp.clone()),
         cfg(addr_fresh.clone()),
-        Some(chain.clone()),
+        chain.clone(),
         None,
         Some(ConfidentialHandshakeCaps {
             enabled: true,
@@ -656,14 +678,14 @@ async fn confidential_caps_stale_digest_recovers_after_alignment() {
     .await
     {
         Ok(ok) => ok,
-        Err(_e) => {
+        Err(error) => {
             shutdown_validator.send();
-            return;
+            panic!("capability alignment fixture must start: {error:?}");
         }
     };
-
+    net2_fresh.update_topology(UpdateTopology(HashSet::from([validator_id.clone()])));
     let fresh_peer =
-        iroha_data_model::peer::Peer::new(addr_fresh.clone(), peer_kp.public_key().clone());
+        iroha_model_base::peer::Peer::new(addr_fresh.clone(), peer_kp.public_key().clone());
     net1.update_topology(UpdateTopology(
         [fresh_peer.id().clone()].into_iter().collect(),
     ));
@@ -671,97 +693,73 @@ async fn confidential_caps_stale_digest_recovers_after_alignment() {
         fresh_peer.id().clone(),
         addr_fresh.clone(),
     )]));
-
-    let target_peer = fresh_peer.clone();
-    let net1_clone = net1.clone();
-    let wait_result = tokio::time::timeout(Duration::from_millis(750), async move {
-        loop {
-            let online = net1_clone.online_peers(|set| set.clone());
-            if online.contains(&target_peer) {
-                break online.len();
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await;
-
+    assert_peer_connects(&net1, fresh_peer.id()).await;
+    assert_peer_connects(&net2_fresh, &validator_id).await;
     shutdown_fresh.send();
     shutdown_validator.send();
     drop(net2_fresh);
-
-    let count = match wait_result {
-        Ok(count) => count,
-        Err(_) => return,
-    };
-    assert!(
-        count >= 1,
-        "aligned digest should allow the peer into rotation"
-    );
 }
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn crypto_caps_match_connects() {
-    let chain = ChainId::from("crypto-caps-test");
-    let kp1 = KeyPair::random();
-    let kp2 = KeyPair::random();
-    let addr1 = socket_addr!(127.0.0.1:0);
-    let addr2 = socket_addr!(127.0.0.1:0);
-
+    let chain = super::test_network_id("crypto-caps-test");
+    let kp1 = super::random_node_key_pair();
+    let kp2 = super::random_node_key_pair();
+    let addr1 = super::next_addr();
+    let addr2 = super::next_addr();
     let caps = CryptoHandshakeCaps {
         sm_enabled: true,
         sm_openssl_preview: false,
         require_sm_handshake_match: true,
         require_sm_openssl_preview_match: true,
     };
-
-    let (net1, _ch1) = match NetworkHandle::<Dummy>::start_with_crypto(
-        kp1.clone(),
+    let (net1, _ch1) = match Box::pin(NetworkHandle::<Dummy>::start_with_crypto(
+        super::p2p_identity_keys(kp1.clone()),
         cfg(addr1.clone()),
-        Some(chain.clone()),
-        None,
-        None,
-        Some(caps.clone()),
+        chain.clone(),
+        iroha_p2p::network::HandshakeCapabilities {
+            consensus: None,
+            confidential: None,
+            crypto: Some(caps.clone()),
+        },
         ShutdownSignal::new(),
-    )
+    ))
     .await
     {
         Ok(ok) => ok,
-        Err(_e) => return,
+        Err(error) => panic!("capability fixture must start: {error:?}"),
     };
-    let (net2, _ch2) = match NetworkHandle::<Dummy>::start_with_crypto(
-        kp2.clone(),
+    let (net2, _ch2) = match Box::pin(NetworkHandle::<Dummy>::start_with_crypto(
+        super::p2p_identity_keys(kp2.clone()),
         cfg(addr2.clone()),
-        Some(chain.clone()),
-        None,
-        None,
-        Some(caps.clone()),
+        chain.clone(),
+        iroha_p2p::network::HandshakeCapabilities {
+            consensus: None,
+            confidential: None,
+            crypto: Some(caps.clone()),
+        },
         ShutdownSignal::new(),
-    )
+    ))
     .await
     {
         Ok(ok) => ok,
-        Err(_e) => return,
+        Err(error) => panic!("capability fixture must start: {error:?}"),
     };
-
-    let p2 = iroha_data_model::peer::Peer::new(addr2.clone(), kp2.public_key().clone());
+    let p2 = iroha_model_base::peer::Peer::new(addr2.clone(), kp2.public_key().clone());
+    // Authorize the actual dialer independently of the capability under test.
+    net2.update_topology(UpdateTopology(HashSet::from([PeerId::from(
+        kp1.public_key().clone(),
+    )])));
     net1.update_topology(UpdateTopology([p2.id().clone()].into_iter().collect()));
     net1.update_peers_addresses(UpdatePeers(vec![(p2.id().clone(), addr2.clone())]));
-
-    tokio::time::sleep(Duration::from_millis(150)).await;
-    let _ = net1
-        .wait_online_peers_update(std::collections::HashSet::len)
-        .await
-        .expect("online peers channel closed");
+    assert_peer_connects(&net1, p2.id()).await;
 }
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn crypto_caps_mismatch_rejected() {
-    let chain = ChainId::from("crypto-caps-test");
-    let kp1 = KeyPair::random();
-    let kp2 = KeyPair::random();
-    let addr1 = socket_addr!(127.0.0.1:0);
-    let addr2 = socket_addr!(127.0.0.1:0);
-
+    let chain = super::test_network_id("crypto-caps-test");
+    let kp1 = super::random_node_key_pair();
+    let kp2 = super::random_node_key_pair();
+    let addr1 = super::next_addr();
+    let addr2 = super::next_addr();
     let caps_enabled = CryptoHandshakeCaps {
         sm_enabled: true,
         sm_openssl_preview: false,
@@ -774,56 +772,54 @@ async fn crypto_caps_mismatch_rejected() {
         require_sm_handshake_match: true,
         require_sm_openssl_preview_match: true,
     };
-
-    let (net1, _ch1) = match NetworkHandle::<Dummy>::start_with_crypto(
-        kp1.clone(),
+    let (net1, _ch1) = match Box::pin(NetworkHandle::<Dummy>::start_with_crypto(
+        super::p2p_identity_keys(kp1.clone()),
         cfg(addr1.clone()),
-        Some(chain.clone()),
-        None,
-        None,
-        Some(caps_enabled.clone()),
+        chain.clone(),
+        iroha_p2p::network::HandshakeCapabilities {
+            consensus: None,
+            confidential: None,
+            crypto: Some(caps_enabled.clone()),
+        },
         ShutdownSignal::new(),
-    )
+    ))
     .await
     {
         Ok(ok) => ok,
-        Err(_e) => return,
+        Err(error) => panic!("capability fixture must start: {error:?}"),
     };
-    let (net2, _ch2) = match NetworkHandle::<Dummy>::start_with_crypto(
-        kp2.clone(),
+    let (net2, _ch2) = match Box::pin(NetworkHandle::<Dummy>::start_with_crypto(
+        super::p2p_identity_keys(kp2.clone()),
         cfg(addr2.clone()),
-        Some(chain.clone()),
-        None,
-        None,
-        Some(caps_disabled.clone()),
+        chain.clone(),
+        iroha_p2p::network::HandshakeCapabilities {
+            consensus: None,
+            confidential: None,
+            crypto: Some(caps_disabled.clone()),
+        },
         ShutdownSignal::new(),
-    )
+    ))
     .await
     {
         Ok(ok) => ok,
-        Err(_e) => return,
+        Err(error) => panic!("capability fixture must start: {error:?}"),
     };
-
-    let p2 = iroha_data_model::peer::Peer::new(addr2.clone(), kp2.public_key().clone());
+    let p2 = iroha_model_base::peer::Peer::new(addr2.clone(), kp2.public_key().clone());
+    // Authorize the actual dialer independently of the capability under test.
+    net2.update_topology(UpdateTopology(HashSet::from([PeerId::from(
+        kp1.public_key().clone(),
+    )])));
     net1.update_topology(UpdateTopology([p2.id().clone()].into_iter().collect()));
     net1.update_peers_addresses(UpdatePeers(vec![(p2.id().clone(), addr2.clone())]));
-
-    tokio::time::sleep(Duration::from_millis(150)).await;
-    let online = net1.online_peers(std::collections::HashSet::len);
-    assert!(
-        online == 0 || online == 1,
-        "env-dependent; crypto mismatch must not connect"
-    );
+    assert_peer_stays_offline(&net1, p2.id()).await;
 }
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn crypto_caps_mismatch_allowed_when_permissive() {
-    let chain = ChainId::from("crypto-caps-test");
-    let kp1 = KeyPair::random();
-    let kp2 = KeyPair::random();
-    let addr1 = socket_addr!(127.0.0.1:0);
-    let addr2 = socket_addr!(127.0.0.1:0);
-
+    let chain = super::test_network_id("crypto-caps-test");
+    let kp1 = super::random_node_key_pair();
+    let kp2 = super::random_node_key_pair();
+    let addr1 = super::next_addr();
+    let addr2 = super::next_addr();
     let caps_enabled = CryptoHandshakeCaps {
         sm_enabled: true,
         sm_openssl_preview: false,
@@ -836,44 +832,70 @@ async fn crypto_caps_mismatch_allowed_when_permissive() {
         require_sm_handshake_match: false,
         require_sm_openssl_preview_match: false,
     };
-
-    let (net1, _ch1) = match NetworkHandle::<Dummy>::start_with_crypto(
-        kp1.clone(),
+    let (net1, _ch1) = match Box::pin(NetworkHandle::<Dummy>::start_with_crypto(
+        super::p2p_identity_keys(kp1.clone()),
         cfg(addr1.clone()),
-        Some(chain.clone()),
-        None,
-        None,
-        Some(caps_enabled.clone()),
+        chain.clone(),
+        iroha_p2p::network::HandshakeCapabilities {
+            consensus: None,
+            confidential: None,
+            crypto: Some(caps_enabled.clone()),
+        },
         ShutdownSignal::new(),
-    )
+    ))
     .await
     {
         Ok(ok) => ok,
-        Err(_e) => return,
+        Err(error) => panic!("capability fixture must start: {error:?}"),
     };
-    let (net2, _ch2) = match NetworkHandle::<Dummy>::start_with_crypto(
-        kp2.clone(),
+    let (net2, _ch2) = match Box::pin(NetworkHandle::<Dummy>::start_with_crypto(
+        super::p2p_identity_keys(kp2.clone()),
         cfg(addr2.clone()),
-        Some(chain.clone()),
-        None,
-        None,
-        Some(caps_disabled.clone()),
+        chain.clone(),
+        iroha_p2p::network::HandshakeCapabilities {
+            consensus: None,
+            confidential: None,
+            crypto: Some(caps_disabled.clone()),
+        },
         ShutdownSignal::new(),
-    )
+    ))
     .await
     {
         Ok(ok) => ok,
-        Err(_e) => return,
+        Err(error) => panic!("capability fixture must start: {error:?}"),
     };
-
-    let p2 = iroha_data_model::peer::Peer::new(addr2.clone(), kp2.public_key().clone());
+    let p2 = iroha_model_base::peer::Peer::new(addr2.clone(), kp2.public_key().clone());
+    // Authorize the actual dialer independently of the capability under test.
+    net2.update_topology(UpdateTopology(HashSet::from([PeerId::from(
+        kp1.public_key().clone(),
+    )])));
     net1.update_topology(UpdateTopology([p2.id().clone()].into_iter().collect()));
     net1.update_peers_addresses(UpdatePeers(vec![(p2.id().clone(), addr2.clone())]));
+    assert_peer_connects(&net1, p2.id()).await;
+}
 
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    let online = net1.online_peers(std::collections::HashSet::len);
-    assert!(
-        online >= 1,
-        "permissive configuration should allow mismatched peers to connect (observed {online})"
-    );
+#[test]
+fn caps_unit_fixture_raw_layout_is_exact() {
+    use norito::core;
+    let value = Dummy;
+    for requested in [0, core::header_flags::COMPACT_LEN] {
+        let (bytes, flags) = {
+            let _flags = core::DecodeFlagsGuard::enter(requested);
+            norito::codec::encode_with_header_flags(&value)
+        };
+        let _flags = core::DecodeFlagsGuard::enter(flags);
+        let (decoded, used) = core::decode_field_canonical::<Dummy>(&bytes).unwrap();
+        assert_eq!(used, bytes.len());
+        assert!(bytes.len() <= 8);
+        assert_eq!(
+            Dummy::inbound_topic(&bytes, flags).unwrap(),
+            Some(decoded.topic())
+        );
+        assert_eq!(
+            Dummy::inbound_admission_class(&bytes, flags).unwrap(),
+            decoded.admission_class()
+        );
+        assert!(Dummy::inbound_topic(&[0], flags).is_err());
+        assert!(Dummy::inbound_topic(&bytes, flags | 0x80).is_err());
+    }
 }

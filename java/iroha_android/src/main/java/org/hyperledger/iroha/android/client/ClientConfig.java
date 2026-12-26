@@ -14,11 +14,7 @@ import java.util.Optional;
 import org.hyperledger.iroha.android.IrohaKeyManager;
 import org.hyperledger.iroha.android.client.queue.DirectoryPendingTransactionQueue;
 import org.hyperledger.iroha.android.client.queue.FilePendingTransactionQueue;
-import org.hyperledger.iroha.android.client.queue.OfflineJournalPendingTransactionQueue;
 import org.hyperledger.iroha.android.client.queue.PendingTransactionQueue;
-import org.hyperledger.iroha.android.offline.OfflineJournal;
-import org.hyperledger.iroha.android.offline.OfflineJournalException;
-import org.hyperledger.iroha.android.offline.OfflineJournalKey;
 import org.hyperledger.iroha.android.telemetry.AndroidDeviceProfileProvider;
 import org.hyperledger.iroha.android.telemetry.AndroidNetworkContextProvider;
 import org.hyperledger.iroha.android.telemetry.CrashTelemetryHandler;
@@ -33,10 +29,12 @@ import org.hyperledger.iroha.android.telemetry.TelemetrySink;
 
 /** Configuration options for {@link IrohaClient} implementations. */
 public final class ClientConfig {
+  private final LocalSigningContext localSigningContext;
   private final URI baseUri;
   private final URI sorafsGatewayUri;
   private final Duration requestTimeout;
   private final Map<String, String> defaultHeaders;
+  private final WireFormatPreference wireFormatPreference;
   private final List<ClientObserver> observers;
   private final RetryPolicy retryPolicy;
   private final PendingTransactionQueue pendingQueue;
@@ -52,11 +50,13 @@ public final class ClientConfig {
   private final CrashTelemetryHandler crashTelemetryHandler;
 
   private ClientConfig(final Builder builder) {
+    this.localSigningContext = builder.localSigningContext;
     this.baseUri = builder.baseUri;
     this.sorafsGatewayUri =
         builder.sorafsGatewayUri != null ? builder.sorafsGatewayUri : builder.baseUri;
     this.requestTimeout = builder.requestTimeout;
     this.defaultHeaders = Collections.unmodifiableMap(new LinkedHashMap<>(builder.defaultHeaders));
+    this.wireFormatPreference = builder.wireFormatPreference;
     final List<ClientObserver> observerList = new ArrayList<>(builder.observers);
     final String resolvedExporterName = builder.resolveTelemetryExporterName();
     final TelemetrySink instrumentedSink =
@@ -66,7 +66,7 @@ public final class ClientConfig {
     if (builder.telemetryOptions.enabled() && instrumentedSink != null) {
       observerList.add(new TelemetryObserver(builder.telemetryOptions, instrumentedSink));
     }
-    this.observers = List.copyOf(observerList);
+    this.observers = Collections.unmodifiableList(new ArrayList<>(observerList));
     this.retryPolicy = builder.retryPolicy;
     this.pendingQueue = builder.pendingQueue;
     final KeystoreTelemetryEmitter keystoreTelemetry =
@@ -90,6 +90,19 @@ public final class ClientConfig {
     this.crashTelemetryHandler = maybeInstallCrashTelemetryHandler(builder, instrumentedSink);
   }
 
+  /** Returns the local context used to validate server-prepared drafts before signing. */
+  public Optional<LocalSigningContext> localSigningContext() {
+    return Optional.ofNullable(localSigningContext);
+  }
+
+  LocalSigningContext requireLocalSigningContext() {
+    if (localSigningContext == null) {
+      throw new IllegalStateException(
+          "localSigningContext must be configured before signing a request or requesting a signing draft");
+    }
+    return localSigningContext;
+  }
+
   public URI baseUri() {
     return baseUri;
   }
@@ -110,11 +123,12 @@ public final class ClientConfig {
         nonTelemetryObservers.add(observer);
       }
     }
-    return new Builder()
+    final Builder builder = new Builder()
         .setBaseUri(baseUri)
         .setSorafsGatewayUri(sorafsGatewayUri)
         .setRequestTimeout(requestTimeout)
         .setDefaultHeaders(defaultHeaders)
+        .setWireFormatPreference(wireFormatPreference)
         .setObservers(nonTelemetryObservers)
         .setRetryPolicy(retryPolicy)
         .setPendingQueue(pendingQueue)
@@ -127,6 +141,10 @@ public final class ClientConfig {
         .setDeviceProfileProvider(deviceProfileProvider)
         .setCrashTelemetryMetadataProvider(crashMetadataProvider)
         .setCrashTelemetryEnabled(crashTelemetryEnabled);
+    if (localSigningContext != null) {
+      builder.setLocalSigningContext(localSigningContext);
+    }
+    return builder;
   }
 
   public static Builder builder() {
@@ -138,15 +156,22 @@ public final class ClientConfig {
     return defaultHeaders;
   }
 
+  /** Wire-format preference used for dual-format Torii routes. */
+  public WireFormatPreference wireFormatPreference() {
+    return wireFormatPreference;
+  }
+
   /** Registered observers that receive request lifecycle callbacks. */
   public List<ClientObserver> observers() {
     return observers;
   }
 
+  /** Policy available to caller-managed replay-safe reads; signed submissions ignore it. */
   public RetryPolicy retryPolicy() {
     return retryPolicy;
   }
 
+  /** Explicit local staging queue; {@link HttpClientTransport} never drains or fills it. */
   public PendingTransactionQueue pendingQueue() {
     return pendingQueue;
   }
@@ -182,6 +207,7 @@ public final class ClientConfig {
             .setBaseUri(baseUri)
             .setTimeout(requestTimeout)
             .defaultHeaders(defaultHeaders)
+            .setWireFormatPreference(wireFormatPreference)
             .observers(observers)
             .setTelemetryOptions(telemetryOptions)
             .setTelemetrySink(telemetrySink)
@@ -233,14 +259,17 @@ public final class ClientConfig {
   }
 
   /**
-   * Creates an {@link OfflineToriiClient} that reuses this config's base URI, timeout, headers, and
-   * observers. Callers must provide the executor so transports can share the same HTTP stack.
+   * Creates a {@link ConfidentialAssetToriiClient} that reuses this config's base URI, timeout,
+   * headers, observers, and exact local signing context. Callers must provide the executor so
+   * transports can share the same HTTP stack.
    */
-  public OfflineToriiClient toOfflineToriiClient(final HttpTransportExecutor executor) {
+  public ConfidentialAssetToriiClient toConfidentialAssetToriiClient(
+      final HttpTransportExecutor executor) {
     Objects.requireNonNull(executor, "executor");
-    return OfflineToriiClient.builder()
+    return ConfidentialAssetToriiClient.builder()
         .executor(executor)
         .baseUri(baseUri)
+        .localSigningContext(requireLocalSigningContext())
         .timeout(requestTimeout)
         .defaultHeaders(defaultHeaders)
         .observers(observers)
@@ -280,10 +309,12 @@ public final class ClientConfig {
   }
 
   public static final class Builder {
+    private LocalSigningContext localSigningContext;
     private URI baseUri = URI.create("http://localhost:8080");
     private URI sorafsGatewayUri;
     private Duration requestTimeout = Duration.ofSeconds(10);
     private final Map<String, String> defaultHeaders = new LinkedHashMap<>();
+    private WireFormatPreference wireFormatPreference = WireFormatPreference.NORITO_PREFERRED;
     private final List<ClientObserver> observers = new ArrayList<>();
     private RetryPolicy retryPolicy = RetryPolicy.none();
     private PendingTransactionQueue pendingQueue;
@@ -298,6 +329,12 @@ public final class ClientConfig {
     private boolean crashTelemetryEnabled;
     private CrashTelemetryHandler.MetadataProvider crashMetadataProvider =
         CrashTelemetryHandler.defaultMetadataProvider();
+
+    /** Enables local draft signing with one immutable, caller-owned network identity. */
+    public Builder setLocalSigningContext(final LocalSigningContext context) {
+      this.localSigningContext = Objects.requireNonNull(context, "localSigningContext");
+      return this;
+    }
 
     public Builder setBaseUri(final URI baseUri) {
       this.baseUri = Objects.requireNonNull(baseUri, "baseUri");
@@ -336,6 +373,11 @@ public final class ClientConfig {
       return this;
     }
 
+    public Builder setWireFormatPreference(final WireFormatPreference preference) {
+      this.wireFormatPreference = Objects.requireNonNull(preference, "preference");
+      return this;
+    }
+
     public Builder addObserver(final ClientObserver observer) {
       observers.add(Objects.requireNonNull(observer, "observer"));
       return this;
@@ -354,42 +396,22 @@ public final class ClientConfig {
       return this;
     }
 
+    /** Configures caller-managed replay-safe read retries; one-shot requests ignore it. */
     public Builder setRetryPolicy(final RetryPolicy retryPolicy) {
       this.retryPolicy = Objects.requireNonNull(retryPolicy, "retryPolicy");
       return this;
     }
 
+    /** Configures explicit local staging only; submission never drains or fills this queue. */
     public Builder setPendingQueue(final PendingTransactionQueue pendingQueue) {
       this.pendingQueue = pendingQueue;
       return this;
     }
 
-    public Builder enableOfflineJournalQueue(
-        final Path journalPath, final OfflineJournalKey key) {
-      Objects.requireNonNull(journalPath, "journalPath");
-      Objects.requireNonNull(key, "key");
-      try {
-        final OfflineJournal journal = new OfflineJournal(journalPath, key);
-        this.pendingQueue = new OfflineJournalPendingTransactionQueue(journal);
-      } catch (final OfflineJournalException ex) {
-        throw new IllegalStateException("Failed to initialize offline journal queue", ex);
-      }
-      return this;
-    }
-
-    public Builder enableOfflineJournalQueue(final Path journalPath, final byte[] seed) {
-      return enableOfflineJournalQueue(journalPath, OfflineJournalKey.derive(seed));
-    }
-
-    public Builder enableOfflineJournalQueue(final Path journalPath, final char[] passphrase) {
-      return enableOfflineJournalQueue(
-          journalPath, OfflineJournalKey.deriveFromPassphrase(passphrase));
-    }
-
     /**
      * Enables a directory-backed pending queue that persists each transaction as its own envelope
      * file under {@code rootDir}, retaining insertion order across process restarts for OEM/MDM
-     * storage policies.
+     * storage policies. Transaction submission never drains or replays this queue.
      */
     public Builder enableDirectoryPendingQueue(final Path rootDir) {
       Objects.requireNonNull(rootDir, "rootDir");
@@ -404,7 +426,8 @@ public final class ClientConfig {
     /**
      * Enables a file-backed pending queue that persists signed transactions across restarts. The
      * queue stores one Base64-encoded envelope per line and mirrors the Swift/CLI layout so
-     * operators can inspect or replay entries.
+     * operators can inspect entries and explicitly reconcile them. Transaction submission never
+     * drains or replays this queue.
      */
     public Builder enableFilePendingQueue(final Path queueFile) {
       Objects.requireNonNull(queueFile, "queueFile");

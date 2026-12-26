@@ -1,0 +1,4 @@
+
+seiyaku AxtLiteralValidation { permission FixtureAccess;
+    kotoage fn run() authorize(FixtureAccess) {}
+}

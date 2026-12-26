@@ -21,7 +21,7 @@ import org.hyperledger.iroha.android.client.okhttp.OkHttpTransportExecutor;
 import org.hyperledger.iroha.android.client.transport.TransportRequest;
 import org.hyperledger.iroha.android.model.TransactionPayload;
 import org.hyperledger.iroha.android.norito.NoritoJavaCodecAdapter;
-import org.hyperledger.iroha.android.norito.SignedTransactionEncoder;
+import org.hyperledger.iroha.sdk.tx.norito.SignedTransactionEncoder;
 import org.hyperledger.iroha.android.sorafs.GatewayFetchOptions;
 import org.hyperledger.iroha.android.sorafs.GatewayFetchRequest;
 import org.hyperledger.iroha.android.sorafs.GatewayFetchSummary;
@@ -30,8 +30,9 @@ import org.hyperledger.iroha.android.sorafs.SorafsGatewayClient;
 import org.hyperledger.iroha.android.telemetry.TelemetryOptions;
 import org.hyperledger.iroha.android.telemetry.TelemetryRecord;
 import org.hyperledger.iroha.android.telemetry.TelemetrySink;
-import org.hyperledger.iroha.android.tx.SignedTransaction;
-import org.hyperledger.iroha.android.tx.SignedTransactionHasher;
+import org.hyperledger.iroha.sdk.tx.SignedTransaction;
+import org.hyperledger.iroha.sdk.tx.SignedTransactionHasher;
+import org.hyperledger.iroha.android.testing.TestAccountIds;
 import org.junit.Test;
 
 /** End-to-end coverage for OkHttp-backed transports across Android SDK clients. */
@@ -40,16 +41,13 @@ public final class OkHttpClientIntegrationTests {
   @Test
   public void okhttpExecutorSupportsRestAndRpcClients() throws Exception {
     try (MockWebServer server = new MockWebServer()) {
+      server.enqueue(TransactionCompatibilityTestSupport.compatibleCapabilitiesResponse());
       server.enqueue(
           new MockResponse()
               .setResponseCode(202)
               .addHeader("Content-Type", "application/x-norito")
               .setBody("accepted"));
       server.enqueue(new MockResponse().setResponseCode(200).setBody("rpc-ok"));
-      server.enqueue(
-          new MockResponse()
-              .setResponseCode(200)
-              .setBody(sampleGatewaySummaryJson()));
       server.start();
 
       final URI baseUri = server.url("/").uri();
@@ -73,11 +71,14 @@ public final class OkHttpClientIntegrationTests {
       final ClientResponse submitResponse = transport.submitTransaction(transaction).get(2, TimeUnit.SECONDS);
       assertEquals(202, submitResponse.statusCode());
       assertEquals(SignedTransactionHasher.hashHex(transaction), submitResponse.hashHex().orElse(null));
+      final RecordedRequest capabilities = server.takeRequest();
+      TransactionCompatibilityTestSupport.assertCompatibleCapabilitiesRequest(capabilities);
       final RecordedRequest submit = server.takeRequest();
-      assertEquals("/transaction", submit.getPath());
+      assertEquals("/v1/pipeline/transactions", submit.getPath());
       assertEquals("POST", submit.getMethod());
       assertEquals("application/x-norito", submit.getHeader("Content-Type"));
-      assertEquals("application/x-norito, application/json", submit.getHeader("Accept"));
+      assertEquals(
+          WireFormatPreference.NORITO_PREFERRED.acceptHeader(), submit.getHeader("Accept"));
       final byte[] submitBody = submit.getBody().readByteArray();
       assertArrayEquals(SignedTransactionEncoder.encodeVersioned(transaction), submitBody);
 
@@ -97,38 +98,12 @@ public final class OkHttpClientIntegrationTests {
       assertEquals("application/x-norito", rpcRequest.getHeader("Content-Type"));
       assertArrayEquals(payload, rpcRequest.getBody().readByteArray());
 
-      final GatewayFetchRequest fetchRequest =
-          GatewayFetchRequest.builder()
-              .setManifestIdHex("01".repeat(32))
-              .setChunkerHandle("sorafs.sf1@1.0.0")
-              .setOptions(GatewayFetchOptions.builder().build())
-              .addProvider(
-                  GatewayProvider.builder()
-                      .setName("alpha")
-                      .setProviderIdHex("aa".repeat(32))
-                      .setBaseUrl("https://provider.example")
-                      .setStreamTokenBase64("dG9rZW4=")
-                      .build())
-              .build();
-      final SorafsGatewayClient gatewayClient =
-          SorafsGatewayClient.builder()
-              .setExecutor(executor)
-              .setBaseUri(baseUri)
-              .setTimeout(Duration.ofSeconds(5))
-              .addObserver(observer)
-              .build();
-      final GatewayFetchSummary summary = gatewayClient.fetchSummary(fetchRequest).get(2, TimeUnit.SECONDS);
-      assertEquals("01".repeat(32), summary.manifestIdHex());
-      assertEquals("sorafs.sf1@1.0.0", summary.chunkerHandle());
-      final RecordedRequest fetch = server.takeRequest();
-      assertEquals("/v1/sorafs/gateway/fetch", fetch.getPath());
-      assertEquals("POST", fetch.getMethod());
-      assertEquals("application/json", fetch.getHeader("Content-Type"));
-
-      assertEquals(2, telemetry.requests.size());
-      assertEquals(2, telemetry.responses.size());
+      assertEquals(3, telemetry.requests.size());
+      assertEquals(3, telemetry.responses.size());
+      assertEquals(0, telemetry.failures.size());
       assertEquals(2, observer.requestCount);
       assertEquals(2, observer.responseCount);
+      assertEquals(0, observer.failureCount);
     }
   }
 
@@ -171,15 +146,21 @@ public final class OkHttpClientIntegrationTests {
   private static SignedTransaction sampleTransaction(final byte seed) {
     final TransactionPayload payload =
         TransactionPayload.builder()
-            .setChainId(String.format("%08x", seed))
-            .setAuthority("sorauﾛ1Npﾃﾕヱﾇq11pｳﾘ2ｱ5ﾇｦiCJKjRﾔzｷNMNﾆｹﾕPCｳﾙFvｵE9LBLB")
+            .setFeePayment(
+                org.hyperledger.iroha.android.model.FeePaymentIntent.authority(
+                    java.util.Collections.emptyList(), 1L))
+            .setNetworkId(
+                org.hyperledger.iroha.android.testing.TestNetworkIds.fromSeed(seed & 0xffL))
+            .setAuthority(TestAccountIds.ed25519Authority(0x51))
             .setCreationTimeMs(1_700_000_000_000L + (seed & 0xFF))
             .setInstructionBytes(new byte[] {seed, (byte) (seed + 1)})
             .setTimeToLiveMs(5_000L)
             .setNonce((seed & 0xFF) + 1)
             .setMetadata(Map.of("note", "tx-" + seed))
             .build();
-    final NoritoJavaCodecAdapter codec = new NoritoJavaCodecAdapter();
+    final NoritoJavaCodecAdapter codec =
+        new NoritoJavaCodecAdapter(
+            org.hyperledger.iroha.android.address.AccountAddress.DEFAULT_I105_DISCRIMINANT);
     final byte[] encoded;
     try {
       encoded = codec.encodeTransaction(payload);
@@ -187,10 +168,12 @@ public final class OkHttpClientIntegrationTests {
       throw new IllegalStateException("Failed to encode transaction payload", ex);
     }
     final byte[] signature = new byte[64];
-    final byte[] publicKey = new byte[32];
     Arrays.fill(signature, (byte) (seed + 1));
-    Arrays.fill(publicKey, (byte) (seed + 2));
-    return new SignedTransaction(encoded, signature, publicKey, codec.schemaName());
+    return new SignedTransaction(
+        encoded,
+        signature,
+        TestAccountIds.ed25519Witness(0x51),
+        codec.schemaName());
   }
 
   private static final class RecordingTelemetrySink implements TelemetrySink {

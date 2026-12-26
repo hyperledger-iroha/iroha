@@ -1,0 +1,135 @@
+"""Exercise Rust source translation and fail-closed effect binding for upgrade activation."""
+
+import importlib
+from pathlib import Path
+import subprocess
+
+import pytest
+
+
+@pytest.fixture(scope="module")
+def gate():
+    with pytest.MonkeyPatch.context() as patch:
+        patch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "scripts/formal"))
+        yield importlib.import_module("parliament_activation_rust")
+
+
+def mutate(items, name, before, after):
+    assert items[name].count(before) == 1
+    return {**items, name: items[name].replace(before, after)}
+
+
+@pytest.mark.parametrize(("name", "before", "after"), [
+    ("support", ".all(|member|", ".any(|member|"),
+    ("member", "attestations.iter().any(", "attestations.iter().all("),
+    ("counts", "height < self.valid_until", "height <= self.valid_until"),
+    ("covers", "end <= self.valid_until", "end < self.valid_until"),
+    ("covers", "start < end", "start <= end"),
+    ("engine", "previous >= id", "previous > id"),
+    ("check_attestation", "attestation.successor != change_set.successor", "attestation.successor != change_set.predecessor"),
+])
+def test_source_decision_changes_translation(gate, name, before, after):
+    items = mutate(gate.read_items(), name, before, after)
+    assert gate.generate(items) != gate.OUTPUT.read_text()
+
+
+@pytest.mark.parametrize(("name", "before", "after"), [
+    ("activate", "wtx.runtime_change_sets.insert(id, record);", ""),
+    ("window_end", "checked_add", "saturating_add"),
+    ("in_window", "height < end", "height <= end"),
+    ("has_later", "height.saturating_add(1) < end", "height.saturating_add(1) <= end"),
+    ("activate", "!waiting && ready", "ready"),
+    ("activate", "waiting = true;", "waiting = false;"),
+    ("activate", "waiting\n                ||", "false ||"),
+    ("activate", "== record.change_set.predecessor", "!= record.change_set.predecessor"),
+    ("activate", "redemption::check_transition(&*wtx, &applied.selection, record.change_set.effective_height)",
+     "redemption::check_transition(&*wtx, &current, record.change_set.effective_height)"),
+    ("activate", "redemption::check_transition(&*wtx, &applied.selection, record.change_set.effective_height)",
+     "redemption::check_transition(&*wtx, &applied.selection, height)"),
+    ("activate", ".with_registered(wtx, now_ms)", ""),
+    ("check_attestation", "change_set.effective_height, end", "change_set.effective_height, end - 1"),
+    ("activate", "wtx.runtime_definitions.insert(definition, descriptor);", ""),
+    ("activate", "projected_output_support(&*wtx, &applied.selection)",
+     "projected_output_support(&*wtx, &current)"),
+    ("activate", "support_refusal = Some(original.into_block_start(height));", "let _ = original;"),
+    ("activate", "ballot_capacity::installation_lapse", "other::installation_lapse"),
+    ("activate", "support_refusal = Some(original);", "let _ = original;"),
+    ("activate", "Ok(Some(reason)) => {", "Ok(Some(_)) if height > 0 => {}, Ok(Some(reason)) => {"),
+    ("activate", "support_refusal = Some(crate::state::StateStorageAdmissionError::UnsupportedRuntime",
+     "let _ = Some(crate::state::StateStorageAdmissionError::UnsupportedRuntime"),
+    ("activate", "let named = record.change_set.successor;", "let named = record.change_set.predecessor;"),
+    ("activate", "!super::catalog::sccp::retains_profiles", "super::catalog::sccp::retains_profiles"),
+    ("activate", "!super::catalog::sccp::retains_profiles(&*wtx, &applied.selection)",
+     "!super::catalog::sccp::retains_profiles(&*wtx, &current)"),
+    ("activate", "!crate::smartcontracts::isi::sccp::risk::preserves_obligations",
+     "crate::smartcontracts::isi::sccp::risk::preserves_obligations"),
+    ("activate", "catalog::private_settlement_padding::check_transition", "other::check_transition"),
+    ("activate", "soracloud_service_permission::check_transition", "other::check_transition"),
+    ("activate", "sorafs_reliability::check_transition(&*wtx, &current, &applied.selection, now_ms)",
+     "sorafs_reliability::check_transition(&*wtx, &current, &applied.selection, 0)"),
+    ("activate", "Ok(index) => index,", "Ok(_) => std::collections::BTreeMap::new(),"),
+    ("activate", "wtx.smart_contract_state.insert(key, value);", ""),
+    ("engine", "selection.check_closure(&lookup)?;", ""),
+    ("activate", "catalog::parliament_runtime_enactment::check_transition(&*wtx, &current, &applied.selection)",
+     "catalog::parliament_runtime_enactment::check_transition(&*wtx, &current, &current)"),
+    ("verify", ".verify(&self.attestation.validator, &payload)", ".verify(&self.attestation.validator, &[])"),
+    ("support", "member_supports(member, attestations, change_set, height)",
+     "member_supports(member, attestations, change_set, 0)"),
+    ("check_attestation", "prior.validator == attestation.validator", "true"),
+    ("check_attestation", "< retained", "> retained"),
+    ("check_attestation", "< retained", "<= retained"),
+    ("check_attestation", "(attestation.valid_until, attestation.tested_checkpoint)",
+     "(attestation.tested_checkpoint, attestation.valid_until)"),
+    ("record", "record.attestations[index] = signed", "record.attestations.insert(index, signed)"),
+    ("submit", "record_attestation(&mut record, signed);", ""),
+    ("submit", "state_transaction.block_height()", "state_transaction.block_height() - 1"),
+    ("submit", "&state_transaction.world,", "&other_world,"),
+    ("submit", "error.map_rejection(", "error.map_deferral("),
+    ("support_committee", "scheduled_committee(world, height)", "scheduled_committee(world, height + 1)"),
+    ("support_committee", "peers.iter()", "peers.iter().rev()"),
+    ("support_committee", "map_err(schedule_attempt_error)?", "unwrap_or_default()"),
+    ("schedule_error", "ExecutionAttemptError::Deferred(original.into()),", "ExecutionAttemptError::Rejected(original),"),
+    ("scheduled_committee", "world.consensus_schedule()", "world.commit_topology()"),
+    ("scheduled_committee", "!schedule.is_well_formed()", "false"),
+    ("scheduled_committee", "schedule.ready(height)?", "schedule.ready(height - 1)?"),
+    ("scheduled_committee", "config.height_config()?;", ""),
+    ("slot_height", "config.height,", "config.height + 1,"),
+    ("slot_lookup", "entry.height() == height", "entry.height() <= height"),
+    ("slot_ready", "self.get(height)", "self.get(height + 1)"),
+    ("slot_ready", "=> Err(ScheduleError::Epoch(", "=> Ok(previous_slot("),
+    ("slot_ready", "None => Err(ScheduleError::Malformed)", "None => Ok(previous)"),
+])
+def test_missing_effect_fails_translation(gate, name, before, after):
+    items = mutate(gate.read_items(), name, before, after)
+    with pytest.raises(subprocess.CalledProcessError):
+        gate.generate(items)
+
+
+def test_catalog_dependent_sccp_accounting_must_follow_release_support(gate):
+    items = gate.read_items()
+    body = items["activate"]
+    start = body.index("if !crate::smartcontracts::isi::sccp::risk::preserves_obligations")
+    guard = body[start:body.index("}", start) + 1]
+    common = "let stranded = super::obligations::stranded("
+    assert body.index(common) < body.index("ReleaseSupport::Supported") < start
+    moved = body.replace(guard, "").replace(common, guard + "\n" + common)
+    with pytest.raises(subprocess.CalledProcessError):
+        gate.generate({**items, "activate": moved})
+
+
+def test_replication_index_must_be_published_only_after_acceptance(gate):
+    items = gate.read_items()
+    body = items["activate"]
+    start = body.index("for (key, value) in replication_index {")
+    end = body.index("}", start) + 1
+    effect = body[start:end]
+    branch = "let event = if let Some(applied) = applied {"
+    assert body.index(branch) < start
+    moved = body.replace(effect, "").replace(branch, effect + "\n" + branch)
+    with pytest.raises(subprocess.CalledProcessError):
+        gate.generate({**items, "activate": moved})
+
+
+def test_unrecognized_guard_fails(gate):
+    with pytest.raises((KeyError, ValueError)):
+        gate.guard("record.notice_elapsed(now_ms) || alternate_handler()")

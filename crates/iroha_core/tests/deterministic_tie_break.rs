@@ -1,118 +1,128 @@
-//! Deterministic scheduler tie-break test.
-#![allow(clippy::all, clippy::pedantic, clippy::nursery, clippy::restriction)]
+//! Deterministic proposal-order execution test.
+
 #![allow(clippy::items_after_statements)]
-//! Build several independent transactions (no conflicts) and assert that the
-//! execution order is a stable sort by (`call_hash`, index) regardless of the
-//! input order.
-
-use std::borrow::Cow;
-
-use iroha_core::block::{BlockBuilder, ValidBlock};
+//! Independent account metadata events expose execution order. Ordinary network transactions
+//! follow proposal position, and block results retain those positions after execution.
+use iroha_core::sumeragi::test_chain::{CertifiedTestChain, Signers, TestChainConfig};
 use iroha_data_model::prelude::*;
-
-fn build_world() -> (
-    iroha_core::state::State,
-    ChainId,
-    Vec<(AccountId, iroha_crypto::KeyPair)>,
-) {
+use iroha_model_base::chain::ChainId;
+use std::num::NonZeroU32;
+/// Universal accounts and their signing keys.
+type Accounts = Vec<(AccountId, iroha_crypto::KeyPair)>;
+fn build_world() -> (CertifiedTestChain, Accounts) {
     let chain_id: ChainId = "chain".parse().unwrap();
-    // Create 4 accounts in one domain and seed their assets
-    let (a1, k1) = iroha_test_samples::gen_account_in("wonderland");
-    let (a2, k2) = iroha_test_samples::gen_account_in("wonderland");
-    let (a3, k3) = iroha_test_samples::gen_account_in("wonderland");
-    let (a4, k4) = iroha_test_samples::gen_account_in("wonderland");
-    let domain_id: DomainId = DomainId::try_new("wonderland", "universal").unwrap();
-    let domain: Domain = Domain::new(domain_id.clone()).build(&a1);
-    let ad: AssetDefinition = AssetDefinition::new(
-        iroha_data_model::asset::AssetDefinitionId::new(
-            DomainId::try_new("wonderland", "universal").unwrap(),
-            "coin".parse().unwrap(),
-        ),
-        NumericSpec::default(),
-    )
-    .build(&a1);
-    let acc1 = Account::new(a1.clone()).build(&a1);
-    let acc2 = Account::new(a2.clone()).build(&a1);
-    let acc3 = Account::new(a3.clone()).build(&a1);
-    let acc4 = Account::new(a4.clone()).build(&a1);
-    // Initialize zero balances for determinism
-    let a1_coin = AssetId::of(ad.id().clone(), a1.clone());
-    let a2_coin = AssetId::of(ad.id().clone(), a2.clone());
-    let a3_coin = AssetId::of(ad.id().clone(), a3.clone());
-    let a4_coin = AssetId::of(ad.id().clone(), a4.clone());
-    let z = iroha_primitives::numeric::Numeric::new(0, 0);
-    let a0 = Asset::new(a1_coin, z.clone());
-    let b0 = Asset::new(a2_coin, z.clone());
-    let c0 = Asset::new(a3_coin, z.clone());
-    let d0 = Asset::new(a4_coin, z);
-
-    let world = iroha_core::state::World::with_assets(
-        [domain],
-        [acc1, acc2, acc3, acc4],
-        [ad],
-        [a0, b0, c0, d0],
+    // Each universal account owns a separate metadata key, so the transactions do not conflict.
+    let accounts: Accounts = (0..4)
+        .map(|_| iroha_test_samples::gen_account_in("wonderland"))
+        .collect();
+    let (a1, _) = &accounts[0];
+    let world = iroha_core::state::World::with(
+        [],
+        accounts
+            .iter()
+            .map(|(account, _)| Account::new(account.clone()).build(a1)),
         [],
     );
-    let kura = iroha_core::kura::Kura::blank_kura_for_testing();
-    let query = iroha_core::query::store::LiveQueryStore::start_test();
-    #[cfg(feature = "telemetry")]
-    let state = iroha_core::state::State::new(
-        world,
-        kura,
-        query,
-        iroha_core::telemetry::StateTelemetry::default(),
-    );
-    #[cfg(not(feature = "telemetry"))]
-    let state = iroha_core::state::State::new(world, kura, query);
-    (
-        state,
-        chain_id,
-        vec![(a1, k1), (a2, k2), (a3, k3), (a4, k4)],
-    )
+    let mut config = TestChainConfig::new(world, 1000);
+    config.chain_id = chain_id;
+    (CertifiedTestChain::start(config).unwrap(), accounts)
 }
-
-fn run_block(state: &mut iroha_core::state::State, txs: Vec<SignedTransaction>) -> ValidBlock {
-    // Build block
-    let acc: Vec<_> = txs
-        .into_iter()
-        .map(|t| iroha_core::tx::AcceptedTransaction::new_unchecked(Cow::Owned(t)))
-        .collect();
-    let new_block = BlockBuilder::new(acc)
-        .chain(0, None)
-        .sign(iroha_test_samples::ALICE_KEYPAIR.private_key())
-        .unpack(|_| {});
-    let mut sb = state.block(new_block.header());
-    let vb = new_block
-        .validate_and_record_transactions(&mut sb)
-        .unpack(|_| {});
-    let _ = sb.commit();
-    vb
-}
-
-#[test]
-fn scheduler_tie_break_stable_by_call_hash_then_index() {
-    let (mut state, chain_id, accs) = build_world();
-    // Build 4 independent log transactions
-    let txs: Vec<SignedTransaction> = accs
+/// Execute and publish one proposal. A completed execution is immutable, so the execution
+/// order is read from the events its publication delivers, which preserve that order.
+fn run_block(
+    chain: &mut CertifiedTestChain,
+    txs: Vec<SignedTransaction>,
+) -> (SignedBlock, Vec<AccountId>) {
+    let payload_hashes: Vec<_> = txs
         .iter()
-        .enumerate()
-        .map(|(i, (aid, kp))| {
-            let msg = format!("log-{i}");
-            TransactionBuilder::new(chain_id.clone(), aid.clone())
-                .with_instructions([Log::new(Level::INFO, msg)])
-                .sign(kp.private_key())
+        .map(SignedTransaction::hash_as_entrypoint)
+        .collect();
+    chain
+        .take_events()
+        .expect("drain events delivered before the observed block");
+    let proposal = chain.proposal(None, txs);
+    let committed = chain.commit_proposal(
+        proposal,
+        Signers::Quorum,
+        iroha_sumeragi::types::ControlWitness::default(),
+    );
+    let execution_order = chain
+        .take_events()
+        .expect("native publication events")
+        .into_iter()
+        .filter_map(|event| {
+            let EventBox::Data(event) = event else {
+                return None;
+            };
+            match event.as_ref() {
+                DataEvent::Account(AccountEvent::MetadataInserted(change)) => {
+                    Some(change.target().clone())
+                }
+                _ => None,
+            }
         })
         .collect();
-
-    // Canonical execution order captured by running the identity ordering once.
-    let expected_block = run_block(&mut state, txs.clone());
-    let expected: Vec<_> = expected_block
-        .as_ref()
-        .entrypoint_hashes()
-        .take(4)
-        .collect();
-
-    // Define a few deterministic permutations
+    let block = committed.block().as_ref().clone();
+    assert_eq!(
+        block.network_input_hashes().collect::<Vec<_>>(),
+        payload_hashes,
+        "entrypoint hashes must preserve proposal order"
+    );
+    (block, execution_order)
+}
+/// Distinct signed copy of a round's transaction: a published transaction is never admitted
+/// again, so every proposal round signs the same instructions under its own nonce.
+fn sign_for_round(
+    network_id: NetworkId,
+    (authority, key_pair): &(AccountId, iroha_crypto::KeyPair),
+    instruction: impl Into<InstructionBox>,
+    round: usize,
+) -> SignedTransaction {
+    let instruction: InstructionBox = instruction.into();
+    let mut builder = TransactionBuilder::new(
+        network_id,
+        authority.clone(),
+        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+    )
+    .with_instructions([instruction]);
+    builder.set_nonce(
+        u32::try_from(round)
+            .ok()
+            .and_then(|round| round.checked_add(1))
+            .and_then(NonZeroU32::new)
+            .expect("round nonce fits"),
+    );
+    builder.sign(key_pair.private_key())
+}
+fn independent_transactions(
+    network_id: NetworkId,
+    accs: &[(AccountId, iroha_crypto::KeyPair)],
+    round: usize,
+) -> Vec<SignedTransaction> {
+    accs.iter()
+        .enumerate()
+        .map(|(i, signer)| {
+            sign_for_round(
+                network_id,
+                signer,
+                SetKeyValue::account(
+                    signer.0.clone(),
+                    "scheduler_marker".parse().unwrap(),
+                    iroha_primitives::json::Json::new(format!("transaction-{i}")),
+                ),
+                round,
+            )
+        })
+        .collect()
+}
+fn proposal_order(txs: &[SignedTransaction]) -> Vec<AccountId> {
+    txs.iter().map(|tx| tx.authority().clone()).collect()
+}
+#[test]
+fn ordinary_network_execution_follows_proposal_order() {
+    let (mut chain, accs) = build_world();
+    let network_id = chain.network_id();
+    // Each permutation is a distinct proposal order, irrespective of entrypoint hashes.
     let perms: Vec<Vec<usize>> = vec![
         vec![0, 1, 2, 3], // identity
         vec![3, 2, 1, 0], // reverse
@@ -120,46 +130,28 @@ fn scheduler_tie_break_stable_by_call_hash_then_index() {
         vec![2, 3, 0, 1], // rotate left 2
         vec![0, 2, 1, 3], // swap middle
     ];
-
-    for p in perms {
+    for (round, p) in perms.into_iter().enumerate() {
+        let txs = independent_transactions(network_id, &accs, round);
         let permuted_txs: Vec<_> = p.iter().map(|&i| txs[i].clone()).collect();
-        let vb = run_block(&mut state, permuted_txs);
-        // Extract execution order hashes (entrypoints)
-        let got: Vec<_> = vb
-            .as_ref()
-            .entrypoint_hashes()
-            .take(4) // external txs only
-            .collect();
-        assert_eq!(got, expected, "execution order must be stable");
+        let expected = proposal_order(&permuted_txs);
+        let (vb, got) = run_block(&mut chain, permuted_txs);
+        assert_eq!(got, expected, "execution must follow proposal order");
         // All must be approved
-        assert!(vb.as_ref().results().take(4).all(|r| r.as_ref().is_ok()));
+        assert!((0..4).all(|index| {
+            vb.network_output_at(index)
+                .expect("validated transaction has an output")
+                .1
+                .result
+                .as_ref()
+                .is_ok()
+        }));
     }
 }
-
 #[test]
-fn scheduler_tie_break_randomized_input_orders() {
-    // Same setup as the basic test, but exercise many randomized permutations
-    let (mut state, chain_id, accs) = build_world();
-    // Build 4 independent log transactions
-    let txs: Vec<SignedTransaction> = accs
-        .iter()
-        .enumerate()
-        .map(|(i, (aid, kp))| {
-            let msg = format!("log-{i}");
-            TransactionBuilder::new(chain_id.clone(), aid.clone())
-                .with_instructions([Log::new(Level::INFO, msg)])
-                .sign(kp.private_key())
-        })
-        .collect();
-
-    // Canonical execution order from the initial run (identity permutation).
-    let expected_block = run_block(&mut state, txs.clone());
-    let expected: Vec<_> = expected_block
-        .as_ref()
-        .entrypoint_hashes()
-        .take(4)
-        .collect();
-
+fn ordinary_network_execution_follows_randomized_proposal_orders() {
+    // Exercise many distinct proposal orders with a fixed, reproducible shuffle.
+    let (mut chain, accs) = build_world();
+    let network_id = chain.network_id();
     // Deterministic LCG for shuffling
     #[derive(Clone)]
     struct Lcg(u64);
@@ -183,17 +175,66 @@ fn scheduler_tie_break_randomized_input_orders() {
         }
         out
     }
-
     // Exercise many randomized permutations with a fixed seed for reproducibility
     let mut rng = Lcg::new(0x00C0_FFEE);
-    for _ in 0..64 {
+    for round in 0..64 {
+        let txs = independent_transactions(network_id, &accs, round);
         let permuted = shuffle(&mut rng, &txs);
-        let vb = run_block(&mut state, permuted);
-        let got: Vec<_> = vb.as_ref().entrypoint_hashes().take(4).collect();
+        let expected = proposal_order(&permuted);
+        let (vb, got) = run_block(&mut chain, permuted);
         assert_eq!(
             got, expected,
-            "execution order must be stable across permutations"
+            "execution must follow each proposal's input order"
         );
-        assert!(vb.as_ref().results().take(4).all(|r| r.as_ref().is_ok()));
+        assert!((0..4).all(|index| {
+            vb.network_output_at(index)
+                .expect("validated transaction has an output")
+                .1
+                .result
+                .as_ref()
+                .is_ok()
+        }));
+    }
+}
+
+#[test]
+fn scheduler_results_preserve_payload_indices_after_reordering() {
+    let (mut chain, accs) = build_world();
+    let network_id = chain.network_id();
+    for round in 0..accs.len() {
+        let mut txs = independent_transactions(network_id, &accs, round);
+        let authority = accs[0].0.clone();
+        txs[0] = sign_for_round(
+            network_id,
+            &accs[0],
+            RemoveKeyValue::account(authority, "missing".parse().unwrap()),
+            round,
+        );
+        let rejected_hash = txs[0].hash_as_entrypoint();
+        // Descending hashes show that ordinary execution follows proposal position,
+        // including when hash priority would choose the reverse order; each round
+        // rotates that order by one more position.
+        txs.sort_by_key(|tx| std::cmp::Reverse(tx.hash_as_entrypoint()));
+        txs.rotate_left(round);
+        let expected: Vec<_> = txs
+            .iter()
+            .filter(|tx| tx.hash_as_entrypoint() != rejected_hash)
+            .map(|tx| tx.authority().clone())
+            .collect();
+        let (block, execution_order) = run_block(&mut chain, txs.clone());
+        assert_eq!(execution_order, expected);
+        assert_eq!(block.execution_outputs().len(), txs.len());
+        for (index, tx) in txs.iter().enumerate() {
+            let result = &block
+                .network_output_at(u32::try_from(index).expect("input index fits u32"))
+                .expect("validated transaction has an output")
+                .1
+                .result;
+            assert_eq!(
+                result.as_ref().is_err(),
+                tx.hash_as_entrypoint() == rejected_hash,
+                "a transaction result must remain attached to its payload index"
+            );
+        }
     }
 }

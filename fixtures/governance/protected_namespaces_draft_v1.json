@@ -1,0 +1,26 @@
+{
+  "request": {
+    "namespaces": [
+      "apps",
+      "system"
+    ]
+  },
+  "response": {
+    "ok": true,
+    "namespace_count": 2,
+    "submitted": false,
+    "tx_instructions": [
+      {
+        "wire_id": "iroha.set_parameter",
+        "payload_hex": "4e5254300000e0fff3487fdca11cf277d9bdd433834300350000000000000078561920251c7da20234050000002f1a1918676f765f70726f7465637465645f6e616d657370616365731312115b2261707073222c2273797374656d225d"
+      }
+    ],
+    "signable_transaction_b64": null
+  },
+  "signable": {
+    "authority": "soraQｺK1ｽevヰhﾄヰKｱCﾀpFﾊsｾW3mヱSPJﾚqｦﾖｾB2ﾉｿWeﾔﾊhpﾒfQqﾓｷScｺｽｶdﾜﾖｽﾇﾂYQFBX1",
+    "network_id": "hash:A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5#95D7",
+    "creation_time_ms": 1700000000000,
+    "signable_transaction_b64": "JQAAAAAgpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaU6MgAAAAAAAAAEAejohXk8+PjJtIssBkFMytyMqUkKvi+teXx5bgEE4XdTYVbWpi2SMBOILCMHvEhuEAgAaOXPiwEAAIoBAAAAAIQBAQAAAAAAAAB7FBNpcm9oYS5zZXRfcGFyYW1ldGVyZV0AAAAAAAAATlJUMAAA4P/zSH/coRzyd9m91DODQwA1AAAAAAAAAHhWGSAlHH2iAjQFAAAALxoZGGdvdl9wcm90ZWN0ZWRfbmFtZXNwYWNlcxMSEVsiYXBwcyIsInN5c3RlbSJdCgEIoIYBAAAAAAABABAAAAAACwgAAAAAAAAAAAEACAAAAAAAAAAAAQA="
+  }
+}

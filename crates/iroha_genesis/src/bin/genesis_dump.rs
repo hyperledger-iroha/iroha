@@ -1,30 +1,20 @@
 //! Dump every instruction from a Norito-framed genesis block.
-
-use std::{env, fs};
-
 use eyre::{Result, eyre};
 use iroha_data_model::{
-    block::decode_framed_signed_block,
     isi::{
         GrantBox, TransferBox, asset_alias::SetAssetDefinitionAlias, mint_burn::MintBox,
         register::RegisterBox,
     },
     transaction::Executable,
 };
-
+use std::{env, path::Path};
 fn main() -> Result<()> {
     iroha_genesis::init_instruction_registry();
     let path = env::args()
         .nth(1)
         .ok_or_else(|| eyre!("usage: genesis_dump <genesis.nrt>"))?;
-    let bytes = fs::read(&path)?;
-    let block = decode_framed_signed_block(&bytes)?;
-
-    println!(
-        "tx_count={} result_count={}",
-        block.external_transactions().len(),
-        block.results().len()
-    );
+    let block = iroha_genesis::read_signed_genesis(Path::new(&path))?;
+    println!("tx_count={}", block.external_transactions().len());
     for (tx_index, tx) in block.external_transactions().enumerate() {
         match tx.instructions() {
             Executable::Instructions(batch) => {
@@ -46,7 +36,7 @@ fn main() -> Result<()> {
                     {
                         println!("tx[{tx_index}].instr[{instr_index}] set_alias={alias:?}");
                     } else {
-                        println!("tx[{tx_index}].instr[{instr_index}] {:?}", instruction);
+                        println!("tx[{tx_index}].instr[{instr_index}] {instruction:?}");
                     }
                 }
             }
@@ -55,6 +45,5 @@ fn main() -> Result<()> {
             }
         }
     }
-
     Ok(())
 }

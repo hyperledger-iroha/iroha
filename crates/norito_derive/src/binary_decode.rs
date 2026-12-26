@@ -1,0 +1,278 @@
+//! Binary payload reconstruction and canonical slice decoder generation.
+
+use super::*;
+
+fn decode_from_archived_body() -> TokenStream2 {
+    quote! {
+        let value = <Self as norito::core::DeserializePayload>::try_deserialize(
+            __archived,
+        )?;
+        Ok((value, __logical_len))
+    }
+}
+
+fn sequential_deserialize_value(
+    field: &StructField<'_>,
+    generics: &mut Generics,
+) -> Option<TokenStream2> {
+    let ty = &field.field.ty;
+    if field.attrs.skip {
+        add_bound(generics, ty, || quote!(Default));
+        return None;
+    }
+    // Binary V1 fields are positional and mandatory. `default` remains a JSON
+    // input policy and must never synthesize an omitted binary field.
+    let decode = if field.attrs.flatten {
+        add_bound(generics, ty, || {
+            quote!(for<'__d> norito::core::DecodeFromSlice<'__d>)
+        });
+        quote! {
+            (|| -> ::core::result::Result<#ty, norito::core::Error> {
+                // The codec bounds this record's bytes against the active
+                // payload; no pointer arithmetic or `unsafe` is generated.
+                let field_data = match norito::core::payload_slice(__archived)?.get(offset..) {
+                    ::core::option::Option::Some(field_data) => field_data,
+                    ::core::option::Option::None => {
+                        return ::core::result::Result::Err(norito::core::Error::LengthMismatch);
+                    }
+                };
+                let (value, consumed) =
+                    <#ty as norito::core::DecodeFromSlice>::decode_from_slice(field_data)?;
+                offset += consumed;
+                Ok(value)
+            })()
+        }
+    } else {
+        return Some(decode_framed_field(generics, ty));
+    };
+    Some(quote! { (#decode)? })
+}
+
+/// Decode a struct or enum field from its length-prefixed frame.
+fn decode_framed_field(generics: &mut Generics, ty: &syn::Type) -> TokenStream2 {
+    if let Some(length) = u8_array_len(ty) {
+        return quote! {
+            norito::core::decode_context_framed_byte_array::<{ #length }>(__archived, &mut offset)?
+        };
+    }
+    add_bound(generics, ty, || {
+        quote!(for<'__d> norito::core::DeserializePayload<'__d>)
+    });
+    add_bound(generics, ty, || quote!(norito::core::SerializePayload));
+    quote! {
+        norito::core::decode_context_field_canonical::<#ty>(__archived, &mut offset)?
+    }
+}
+
+// Emit the panicking adapter on demand. The checked decoder remains the
+// single implementation of field parsing, consumption and validation.
+fn infallible_adapter(ident: &syn::Ident) -> TokenStream2 {
+    quote! {
+        #[inline]
+        fn deserialize(archived: &'de norito::core::Archived<Self>) -> Self {
+            match <Self as norito::core::DeserializePayload<'de>>::try_deserialize(archived) {
+                Ok(value) => value,
+                Err(err) => panic!(
+                    concat!("norito: fallible deserialize failed for ", stringify!(#ident), ": {:?}"),
+                    err
+                ),
+            }
+        }
+    }
+}
+
+/// Generate payload reconstruction with optional validation and slice decoding.
+pub(super) fn derive_struct_deserialize(
+    ident: &syn::Ident,
+    generics: &Generics,
+    fields: &Fields,
+    attrs: &ContainerAttr,
+) -> syn::Result<TokenStream2> {
+    if attrs.decode_fields {
+        return field_destination::derive(ident, generics, fields, attrs);
+    }
+    let validated_value = decode_validation::value(attrs.validate.as_ref(), quote!(__value));
+    let mut r#gen = generics.clone();
+    let parsed_fields = struct_fields(fields)?;
+    let deserialize_fields = match fields {
+        Fields::Named(_) => parsed_fields
+            .iter()
+            .map(|field| {
+                let member = &field.member;
+                sequential_deserialize_value(field, &mut r#gen).map_or_else(
+                    || quote! { #member: Default::default() },
+                    |value| quote! { #member: { #value } },
+                )
+            })
+            .collect::<Vec<_>>(),
+        Fields::Unnamed(_) => parsed_fields
+            .iter()
+            .enumerate()
+            .map(|(index, field)| {
+                let binding = format_ident!("field{}", index);
+                sequential_deserialize_value(field, &mut r#gen).map_or_else(
+                    || quote! { let #binding = Default::default(); },
+                    |value| quote! { let #binding = #value; },
+                )
+            })
+            .collect(),
+        Fields::Unit => Vec::new(),
+    };
+
+    let infallible = infallible_adapter(ident);
+    let mut impl_gen = r#gen.clone();
+    impl_gen.params.insert(0, syn::parse_quote!('de));
+    let (impl_generics, _, where_clause) = impl_gen.split_for_impl();
+    let (_, ty_generics, _) = r#gen.split_for_impl();
+
+    Ok(match fields {
+        Fields::Named(_) => {
+            let __decode_from_slice_impl =
+                slice_decode::derive(ident, &r#gen, attrs, slice_decode::DecodeBody::Prefix);
+
+            quote! {
+                impl #impl_generics norito::core::DeserializePayload<'de> for #ident #ty_generics #where_clause {
+                    #infallible
+                    fn try_deserialize(archived: &'de norito::core::Archived<Self>) -> ::core::result::Result<Self, norito::core::Error> {
+                        // Fields may shadow `archived`; the codec reads through this name.
+                        let __archived = archived;
+                        if norito::debug_trace_enabled() {
+                            norito::trace_struct_decode(stringify!(#ident), __archived);
+                        }
+                        let mut offset = 0usize;
+                        let __value = Self { #(#deserialize_fields),* };
+                        norito::core::finish_context_fields(__archived, offset)?;
+                        #validated_value
+                    }
+                }
+                #__decode_from_slice_impl
+            }
+        }
+        Fields::Unnamed(unnamed) => {
+            let vars: Vec<_> = (0..unnamed.unnamed.len())
+                .map(|i| format_ident!("field{}", i))
+                .collect();
+            let __decode_from_slice_impl = slice_decode::derive(
+                ident,
+                &r#gen,
+                attrs,
+                slice_decode::DecodeBody::Archived(decode_from_archived_body()),
+            );
+            quote! {
+                impl #impl_generics norito::core::DeserializePayload<'de> for #ident #ty_generics #where_clause {
+                    #infallible
+                    fn try_deserialize(archived: &'de norito::core::Archived<Self>) -> ::core::result::Result<Self, norito::core::Error> {
+                        let __archived = archived;
+                        let mut offset = 0usize;
+                        #(#deserialize_fields)*
+                        let __value = Self( #(#vars),* );
+                        norito::core::finish_context_fields(__archived, offset)?;
+                        #validated_value
+                    }
+                }
+                #__decode_from_slice_impl
+            }
+        }
+        Fields::Unit => {
+            let unit_methods = decode_validation::unit_methods(ident, attrs.validate.as_ref());
+            let __decode_from_slice_impl = slice_decode::derive(
+                ident,
+                &r#gen,
+                attrs,
+                slice_decode::DecodeBody::Archived(decode_from_archived_body()),
+            );
+            quote! {
+                impl #impl_generics norito::core::DeserializePayload<'de> for #ident #ty_generics #where_clause {
+                    #unit_methods
+                }
+                #__decode_from_slice_impl
+            }
+        }
+    })
+}
+
+/// Generate enum reconstruction with positional fields and optional slice decoding.
+pub(super) fn derive_enum_deserialize(
+    ident: &syn::Ident,
+    generics: &Generics,
+    data: &DataEnum,
+    attrs: &ContainerAttr,
+) -> syn::Result<TokenStream2> {
+    if attrs.decode_fields {
+        return field_destination::derive_enum(ident, generics, data, attrs);
+    }
+    let mut r#gen = generics.clone();
+    let validated_value = decode_validation::value(attrs.validate.as_ref(), quote!(value));
+    let mut arms = Vec::new();
+    let discriminants = enum_variant_indices(data)?;
+
+    for (variant, disc) in data.variants.iter().zip(discriminants) {
+        let (bindings, constructor) = enum_variant_bindings(variant);
+        if matches!(variant.fields, Fields::Unit) {
+            arms.push(quote! {
+                #disc => {
+                    let offset = __norito_tag_len;
+                    norito::core::finish_context_fields(__archived, offset)?;
+                    #constructor
+                }
+            });
+            continue;
+        }
+
+        let mut deser_stmts = Vec::new();
+        for (field, binding) in variant.fields.iter().zip(&bindings) {
+            let ty = &field.ty;
+            let value = if FieldAttr::parse(&field.attrs)?.skip {
+                add_bound(&mut r#gen, ty, || quote!(Default));
+                quote! { Default::default() }
+            } else {
+                decode_framed_field(&mut r#gen, ty)
+            };
+            deser_stmts.push(quote! { let #binding = #value; });
+        }
+        arms.push(quote! {
+            #disc => {
+                let mut offset = __norito_tag_len;
+                #(#deser_stmts)*
+                let __value = #constructor;
+                norito::core::finish_context_fields(__archived, offset)?;
+                __value
+            }
+        });
+    }
+
+    let infallible = infallible_adapter(ident);
+    let mut impl_gen = r#gen.clone();
+    impl_gen.params.insert(0, syn::parse_quote!('de));
+    let (impl_generics, _, where_clause) = impl_gen.split_for_impl();
+    let (_, ty_generics, _) = r#gen.split_for_impl();
+
+    let __decode_from_slice_impl =
+        slice_decode::derive(ident, &r#gen, attrs, slice_decode::DecodeBody::Prefix);
+    Ok(quote! {
+        impl #impl_generics norito::core::DeserializePayload<'de> for #ident #ty_generics #where_clause {
+
+            #infallible
+
+            fn try_deserialize(archived: &'de norito::core::Archived<Self>) -> ::core::result::Result<Self, norito::core::Error> {
+                // Variant fields may shadow `archived`; the codec reads through this name.
+                let __archived = archived;
+                // Read the tag through the active, length-bounded payload
+                // context. Constructing a raw slice here would read beyond a
+                // truncated archive before the decoder could return an error.
+                let (tag, __norito_tag_len) = norito::core::read_enum_tag(__archived)?;
+                let value = match tag {
+                    #(#arms,)*
+                    _ => {
+                        return Err(norito::core::prepaid_validation_error(
+                            "invalid enum discriminant",
+                            || norito::core::Error::Message("invalid enum discriminant".into()),
+                        ))
+                    }
+                };
+                #validated_value
+            }
+        }
+        #__decode_from_slice_impl
+    })
+}

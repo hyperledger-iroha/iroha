@@ -1,5 +1,6 @@
 [package]
 name = "iroha_derive"
+autotests = false
 
 edition.workspace = true
 version.workspace = true
@@ -10,11 +11,11 @@ license.workspace = true
 [lints]
 workspace = true
 
+# The macro surface is feature-free: toggling it per consumer would split the
+# proc-macro artifact and rebuild everything above norito. Telemetry
+# instrumentation is selected by `iroha_futures/telemetry` instead.
 [features]
 default = []
-futures = []
-config_base = []
-telemetry = []
 trybuild-tests = ["dep:trybuild"]
 
 [lib]
@@ -22,11 +23,10 @@ proc-macro = true
 
 [dependencies]
 
-syn = { workspace = true, features = ["default", "full", "extra-traits", "visit-mut"] }
+syn = { workspace = true, features = ["default", "full"] }
 quote = { workspace = true }
 proc-macro2 = { workspace = true }
 manyhow = { workspace = true }
-darling = { workspace = true }
 iroha_derive_primitives = { path = "../iroha_derive_primitives" }
 trybuild = { workspace = true, optional = true }
 
@@ -34,13 +34,13 @@ trybuild = { workspace = true, optional = true }
 iroha_macro = { workspace = true }
 iroha_config_base = { workspace = true }
 
-impls = { workspace = true }
 expect-test = { workspace = true }
 
 [[test]]
-name = "ui"
-required-features = ["trybuild-tests"]
+name = "container_enum_from_variant"
+path = "tests/container_enum_from_variant.rs"
 
 [[test]]
-name = "config_base_ui"
+name = "ui"
+path = "tests/ui.rs"
 required-features = ["trybuild-tests"]

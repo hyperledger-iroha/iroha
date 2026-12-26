@@ -17,7 +17,7 @@ class NativeSigningPublicKey(
 
     init {
         require(NativeSigningKeyMaterial.supports(signingAlgorithm)) {
-            "algorithm must be a native-backed non-ML-DSA signing algorithm"
+            "algorithm must be a signing algorithm supported by the general native key backend"
         }
         require(encodedBytes.isNotEmpty()) { "encoded must not be empty" }
     }
@@ -40,7 +40,7 @@ class NativeSigningPrivateKey(
 
     init {
         require(NativeSigningKeyMaterial.supports(signingAlgorithm)) {
-            "algorithm must be a native-backed non-ML-DSA signing algorithm"
+            "algorithm must be a signing algorithm supported by the general native key backend"
         }
         require(encodedBytes.isNotEmpty()) { "encoded must not be empty" }
     }

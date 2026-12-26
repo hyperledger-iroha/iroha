@@ -1,4 +1,7 @@
-FROM --platform=linux/amd64 archlinux:base-devel AS builder
+ARG IROHA_MUSL_BUILDER_IMAGE
+ARG IROHA_MUSL_RUNTIME_IMAGE
+
+FROM --platform=linux/amd64 ${IROHA_MUSL_BUILDER_IMAGE} AS builder
 
 RUN <<EOT
   set -eux
@@ -12,26 +15,44 @@ RUN <<EOT
   pacman -S rustup wget musl --noconfirm --disable-download-timeout
 EOT
 
+WORKDIR /iroha
+COPY rust-toolchain.toml .
 RUN <<EOT
   set -eux
   rustup set profile minimal
-  rustup component add --toolchain stable rust-src
-  rustup target add --toolchain stable x86_64-unknown-linux-musl
+  rustup component add rust-src
+  rustup target add x86_64-unknown-linux-musl
 EOT
 
 ENV RUSTFLAGS="-C link-arg=-static"
 ENV CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc
 
-WORKDIR /iroha
+ARG FEATURES=""
+ARG IROHA_GIT_COMMIT_HASH=""
+ARG VERGEN_GIT_SHA=""
+
 COPY . .
-RUN cargo build \
-    --bin irohad \
+RUN set -eu; \
+    test "${#IROHA_GIT_COMMIT_HASH}" -eq 40; \
+    test "${IROHA_GIT_COMMIT_HASH}" = "${VERGEN_GIT_SHA}"; \
+    case "${VERGEN_GIT_SHA}" in *[!0-9a-f]*) exit 1 ;; esac; \
+    cuda_inputs=0; \
+    for input in aes.ptx bitonic_sort.ptx bn254.ptx poseidon.ptx sha256.ptx sha256_leaves.ptx sha256_pairs_reduce.ptx sha3.ptx signature.ptx vector.ptx provenance.v1 provenance.v1.pub provenance.v1.sig; do \
+        if [ ! -e "crates/ivm/cuda/${input}" ] && [ ! -L "crates/ivm/cuda/${input}" ]; then continue; fi; \
+        test -f "crates/ivm/cuda/${input}" && test ! -L "crates/ivm/cuda/${input}" || exit 1; \
+        cuda_inputs=$((cuda_inputs + 1)); \
+    done; \
+    case "$cuda_inputs" in 0|13) ;; *) echo "Incomplete IVM CUDA bundle" >&2; exit 1 ;; esac; \
+    cargo build --locked --features "${FEATURES}" \
+    --bin iroha3d \
+    --bin sorafs_governance_dag \
     --bin iroha \
     --bin kagami \
+    --bin attachment_sanitizer \
     --target x86_64-unknown-linux-musl \
     --profile deploy
 
-FROM alpine:3.21
+FROM ${IROHA_MUSL_RUNTIME_IMAGE}
 
 ARG STORAGE=/storage
 ARG TARGET_DIR=/iroha/target/x86_64-unknown-linux-musl/deploy
@@ -47,7 +68,7 @@ ENV GID=1001
 
 RUN <<EOT
   set -eux
-  apk add --no-cache curl ca-certificates jq
+  apk add --no-cache curl ca-certificates jq bubblewrap
   addgroup -g $GID $USER
   adduser \
     --disabled-password \
@@ -63,10 +84,11 @@ RUN <<EOT
   chown $USER:$USER $CONFIG_DIR
 EOT
 
-COPY --from=builder $TARGET_DIR/irohad $BIN_PATH
+COPY --from=builder $TARGET_DIR/iroha3d $BIN_PATH
+COPY --from=builder $TARGET_DIR/sorafs_governance_dag $BIN_PATH
 COPY --from=builder $TARGET_DIR/iroha $BIN_PATH
 COPY --from=builder $TARGET_DIR/kagami $BIN_PATH
-COPY defaults/genesis.json $CONFIG_DIR
+COPY --from=builder $TARGET_DIR/attachment_sanitizer $BIN_PATH
 COPY defaults/client.toml $CONFIG_DIR
 USER $USER
-CMD ["irohad"]
+CMD ["iroha3d"]

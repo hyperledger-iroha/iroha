@@ -1,10 +1,8 @@
 //! Helpers for inspecting manifest metadata and provider capabilities.
-
 use crate::{
     ChunkingProfileV1, ManifestV1,
     provider_advert::{CapabilityType, ProviderAdvertBodyV1, ProviderCapabilityRangeV1},
 };
-
 /// Summary of manifest chunker metadata.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChunkProfileSummary {
@@ -27,7 +25,6 @@ pub struct ChunkProfileSummary {
     /// Multihash code baked into the profile.
     pub multihash_code: u64,
 }
-
 impl From<&ChunkingProfileV1> for ChunkProfileSummary {
     fn from(profile: &ChunkingProfileV1) -> Self {
         Self {
@@ -43,7 +40,6 @@ impl From<&ChunkingProfileV1> for ChunkProfileSummary {
         }
     }
 }
-
 /// Summary of manifest transport capabilities.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ManifestCapabilitySummary {
@@ -70,7 +66,6 @@ pub struct ManifestCapabilitySummary {
     /// Raw capability types observed in the provider advert.
     pub advertised_capabilities: Vec<CapabilityType>,
 }
-
 impl Default for ManifestCapabilitySummary {
     fn default() -> Self {
         Self {
@@ -88,7 +83,6 @@ impl Default for ManifestCapabilitySummary {
         }
     }
 }
-
 /// Analyse manifest metadata and optional provider advert for capability hints.
 #[must_use]
 pub fn detect_manifest_capabilities(
@@ -96,7 +90,6 @@ pub fn detect_manifest_capabilities(
     advert: Option<&ProviderAdvertBodyV1>,
 ) -> ManifestCapabilitySummary {
     let mut summary = ManifestCapabilitySummary::default();
-
     if let Some(manifest) = manifest {
         summary.chunk_profile = Some(ChunkProfileSummary::from(&manifest.chunking));
         for entry in &manifest.metadata {
@@ -120,7 +113,6 @@ pub fn detect_manifest_capabilities(
             }
         }
     }
-
     if let Some(advert) = advert {
         for capability in &advert.capabilities {
             summary.advertised_capabilities.push(capability.cap_type);
@@ -140,14 +132,14 @@ pub fn detect_manifest_capabilities(
                         summary.range_capability = Some(range);
                     }
                 }
-                CapabilityType::VendorReserved => {}
+                CapabilityType::PotrMlDsa
+                | CapabilityType::RegisteredAccountRead
+                | CapabilityType::VendorReserved => {}
             }
         }
     }
-
     summary
 }
-
 fn parse_bool(value: &str) -> Option<bool> {
     match value.trim().to_ascii_lowercase().as_str() {
         "true" | "1" | "yes" | "y" => Some(true),
@@ -155,7 +147,6 @@ fn parse_bool(value: &str) -> Option<bool> {
         _ => None,
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -166,10 +157,9 @@ mod tests {
             ProviderCapabilitySoranetPqV1,
         },
     };
-
     fn sample_manifest() -> ManifestV1 {
         ManifestBuilder::new()
-            .root_cid(vec![0x01, 0x02, 0x03])
+            .root_cid(crate::canonical_manifest_root_cid([0xAA; 32]))
             .dag_codec(crate::DagCodecId(0x71))
             .chunking_profile(ChunkingProfileV1 {
                 profile_id: crate::ProfileId(7),
@@ -183,6 +173,8 @@ mod tests {
                 multihash_code: crate::BLAKE3_256_MULTIHASH_CODE,
                 aliases: vec!["sf1".into()],
             })
+            .chunk_digest_sha3_256([0xAC; 32])
+            .por_root([0xAD; 32])
             .content_length(1_048_576)
             .car_digest([0xAA; 32])
             .car_size(1_090_000)
@@ -196,7 +188,6 @@ mod tests {
             .build()
             .expect("build manifest")
     }
-
     fn sample_advert(range_payload: Vec<u8>) -> ProviderAdvertBodyV1 {
         use crate::provider_advert::{
             AdvertEndpoint, AvailabilityTier, EndpointKind, PathDiversityPolicy, QosHints,
@@ -208,7 +199,8 @@ mod tests {
             profile_aliases: Some(vec!["sf1".into()]),
             stake: StakePointer {
                 pool_id: [0x22; 32],
-                stake_amount: 1,
+                stake_amount: crate::deal::XorQuantity::try_from_micro(1)
+                    .expect("fixture stake is representable"),
             },
             qos: QosHints {
                 availability: AvailabilityTier::Hot,
@@ -247,7 +239,6 @@ mod tests {
             }]),
         }
     }
-
     #[test]
     fn detect_manifest_metadata_capabilities() {
         let manifest = sample_manifest();
@@ -259,7 +250,6 @@ mod tests {
         assert_eq!(chunk_profile.name, "sf1");
         assert_eq!(chunk_profile.semver, "1.0.0");
     }
-
     #[test]
     fn detect_advert_capabilities() {
         let range = ProviderCapabilityRangeV1 {
@@ -282,7 +272,6 @@ mod tests {
                 .contains(&CapabilityType::ToriiGateway)
         );
     }
-
     #[test]
     fn detect_soranet_pq_capability_marks_flags() {
         let mut advert = sample_advert(Vec::new());
@@ -301,7 +290,6 @@ mod tests {
         assert!(summary.supports_soranet);
         assert!(summary.supports_soranet_hybrid_pq);
     }
-
     #[test]
     fn parse_bool_accepts_variants() {
         assert_eq!(parse_bool("YES"), Some(true));

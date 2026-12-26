@@ -1,0 +1,24 @@
+[package]
+name = "parliament_qualification_bridge"
+version = "0.1.0"
+edition = "2024"
+[workspace]
+[lib]
+crate-type = ["staticlib"]
+[features]
+default = []
+accel = ["iroha_parliament_ballot_proof/accel", "iroha_zkp_vole/accel"]
+[dependencies]
+iroha_parliament_ballot_proof = { path = "@IROHA_REPO@/crates/iroha_parliament_ballot_proof", features = ["diagnostics"] }
+iroha_zkp_vole = { path = "@IROHA_REPO@/crates/iroha_zkp_vole" }
+libc = "0.2.177"
+norito = { path = "@IROHA_REPO@/crates/norito", default-features = false, features = ["json"] }
+[dev-dependencies]
+sha3 = { version = "0.12.0", default-features = false, features = ["alloc"] }
+shake = { version = "0.1.0", default-features = false }
+[patch.crates-io]
+aes = { path = "@IROHA_REPO@/vendor/aes" }
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

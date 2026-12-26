@@ -4,10 +4,11 @@ import java.security.InvalidParameterException
 import java.security.KeyPair
 import java.security.KeyPairGenerator
 import java.security.NoSuchAlgorithmException
-import java.security.Provider
+import java.security.NoSuchProviderException
 import java.security.SecureRandom
 import java.security.Security
 import java.util.concurrent.ConcurrentHashMap
+import org.bouncycastle.jce.provider.BouncyCastleProvider
 import org.hyperledger.iroha.sdk.crypto.export.DeterministicKeyExporter
 import org.hyperledger.iroha.sdk.crypto.export.KeyExportBundle
 import org.hyperledger.iroha.sdk.crypto.export.KeyExportException
@@ -15,7 +16,7 @@ import org.hyperledger.iroha.sdk.crypto.export.KeyExportStore
 import org.hyperledger.iroha.sdk.crypto.export.KeyPassphraseProvider
 
 /**
- * JVM friendly key provider that generates Ed25519 key pairs using `KeyPairGenerator`.
+ * Generates software signing keys. The default ML-DSA-65 suite uses the native bridge.
  *
  * This provider is intended for desktop tooling, tests, and Android devices without secure
  * elements. It can optionally persist deterministic key exports via a `KeyExportStore` so
@@ -25,7 +26,7 @@ class SoftwareKeyProvider(
     providerPolicy: ProviderPolicy? = ProviderPolicy.DEFAULT,
     private val exportStore: KeyExportStore? = null,
     private val passphraseProvider: KeyPassphraseProvider? = null,
-    private val signingAlgorithm: SigningAlgorithm = SigningAlgorithm.ED25519,
+    private val signingAlgorithm: SigningAlgorithm = SigningAlgorithm.DEFAULT,
 ) : KeyProvider {
 
     /** Controls which JCA provider is used for Ed25519 key generation. */
@@ -46,13 +47,13 @@ class SoftwareKeyProvider(
         }
     }
 
-    constructor() : this(ProviderPolicy.DEFAULT, null, null, SigningAlgorithm.ED25519)
+    constructor() : this(ProviderPolicy.DEFAULT, null, null, SigningAlgorithm.DEFAULT)
 
     constructor(providerPolicy: ProviderPolicy) : this(
         providerPolicy,
         null,
         null,
-        SigningAlgorithm.ED25519,
+        SigningAlgorithm.DEFAULT,
     )
 
     constructor(signingAlgorithm: SigningAlgorithm) : this(
@@ -65,7 +66,7 @@ class SoftwareKeyProvider(
     constructor(
         exportStore: KeyExportStore,
         passphraseProvider: KeyPassphraseProvider,
-        signingAlgorithm: SigningAlgorithm = SigningAlgorithm.ED25519,
+        signingAlgorithm: SigningAlgorithm = SigningAlgorithm.DEFAULT,
     ) : this(ProviderPolicy.BOUNCY_CASTLE_REQUIRED, exportStore, passphraseProvider, signingAlgorithm)
 
     @Throws(KeyManagementException::class)
@@ -229,7 +230,7 @@ class SoftwareKeyProvider(
             throw KeyManagementException("Passphrase provider must be configured for export store")
         }
         val passphrase = passphraseProvider.passphrase()
-        if (passphrase == null || passphrase.isEmpty()) {
+        if (passphrase.isEmpty()) {
             throw KeyManagementException("Passphrase must not be empty")
         }
         return passphrase
@@ -253,25 +254,20 @@ class SoftwareKeyProvider(
     }
 
     companion object {
+        private const val BOUNCY_CASTLE_PROVIDER_NAME = "BC"
+
         @JvmStatic
         fun tryBouncyCastleGenerator(): KeyPairGenerator? {
             return try {
-                val providerClass =
-                    Class.forName("org.bouncycastle.jce.provider.BouncyCastleProvider")
-                val provider =
-                    providerClass.getDeclaredConstructor().newInstance() as Provider
-                val providerName = provider.name
-                if (Security.getProvider(providerName) == null) {
-                    Security.addProvider(provider)
+                if (Security.getProvider(BOUNCY_CASTLE_PROVIDER_NAME) == null) {
+                    Security.addProvider(BouncyCastleProvider())
                 }
-                KeyPairGenerator.getInstance("EdDSA", providerName)
-            } catch (_: ClassNotFoundException) {
-                null
-            } catch (_: ReflectiveOperationException) {
-                null
-            } catch (_: ClassCastException) {
-                null
+                KeyPairGenerator.getInstance("EdDSA", BOUNCY_CASTLE_PROVIDER_NAME)
             } catch (_: NoSuchAlgorithmException) {
+                null
+            } catch (_: NoSuchProviderException) {
+                null
+            } catch (_: SecurityException) {
                 null
             }
         }

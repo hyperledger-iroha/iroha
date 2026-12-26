@@ -1,0 +1,713 @@
+{
+  "assumptions": [
+    "Trusted local compilation, disassembly, ABI, relocations and TLS resolver for the named images.",
+    "Ordinary provider and allocator paths with stable activation, mapping, frame and disjoint locals.",
+    "Initial TLS on a fresh thread, no competing Once, reentry, unwind, teardown or opaque mutation."
+  ],
+  "complete_native_cost_certificate": false,
+  "complete_workspace_certificate": false,
+  "component_sha256": {
+    "exceptions": "e767be6caa4e6e07a4e3eeb0e9901c58f5e9900621c65a90360decf67b206f6f",
+    "expansion": "86595e085abfd3896a6b1642dfd737adaf86270a7f9d3e04a019e2ab15ac534c",
+    "provider": "76322bcbafd2e4e96bd41ea54dfe928bda94d5a1982df70fe72b7e30d84cb656",
+    "routing": "5255f6914dec46a6b4a90a4db99278253fb416db9302677fc39a7d40a869480a",
+    "tls": "639e492d40dd91e74f23b945182a57ee67128e2ae5c5fada6a2de82f67fedcf7"
+  },
+  "elapsed": {
+    "groups": {
+      "accelerated": {
+        "count": 248,
+        "maximum_ns": 312410583,
+        "misses": 3
+      },
+      "canonical": {
+        "count": 186,
+        "maximum_ns": 105057667,
+        "misses": 0
+      },
+      "charged": {
+        "count": 248,
+        "maximum_ns": 230362500,
+        "misses": 0
+      },
+      "deploy": {
+        "count": 248,
+        "maximum_ns": 134288584,
+        "misses": 0
+      },
+      "including_launch": {
+        "count": 186,
+        "maximum_ns": 267409541,
+        "misses": 1
+      },
+      "rep-2": {
+        "count": 248,
+        "maximum_ns": 125536125,
+        "misses": 0
+      },
+      "rep-3": {
+        "count": 248,
+        "maximum_ns": 250862708,
+        "misses": 1
+      }
+    },
+    "misses": 4,
+    "observations": 1426,
+    "previous_14_maximum_ns": 106972958,
+    "strict_time_pass": false
+  },
+  "excluded": [
+    "Actual provider selection, indirect or exceptional execution, provenance and native bodies.",
+    "Process memory, stack depth, loader and allocator overhead, all-input bounds and platform latency."
+  ],
+  "head": "537c5673430e77cdbccb7ef0d034a08c53e85a61",
+  "independent_review": false,
+  "inputs_unchanged": true,
+  "production_qualified": false,
+  "profile_qualified": false,
+  "schema": "parliament-arm64-integrated-replay-v1",
+  "timing_sha256": "7a8a27e343f0b53b30b36acfc02e659f4977fc2f10a73db4852e7fdc55f4ac73",
+  "tool_sha256": {
+    "check_parliament_ballot_canonical_resources.py": "0f136757bad68bad5b902aa5a88591aabb7827eabeec94bb418da42b8c64d0e3",
+    "parliament_ballot_allocator_activation.py": "83d59d7c3bd2f05121d0674bf24a9cea92df45f39c67a68e308de0f41c31dfe0",
+    "parliament_ballot_current_correspondence.py": "3c90c6805dbba9da5b9b1d9beb8fcf612557c815f6f5bbdb8b58602bfc413953",
+    "parliament_ballot_exception_coverage.py": "3693abdecf793fc2d1aac32679cf394c9843c5c3dcbc0befb74510a61db94c4d",
+    "parliament_ballot_worker_dispatch.py": "de6b8d0d7deddc4903532a295e0d708342910d8104512e1a9d5e748a090226e0",
+    "parliament_ballot_worker_exceptions.py": "2dd3af850cf9034e6d18990ad596c01232d4ff169e559051c2f689d13b4d3ef9",
+    "parliament_ballot_worker_expansion.py": "067519ec734320f4f1e7bd2674ee97d17f24ad02f74c78bbdbc655b46c24b1df",
+    "parliament_ballot_worker_provider.py": "e9028daacfe7f99cf84e228e563576a3bcd2ad948e9d311760bb3c2ae1255503",
+    "parliament_ballot_worker_registration.py": "a65e4c0ba357a1f688dd5bf5a538b9c8b09db91f468e7c4c929036d7748eda6e",
+    "parliament_ballot_worker_release.py": "08fe02e8184ebeb7908e335e01212e336f4e43fbf49d6071007ede9616ff4f51",
+    "parliament_ballot_worker_replay.py": "bc4bec388e17a03fc84a08c23bc68719ddbafa9a9bccf21420214bd48a9f8562",
+    "parliament_ballot_worker_routing.py": "463246316176245b0506c22353bdf9d0d47d2306ed26e5f3272c70a7922db65c",
+    "parliament_ballot_worker_thread.py": "12881e3a94159eceedadf24c2ca94c494ade85dc7dd9a965d66ca1489955e6e1",
+    "parliament_ballot_worker_tls.py": "0b7a24e8146cb2d15b657095dcffa0f1fd2cb89c20cd0a0a96b2ad166e480f4e"
+  },
+  "worker_executed": false,
+  "workers": {
+    "canonical/accel": {
+      "dispatch": {
+        "binary_sha256": "28a9e602e965f24613fe04f8c69d3ea191f07a043c14455d0b24057e5fe2ac50",
+        "callers": {
+          "fold": {
+            "caller_instructions_through_fill_call": {
+              "0x10001760c": 26
+            },
+            "constructor_call": "0x1000175b8",
+            "normalized_sha256": "b9b06f7a089f18f5b3259a9aabd3d778d6f5b1f0ba8c3e6b217e9bbaac44db7c"
+          },
+          "leaf": {
+            "caller_instructions_through_fill_call": {
+              "0x100018b14": 27,
+              "0x100018b60": 30,
+              "0x100018bac": 33
+            },
+            "constructor_call": "0x100018a44",
+            "normalized_sha256": "316a717553f02126bdef6c49e63b4c764bfc39f56cdf8319aef2fcc208c6cb29"
+          },
+          "node": {
+            "caller_instructions_through_fill_call": {
+              "0x10001abc0": 26
+            },
+            "constructor_call": "0x10001ab38",
+            "normalized_sha256": "da189f79281116be1507298fc72a28fb0c12a833ff22b85b4eecf445fae5d2cd"
+          }
+        },
+        "encrypt_target": "0x100021520",
+        "graph_sha256": {
+          "verifier": "55633bcfbcd9fca5ee9b16eb2308fa499a94dbf12414d49a926c7e2686d2309f",
+          "worker": "e48cc1b769389c535ed0f9da95d573ff0b08a80326d4c7dd18e54492cd4437cb"
+        },
+        "indirect_fill_sites": [
+          "0x10001fef8",
+          "0x10001ff6c"
+        ],
+        "provider_table": {
+          "alignment": 16,
+          "drop_offset": 0,
+          "encrypt_offset": 24,
+          "size": 960,
+          "unslid_address": "0x10013d000"
+        }
+      },
+      "release": {
+        "additional_worker_sites": [
+          "0x100000958",
+          "0x100000b18"
+        ],
+        "arena_address": "0x1001467a0",
+        "binary_sha256": "28a9e602e965f24613fe04f8c69d3ea191f07a043c14455d0b24057e5fe2ac50",
+        "build_record_sha256": "5fa533940e466d7d21eb4c1e9ca835fa3c538b03cefca091d88259a38cf4222a",
+        "free_stub": "0x1000a9314",
+        "graph_sha256": {
+          "verifier/with_landing_pads": "55633bcfbcd9fca5ee9b16eb2308fa499a94dbf12414d49a926c7e2686d2309f",
+          "worker/ordinary": "160fd57c4e74e8ac56616f6d18d42ee292b96be0ccb8cde8a5a02562a6c212e2",
+          "worker/with_landing_pads": "e48cc1b769389c535ed0f9da95d573ff0b08a80326d4c7dd18e54492cd4437cb"
+        },
+        "guarded_sites": {
+          "0x100000958": {
+            "acquire": "0x1000008fc",
+            "argument": "x19",
+            "bypass": "0x10000095c",
+            "native_transfer": "b",
+            "owner": "core::ptr::drop_glue::<alloc::sync::ArcInner<alloc::boxed::Box<dyn for<'a, 'b> core::ops::function::Fn<(&'a std::panic::PanicHookInfo<'b>,), Output = ()> + core::marker::Send + core::marker::Sync>>>",
+            "range_branch": "0x100000944"
+          },
+          "0x100000b18": {
+            "acquire": "0x100000abc",
+            "argument": "x19",
+            "bypass": "0x100000b1c",
+            "native_transfer": "b",
+            "owner": "core::ptr::drop_glue::<alloc::boxed::Box<dyn core::any::Any + core::marker::Send>>",
+            "range_branch": "0x100000b04"
+          },
+          "0x100000ca8": {
+            "acquire": "0x100000c54",
+            "argument": "x1",
+            "bypass": "0x100000cac",
+            "native_transfer": "b",
+            "owner": "core::ptr::drop_glue::<alloc::raw_vec::RawVec<u8>>",
+            "range_branch": "0x100000c9c"
+          },
+          "0x100001260": {
+            "acquire": "0x100001210",
+            "argument": "x0",
+            "bypass": "0x100001264",
+            "native_transfer": "b",
+            "owner": "__rustc::__rust_dealloc",
+            "range_branch": "0x100001258"
+          },
+          "0x10000141c": {
+            "acquire": "0x1000013cc",
+            "argument": "x20",
+            "bypass": "0x100001428",
+            "native_transfer": "bl",
+            "owner": "__rustc::__rust_realloc",
+            "range_branch": "0x100001414"
+          },
+          "0x100001bb8": {
+            "acquire": "0x100001b68",
+            "argument": "x26",
+            "bypass": "0x100001bc0",
+            "native_transfer": "bl",
+            "owner": "canonical_resource_probe::workspace::worker",
+            "range_branch": "0x100001bb0"
+          },
+          "0x100001cc4": {
+            "acquire": "0x100001c74",
+            "argument": "x24",
+            "bypass": "0x100001ccc",
+            "native_transfer": "bl",
+            "owner": "canonical_resource_probe::workspace::worker",
+            "range_branch": "0x100001cbc"
+          },
+          "0x100001d4c": {
+            "acquire": "0x100001cf8",
+            "argument": "[sp+8]",
+            "bypass": "0x100001d54",
+            "native_transfer": "bl",
+            "owner": "canonical_resource_probe::workspace::worker",
+            "range_branch": "0x100001d44"
+          },
+          "0x100001dc0": {
+            "acquire": "0x100001d70",
+            "argument": "x27",
+            "bypass": "0x100001e04",
+            "native_transfer": "bl",
+            "owner": "canonical_resource_probe::workspace::worker",
+            "range_branch": "0x100001db8"
+          },
+          "0x10000216c": {
+            "acquire": "0x10000211c",
+            "argument": "x0",
+            "bypass": "0x100002170",
+            "native_transfer": "b",
+            "owner": "<alloc::raw_vec::RawVec<iroha_data_model::governance::anonymous_ballot::bytes::CredentialCommitmentV1> as core::ops::drop::Drop>::drop",
+            "range_branch": "0x100002164"
+          },
+          "0x10000246c": {
+            "acquire": "0x10000241c",
+            "argument": "x0",
+            "bypass": "0x100002470",
+            "native_transfer": "b",
+            "owner": "<alloc::raw_vec::RawVec<iroha_data_model::governance::anonymous_ballot::policy::RequiredBodyPolicyV1> as core::ops::drop::Drop>::drop",
+            "range_branch": "0x100002464"
+          },
+          "0x1000025e0": {
+            "acquire": "0x100002594",
+            "argument": "x0",
+            "bypass": "0x1000025e4",
+            "native_transfer": "b",
+            "owner": "<alloc::raw_vec::RawVec<u8> as core::ops::drop::Drop>::drop",
+            "range_branch": "0x1000025dc"
+          },
+          "0x10000272c": {
+            "acquire": "0x1000026dc",
+            "argument": "x0",
+            "bypass": "0x100002730",
+            "native_transfer": "b",
+            "owner": "<alloc::raw_vec::RawVec<u64> as core::ops::drop::Drop>::drop",
+            "range_branch": "0x100002724"
+          },
+          "0x1000030a0": {
+            "acquire": "0x100003054",
+            "argument": "x0",
+            "bypass": "0x1000030a4",
+            "native_transfer": "b",
+            "owner": "<alloc::boxed::Box<dyn for<'a, 'b> core::ops::function::Fn<(&'a std::panic::PanicHookInfo<'b>,), Output = ()> + core::marker::Send + core::marker::Sync> as core::ops::drop::Drop>::drop",
+            "range_branch": "0x10000309c"
+          }
+        },
+        "image_binding_sha256": "debbd7a952db2c91d372fabb28d355ae6baa97d6086aaf73fc1b18760e8476c0",
+        "stack_audit_sha256": "65ce9805d0135df2a2136633db60bd0153e310819cc15ccca27cdab6ce8d8109",
+        "system_drops_outside_guard": {
+          "0x100088d74": "<alloc::sync::Arc<core::mem::maybe_uninit::MaybeUninit<std::thread::thread::Inner>, std::alloc::System>>::drop_slow",
+          "0x100088f4c": "<alloc::sync::Arc<std::thread::thread::Inner, std::alloc::System>>::drop_slow"
+        },
+        "verifier_sites": [
+          "0x100001260",
+          "0x10000141c",
+          "0x10000216c",
+          "0x10000246c",
+          "0x1000025e0",
+          "0x10000272c",
+          "0x100088d74",
+          "0x100088f4c"
+        ],
+        "worker_address": "0x1000018b0",
+        "worker_root": "canonical_resource_probe::workspace::worker"
+      },
+      "runtime": {
+        "binary_sha256": "28a9e602e965f24613fe04f8c69d3ea191f07a043c14455d0b24057e5fe2ac50",
+        "descriptor_addresses": {
+          "list": "0x100144e10",
+          "observer": "0x100144d38",
+          "registered": "0x100144e28"
+        },
+        "ordinary_conditional_max": {
+          "destructor_capacity": 4,
+          "list_guard_tlv_atexit_calls": 1,
+          "list_malloc_calls": 1,
+          "list_realloc_calls": 0,
+          "list_requested_bytes": 64,
+          "observer_registrations": 1,
+          "once_wait_calls": 0,
+          "thread_new_via_wait": 0
+        },
+        "registration_calls_and_state_tests": {
+          "0x100062de0": "0x1000628fc",
+          "0x100063350": "0x100062e84",
+          "0x100064390": "0x100063ecc",
+          "0x100065374": "0x100065350"
+        },
+        "runtime_windows_sha256": {
+          "<alloc::raw_vec::RawVecInner<std::alloc::System>>::finish_grow": "3b5c3e8f4adcadaf57217cff98b20e350c7ce7c1f7421086be442eea3e5c3424",
+          "<alloc::raw_vec::RawVecInner<std::alloc::System>>::grow_amortized": "1767d4aa4a91501708c8a237c6766f6e7784326b4a103f78f41ec82c1be66f58",
+          "<std::sys::sync::once::queue::Once>::call": "2112457ca81a3d34e0831b88b016165442c9fe5d4f9e795d4cf0945181351b0e",
+          "std::sys::thread_local::destructors::list::register": "7ff1e70515819e753dabc9cdc2368058f68eeb07660a55154abe5ba403c51aca"
+        },
+        "template_bytes": 6488,
+        "thread": {
+          "arc_layout_helper": "0x10009cc64",
+          "assumptions": [
+            "Ordinary execution of the checked ARM64 windows with valid Arc state and ABI, stable memory and no unmodeled entries or reentry."
+          ],
+          "complete_native_cost_certificate": false,
+          "complete_workspace_certificate": false,
+          "excluded": [
+            "Actual control flow, unwind state, invocation counts and pointer provenance",
+            "Thread names, semaphore and allocator costs, other native calls and stack usage"
+          ],
+          "independent_review": false,
+          "initialized_free_site": "0x100088f4c",
+          "malloc_site": "0x100082190",
+          "per_constructor_reaching_arc_allocation": {
+            "alignment": 8,
+            "header_bytes": 16,
+            "malloc_calls": 1,
+            "malloc_requested_bytes": 56,
+            "payload_bytes": 40,
+            "posix_memalign_calls": 0
+          },
+          "per_slow_drop_entry": {
+            "excluded_pointer": "0xffffffffffffffff",
+            "max_arc_free_calls": 1,
+            "required_previous_weak_count": 1
+          },
+          "production_qualified": false,
+          "thread_new": "0x100082128",
+          "uninitialized_free_site": "0x100088d74",
+          "windows_sha256": {
+            "0x100082128": "9647e5cb04055c38ae8881b5898b4febe4ef27d02e7ec90f0997bceafea4a3b9",
+            "0x100082284": "ead3e7ddafe32f4f04cb04136c1a0917059bee9b8389d9fedf07e9576e1bd70d",
+            "0x100088d50": "b29a1dad829a74edf47a49faa65fb695018c87d11d5742be0a39d071b46bd051",
+            "0x100088eec": "dd64570bbaf28e1255d916528cf7380ec399361246537455b276d87db39b1d4d",
+            "0x10009cc64": "a9ada89af7305c7cf40e71416d1836c5220b496a449857d225fbd8a28ef53aad"
+          }
+        },
+        "wait_callers": [
+          "0x1000a7a2c",
+          "0x1000a7aa8"
+        ]
+      }
+    },
+    "canonical/portable": {
+      "dispatch": {
+        "binary_sha256": "df204ec18bdf45a454ccbdd5154777b6788a6cc2d2027d1fd823a5c2cf3c17fd",
+        "callers": {
+          "fold": {
+            "caller_instructions_through_fill_call": {
+              "0x1000184d0": 26
+            },
+            "constructor_call": "0x10001847c",
+            "normalized_sha256": "4dd18c6077ebeb624f1cd9fe94624d3ba9602571e5392bd8557a17d7554d383a"
+          },
+          "leaf": {
+            "caller_instructions_through_fill_call": {
+              "0x100018ed0": 27,
+              "0x100018f1c": 30,
+              "0x100018f68": 33
+            },
+            "constructor_call": "0x100018e00",
+            "normalized_sha256": "316a717553f02126bdef6c49e63b4c764bfc39f56cdf8319aef2fcc208c6cb29"
+          },
+          "node": {
+            "caller_instructions_through_fill_call": {
+              "0x100019ffc": 23
+            },
+            "constructor_call": "0x100019f84",
+            "normalized_sha256": "0b49c77a8fc4e3a8f12236c75955f2b45cfcd1cfc524d12cc45cb779cd760401"
+          }
+        },
+        "encrypt_target": "0x10001ef98",
+        "graph_sha256": {
+          "verifier": "5ea3b859db613c921053571aa10dd010e67b856171357b97869b9922d5177a41",
+          "worker": "c1ddd52fe6452393d45b54903239ad65258f85daec7cd5e1d925652820db3e6d"
+        },
+        "indirect_fill_sites": [
+          "0x100024de4",
+          "0x100024e58"
+        ],
+        "provider_table": {
+          "alignment": 8,
+          "drop_offset": 0,
+          "encrypt_offset": 24,
+          "size": 960,
+          "unslid_address": "0x100141c18"
+        }
+      },
+      "release": {
+        "additional_worker_sites": [
+          "0x100000958",
+          "0x100000b18"
+        ],
+        "arena_address": "0x10014a7a0",
+        "binary_sha256": "df204ec18bdf45a454ccbdd5154777b6788a6cc2d2027d1fd823a5c2cf3c17fd",
+        "build_record_sha256": "555cd7183351d2c24e7ea584c88d9c09cafa3e782ab4ce55f904ff4683ff55c0",
+        "free_stub": "0x1000aaa14",
+        "graph_sha256": {
+          "verifier/with_landing_pads": "5ea3b859db613c921053571aa10dd010e67b856171357b97869b9922d5177a41",
+          "worker/ordinary": "39ca67c3fa78541e5b88d224d68487ffa84f9fffb66bfea7bde2239593190004",
+          "worker/with_landing_pads": "c1ddd52fe6452393d45b54903239ad65258f85daec7cd5e1d925652820db3e6d"
+        },
+        "guarded_sites": {
+          "0x100000958": {
+            "acquire": "0x1000008fc",
+            "argument": "x19",
+            "bypass": "0x10000095c",
+            "native_transfer": "b",
+            "owner": "core::ptr::drop_glue::<alloc::sync::ArcInner<alloc::boxed::Box<dyn for<'a, 'b> core::ops::function::Fn<(&'a std::panic::PanicHookInfo<'b>,), Output = ()> + core::marker::Send + core::marker::Sync>>>",
+            "range_branch": "0x100000944"
+          },
+          "0x100000b18": {
+            "acquire": "0x100000abc",
+            "argument": "x19",
+            "bypass": "0x100000b1c",
+            "native_transfer": "b",
+            "owner": "core::ptr::drop_glue::<alloc::boxed::Box<dyn core::any::Any + core::marker::Send>>",
+            "range_branch": "0x100000b04"
+          },
+          "0x100000ca8": {
+            "acquire": "0x100000c54",
+            "argument": "x1",
+            "bypass": "0x100000cac",
+            "native_transfer": "b",
+            "owner": "core::ptr::drop_glue::<alloc::raw_vec::RawVec<u8>>",
+            "range_branch": "0x100000c9c"
+          },
+          "0x100001260": {
+            "acquire": "0x100001210",
+            "argument": "x0",
+            "bypass": "0x100001264",
+            "native_transfer": "b",
+            "owner": "__rustc::__rust_dealloc",
+            "range_branch": "0x100001258"
+          },
+          "0x10000141c": {
+            "acquire": "0x1000013cc",
+            "argument": "x20",
+            "bypass": "0x100001428",
+            "native_transfer": "bl",
+            "owner": "__rustc::__rust_realloc",
+            "range_branch": "0x100001414"
+          },
+          "0x100001bb8": {
+            "acquire": "0x100001b68",
+            "argument": "x26",
+            "bypass": "0x100001bc0",
+            "native_transfer": "bl",
+            "owner": "canonical_resource_probe::workspace::worker",
+            "range_branch": "0x100001bb0"
+          },
+          "0x100001cc4": {
+            "acquire": "0x100001c74",
+            "argument": "x24",
+            "bypass": "0x100001ccc",
+            "native_transfer": "bl",
+            "owner": "canonical_resource_probe::workspace::worker",
+            "range_branch": "0x100001cbc"
+          },
+          "0x100001d4c": {
+            "acquire": "0x100001cf8",
+            "argument": "[sp+8]",
+            "bypass": "0x100001d54",
+            "native_transfer": "bl",
+            "owner": "canonical_resource_probe::workspace::worker",
+            "range_branch": "0x100001d44"
+          },
+          "0x100001dc0": {
+            "acquire": "0x100001d70",
+            "argument": "x27",
+            "bypass": "0x100001e04",
+            "native_transfer": "bl",
+            "owner": "canonical_resource_probe::workspace::worker",
+            "range_branch": "0x100001db8"
+          },
+          "0x10000216c": {
+            "acquire": "0x10000211c",
+            "argument": "x0",
+            "bypass": "0x100002170",
+            "native_transfer": "b",
+            "owner": "<alloc::raw_vec::RawVec<iroha_data_model::governance::anonymous_ballot::bytes::CredentialCommitmentV1> as core::ops::drop::Drop>::drop",
+            "range_branch": "0x100002164"
+          },
+          "0x10000246c": {
+            "acquire": "0x10000241c",
+            "argument": "x0",
+            "bypass": "0x100002470",
+            "native_transfer": "b",
+            "owner": "<alloc::raw_vec::RawVec<iroha_data_model::governance::anonymous_ballot::policy::RequiredBodyPolicyV1> as core::ops::drop::Drop>::drop",
+            "range_branch": "0x100002464"
+          },
+          "0x1000025e0": {
+            "acquire": "0x100002594",
+            "argument": "x0",
+            "bypass": "0x1000025e4",
+            "native_transfer": "b",
+            "owner": "<alloc::raw_vec::RawVec<u8> as core::ops::drop::Drop>::drop",
+            "range_branch": "0x1000025dc"
+          },
+          "0x10000272c": {
+            "acquire": "0x1000026dc",
+            "argument": "x0",
+            "bypass": "0x100002730",
+            "native_transfer": "b",
+            "owner": "<alloc::raw_vec::RawVec<u64> as core::ops::drop::Drop>::drop",
+            "range_branch": "0x100002724"
+          },
+          "0x1000030a0": {
+            "acquire": "0x100003054",
+            "argument": "x0",
+            "bypass": "0x1000030a4",
+            "native_transfer": "b",
+            "owner": "<alloc::boxed::Box<dyn for<'a, 'b> core::ops::function::Fn<(&'a std::panic::PanicHookInfo<'b>,), Output = ()> + core::marker::Send + core::marker::Sync> as core::ops::drop::Drop>::drop",
+            "range_branch": "0x10000309c"
+          }
+        },
+        "image_binding_sha256": "a3e641278bd833a1efc1f19568482cdf60c944c52bc4f76c4c5261a6a61d1e79",
+        "stack_audit_sha256": "80756c13543c6d20cc0b82c9de86078ffb7164054b167f043942ba51e4ea5163",
+        "system_drops_outside_guard": {
+          "0x10008a474": "<alloc::sync::Arc<core::mem::maybe_uninit::MaybeUninit<std::thread::thread::Inner>, std::alloc::System>>::drop_slow",
+          "0x10008a64c": "<alloc::sync::Arc<std::thread::thread::Inner, std::alloc::System>>::drop_slow"
+        },
+        "verifier_sites": [
+          "0x100001260",
+          "0x10000141c",
+          "0x10000216c",
+          "0x10000246c",
+          "0x1000025e0",
+          "0x10000272c",
+          "0x10008a474",
+          "0x10008a64c"
+        ],
+        "worker_address": "0x1000018b0",
+        "worker_root": "canonical_resource_probe::workspace::worker"
+      },
+      "runtime": {
+        "binary_sha256": "df204ec18bdf45a454ccbdd5154777b6788a6cc2d2027d1fd823a5c2cf3c17fd",
+        "descriptor_addresses": {
+          "list": "0x100148e10",
+          "observer": "0x100148d38",
+          "registered": "0x100148e28"
+        },
+        "ordinary_conditional_max": {
+          "destructor_capacity": 4,
+          "list_guard_tlv_atexit_calls": 1,
+          "list_malloc_calls": 1,
+          "list_realloc_calls": 0,
+          "list_requested_bytes": 64,
+          "observer_registrations": 1,
+          "once_wait_calls": 0,
+          "thread_new_via_wait": 0
+        },
+        "registration_calls_and_state_tests": {
+          "0x1000644e0": "0x100063ffc",
+          "0x100064a50": "0x100064584",
+          "0x100065a90": "0x1000655cc",
+          "0x100066a74": "0x100066a50"
+        },
+        "runtime_windows_sha256": {
+          "<alloc::raw_vec::RawVecInner<std::alloc::System>>::finish_grow": "3b5c3e8f4adcadaf57217cff98b20e350c7ce7c1f7421086be442eea3e5c3424",
+          "<alloc::raw_vec::RawVecInner<std::alloc::System>>::grow_amortized": "1767d4aa4a91501708c8a237c6766f6e7784326b4a103f78f41ec82c1be66f58",
+          "<std::sys::sync::once::queue::Once>::call": "2112457ca81a3d34e0831b88b016165442c9fe5d4f9e795d4cf0945181351b0e",
+          "std::sys::thread_local::destructors::list::register": "2d60b3e50cb9775d2b27ef721f32e8a2f7f71e79457f9b24bd85f4853aeb35ab"
+        },
+        "template_bytes": 6488,
+        "thread": {
+          "arc_layout_helper": "0x10009e364",
+          "assumptions": [
+            "Ordinary execution of the checked ARM64 windows with valid Arc state and ABI, stable memory and no unmodeled entries or reentry."
+          ],
+          "complete_native_cost_certificate": false,
+          "complete_workspace_certificate": false,
+          "excluded": [
+            "Actual control flow, unwind state, invocation counts and pointer provenance",
+            "Thread names, semaphore and allocator costs, other native calls and stack usage"
+          ],
+          "independent_review": false,
+          "initialized_free_site": "0x10008a64c",
+          "malloc_site": "0x100083890",
+          "per_constructor_reaching_arc_allocation": {
+            "alignment": 8,
+            "header_bytes": 16,
+            "malloc_calls": 1,
+            "malloc_requested_bytes": 56,
+            "payload_bytes": 40,
+            "posix_memalign_calls": 0
+          },
+          "per_slow_drop_entry": {
+            "excluded_pointer": "0xffffffffffffffff",
+            "max_arc_free_calls": 1,
+            "required_previous_weak_count": 1
+          },
+          "production_qualified": false,
+          "thread_new": "0x100083828",
+          "uninitialized_free_site": "0x10008a474",
+          "windows_sha256": {
+            "0x100083828": "9647e5cb04055c38ae8881b5898b4febe4ef27d02e7ec90f0997bceafea4a3b9",
+            "0x100083984": "ead3e7ddafe32f4f04cb04136c1a0917059bee9b8389d9fedf07e9576e1bd70d",
+            "0x10008a450": "b29a1dad829a74edf47a49faa65fb695018c87d11d5742be0a39d071b46bd051",
+            "0x10008a5ec": "06c11eba69a9ea72e22ba425c1428342ed5c6899f682a23ecb1014c84d8a9e36",
+            "0x10009e364": "a9ada89af7305c7cf40e71416d1836c5220b496a449857d225fbd8a28ef53aad"
+          }
+        },
+        "wait_callers": [
+          "0x1000a912c",
+          "0x1000a91a8"
+        ]
+      }
+    },
+    "charged/accel": {
+      "dispatch": {
+        "binary_sha256": "d65c24ad9eaae91e0eadf840ea3646a795e8e05b5818597376ee75d1235544e7",
+        "callers": {
+          "fold": {
+            "caller_instructions_through_fill_call": {
+              "0x1000143d0": 26
+            },
+            "constructor_call": "0x10001437c",
+            "normalized_sha256": "b9b06f7a089f18f5b3259a9aabd3d778d6f5b1f0ba8c3e6b217e9bbaac44db7c"
+          },
+          "leaf": {
+            "caller_instructions_through_fill_call": {
+              "0x1000158d4": 27,
+              "0x100015920": 30,
+              "0x10001596c": 33
+            },
+            "constructor_call": "0x100015804",
+            "normalized_sha256": "316a717553f02126bdef6c49e63b4c764bfc39f56cdf8319aef2fcc208c6cb29"
+          },
+          "node": {
+            "caller_instructions_through_fill_call": {
+              "0x100017980": 26
+            },
+            "constructor_call": "0x1000178f8",
+            "normalized_sha256": "da189f79281116be1507298fc72a28fb0c12a833ff22b85b4eecf445fae5d2cd"
+          }
+        },
+        "encrypt_target": "0x10001e320",
+        "graph_sha256": {
+          "verifier": "261c5ae5ffc5648dd9ec9afb2e4199baefe8e27685a052d1d2817caac02f0018",
+          "worker": "7278ebdf0c89f02bfd24dbda5e75235b5bd27cf4ebe1e1b380327f6e587d5a71"
+        },
+        "indirect_fill_sites": [
+          "0x10001ccf8",
+          "0x10001cd6c"
+        ],
+        "provider_table": {
+          "alignment": 16,
+          "drop_offset": 0,
+          "encrypt_offset": 24,
+          "size": 960,
+          "unslid_address": "0x1000d0e80"
+        }
+      }
+    },
+    "charged/portable": {
+      "dispatch": {
+        "binary_sha256": "d4c014cba41504f0342f73205e98181cc2585196297d7062ff613c92510dfafb",
+        "callers": {
+          "fold": {
+            "caller_instructions_through_fill_call": {
+              "0x100015210": 26
+            },
+            "constructor_call": "0x1000151bc",
+            "normalized_sha256": "4dd18c6077ebeb624f1cd9fe94624d3ba9602571e5392bd8557a17d7554d383a"
+          },
+          "leaf": {
+            "caller_instructions_through_fill_call": {
+              "0x100015c10": 27,
+              "0x100015c5c": 30,
+              "0x100015ca8": 33
+            },
+            "constructor_call": "0x100015b40",
+            "normalized_sha256": "316a717553f02126bdef6c49e63b4c764bfc39f56cdf8319aef2fcc208c6cb29"
+          },
+          "node": {
+            "caller_instructions_through_fill_call": {
+              "0x100016d3c": 23
+            },
+            "constructor_call": "0x100016cc4",
+            "normalized_sha256": "0b49c77a8fc4e3a8f12236c75955f2b45cfcd1cfc524d12cc45cb779cd760401"
+          }
+        },
+        "encrypt_target": "0x10001bcd8",
+        "graph_sha256": {
+          "verifier": "715ff8e40ef3e24aeb29c054b2ca19c7791e6a25a6cb289556058a855c6d8af3",
+          "worker": "4f4c384b1fed1495827475995a6ad1a6431d5c4b8fd21cd2d497b92d591c034c"
+        },
+        "indirect_fill_sites": [
+          "0x100021b24",
+          "0x100021b98"
+        ],
+        "provider_table": {
+          "alignment": 8,
+          "drop_offset": 0,
+          "encrypt_offset": 24,
+          "size": 960,
+          "unslid_address": "0x1000d1a98"
+        }
+      }
+    }
+  }
+}

@@ -109,7 +109,7 @@ public final class NoritoRpcRequestOptions {
     }
 
     public Builder method(final String method) {
-      if (method == null || method.isBlank()) {
+      if (method == null || method.trim().isEmpty()) {
         this.method = DEFAULT_METHOD;
       } else {
         this.method = method.toUpperCase();
@@ -124,6 +124,11 @@ public final class NoritoRpcRequestOptions {
       this.accept = accept;
       this.acceptConfigured = true;
       return this;
+    }
+
+    /** Overrides the Accept header using a named wire-format preference. */
+    public Builder accept(final WireFormatPreference preference) {
+      return accept(Objects.requireNonNull(preference, "preference").acceptHeader());
     }
 
     public NoritoRpcRequestOptions build() {

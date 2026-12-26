@@ -99,6 +99,15 @@ python3 extract_v27_symbols.py
 
 python3 gen_sakura_v27_symbols.py
 ```
+Both generators load the bundled `sora_logo.png`. Set `SS_LOGO_PATH` to use a
+different image with an alpha channel. The procedural renderer and symbol
+extractor use Hiragino Sans GB for the reference glyphs. If the font is
+installed outside Pillow's font search path, set `SS_FONT_PATH` to its file.
+Both generators write their GIFs beside the scripts, where the extractor also
+writes `v27_symbols.npz`. Set `SS_OUT_GIF` for a different GIF destination, and
+pair the extractor's `SS_OUT_NPZ` with the renderer's `SS_SYMBOLS_NPZ` for
+a different symbol file.
+
 Notes:
 - Cells are row‑major 32×32 at 16px, with centers inside radius 243.0.
 - Outer mask is a pixel circle at radius 245.0 (applied after drawing).

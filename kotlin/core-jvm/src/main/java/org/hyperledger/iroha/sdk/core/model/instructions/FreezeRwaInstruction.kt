@@ -11,7 +11,7 @@ class FreezeRwaInstruction private constructor(
     override val kind: InstructionKind = InstructionKind.CUSTOM
 
     constructor(rwaId: String) : this(
-        rwaId = validated(rwaId, "rwaId"),
+        rwaId = requireNonBlankInstructionValue(rwaId, "rwaId"),
         arguments = linkedMapOf(
             "action" to ACTION,
             "rwa" to rwaId,
@@ -29,22 +29,11 @@ class FreezeRwaInstruction private constructor(
     companion object {
         @JvmStatic
         fun fromArguments(arguments: Map<String, String>): FreezeRwaInstruction {
-            val rwaId = require(arguments, "rwa")
+            val rwaId = arguments.requiredArgument("rwa")
             return FreezeRwaInstruction(
                 rwaId = rwaId,
                 arguments = LinkedHashMap(arguments),
             )
-        }
-
-        private fun require(arguments: Map<String, String>, key: String): String {
-            val value = arguments[key]
-            require(!value.isNullOrBlank()) { "Instruction argument '$key' is required" }
-            return value
-        }
-
-        private fun validated(value: String, name: String): String {
-            require(value.isNotBlank()) { "$name must not be blank" }
-            return value
         }
     }
 }

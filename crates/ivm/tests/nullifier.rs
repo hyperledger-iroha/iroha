@@ -1,29 +1,41 @@
-use ivm::{IVM, VMError, host::DefaultHost, syscalls};
-mod common;
+//! Admission regression for the removed invocation-local scalar nullifier number.
+use crate::common;
 use common::assemble_syscalls;
-
+use ivm::{
+    IVM, SyscallPolicy, VMError,
+    host::{DefaultHost, IVMHost, registered_host_syscall_gas_formula},
+    syscalls,
+};
+use ivm_abi::error::VmTrap;
 #[test]
-fn test_use_nullifier_once() {
-    let host = DefaultHost::new();
+fn invocation_local_u64_nullifier_is_rejected_by_abi_v1() {
+    let removed_number = 0xFB;
+    assert!(!syscalls::is_syscall_allowed(
+        SyscallPolicy::AbiV1,
+        removed_number
+    ));
+    assert_eq!(syscalls::registered_syscall_access(removed_number), None);
+    assert_eq!(registered_host_syscall_gas_formula(removed_number), None);
+    assert_eq!(syscalls::syscall_name(removed_number), None);
+    let mut direct_host = DefaultHost::new();
+    let mut direct_vm = IVM::new(u64::MAX);
+    assert!(
+        matches!(direct_host.prepare_syscall(removed_number, direct_vm.syscall_quote()), Err(VMError::Trap(VmTrap::UnknownSyscall(__actual_error_field))) if __actual_error_field == (removed_number))
+    );
+    assert!(
+        matches!(direct_host.syscall(removed_number, &mut direct_vm), Err(VMError::Trap(VmTrap::UnknownSyscall(__actual_error_field))) if __actual_error_field == (removed_number))
+    );
     let mut vm = IVM::new(u64::MAX);
-    vm.set_host(host);
-    let prog = assemble_syscalls(&[syscalls::SYSCALL_USE_NULLIFIER as u8]);
-    vm.load_program(&prog).unwrap();
+    vm.set_host(DefaultHost::new());
+    let program = assemble_syscalls(&[removed_number as u8]);
+    if let Err(error) = vm.load_program(&program) {
+        assert!(
+            matches!(error, VMError::Trap(VmTrap::UnknownSyscall(__actual_error_field)) if __actual_error_field == (removed_number))
+        );
+        return;
+    }
     vm.set_register(10, 123);
-    vm.run().unwrap();
-}
-
-#[test]
-fn test_duplicate_nullifier_fails() {
-    let host = DefaultHost::new();
-    let mut vm = IVM::new(u64::MAX);
-    vm.set_host(host);
-    let prog = assemble_syscalls(&[
-        syscalls::SYSCALL_USE_NULLIFIER as u8,
-        syscalls::SYSCALL_USE_NULLIFIER as u8,
-    ]);
-    vm.load_program(&prog).unwrap();
-    vm.set_register(10, 42);
-    let res = vm.run();
-    assert!(matches!(res, Err(VMError::NullifierAlreadyUsed)));
+    assert!(
+        matches!(vm.run(), Err(VMError::Trap(VmTrap::UnknownSyscall(__actual_error_field))) if __actual_error_field == (removed_number))
+    );
 }

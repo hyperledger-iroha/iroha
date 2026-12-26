@@ -7,39 +7,32 @@
 # - https://github.com/tonistiigi/xx
 # - https://users.rust-lang.org/t/cross-compilation-linux-x86-64-host-aarch64-target/105680
 #
-# FIX: Unresolved issues:
-# - libunwind cryptic message after irohad start
+ARG IROHA_CROSS_XX_IMAGE
+ARG IROHA_CROSS_RUST_IMAGE
+ARG IROHA_CROSS_RUNTIME_IMAGE
 
-FROM --platform=$BUILDPLATFORM tonistiigi/xx AS xx
+FROM --platform=$BUILDPLATFORM ${IROHA_CROSS_XX_IMAGE} AS xx
 
 # NOTE: building on the **host** platform to avoid emulation, which is extremely slow
-FROM --platform=$BUILDPLATFORM rust:alpine as xx-build
+FROM --platform=$BUILDPLATFORM ${IROHA_CROSS_RUST_IMAGE} AS xx-build
 
 WORKDIR /app
 COPY --from=xx / /
 
-# NOTE: `git` for `VERGEN_GIT_SHA`; `clang` for `xx-cargo`;
+# NOTE: `clang` for `xx-cargo`;
 # `clang21-libclang` for bindgen users such as zstd-sys.
 RUN apk add mold git clang clang21-libclang jq
 
-COPY Cargo.toml Cargo.lock rust-toolchain.toml .
-COPY artifacts/poseidon artifacts/poseidon
-COPY crates crates
-COPY data_model data_model
-COPY fixtures fixtures
-COPY integration_tests integration_tests
-COPY mochi mochi
-COPY python python
-COPY tools tools
-COPY vendor vendor
-COPY xtask xtask
+# Use the same filtered context as the native image. Cargo requires
+# all workspace members and path dependencies, and Kagami embeds codec tables.
+COPY . /app/
 # PERF: Cache mounts as in https://github.com/tonistiigi/xx#rust
 #       Using _before_ `ARG TARGETPLATFORM` to re-use between platform jobs
 #       (not sure it works exactly this way, but it is said to be done this way)
 RUN --mount=type=cache,target=/root/.cargo/git/db \
     --mount=type=cache,target=/root/.cargo/registry/cache \
     --mount=type=cache,target=/root/.cargo/registry/index \
-    cargo fetch
+    cargo fetch --locked
 
 # NOTE: rust-src is required for cross-compilation; clippy and rustfmt are
 #       installed for linting and formatting on stable. Cache the rustup and
@@ -75,28 +68,49 @@ RUN --mount=type=cache,target=/root/.cargo/git/db \
     --mount=type=cache,target=/root/.cargo/registry/cache \
     --mount=type=cache,target=/root/.cargo/registry/index \
     --mount=type=cache,target=/app/target \
-    if [ -n "${CARGO_BUILD_JOBS}" ]; then export CARGO_BUILD_JOBS; fi; \
+    set -eu; \
+    test "${#IROHA_GIT_COMMIT_HASH}" -eq 40; \
+    test "${IROHA_GIT_COMMIT_HASH}" = "${VERGEN_GIT_SHA}"; \
+    case "${VERGEN_GIT_SHA}" in *[!0-9a-f]*) exit 1 ;; esac; \
+    cuda_inputs=0; \
+    for input in aes.ptx bitonic_sort.ptx bn254.ptx poseidon.ptx sha256.ptx sha256_leaves.ptx sha256_pairs_reduce.ptx sha3.ptx signature.ptx vector.ptx provenance.v1 provenance.v1.pub provenance.v1.sig; do \
+        if [ ! -e "crates/ivm/cuda/${input}" ] && [ ! -L "crates/ivm/cuda/${input}" ]; then continue; fi; \
+        test -f "crates/ivm/cuda/${input}" && test ! -L "crates/ivm/cuda/${input}" || exit 1; \
+        cuda_inputs=$((cuda_inputs + 1)); \
+    done; \
+    case "$cuda_inputs" in 0|13) ;; *) echo "Incomplete IVM CUDA bundle" >&2; exit 1 ;; esac; \
+    if [ -n "${CARGO_BUILD_JOBS}" ]; then export CARGO_BUILD_JOBS; else unset CARGO_BUILD_JOBS; fi; \
     RUSTFLAGS="${RUSTFLAGS}" mold --run \
-    xx-cargo build ${CARGOFLAGS} \
+    xx-cargo build --locked ${CARGOFLAGS} \
     --target $(xx-cargo --print-target-triple) \
     --profile "${PROFILE}" \
     --features "${FEATURES}" \
     --bins
 
 RUN --mount=type=cache,target=/app/target <<EOF
-  set -ex
+  set -eu
+  test ! -e /app/bins && test ! -L /app/bins || exit 1
   mkdir -p ./bins
   target_triple="$(xx-cargo --print-target-triple)"
+  # Cargo shares the output directories of its built-in profiles.
+  case "${PROFILE}" in
+    dev|test) cargo_target_profile_dir=debug ;;
+    bench) cargo_target_profile_dir=release ;;
+    *) cargo_target_profile_dir="${PROFILE}" ;;
+  esac
   bins="${BINARIES}"
   if [ -z "${bins}" ]; then
-    bins="$(cargo metadata --no-deps --format-version 1 \
-      | jq -r 'if .workspace_metadata and .workspace_metadata.docker_bins then .workspace_metadata.docker_bins[] else empty end')"
+    metadata="$(cargo metadata --locked --no-deps --format-version 1)"
+    bins="$(printf '%s\n' "$metadata" | jq -er '.metadata.docker_bins | arrays | select(length > 0 and (map(type == "string" and test("^[A-Za-z0-9_][A-Za-z0-9_-]*\\z")) | all)) | .[]')"
   fi
-  if [ -z "${bins}" ]; then
-    bins="iroha irohad kagami"
-  fi
-  for bin in ${bins}; do
-    bin_path="./target/${target_triple}/${PROFILE}/${bin}"
+  set -f
+  # Split the validated name list with globbing disabled.
+  # shellcheck disable=SC2086
+  set -- ${bins}
+  test "$#" -gt 0
+  for bin do
+    case "$bin" in ""|-*|*[!A-Za-z0-9_-]*) echo "Invalid binary name" >&2; exit 1 ;; esac
+    bin_path="./target/${target_triple}/${cargo_target_profile_dir}/${bin}"
     xx-verify "${bin_path}"
     mv "${bin_path}" ./bins/
   done
@@ -106,12 +120,12 @@ FROM scratch AS bins
 
 COPY --from=xx-build /app/bins/ /
 
-FROM alpine
+FROM ${IROHA_CROSS_RUNTIME_IMAGE}
 
 COPY --from=xx-build /app/bins/* /usr/local/bin/
 
-# NOTE: jq & curl to support output `kagami swarm`
-RUN apk add jq curl \
+# NOTE: jq & curl support `kagami docker`; bubblewrap isolates attachment parsing.
+RUN apk add jq curl bubblewrap \
   && adduser --disabled-password --gecos '' iroha \
   && mkdir -p /data/iroha /config/iroha \
   && chown -R iroha /data/iroha /config/iroha
@@ -123,4 +137,4 @@ ENV SNAPSHOT_STORE_DIR=/data/iroha/snapshot
 
 VOLUME ["/data/iroha/storage", "/data/iroha/snapshot"]
 
-CMD ["irohad"]
+CMD ["iroha3d"]

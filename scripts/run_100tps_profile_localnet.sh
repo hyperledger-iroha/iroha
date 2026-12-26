@@ -9,11 +9,12 @@ Spin up a 7-peer localnet (permissioned and/or NPoS), drive ~100 TPS of ping
 transactions, and capture a peer0 CPU profile via /debug/pprof/profile.
 
 This wrapper applies conservative queue limits to avoid unbounded RAM growth
-during perf/profiling runs.
+during perf/profiling runs. The script fails when a load run failed or timed out, or
+when no profile was captured; a failed mode stops the script before the next one.
 
 Options:
   --mode <MODE>              permissioned, npos, or both (default: both)
-  --peers <N>                number of peers (default: 7)
+  --peers <N>                exact Sumeragi committee: 4, 7, ..., 31 (default: 7)
   --tps <N>                  target TPS across the whole network (default: 100)
   --duration <SEC>           load duration seconds (default: 120)
   --parallel <N>             total ping parallelism across peers (default: 140)
@@ -27,7 +28,6 @@ Options:
   --load-drain-timeout <SEC> tx_load drain timeout seconds (default: 180)
   --logger-level <LEVEL>     Override logger.level for generated peers (default: warn)
   --logger-filter <SPEC>     Override logger.filter for generated peers
-  --rust-log <LEVEL>         Back-compat alias for --logger-level
   --artifact-base <DIR>      artifact base directory (default: ./artifacts/localnet-100tps-profile)
   --out-base <DIR>           localnet base directory (default: /tmp/iroha-localnet-100tps)
   --base-api-port-perm <N>   permissioned base API port (default: 29080)
@@ -149,10 +149,6 @@ while [[ $# -gt 0 ]]; do
       ;;
     --logger-filter)
       LOGGER_FILTER="$2"
-      shift 2
-      ;;
-    --rust-log)
-      LOGGER_LEVEL="$2"
       shift 2
       ;;
     --artifact-base)
@@ -306,16 +302,14 @@ if [[ "$USE_CARGO_FAST" == true ]]; then
     DEPLOY_ARGS+=(--fast-no-incremental)
     cargo_runner+=("--no-incremental")
   fi
+  cargo_runner+=(--)
   echo "[localnet-100tps] using scripts/cargo_fast.sh for cargo commands"
 elif [[ "$FAST_ZERO_DEBUG" == true || "$FAST_NO_INCREMENTAL" == true ]]; then
   echo "--fast-zero-debug and --fast-no-incremental require --fast" >&2
   exit 2
 fi
 
-if [[ -n "${TARGET_DIR}" ]]; then
-  export CARGO_TARGET_DIR="$(resolve_dir "${TARGET_DIR}")"
-fi
-target_root="$(resolve_dir "${CARGO_TARGET_DIR:-target}")"
+target_root="$(resolve_dir "${TARGET_DIR:-${CARGO_TARGET_DIR:-target}}")"
 export CARGO_TARGET_DIR="${target_root}"
 DEPLOY_ARGS+=(--target-dir "${target_root}")
 CLI_BIN="${target_root}/${PROFILE}/$(bin_name "iroha")"
@@ -326,17 +320,17 @@ if [[ "$PROFILE" == "release" ]]; then
 fi
 
 PPROF_TARGET_DIR="${target_root}/pprof"
-PPROF_IROHAD_BIN="${PPROF_TARGET_DIR}/release/irohad"
+PPROF_IROHAD_BIN="${PPROF_TARGET_DIR}/release/iroha3d"
 if [[ "$PROFILE" != "release" ]]; then
-  PPROF_IROHAD_BIN="${PPROF_TARGET_DIR}/debug/irohad"
+  PPROF_IROHAD_BIN="${PPROF_TARGET_DIR}/debug/iroha3d"
 fi
 
 echo "Building irohad with profiling endpoint ($PROFILE)..."
 mkdir -p "$PPROF_TARGET_DIR"
 if [[ "$PROFILE" == "release" ]]; then
-  (cd "$IROHA_DIR" && CARGO_TARGET_DIR="$PPROF_TARGET_DIR" "${cargo_runner[@]}" -- build --release -p irohad --features profiling-endpoint)
+  (cd "$IROHA_DIR" && CARGO_TARGET_DIR="$PPROF_TARGET_DIR" "${cargo_runner[@]}" build --locked --release -p irohad --bin iroha3d --features profiling-endpoint)
 else
-  (cd "$IROHA_DIR" && CARGO_TARGET_DIR="$PPROF_TARGET_DIR" "${cargo_runner[@]}" -- build -p irohad --features profiling-endpoint)
+  (cd "$IROHA_DIR" && CARGO_TARGET_DIR="$PPROF_TARGET_DIR" "${cargo_runner[@]}" build --locked -p irohad --bin iroha3d --features profiling-endpoint)
 fi
 
 DEPLOY_ENV=()
@@ -346,31 +340,40 @@ if [[ "${AUTO_SKIP_BUILD}" == true ]] \
   DEPLOY_ENV+=(SKIP_TOOL_BUILD=true)
 fi
 
+pid_is_running() {
+  local pid="$1"
+
+  [[ "$pid" =~ ^[0-9]+$ ]] || return 1
+  command -v ps >/dev/null 2>&1 || return 0
+  ps -p "$pid" -o pid= >/dev/null 2>&1
+}
+
 wait_for_pid_with_timeout() {
   local pid="$1"
   local timeout="$2"
   local label="$3"
   local started_at now
   started_at="$(date +%s)"
-  while kill -0 "$pid" 2>/dev/null; do
+  while pid_is_running "$pid"; do
     now="$(date +%s)"
     if (( now - started_at >= timeout )); then
       echo "Warning: ${label} exceeded ${timeout}s; terminating pid ${pid}" >&2
       kill -TERM "$pid" 2>/dev/null || true
       sleep 5
-      if kill -0 "$pid" 2>/dev/null; then
-        kill -KILL "$pid" 2>/dev/null || true
+      if pid_is_running "$pid"; then
+        echo "Warning: ${label} pid ${pid} is still running after TERM; leaving it visible" >&2
+        return 124
       fi
       wait "$pid" || true
       return 124
     fi
     sleep 1
   done
-  wait "$pid" || true
-  return 0
+  # The process has ended: its exit status is the result.
+  wait "$pid"
 }
 
-run_mode() {
+run_mode() (
   local label="$1"
   local consensus_mode="$2"
   local out_dir="$3"
@@ -384,7 +387,7 @@ run_mode() {
   mkdir -p "$artifact_dir"
 
   local started=0
-  trap 'if [[ "$started" -eq 1 && -f "${out_dir}/stop.sh" ]]; then (cd "$out_dir" && ./stop.sh) || true; fi' RETURN
+  trap 'if [[ "$started" -eq 1 && -f "${out_dir}/stop.sh" ]]; then (cd "$out_dir" && ./stop.sh) || true; fi' EXIT
 
   echo ""
   echo "=== ${label} localnet (${PEERS} peers, ~${TPS} TPS, ${DURATION}s) ==="
@@ -398,10 +401,8 @@ run_mode() {
     --out-dir "$out_dir"
     --peers "$PEERS"
     --seed "$seed"
-    --build-line iroha3
     --consensus-mode "$consensus_mode"
-    --block-time-ms 1000
-    --commit-time-ms 1000
+    --block-cadence-ms 1000
     --queue-capacity "$QUEUE_CAPACITY"
     --queue-ttl-ms "$QUEUE_TTL_MS"
     --base-api-port "$base_api_port"
@@ -409,7 +410,6 @@ run_mode() {
     --timeout "$LOCALNET_TIMEOUT"
     "${logger_args[@]}"
     --force
-    --skip-asset-register
     "${DEPLOY_ARGS[@]}"
   )
   if [[ ${#PROFILE_ARGS[@]} -gt 0 ]]; then
@@ -468,17 +468,22 @@ run_mode() {
 
   sleep 10
 
+  local failed=0
   local pprof_out="${artifact_dir}/pprof_peer0.pb.gz"
   echo "Capturing CPU profile (${PPROF_SECONDS}s) ..."
-  if curl -fsS -m "$((PPROF_SECONDS + 60))" "$pprof_url" >"$pprof_out"; then
+  if curl -fsS -m "$((PPROF_SECONDS + 60))" "$pprof_url" >"$pprof_out" && [[ -s "$pprof_out" ]]; then
     echo "Saved profile: ${pprof_out}"
   else
-    echo "Warning: failed to capture pprof profile from ${pprof_url}" >&2
+    echo "Error: no pprof profile was captured from ${pprof_url}" >&2
     rm -f "$pprof_out"
+    failed=1
   fi
 
-  if ! wait_for_pid_with_timeout "$load_pid" "$load_timeout" "tx_load (${label})"; then
-    echo "Warning: tx_load did not finish cleanly for ${label}; see ${tx_log}" >&2
+  local load_status=0
+  wait_for_pid_with_timeout "$load_pid" "$load_timeout" "tx_load (${label})" || load_status=$?
+  if [[ "$load_status" -ne 0 ]]; then
+    echo "Error: tx_load failed for ${label} (status ${load_status}); see ${tx_log}" >&2
+    failed=1
   fi
 
   # Copy the first peer log for quick inspection (others can be huge).
@@ -486,8 +491,8 @@ run_mode() {
     cp "${out_dir}/peer0.log" "${artifact_dir}/peer0.log"
   fi
 
-  (cd "$out_dir" && ./stop.sh) || true
-}
+  exit "$failed"
+)
 
 if [[ "$MODE" == "permissioned" || "$MODE" == "both" ]]; then
   run_mode "permissioned" "permissioned" "${OUT_BASE}-permissioned" \

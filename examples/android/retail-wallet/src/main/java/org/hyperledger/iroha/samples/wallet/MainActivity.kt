@@ -11,13 +11,11 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.observe
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.android.material.textfield.TextInputEditText
-import com.google.zxing.BarcodeFormat
-import com.google.zxing.qrcode.QRCodeWriter
 import java.time.Duration
 import org.hyperledger.iroha.samples.wallet.databinding.ActivityMainBinding
 
 /**
- * Retail wallet placeholder that will eventually exercise offline envelopes and recovery flows.
+ * Retail wallet sample that previews offline envelopes, policy controls, and recovery evidence.
  */
 class MainActivity : AppCompatActivity() {
 
@@ -48,11 +46,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         viewModel.address.observe(this) { address ->
-            binding.addressDomainHint.text = if (address.implicitDefault) {
-                getString(R.string.wallet_address_default_note, address.defaultDomain)
-            } else {
-                getString(R.string.wallet_address_domain_note, address.defaultDomain)
-            }
+            binding.addressCanonicalHint.text = getString(R.string.wallet_address_canonical_note)
             binding.addressI105Label.text =
                 getString(R.string.wallet_address_i105_label, address.networkPrefix)
             binding.addressI105Value.text = address.i105
@@ -337,7 +331,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun generateQrBitmap(content: String, size: Int = 512): Bitmap? {
         return try {
-            val bitMatrix = QRCodeWriter().encode(content, BarcodeFormat.QR_CODE, size, size)
+            val bitMatrix = accountQrMatrix(content, size)
             val pixels = IntArray(size * size)
             for (y in 0 until size) {
                 for (x in 0 until size) {

@@ -1,77 +1,98 @@
-#![allow(clippy::all, clippy::pedantic, clippy::nursery, clippy::restriction)]
 //! Torii handler test for zk vote tally convenience endpoint.
-#![cfg(all(
-    feature = "halo2-dev-tests",
-    any(feature = "zk-halo2", feature = "zk-halo2-ipa")
-))]
-use std::{sync::Arc, time::Duration};
-
+#![cfg(feature = "app_api")]
 use axum::{extract::State, response::IntoResponse};
 use http_body_util::BodyExt as _;
 use iroha_core::{
-    kura::Kura,
-    query::store::LiveQueryStore,
-    state::{State as CoreState, World, WorldReadOnly as _},
+    smartcontracts::Execute,
+    state::{World, WorldReadOnly as _},
 };
+use iroha_core_zk::{hash_vk, test_utils::native_confidential_fixture_envelope};
 use iroha_data_model::prelude::*;
-use iroha_data_model::{isi::Grant, isi::verifying_keys, permission::Permission};
+use iroha_data_model::{
+    confidential::ConfidentialStatus,
+    isi::Grant,
+    isi::verifying_keys,
+    permission::Permission,
+    proof::{VerifyingKeyId, VerifyingKeyRecord},
+    zk::BackendTag,
+};
 use iroha_primitives::json::Json;
 use iroha_torii::{NoritoJson, ZkVoteGetTallyRequestDto, handle_v1_zk_vote_tally};
-use nonzero_ext::nonzero;
-
-#[path = "../../iroha_core/tests/zk_testkit.rs"]
-mod zk_testkit;
-
+use mv::storage::StorageReadOnly as _;
+use std::time::Duration;
 const ACCOUNT_SIGNATORY: &str =
     "ed0120CE7FA46C9DCE7EA4B125E2E36BDB63EA33073E7590AC92816AE1E861B7048B03";
-
+const TALLY_FIXTURE_BACKEND: &str = "pipa-r/pasta";
+const TALLY_FIXTURE_CIRCUIT_ID: &str =
+    iroha_core_zk::confidential_v2::CONFIDENTIAL_TRANSFER_V2_CIRCUIT_ID;
+// Component-only handler dispatch; the query below receives its own real finalized source.
+fn execute_tally_component(
+    state: &mut iroha_core::state::StateTransaction<'_, '_>,
+    authority: &AccountId,
+    instruction: &InstructionBox,
+) -> Result<(), iroha_data_model::isi::error::InstructionExecutionError> {
+    macro_rules! run {
+        ($($ty:ty),+ $(,)?) => {
+            $(if let Some(value) = instruction.as_any().downcast_ref::<$ty>() {
+                return value.clone().execute(authority, state);
+            })+
+        };
+    }
+    run!(
+        iroha_data_model::isi::RegisterBox,
+        iroha_data_model::isi::GrantBox,
+        verifying_keys::RegisterVerifyingKey,
+        iroha_data_model::isi::zk::CreateElection,
+        iroha_data_model::isi::zk::FinalizeElection,
+    );
+    panic!("instruction outside tally component fixture")
+}
 #[tokio::test]
 async fn vote_tally_handler_returns_finalized_tally() {
-    // Build minimal state
-    let kura = Kura::blank_kura_for_testing();
-    let query = LiveQueryStore::start_test();
-    let mut core_state = CoreState::new_for_testing(World::new(), kura, query);
-    core_state.zk.halo2.enabled = true;
-    core_state.zk.verify_timeout = Duration::ZERO;
-    let state = Arc::new(core_state);
-
-    // Seed one finalized election via ISIs
-    let header = iroha_data_model::block::BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-    let mut block = state.block(header);
-    let mut stx = block.transaction();
+    // Account registration needs the crypto policy that authenticated genesis initializes,
+    // so seed the components on top of an original signed genesis.
+    let mut zk = iroha_core::state::default_zk_config();
+    zk.pipa_r.enabled = true;
+    zk.verify_timeout = Duration::ZERO;
+    let mut config = iroha_core::sumeragi::test_chain::TestChainConfig::new(World::new(), 1_000);
+    config.zk = Some(zk);
+    let chain = iroha_core::sumeragi::test_chain::CertifiedTestChain::start(config)
+        .expect("original tally query genesis");
     let eid = "election-alpha".to_string();
-    let owner_domain: DomainId = DomainId::try_new("zkd", "universal").expect("domain");
-    let owner = AccountId::new(
-        &owner,
-        InstructionBox::from(Register::domain(Domain::new(owner_domain))),
-    )
-    .expect("register owner domain");
-    stx.world
-        .executor()
-        .clone()
-        .execute_instruction(
-            &mut stx,
+    // Seed one finalized election via ISIs
+    chain.setup_world_at(2_000, |stx| {
+        let owner = AccountId::new(ACCOUNT_SIGNATORY.parse().expect("public key"));
+        execute_tally_component(
+            stx,
             &owner,
-            InstructionBox::from(Register::account(NewAccount::new(owner.clone()))),
+            &InstructionBox::from(Register::account(Account::new(owner.clone()))),
         )
         .expect("register owner account");
-    let bundle = zk_testkit::add2inst_public_bundle(7, 2);
-    let backend = bundle.backend;
-    let vk_id = bundle.vk_id.clone();
-    let proof_box =
-        iroha_data_model::proof::ProofBox::new(backend.into(), bundle.proof_bytes.clone());
-    let vk_inline = bundle
-        .vk_record
-        .key
-        .clone()
-        .expect("vote tally bundle must include inline VK");
-    stx.world
-        .executor()
-        .clone()
-        .execute_instruction(
-            &mut stx,
+        let fixture = native_confidential_fixture_envelope();
+        let vk_box = fixture
+            .vk_box(TALLY_FIXTURE_BACKEND)
+            .expect("actual native key");
+        let vk_commitment = hash_vk(&vk_box);
+        let vk_id = VerifyingKeyId::new(TALLY_FIXTURE_BACKEND, "tally_current");
+        let mut vk_record = VerifyingKeyRecord::new(
+            1,
+            TALLY_FIXTURE_CIRCUIT_ID,
+            BackendTag::NativePipaRPasta,
+            "vesta",
+            fixture.schema_hash,
+            vk_commitment,
+        );
+        vk_record.vk_len = u32::try_from(vk_box.bytes.len()).expect("VK length fits u32");
+        vk_record.max_proof_bytes =
+            u32::try_from(fixture.proof_bytes.len()).expect("proof length fits u32");
+        vk_record.gas_schedule_id = Some("native_pipa_r_default".into());
+        vk_record.key = Some(vk_box.clone());
+        vk_record.status = ConfidentialStatus::Active;
+        let proof_box = fixture.proof_box(TALLY_FIXTURE_BACKEND);
+        execute_tally_component(
+            stx,
             &owner,
-            InstructionBox::from(Grant::account_permission(
+            &InstructionBox::from(Grant::account_permission(
                 Permission::new(
                     "CanManageParliament".parse().expect("permission id"),
                     Json::new(()),
@@ -80,13 +101,10 @@ async fn vote_tally_handler_returns_finalized_tally() {
             )),
         )
         .expect("grant CanManageParliament");
-    stx.world
-        .executor()
-        .clone()
-        .execute_instruction(
-            &mut stx,
+        execute_tally_component(
+            stx,
             &owner,
-            InstructionBox::from(Grant::account_permission(
+            &InstructionBox::from(Grant::account_permission(
                 Permission::new(
                     "CanEnactGovernance".parse().expect("permission id"),
                     Json::new(()),
@@ -95,15 +113,17 @@ async fn vote_tally_handler_returns_finalized_tally() {
             )),
         )
         .expect("grant CanEnactGovernance");
-    let report = iroha_core::zk::verify_backend_with_timing(backend, &proof_box, Some(&vk_inline));
-    assert!(report.ok, "vote tally proof must verify: {report:?}");
-    stx.world
-        .executor()
-        .clone()
-        .execute_instruction(
-            &mut stx,
+        let report = iroha_core_zk::verify_backend_with_timing(
+            TALLY_FIXTURE_BACKEND,
+            &proof_box,
+            Some(&vk_box),
+        )
+        .expect("completed verification fixture");
+        assert!(report.ok, "vote tally proof must verify: {report:?}");
+        execute_tally_component(
+            stx,
             &owner,
-            InstructionBox::from(Grant::account_permission(
+            &InstructionBox::from(Grant::account_permission(
                 Permission::new(
                     "CanManageVerifyingKeys"
                         .parse()
@@ -114,51 +134,65 @@ async fn vote_tally_handler_returns_finalized_tally() {
             )),
         )
         .expect("grant CanManageVerifyingKeys");
-    stx.world
-        .executor()
-        .clone()
-        .execute_instruction(
-            &mut stx,
+        execute_tally_component(
+            stx,
             &owner,
-            verifying_keys::RegisterVerifyingKey {
+            &verifying_keys::RegisterVerifyingKey {
                 id: vk_id.clone(),
-                record: bundle.vk_record.clone(),
+                record: vk_record,
             }
             .into(),
         )
         .expect("register vote/tally verifying key");
-    let create = iroha_data_model::isi::zk::CreateElection {
-        election_id: eid.clone(),
-        options: 2,
-        eligible_root: [0u8; 32],
-        start_ts: 0,
-        end_ts: 0,
-        vk_ballot: vk_id.clone(),
-        vk_tally: vk_id.clone(),
-        domain_tag: "ballot-domain".to_string(),
-    };
-    stx.world
-        .executor()
-        .clone()
-        .execute_instruction(&mut stx, &owner, InstructionBox::from(create))
-        .unwrap();
-    let finalize = iroha_data_model::isi::zk::FinalizeElection {
-        election_id: eid.clone(),
-        tally: vec![7, 2],
-        tally_proof: iroha_data_model::proof::ProofAttachment::new_inline(
-            backend.into(),
-            proof_box,
-            vk_inline,
-        ),
-    };
-    stx.world
-        .executor()
-        .clone()
-        .execute_instruction(&mut stx, &owner, InstructionBox::from(finalize))
-        .unwrap();
-    stx.apply();
-    block.commit().expect("commit block");
-
+        let create = iroha_data_model::isi::zk::CreateElection {
+            election_id: eid.clone(),
+            options: 2,
+            eligible_root: [0u8; 32],
+            start_ts: 0,
+            end_ts: 0,
+            vk_ballot: vk_id.clone(),
+            vk_tally: vk_id.clone(),
+            domain_tag: "ballot-domain".to_string(),
+        };
+        let error = execute_tally_component(stx, &owner, &InstructionBox::from(create))
+            .expect_err("generic native proof cannot create a governance election");
+        assert!(
+            format!("{error:?}").contains("not qualified")
+                || format!("{error:?}").contains("circuit mismatch")
+        );
+        assert!(stx.world.elections().get(&eid).is_none());
+        let finalize = iroha_data_model::isi::zk::FinalizeElection {
+            election_id: eid.clone(),
+            tally: vec![5, 8],
+            tally_proof: iroha_data_model::proof::ProofAttachment::new_ref(
+                TALLY_FIXTURE_BACKEND.into(),
+                proof_box,
+                vk_id.clone(),
+            ),
+        };
+        execute_tally_component(stx, &owner, &InstructionBox::from(finalize))
+            .expect_err("generic native proof cannot finalize a governance election");
+        assert!(stx.world.elections().get(&eid).is_none());
+        // The remaining assertions test query serialization over an explicitly synthetic
+        // finalized row. No proof, authority or production governance qualification is inferred.
+        stx.world.elections_mut().insert(
+            eid.clone(),
+            iroha_core::state::ElectionState {
+                options: 2,
+                finalized: true,
+                tally: vec![5, 8],
+                ..iroha_core::state::ElectionState::default()
+            },
+        );
+    });
+    let state = chain.state().clone();
+    let expected_view = state.view();
+    let expected_height = u64::try_from(expected_view.height()).expect("height fits u64");
+    let expected_hash = expected_view
+        .latest_block_hash()
+        .map(|hash| hex::encode(hash.as_ref()))
+        .expect("committed block hash");
+    drop(expected_view);
     // Call Torii handler directly
     let req = ZkVoteGetTallyRequestDto {
         election_id: eid.clone(),
@@ -179,11 +213,45 @@ async fn vote_tally_handler_returns_finalized_tally() {
         v.get("finalized").and_then(norito::json::Value::as_bool),
         Some(true)
     );
+    assert_eq!(
+        v.get("evaluated_block_height")
+            .and_then(norito::json::Value::as_u64),
+        Some(expected_height)
+    );
+    assert_eq!(
+        v.get("evaluated_block_hash")
+            .and_then(norito::json::Value::as_str),
+        Some(expected_hash.as_str())
+    );
     let tally = v
         .get("tally")
         .and_then(|x| x.as_array())
         .cloned()
         .unwrap_or_default();
     let ints: Vec<u64> = tally.into_iter().filter_map(|x| x.as_u64()).collect();
-    assert_eq!(ints, vec![7, 2]);
+    assert_eq!(ints, vec![5, 8]);
+    let norito_response = handle_v1_zk_vote_tally(
+        State(state),
+        Some(http::HeaderValue::from_static("application/x-norito")),
+        NoritoJson(ZkVoteGetTallyRequestDto { election_id: eid }),
+    )
+    .await
+    .expect("Norito handler response")
+    .into_response();
+    assert_eq!(
+        norito_response.headers().get(http::header::CONTENT_TYPE),
+        Some(&http::HeaderValue::from_static("application/x-norito"))
+    );
+    let bytes = norito_response
+        .into_body()
+        .collect()
+        .await
+        .expect("read Norito body")
+        .to_bytes();
+    let decoded: iroha_torii::ZkVoteGetTallyResponseDto =
+        norito::decode_from_bytes(&bytes).expect("decode Norito tally response");
+    assert_eq!(decoded.evaluated_block_height, expected_height);
+    assert_eq!(decoded.evaluated_block_hash, expected_hash);
+    assert!(decoded.finalized);
+    assert_eq!(decoded.tally, vec![5, 8]);
 }

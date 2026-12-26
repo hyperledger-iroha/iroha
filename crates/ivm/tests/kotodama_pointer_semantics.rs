@@ -1,17 +1,22 @@
 //! Kotodama pointer-type semantic restrictions: ensure pointer constructors
 //! cannot be used as integers in arithmetic.
-
-use ivm::kotodama::{parser::parse, semantic};
-
+use kotodama_lang::{compiler::Compiler, i18n::Language};
 #[test]
 fn pointer_cannot_participate_in_arithmetic() {
     let src = r#"
-        fn main() {
-            let k = name("cursor");
+        seiyaku InvalidPointerArithmetic {
+        view fn main() authorize(anyone) {
+            let k = Name::parse("cursor");
             let a = k + 1; // invalid: Name is not int
         }
+        }
     "#;
-    let ast = parse(src).expect("parse");
-    let err = semantic::analyze(&ast).expect_err("analyze should reject pointer arithmetic");
-    assert!(err.message.contains("expects int"));
+    let error = Compiler::new_with_language(Language::English)
+        .compile_source(src)
+        .expect_err("compile should reject pointer arithmetic");
+    assert!(
+        error.contains("error[K2003]")
+            && error.contains("operator `+` is not defined for `Name` and `int`"),
+        "unexpected pointer arithmetic diagnostic: {error}"
+    );
 }

@@ -1,0 +1,1868 @@
+{
+  "chain_discriminant": 753,
+  "negative": [
+    {
+      "account_id_frame_hex": "4e525430000060e81473aed0a1276f1c5776d0f69c38003a00000000000000fb7e177de6862e35003200000000000000050103d2674a3db48ec166e983756ff5fa1897048039a547c357bef49b83987d622207b6586b9168d19cde5f44f4a61e3ea8",
+      "account_id_payload_hex": "3200000000000000050103d2674a3db48ec166e983756ff5fa1897048039a547c357bef49b83987d622207b6586b9168d19cde5f44f4a61e3ea8",
+      "layout_flags": 0,
+      "name": "reserved-bit"
+    },
+    {
+      "account_id_frame_hex": "4e525430000060e81473aed0a1276f1c5776d0f69c38003a000000000000000765ef02cc6f1da20032000000000000001c0103d2674a3db48ec166e983756ff5fa1897048039a547c357bef49b83987d622207b6586b9168d19cde5f44f4a61e3ea8",
+      "account_id_payload_hex": "32000000000000001c0103d2674a3db48ec166e983756ff5fa1897048039a547c357bef49b83987d622207b6586b9168d19cde5f44f4a61e3ea8",
+      "layout_flags": 0,
+      "name": "unknown-class"
+    },
+    {
+      "account_id_frame_hex": "4e525430000060e81473aed0a1276f1c5776d0f69c38003a000000000000000ddf86b6d454c0c5003200000000000000240103d2674a3db48ec166e983756ff5fa1897048039a547c357bef49b83987d622207b6586b9168d19cde5f44f4a61e3ea8",
+      "account_id_payload_hex": "3200000000000000240103d2674a3db48ec166e983756ff5fa1897048039a547c357bef49b83987d622207b6586b9168d19cde5f44f4a61e3ea8",
+      "layout_flags": 0,
+      "name": "unknown-version"
+    },
+    {
+      "account_id_frame_hex": "4e525430000060e81473aed0a1276f1c5776d0f69c38003a00000000000000ac3c539e7b559a56003200000000000000060103d2674a3db48ec166e983756ff5fa1897048039a547c357bef49b83987d622207b6586b9168d19cde5f44f4a61e3ea8",
+      "account_id_payload_hex": "3200000000000000060103d2674a3db48ec166e983756ff5fa1897048039a547c357bef49b83987d622207b6586b9168d19cde5f44f4a61e3ea8",
+      "layout_flags": 0,
+      "name": "wrong-normalization"
+    },
+    {
+      "account_id_frame_hex": "4e525430000060e81473aed0a1276f1c5776d0f69c38003a00000000000000fac47f350f9134d3003200000000000000040003d2674a3db48ec166e983756ff5fa1897048039a547c357bef49b83987d622207b6586b9168d19cde5f44f4a61e3ea8",
+      "account_id_payload_hex": "3200000000000000040003d2674a3db48ec166e983756ff5fa1897048039a547c357bef49b83987d622207b6586b9168d19cde5f44f4a61e3ea8",
+      "layout_flags": 0,
+      "name": "single-without-curve"
+    },
+    {
+      "account_id_frame_hex": "4e525430000060e81473aed0a1276f1c5776d0f69c38003a00000000000000dbafc47a1c13f88d0032000000000000000c0103d2674a3db48ec166e983756ff5fa1897048039a547c357bef49b83987d622207b6586b9168d19cde5f44f4a61e3ea8",
+      "account_id_payload_hex": "32000000000000000c0103d2674a3db48ec166e983756ff5fa1897048039a547c357bef49b83987d622207b6586b9168d19cde5f44f4a61e3ea8",
+      "layout_flags": 0,
+      "name": "multisig-with-curve"
+    },
+    {
+      "account_id_frame_hex": "4e525430000060e81473aed0a1276f1c5776d0f69c38003a000000000000006980fa3ea4d1efb5003200000000000000140103d2674a3db48ec166e983756ff5fa1897048039a547c357bef49b83987d622207b6586b9168d19cde5f44f4a61e3ea8",
+      "account_id_payload_hex": "3200000000000000140103d2674a3db48ec166e983756ff5fa1897048039a547c357bef49b83987d622207b6586b9168d19cde5f44f4a61e3ea8",
+      "layout_flags": 0,
+      "name": "protocol-with-curve"
+    }
+  ],
+  "positive": [
+    {
+      "account_id_frame_hex": "4e525430000060e81473aed0a1276f1c5776d0f69c38003a00000000000000b54ad14674ad0a9a003200000000000000040103d2674a3db48ec166e983756ff5fa1897048039a547c357bef49b83987d622207b6586b9168d19cde5f44f4a61e3ea8",
+      "account_id_payload_hex": "3200000000000000040103d2674a3db48ec166e983756ff5fa1897048039a547c357bef49b83987d622207b6586b9168d19cde5f44f4a61e3ea8",
+      "canonical_address_hex": "040103d2674a3db48ec166e983756ff5fa1897048039a547c357bef49b83987d622207b6586b9168d19cde5f44f4a61e3ea8",
+      "i105": "soraQﾏｾﾛeﾓX1tYｳGQｺﾓCｦPﾗﾏ5ﾑﾂTgVﾊ6HzCvﾍﾋｳu1cVgﾛBKsnCiTﾍrehXｺLFTwﾚY61YBW",
+      "layout_flags": 0,
+      "name": "ed25519",
+      "policy": null,
+      "public_key_hex": "5f7cbf9a659cf123009e5b0c2cc0285dfa5ed76bedae07cd281af72706be9536"
+    },
+    {
+      "account_id_frame_hex": "4e525430000060e81473aed0a1276f1c5776d0f69c38003a00000000000000670c2b30868fba5e0032000000000000000404118b7259d4c99a591bbb04e8a40ffa3dc5e4e6d4b4f58f3894cd48723df90371d4ae862444c14fb0d83b05d6c08def62",
+      "account_id_payload_hex": "32000000000000000404118b7259d4c99a591bbb04e8a40ffa3dc5e4e6d4b4f58f3894cd48723df90371d4ae862444c14fb0d83b05d6c08def62",
+      "canonical_address_hex": "0404118b7259d4c99a591bbb04e8a40ffa3dc5e4e6d4b4f58f3894cd48723df90371d4ae862444c14fb0d83b05d6c08def62",
+      "i105": "soraQｷovmｱｾﾋｿﾐqｱHﾌvﾎﾆ6BaSSrAｺｽJvﾅﾎxPLｲﾈ9kUGｶMﾋｱﾊFﾊｦRhMzﾇ2bﾓﾕqﾑヱUXA46Y",
+      "layout_flags": 0,
+      "name": "secp256k1",
+      "policy": null,
+      "public_key_hex": "023bc4de092ab5c71e14c75d75c5dec2e0ac0c2db8ec0280bec3b062f106457a25"
+    },
+    {
+      "account_id_frame_hex": "4e525430000060e81473aed0a1276f1c5776d0f69c38003a00000000000000a3d16eaf0fef543900320000000000000004034e800d960a4a2b82a04fef1bfa2f6c29fb7fa55cb44fa9d986304069e1e73b5054d8b3b87fe6a28c9b2c4b94f80fffb5",
+      "account_id_payload_hex": "320000000000000004034e800d960a4a2b82a04fef1bfa2f6c29fb7fa55cb44fa9d986304069e1e73b5054d8b3b87fe6a28c9b2c4b94f80fffb5",
+      "canonical_address_hex": "04034e800d960a4a2b82a04fef1bfa2f6c29fb7fa55cb44fa9d986304069e1e73b5054d8b3b87fe6a28c9b2c4b94f80fffb5",
+      "i105": "soraQｱﾆHｳkｻKcﾖｸ7EhP8i7hﾃｳAﾛRﾔnwrjｽ5ｺﾀTXﾋｻoﾌｲﾑﾄVLxﾌMﾀPsVpxﾊs5E4ﾀ1HA6TQ",
+      "layout_flags": 0,
+      "name": "bls_normal",
+      "policy": null,
+      "public_key_hex": "a553866a91362d7db496c882d4b803e769a59f0220150d4693eb80ca89ca4fec88fccfa52b89b3f12983a77e48cb62ba"
+    },
+    {
+      "account_id_frame_hex": "4e525430000060e81473aed0a1276f1c5776d0f69c38003a00000000000000ab5028018e4d3ce8003200000000000000040532cf9efe8dc5433c3ffe9494061f20e3522f3a4e96eb1629d49d2d4521e5058865df62bbb48e54efaeb8adffcd0a090c",
+      "account_id_payload_hex": "3200000000000000040532cf9efe8dc5433c3ffe9494061f20e3522f3a4e96eb1629d49d2d4521e5058865df62bbb48e54efaeb8adffcd0a090c",
+      "canonical_address_hex": "040532cf9efe8dc5433c3ffe9494061f20e3522f3a4e96eb1629d49d2d4521e5058865df62bbb48e54efaeb8adffcd0a090c",
+      "i105": "soraQﾐNQｸﾉorｷｽヱﾛﾋeﾋSｾYBxﾈDHｺﾈgﾎmQﾉjR1ﾌﾌqkﾗFbXｼﾛﾓvｦｱtﾂRaWﾅｴﾕﾋﾚ4JASPEEJ",
+      "layout_flags": 0,
+      "name": "bls_small",
+      "policy": null,
+      "public_key_hex": "8ac27b9e14c70088a63e8af01064351d26f1d5e9ddc5a951e5bd051030528db542d7f3eacccac2b93c8c8e52ce7bb85214e473760785bf8bdf833f0c91e80eb7358111620781316b11a5f079530c01d16596a765294a8c4c0ec8a6bf5f338276"
+    },
+    {
+      "account_id_frame_hex": "4e525430000060e81473aed0a1276f1c5776d0f69c38003a00000000000000c31591c6e5b6c3600032000000000000000402196ee634558d5988b0ea819dc5ea60b0c84bf6bc2f6d37e345fa966393118ed5fc11c961ba965894737012f77e535aad",
+      "account_id_payload_hex": "32000000000000000402196ee634558d5988b0ea819dc5ea60b0c84bf6bc2f6d37e345fa966393118ed5fc11c961ba965894737012f77e535aad",
+      "canonical_address_hex": "0402196ee634558d5988b0ea819dc5ea60b0c84bf6bc2f6d37e345fa966393118ed5fc11c961ba965894737012f77e535aad",
+      "i105": "soraQｺﾘﾄ7ｷﾘyQJGﾆKxcNﾑPqLｿｺ51tQ6ｼﾄXﾊwFﾃｹﾍﾒﾈｵﾇzfﾓBjJX29ﾆBﾉｲLfuYuxKFAVTS",
+      "layout_flags": 0,
+      "name": "ml-dsa",
+      "policy": null,
+      "public_key_hex": "55df4d8432721c675b0df6c2a48a883325786ada1ffd274f2aa5f081eedf0da6edf67687e52f948a09b78662fddf92fdfdd0abd6cceefed33f9ce46d1f79c1f2f2c24138074331ad1ee8c9c3cd087c7f21e6f0691df8d733170b4079a2bc31b1a97906a930371ce702f017b3065c6e0bb35501e2f842b12696a333b5af45f7fe2bc95c9d387259d943ab2234526cc8025323bcf65195b03e72d511cbf65635275d014d04c018c005de7c20368d8c9f97f60d902593d6433628756dcc2d8a45d41e2462c66d2370ef021c8cad3f8954f8a2f7ce31b29b722b69f5d496e6c69f36fe3dc3bdfaefdd0374518584e497b9a4240a3b372356193f2ed549586939b2fa3b31a208bf171c1ae6d04ec0476b89979a6e5f6cb839cd34f88d9a94d7a3e1515e2a045ab244d7e7d4ef41c7e37f16ef5288729db75c5688f3b3acac00a542cc0785fd6ee801673135cf5269ef099d340392d05dd7eea52f19aa54f6fae02b138d12922ee0ba6b4633b4a056199d9f97da3ed8bf5e4e9a268602389b00c51721734c5542b7dee3452d8b716cb6168af004c4febbb2640cd514aa98abf6fbc763f4a87d3f4235028187cdcef2629ea832e9641037bb88b40ef6a09f0a5c6c183662e01651390c243a39631bdff52faef544d9f3dcce5cf9cd6c65f31ea39f9bfef9b5f9b2fe602d23d21a1c75b26e905c933cb32b371549a2b08c0670252459affe61187e7d41531bc44ee043485f2ee368b5006ab77383bb7e5621dfa4389c898af1d5a64d444c9e486999f7f0ab5d494ca7f844111756deb9a108b9db76b204b6afb1a6e4d90d3e2b2d22986ccc9f0cdba0ff3ea0ecc1711f5eec62014c0d7537d276bbb07b3e85d40a328a6db1ec758924da272d6dcc876a89a161e3d80dac387e4fcad5d8522be2d224dcffc6201f0f5d46165ca6c200c9b6df2ffbab6ac63cb52c20b753df17e7f1b1edfc4650080a6a710f7f6a577f9a1eefe9b1c5a62d2ee7ba60344b98476bec33e6bd1d8219950bd0a613aabf3fba11c5afefddf980d71baf628076ce36150c7191867cafa8aec0e849eedec90c65fef55b6249772c4b68b80710151cad272820fbe325c5c5617bd092eae7ec7732abfa21426815f03f8128476a88d6b1b24a317deaa7b19dc061b080ed9b0ee5210ed048a39e0a4b1886447398eae0e05bb4f83982f9a32163f8fff5a224087cfa6782dae0c8b001b59451eb806bc868c222176dbdd8a444af42e72396e02edc8bd9e0fe07254aa771c58fc5dc9b8351fa53c78201f31911101190c45382d1af365df4dd56f6fff01b5d9285af2b09f7f40349e88eb0249718e4de0b23d89d881f7888b6f575d1901b91bab192b21c7468bf2028621401561f77a988af68ed3726754ae52b1377285cf8c2cda9c2c175c7387f4779b8b58db65f28ecb9abdb866b8802b585b18e06642e68ecd3f05480e2a56bc1927a81716d2a57d1686866d3c71e1759ab6f18ae1f55df4b623e661a9963eb1ac0a4d45fc8a94190523bf0e803f801a25ba1a04c57afc43b918d1a2a253a9247a0f483fa117ac74f4788879384f1dfaefc5641d571b4072f622b954e12622cf1b241f51b876c8ed69678d3af6ccb00af17beda28bf7f4a37f315be1ae6766ca62730baaa318e84f8a0141c11d29d0f7bfe029a283ddbb9ce17109639ff9d223879b588f698b18fee6374790705838db2bbbfd70c35c0aaa6f8e745a530ac1b9ca3921374b2029bb2f522ef495b643f8e350a7c78c8b1c030a3ac2fd8827719c635d22f9f46b273de71abafef5d568443e824f95442e5f3909cc189ecce8c26331a28b3deac6a2b755463fc07621ab2a06efac7ce38925ba076b398529e8409cb8011bac802a50e7d45a5884a7693e118dc9241868efb06f0437ba8253100477e55449743df228af7486d04de8b8b0698e0a8a0777ce9ef2a914d97cc5bfc82dbc75d3310504b38d12033fa1c4932ab5d220e1c32b5b61ad3e01dea5c5ccad8aa1d4bbc7a72062c31f49b0f76abd8e1ad468df17bdc6c5361fa5ae2a7ab987116f6b185f3810dc465b2a7492abace3b3bc9f2a1578e393428b9db58ecb69e63b92f263baf9e376ce4077775ce8ee5a7705035cfa3f1fae73cfc77ffce7ef13072d8d0ff12ab0cce49dcef000b56f107401dc09c50d8ea385f1d5c05baa2fe72e928f47cc1e8eb392d11d88d065b108461946bbbb687bf89b1a87d1ae57156d325af93c13b1d5786523ed23d188f7a10acb2db14b08e6e83960ab4fd72bba4dcdfafa97ef2093e6cb68ecec021dfa91c3f909dab907f4b33a07cd600f41fcd336a0c1cd5ff367ad7b04bd0105e60cc785293748c7afccc022e3bb05ea18b5aeb8ada27d54fcbb5277903823a49c66669a9a747686baf81f96b8579724fcbd3c941b0210b4cbdeb2e7a57478d8b3578fe81b07c43f94891da66b1cc8a88ef4c883de3d6f9794a3e311ce4278a69d33d84ec434dbb65868701e9899ce26f8e4e6145581e5eec6043cdccd424c964945130880bde1d742b93571adbc4ddb0ab270330d93076ef76b17cd05212b8b9fcc71451c3d178eb7fc0d1be63697f8805aa3483a74a490773ecfc005824511518b1244005fd2a2aa99d91fa22da46dfcb539147f079398061c6b602eebb8da55080e4ced4dad89a49b29fd78a143602441560eda6b0227009d0a6d397564a770a1fb9186fdbfd4c1d229c37fb93d791e38d2aeeb7a112b1d10372f02f0b01f5acc28db87c6232a1"
+    },
+    {
+      "account_id_frame_hex": "4e525430000060e81473aed0a1276f1c5776d0f69c38003a0000000000000031be8531eaae37f5003200000000000000040a6d27c492c00b1bec75e15477bc3915ee5b3f445e83148c2bfcb37aac4827fd724a6bf9e3930b9adf54f9f5667490717e",
+      "account_id_payload_hex": "3200000000000000040a6d27c492c00b1bec75e15477bc3915ee5b3f445e83148c2bfcb37aac4827fd724a6bf9e3930b9adf54f9f5667490717e",
+      "canonical_address_hex": "040a6d27c492c00b1bec75e15477bc3915ee5b3f445e83148c2bfcb37aac4827fd724a6bf9e3930b9adf54f9f5667490717e",
+      "i105": "soraR6ﾋｦjVrCｱSVpﾘxNy1FYubjﾍpvkxk18ToﾌｿﾁNUｶwｸkkﾌｿｲｼdﾕｴﾀﾉ4LQﾁﾙｼｴaPGWR97",
+      "layout_flags": 0,
+      "name": "gost3410-2012-256-paramset-a",
+      "policy": null,
+      "public_key_hex": "2c504a779ac1f7162616bc2dd5279fb7f2ffb79a264d2580949e695f8f9b955bcd677ed69ff50b8b8bcfeb0384817e495b7da024bd8d432de13fc25c47df83b3"
+    },
+    {
+      "account_id_frame_hex": "4e525430000060e81473aed0a1276f1c5776d0f69c38003a00000000000000d19158d4c6efae67003200000000000000040b44b8b4a0e13199aeb130ce06ef47c45ca30f9cce7bdec20a86e84dfe6a8da4a92030f4149c9a7a7c4d555a78bdce10b7",
+      "account_id_payload_hex": "3200000000000000040b44b8b4a0e13199aeb130ce06ef47c45ca30f9cce7bdec20a86e84dfe6a8da4a92030f4149c9a7a7c4d555a78bdce10b7",
+      "canonical_address_hex": "040b44b8b4a0e13199aeb130ce06ef47c45ca30f9cce7bdec20a86e84dfe6a8da4a92030f4149c9a7a7c4d555a78bdce10b7",
+      "i105": "soraR93ﾛMYﾒKrfuﾑAYZﾗﾁEPﾛｿﾜﾛﾇEiｵｸhU7fuﾎﾓ5wsｾｱuｦﾛﾓKﾓqﾉeﾗ2yｺﾜ5ﾋesヱSU48JJ",
+      "layout_flags": 0,
+      "name": "gost3410-2012-256-paramset-b",
+      "policy": null,
+      "public_key_hex": "e0b10c11593bc9ebca7db3e11d6a68ad431c6adb951ee86d4607f95abcb8f12f43424f0281857036e535a2fee664545309268b2732f1aec5bc9b3fd0ab54a75e"
+    },
+    {
+      "account_id_frame_hex": "4e525430000060e81473aed0a1276f1c5776d0f69c38003a000000000000006e5852c7c4d159ce003200000000000000040c3d61bd6bc16ad8c1e8ff9227d9977d41dac328c612db1aedb8deb996b8cc4c2512aae01ddc0574053e68d7d7b27ae6c8",
+      "account_id_payload_hex": "3200000000000000040c3d61bd6bc16ad8c1e8ff9227d9977d41dac328c612db1aedb8deb996b8cc4c2512aae01ddc0574053e68d7d7b27ae6c8",
+      "canonical_address_hex": "040c3d61bd6bc16ad8c1e8ff9227d9977d41dac328c612db1aedb8deb996b8cc4c2512aae01ddc0574053e68d7d7b27ae6c8",
+      "i105": "soraRBiﾄXﾔﾙﾑaWYaﾐﾑｼkｿfLM6QYpﾎﾉﾉjD7ﾃrﾃAｺﾍﾛfﾆｸfｻｽｺｼFﾋtYfﾔVﾋｳiﾀﾐbWCM1VL1",
+      "layout_flags": 0,
+      "name": "gost3410-2012-256-paramset-c",
+      "policy": null,
+      "public_key_hex": "a4785c47c15122c64eb2e0c0836e9b2f5e13d3b18b435d825ca6795f4f9195592d9679f9cdde447ca39111d0fc1a5068f8fc2bb52796d53d4906975ee016fb7b"
+    },
+    {
+      "account_id_frame_hex": "4e525430000060e81473aed0a1276f1c5776d0f69c38003a00000000000000b889621351fabe96003200000000000000040df7aaea90e34fbcfd0e6396a989db730bc9994cc2bd3b5f40c9cf3c94df025f84114b4ba0138be25bb6d2305a98b36fce",
+      "account_id_payload_hex": "3200000000000000040df7aaea90e34fbcfd0e6396a989db730bc9994cc2bd3b5f40c9cf3c94df025f84114b4ba0138be25bb6d2305a98b36fce",
+      "canonical_address_hex": "040df7aaea90e34fbcfd0e6396a989db730bc9994cc2bd3b5f40c9cf3c94df025f84114b4ba0138be25bb6d2305a98b36fce",
+      "i105": "soraRFﾄﾆﾔpﾖLｿｸｼfｳﾕﾘﾛﾏヱﾜｦB21ﾑﾎﾃﾓｼqybｱfYNｹzﾇhNeﾍKQwUｹ8HｽｲﾔﾀﾈC5ｺPD552U73",
+      "layout_flags": 0,
+      "name": "gost3410-2012-512-paramset-a",
+      "policy": null,
+      "public_key_hex": "4354cb568777d68f68bf66f48979ec4a638637bf31e205b2ea6a9f4f2fe75d6331cc7b3b6f2f327a8f7d7af7b2534314d8fb39dd1dfe24801c7462a0755b8aa6762a6776faf500dfd1d9f572e51c6200d168cd847c9fec49d89ec751fc0cf16563338d4cc70b71d5789ce67f6534ab519903aa3cda3d3974d98557902544e738"
+    },
+    {
+      "account_id_frame_hex": "4e525430000060e81473aed0a1276f1c5776d0f69c38003a00000000000000fc97f3ed29de5d18003200000000000000040e574ac5a27d63c5af45708a7a4f43fe9babf16600ea63e1d0855c8a7be3ed1beb282ac1861259bfe8c07b79b41b343344",
+      "account_id_payload_hex": "3200000000000000040e574ac5a27d63c5af45708a7a4f43fe9babf16600ea63e1d0855c8a7be3ed1beb282ac1861259bfe8c07b79b41b343344",
+      "canonical_address_hex": "040e574ac5a27d63c5af45708a7a4f43fe9babf16600ea63e1d0855c8a7be3ed1beb282ac1861259bfe8c07b79b41b343344",
+      "i105": "soraRGxf8AﾙｲｸﾔTEonRﾍｷfL5spckoaMﾗﾏwｲ6ｶﾅﾎCｺkﾍｽﾛﾔヰj1ﾈ7GuﾖdｶR6Zk6MﾊYRRDXD",
+      "layout_flags": 0,
+      "name": "gost3410-2012-512-paramset-b",
+      "policy": null,
+      "public_key_hex": "cee5f9c327c19510f9eb2f25b2504a423f80c51039fe2863dd9ddfd0a876fbcdf63e6cb0e64ed6396f5616e26efcdf0fd0468f8902d417a485d633b032693d79ffa0e4d4febb2f2f2c9d4b9a787149b59f474835e9058dd3f7cb7b6b5e2cddd7b7ec25f3e46876ffb9309ea76b4ffcff948e450131c8d348e13675f9db1dc949"
+    },
+    {
+      "account_id_frame_hex": "4e525430000060e81473aed0a1276f1c5776d0f69c38003a00000000000000eaf6a9610a8df15a003200000000000000040f8c41efa4a0ff3e5d2c6e6090b389ba1c7604d5ed7fe5829c04a3bb4c767df2335955083b5a13d4db5842b7e1fa412b1a",
+      "account_id_payload_hex": "3200000000000000040f8c41efa4a0ff3e5d2c6e6090b389ba1c7604d5ed7fe5829c04a3bb4c767df2335955083b5a13d4db5842b7e1fa412b1a",
+      "canonical_address_hex": "040f8c41efa4a0ff3e5d2c6e6090b389ba1c7604d5ed7fe5829c04a3bb4c767df2335955083b5a13d4db5842b7e1fa412b1a",
+      "i105": "soraRKrｸBﾛvxﾗRTEoｱﾅvNYZuﾎdｱｾﾃﾛｻｽWｽﾒ8ヱ4QｷyｳﾍｻｿﾐYｽｽdBｴMcDﾑﾑｴYWﾙ1ｾXEJNM6",
+      "layout_flags": 0,
+      "name": "sm2",
+      "policy": null,
+      "public_key_hex": "00103132333435363738313233343536373804c2d1279ab6af2c040abedfbc0f530b832fa842d201009fc6c433b4906165a4602bd48aaa19f7f2ca46a4eba367fded37d5db06f15300346eb1c6b1dd2877f9b0"
+    },
+    {
+      "account_id_frame_hex": "4e525430000060e81473aed0a1276f1c5776d0f69c38003a000000000000009a97f42f134812620032000000000000000c003b37e7fcdeefd5a1a3aaaf0cc3db21dfa04dee80a20a52d25349e59303c2e0f67f4c16eb3088b3858bfc9ddb3b97b330",
+      "account_id_payload_hex": "32000000000000000c003b37e7fcdeefd5a1a3aaaf0cc3db21dfa04dee80a20a52d25349e59303c2e0f67f4c16eb3088b3858bfc9ddb3b97b330",
+      "canonical_address_hex": "0c003b37e7fcdeefd5a1a3aaaf0cc3db21dfa04dee80a20a52d25349e59303c2e0f67f4c16eb3088b3858bfc9ddb3b97b330",
+      "i105": "soraｶpAb4MﾆKﾜﾙnﾍwﾋMﾀﾀgﾉo3ｼﾔﾄuｴ81ｹｶEｵﾊﾎｲヰ7mFxｹ1ｸqｿﾊﾒuJﾙnDfnyﾃﾌﾃSXGB4HM",
+      "layout_flags": 0,
+      "name": "weighted-two",
+      "policy": {
+        "members": [
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "93dff73b585173a5ebaa25e2419d59ff9f392f1d6778b283c32056eaf656e1ca",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "d9926aeab81e919c819b543abda473e200756298bfdb9b6c90996312e4a09ffa",
+            "weight": 2
+          }
+        ],
+        "threshold": 2,
+        "version": 1
+      }
+    },
+    {
+      "account_id_frame_hex": "4e525430000060e81473aed0a1276f1c5776d0f69c38003a000000000000009fb950d0fd092ceb0032000000000000000c00e6aafa93644f78a655c9d25f3fa81aff3b9b3fd4e7076542f8728904b5a05efe603b35320c7318c2a22121d41307a0b8",
+      "account_id_payload_hex": "32000000000000000c00e6aafa93644f78a655c9d25f3fa81aff3b9b3fd4e7076542f8728904b5a05efe603b35320c7318c2a22121d41307a0b8",
+      "canonical_address_hex": "0c00e6aafa93644f78a655c9d25f3fa81aff3b9b3fd4e7076542f8728904b5a05efe603b35320c7318c2a22121d41307a0b8",
+      "i105": "soraｶqﾂ5cｲNrﾙﾐﾖｱﾔsZnLCqMｽﾋoH9ﾃ4D6ｻvﾊﾗoﾊkoXF4odﾚﾄﾍUｱﾙｷPRUvﾚﾄｽｽmｶDPUD7D",
+      "layout_flags": 0,
+      "name": "threshold-three",
+      "policy": {
+        "members": [
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "93dff73b585173a5ebaa25e2419d59ff9f392f1d6778b283c32056eaf656e1ca",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "d9926aeab81e919c819b543abda473e200756298bfdb9b6c90996312e4a09ffa",
+            "weight": 2
+          }
+        ],
+        "threshold": 3,
+        "version": 1
+      }
+    },
+    {
+      "account_id_frame_hex": "4e525430000060e81473aed0a1276f1c5776d0f69c38003a00000000000000f94f8344ad4c06fc0032000000000000000c0091d7f7a9f44bcc803383c6b4e50b1d584ef9d88dae1178b599afb665cd5d2daffb34ddd06ee7a8b6323a539b4cdfac2d",
+      "account_id_payload_hex": "32000000000000000c0091d7f7a9f44bcc803383c6b4e50b1d584ef9d88dae1178b599afb665cd5d2daffb34ddd06ee7a8b6323a539b4cdfac2d",
+      "canonical_address_hex": "0c0091d7f7a9f44bcc803383c6b4e50b1d584ef9d88dae1178b599afb665cd5d2daffb34ddd06ee7a8b6323a539b4cdfac2d",
+      "i105": "soraｶpﾕ9ﾃﾗﾊZKﾐJuﾈ6Spaw9J7ﾔﾂｹ57kﾜ1ﾓﾙpRﾆvfZﾎjﾏcJ7ヰkヱﾀL9ｷt5ﾚ8VZﾁUﾂKPVMRQ",
+      "layout_flags": 0,
+      "name": "weights-swapped",
+      "policy": {
+        "members": [
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "93dff73b585173a5ebaa25e2419d59ff9f392f1d6778b283c32056eaf656e1ca",
+            "weight": 2
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "d9926aeab81e919c819b543abda473e200756298bfdb9b6c90996312e4a09ffa",
+            "weight": 1
+          }
+        ],
+        "threshold": 2,
+        "version": 1
+      }
+    },
+    {
+      "account_id_frame_hex": "4e525430000060e81473aed0a1276f1c5776d0f69c38003a00000000000000e92f8fc3ca313fd70032000000000000000c00ba9d04b947b991fc2e7d857578d9a237d078126868a162b05e8e15eeccab2a77c65f69ae33efc8068f271dd5a107fd14",
+      "account_id_payload_hex": "32000000000000000c00ba9d04b947b991fc2e7d857578d9a237d078126868a162b05e8e15eeccab2a77c65f69ae33efc8068f271dd5a107fd14",
+      "canonical_address_hex": "0c00ba9d04b947b991fc2e7d857578d9a237d078126868a162b05e8e15eeccab2a77c65f69ae33efc8068f271dd5a107fd14",
+      "i105": "soraｶqYﾕhｷuｻﾗJﾉｱﾚｾJﾐjK5WﾕMstsMwｳﾘﾉEﾁcefﾘaﾄｱ6CJjｾｷﾁTDｱﾆﾜｼｻﾖｼtQK6CSGRYN",
+      "layout_flags": 0,
+      "name": "all-eleven-algorithms",
+      "policy": {
+        "members": [
+          {
+            "algorithm": "bls_normal",
+            "curve_id": 3,
+            "public_key_hex": "a553866a91362d7db496c882d4b803e769a59f0220150d4693eb80ca89ca4fec88fccfa52b89b3f12983a77e48cb62ba",
+            "weight": 3
+          },
+          {
+            "algorithm": "bls_small",
+            "curve_id": 5,
+            "public_key_hex": "8ac27b9e14c70088a63e8af01064351d26f1d5e9ddc5a951e5bd051030528db542d7f3eacccac2b93c8c8e52ce7bb85214e473760785bf8bdf833f0c91e80eb7358111620781316b11a5f079530c01d16596a765294a8c4c0ec8a6bf5f338276",
+            "weight": 4
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "5f7cbf9a659cf123009e5b0c2cc0285dfa5ed76bedae07cd281af72706be9536",
+            "weight": 1
+          },
+          {
+            "algorithm": "gost3410-2012-256-paramset-a",
+            "curve_id": 10,
+            "public_key_hex": "2c504a779ac1f7162616bc2dd5279fb7f2ffb79a264d2580949e695f8f9b955bcd677ed69ff50b8b8bcfeb0384817e495b7da024bd8d432de13fc25c47df83b3",
+            "weight": 6
+          },
+          {
+            "algorithm": "gost3410-2012-256-paramset-b",
+            "curve_id": 11,
+            "public_key_hex": "e0b10c11593bc9ebca7db3e11d6a68ad431c6adb951ee86d4607f95abcb8f12f43424f0281857036e535a2fee664545309268b2732f1aec5bc9b3fd0ab54a75e",
+            "weight": 7
+          },
+          {
+            "algorithm": "gost3410-2012-256-paramset-c",
+            "curve_id": 12,
+            "public_key_hex": "a4785c47c15122c64eb2e0c0836e9b2f5e13d3b18b435d825ca6795f4f9195592d9679f9cdde447ca39111d0fc1a5068f8fc2bb52796d53d4906975ee016fb7b",
+            "weight": 8
+          },
+          {
+            "algorithm": "gost3410-2012-512-paramset-a",
+            "curve_id": 13,
+            "public_key_hex": "4354cb568777d68f68bf66f48979ec4a638637bf31e205b2ea6a9f4f2fe75d6331cc7b3b6f2f327a8f7d7af7b2534314d8fb39dd1dfe24801c7462a0755b8aa6762a6776faf500dfd1d9f572e51c6200d168cd847c9fec49d89ec751fc0cf16563338d4cc70b71d5789ce67f6534ab519903aa3cda3d3974d98557902544e738",
+            "weight": 9
+          },
+          {
+            "algorithm": "gost3410-2012-512-paramset-b",
+            "curve_id": 14,
+            "public_key_hex": "cee5f9c327c19510f9eb2f25b2504a423f80c51039fe2863dd9ddfd0a876fbcdf63e6cb0e64ed6396f5616e26efcdf0fd0468f8902d417a485d633b032693d79ffa0e4d4febb2f2f2c9d4b9a787149b59f474835e9058dd3f7cb7b6b5e2cddd7b7ec25f3e46876ffb9309ea76b4ffcff948e450131c8d348e13675f9db1dc949",
+            "weight": 10
+          },
+          {
+            "algorithm": "ml-dsa",
+            "curve_id": 2,
+            "public_key_hex": "55df4d8432721c675b0df6c2a48a883325786ada1ffd274f2aa5f081eedf0da6edf67687e52f948a09b78662fddf92fdfdd0abd6cceefed33f9ce46d1f79c1f2f2c24138074331ad1ee8c9c3cd087c7f21e6f0691df8d733170b4079a2bc31b1a97906a930371ce702f017b3065c6e0bb35501e2f842b12696a333b5af45f7fe2bc95c9d387259d943ab2234526cc8025323bcf65195b03e72d511cbf65635275d014d04c018c005de7c20368d8c9f97f60d902593d6433628756dcc2d8a45d41e2462c66d2370ef021c8cad3f8954f8a2f7ce31b29b722b69f5d496e6c69f36fe3dc3bdfaefdd0374518584e497b9a4240a3b372356193f2ed549586939b2fa3b31a208bf171c1ae6d04ec0476b89979a6e5f6cb839cd34f88d9a94d7a3e1515e2a045ab244d7e7d4ef41c7e37f16ef5288729db75c5688f3b3acac00a542cc0785fd6ee801673135cf5269ef099d340392d05dd7eea52f19aa54f6fae02b138d12922ee0ba6b4633b4a056199d9f97da3ed8bf5e4e9a268602389b00c51721734c5542b7dee3452d8b716cb6168af004c4febbb2640cd514aa98abf6fbc763f4a87d3f4235028187cdcef2629ea832e9641037bb88b40ef6a09f0a5c6c183662e01651390c243a39631bdff52faef544d9f3dcce5cf9cd6c65f31ea39f9bfef9b5f9b2fe602d23d21a1c75b26e905c933cb32b371549a2b08c0670252459affe61187e7d41531bc44ee043485f2ee368b5006ab77383bb7e5621dfa4389c898af1d5a64d444c9e486999f7f0ab5d494ca7f844111756deb9a108b9db76b204b6afb1a6e4d90d3e2b2d22986ccc9f0cdba0ff3ea0ecc1711f5eec62014c0d7537d276bbb07b3e85d40a328a6db1ec758924da272d6dcc876a89a161e3d80dac387e4fcad5d8522be2d224dcffc6201f0f5d46165ca6c200c9b6df2ffbab6ac63cb52c20b753df17e7f1b1edfc4650080a6a710f7f6a577f9a1eefe9b1c5a62d2ee7ba60344b98476bec33e6bd1d8219950bd0a613aabf3fba11c5afefddf980d71baf628076ce36150c7191867cafa8aec0e849eedec90c65fef55b6249772c4b68b80710151cad272820fbe325c5c5617bd092eae7ec7732abfa21426815f03f8128476a88d6b1b24a317deaa7b19dc061b080ed9b0ee5210ed048a39e0a4b1886447398eae0e05bb4f83982f9a32163f8fff5a224087cfa6782dae0c8b001b59451eb806bc868c222176dbdd8a444af42e72396e02edc8bd9e0fe07254aa771c58fc5dc9b8351fa53c78201f31911101190c45382d1af365df4dd56f6fff01b5d9285af2b09f7f40349e88eb0249718e4de0b23d89d881f7888b6f575d1901b91bab192b21c7468bf2028621401561f77a988af68ed3726754ae52b1377285cf8c2cda9c2c175c7387f4779b8b58db65f28ecb9abdb866b8802b585b18e06642e68ecd3f05480e2a56bc1927a81716d2a57d1686866d3c71e1759ab6f18ae1f55df4b623e661a9963eb1ac0a4d45fc8a94190523bf0e803f801a25ba1a04c57afc43b918d1a2a253a9247a0f483fa117ac74f4788879384f1dfaefc5641d571b4072f622b954e12622cf1b241f51b876c8ed69678d3af6ccb00af17beda28bf7f4a37f315be1ae6766ca62730baaa318e84f8a0141c11d29d0f7bfe029a283ddbb9ce17109639ff9d223879b588f698b18fee6374790705838db2bbbfd70c35c0aaa6f8e745a530ac1b9ca3921374b2029bb2f522ef495b643f8e350a7c78c8b1c030a3ac2fd8827719c635d22f9f46b273de71abafef5d568443e824f95442e5f3909cc189ecce8c26331a28b3deac6a2b755463fc07621ab2a06efac7ce38925ba076b398529e8409cb8011bac802a50e7d45a5884a7693e118dc9241868efb06f0437ba8253100477e55449743df228af7486d04de8b8b0698e0a8a0777ce9ef2a914d97cc5bfc82dbc75d3310504b38d12033fa1c4932ab5d220e1c32b5b61ad3e01dea5c5ccad8aa1d4bbc7a72062c31f49b0f76abd8e1ad468df17bdc6c5361fa5ae2a7ab987116f6b185f3810dc465b2a7492abace3b3bc9f2a1578e393428b9db58ecb69e63b92f263baf9e376ce4077775ce8ee5a7705035cfa3f1fae73cfc77ffce7ef13072d8d0ff12ab0cce49dcef000b56f107401dc09c50d8ea385f1d5c05baa2fe72e928f47cc1e8eb392d11d88d065b108461946bbbb687bf89b1a87d1ae57156d325af93c13b1d5786523ed23d188f7a10acb2db14b08e6e83960ab4fd72bba4dcdfafa97ef2093e6cb68ecec021dfa91c3f909dab907f4b33a07cd600f41fcd336a0c1cd5ff367ad7b04bd0105e60cc785293748c7afccc022e3bb05ea18b5aeb8ada27d54fcbb5277903823a49c66669a9a747686baf81f96b8579724fcbd3c941b0210b4cbdeb2e7a57478d8b3578fe81b07c43f94891da66b1cc8a88ef4c883de3d6f9794a3e311ce4278a69d33d84ec434dbb65868701e9899ce26f8e4e6145581e5eec6043cdccd424c964945130880bde1d742b93571adbc4ddb0ab270330d93076ef76b17cd05212b8b9fcc71451c3d178eb7fc0d1be63697f8805aa3483a74a490773ecfc005824511518b1244005fd2a2aa99d91fa22da46dfcb539147f079398061c6b602eebb8da55080e4ced4dad89a49b29fd78a143602441560eda6b0227009d0a6d397564a770a1fb9186fdbfd4c1d229c37fb93d791e38d2aeeb7a112b1d10372f02f0b01f5acc28db87c6232a1",
+            "weight": 5
+          },
+          {
+            "algorithm": "secp256k1",
+            "curve_id": 4,
+            "public_key_hex": "023bc4de092ab5c71e14c75d75c5dec2e0ac0c2db8ec0280bec3b062f106457a25",
+            "weight": 2
+          },
+          {
+            "algorithm": "sm2",
+            "curve_id": 15,
+            "public_key_hex": "00103132333435363738313233343536373804c2d1279ab6af2c040abedfbc0f530b832fa842d201009fc6c433b4906165a4602bd48aaa19f7f2ca46a4eba367fded37d5db06f15300346eb1c6b1dd2877f9b0",
+            "weight": 11
+          }
+        ],
+        "threshold": 11,
+        "version": 1
+      }
+    },
+    {
+      "account_id_frame_hex": "4e525430000060e81473aed0a1276f1c5776d0f69c38003a0000000000000019eb76e8fc9e4fd90032000000000000000c00c16cb80d9cfaeb5607bb61e1b8e148b1beff79c8e7b47b2825af45fe8f82c49f2e8ff7652f73bca879790b5e1e0698c5",
+      "account_id_payload_hex": "32000000000000000c00c16cb80d9cfaeb5607bb61e1b8e148b1beff79c8e7b47b2825af45fe8f82c49f2e8ff7652f73bca879790b5e1e0698c5",
+      "canonical_address_hex": "0c00c16cb80d9cfaeb5607bb61e1b8e148b1beff79c8e7b47b2825af45fe8f82c49f2e8ff7652f73bca879790b5e1e0698c5",
+      "i105": "soraｶqfﾈﾀ9ﾃﾎｾxFyEhfjｱWヱQﾅﾘ1Jmｱﾕﾌﾆqi9RGxr7mA4ｴ89ｵﾍﾄｷｼﾒvPｻSﾄﾆﾈyｱCJJR4F1",
+      "layout_flags": 0,
+      "name": "members-256",
+      "policy": {
+        "members": [
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "0009b1c88a2c9babeabecbb8fdcf5fa9c601d51f6154f7cc5be775cf88f7b6b7",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "030964de96155ee447057b5622373f0b73b6421909b9ade253d1dc7b7e647684",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "03f2cf6f36f5f1f14936b9a79359a88afddcd3be7d3d67b302ac2902348e1218",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "057745f6221a3f3d3905a37ad0dade387c42d6fd42c4cbca9e89bf98595cdbb8",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "09bd72d2428f4f6d265b4634641b3532fb0297922aa8171cea4d61db419132dd",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "0ae34e3ea3e193d6bb797ea142eadabb8e0514c871422da37df8ba155fbb1830",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "0d5d87aa5bba2ef77adcff5061567b5bf520a519d561653e4a52b689d3cddfef",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "0f28d05559fe5e8c3077baf1cca1ad6833eb0baa43bb5a94cc30dda5028efafe",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "119228b7d456a9423e62617059e07b4b83c75ab035388fd9694e4de081431834",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "13867b0e51a8d081061310b96560862f0aea1ab02b149b0f5d0ce5ca150b5ef9",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "171bbbfc4ca68fd644bd6296cbcb0dc18da2f73c017186e5408b2722003bc2c3",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "178613576b439d915169f95e5cc4ec80066a8db14660ed10d3bbb0500d63a4cb",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "19a8be0c6b543602acaa8052a84254491a944af89b5fb956fe460bd18dc0f295",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "1a31eb1342bda0c48ce39ca1aae849088b301c7f0ad0529349efa778f3a8704c",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "1a93c4a6e9aef73d6211853f881714b240c532605d65e43ec504d19fd69cb5f9",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "1aa7ba5f17250d53274734110481f32ba9159000b602cdd1b0993710286b5c7f",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "1b3a53f15ca246bcb3889ed2c30fbba6f5bb67190c770b30bffac565a4b04194",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "1d529b4e8939a2b9e04fe36fe5ec8b1995cdcb605e169c1be99d2f8fdf2c7c22",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "1e8528d66f6c435d64b39a67d2efd0de9403d4159cdfb90f22fb7f33e0119b34",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "217f663b2b25ffbff51ece98ae83004c9ec72d8110407c8b8796cabb29db68c3",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "21d96ed74a0895fca09eb68cbf9f63d3fe0cb85d07046370d0e90a2a16c3e1a6",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "23729ac0dafc3d5e72c200dfe85dfb53020fabc7c4b849deffd3fe5214a862a0",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "257ba9ee3293ad64e5076972ebe8d0cdea620612c1a1baebfb351a0b190c1986",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "26c563d72e05423aa75111b4262ddd469b5e386c82c7d9a95cfd5e4ebe80956f",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "27054c174139a38099ed64397e3048531609961692f9ecdb1fbb8df724115d7a",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "28c60b36db3f4afb630dedb32a5d589c0f1fd8956b11ae0a22eddc3049f3e69b",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "29347ea31cc12b86ce2a05423a5cdbb53014c0bb5cc35dcc8003a4d39e48cbb0",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "2b4cbb9ed5f79e567eb265e2d1287188eb32c054b65ed22e74711ac3663b73e8",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "2b8f6b1f0734ceb11a35860af902d03c45ecd5ce24b88729d2127bdc51886cfe",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "2bc42b0d071be4c6b0bfd21e4f01c835a61cb4b2184dd067448856439659b0ab",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "2e164ea173e6ea2eb39c294608246a33b3c1242d859525891c9f8e721f29e3a2",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "2ec6dd351e057a2ac453ff9a9cde6058cf6dd94b4bf5754042674518acd6357c",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "2edb63778d805bec91612c2659463ddadd07516227dd06106999e21a50b94be9",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "2efe9e790b8cbd849c290ac3c1aad9757802e43cc28da7388aef1315de91bda6",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "2fd943c5ef5d355501c347478b11f426fa81d2256e7d56ce5773b2b8239b766b",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "305a8e240a40662a8f1138ab1a690029ab831eaf79123601728c27ad3cd9d074",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "32a152d66b2f56d70afc9997d7b4fb39b8ab3b8e521c4c835b2b03899e3db7ec",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "331bdffa405602f419df1d82dc08c1d8ee71566a93184fe13980ebfccfa1fdcf",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "332d344677bb62f1c4a35e02d17b8c5f46308c644eeed117605d8241ece07b4c",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "346a9e142851e6e5253e497fcd15a388c076c7544e56bb6e2ce554e83bca4e63",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "356497408e4928ec5336b1ffb55fc1a5acbd7818d05793e766f5df8d5a0dbe94",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "35eb0c75a554485b424e52b093906775952373b8b09bf66c82bfc3bfad52f7c6",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "375bf368ca6bb65a6fbeb61c75aaafa61a7bcbbcf75f66ca19033dd1cec513a6",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "386946a4c49b2fedd9bde6210b5ff6ab46ea22d15caf351128bed27b4d3a5167",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "3932d693f2e127800e57f9e8d26dd7207fa41392a5704f9d66003ecc25516a2d",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "39d04fea216df875a636fa440cb812cebc206f213fef48d0af1678b08c2f3134",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "3c6808760ffedc492abb4caa103e790a5a13b6646168984b23d79570d32abb23",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "3cb5df3ede597d3d7cd57374cb942396d1b1f0aeff076377f6108bcb9dc0c200",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "3d8cf2778eca309d3b8bd491c881837b7860466e88cd0da5f58985f461f177b7",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "3e61cde6f6358404fb710ce16fca5a8fa9d14320b2abc78e776231908c96e4b4",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "4006b6ba7c61ceacdf986d94c4a3bdd7e83efc7215c11b07075a66b1ef930208",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "4068412475aadeb3e54cdee0e580c6829555f0616d1b5d3955b03fe6f44df8c5",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "40b01656d085af76153cbc8e331aaeb0e954fe51527e930acdff41b8ce495c2b",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "40ce422d0291f610b192c33c2bc4ff86c0cb189cd759844553947280137e524e",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "41019ee69c5efc978da2f6684f6e4f11ace0e704a5693f0fc3fd5a395684cf92",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "4132fc7516a4ac12e8b7f5308e7b4d371eea2c72d84c4a68061aa09449ac8414",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "41cdcfa7d0cee1e738f62418595c6604a5d6b70edd8e4a15a2bd3ace34d280d1",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "421d810d8662ad71bffe442cf0fad14fb7565158d8638d164356f99f473250b8",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "424b4a5b7d9c091184314632eb99180e525ba400d2e02f7649670cb293437088",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "429f1cd29276110c48d6775a35f7318d36e55980ef58783b7c60db929c3e912c",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "434bb8c79cca8228e9eec7152951115d1ab1b56146ee55297370a5b6e0a69251",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "43bc43442572850c47c8d0bd1625e7e0a352b8ae1adb47d07352e56e7213f5d8",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "44274aa4c7e1bd351331784b20abd338586d7f17cfd4cd2494f5315b5dc4df27",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "4946ab8d7bec7dda8ca2e353856fcffdb4331bd88ad7aa8c297fe387bd97f71c",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "49be72201346291e9e88ab2253f02ea1eb02adb46c48a171b5ae3863a083459b",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "4a57affea8c203a696ee9c8076e297dcf54009dc7c2db55314c0e2107319221e",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "4a5902a9863c623b3b563aa772ad81d50b18989ff9e3ad7e7cc720dcf96cbbb1",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "4bed430cccf8fd57eaebd90ec29f1cc5d57881e4a50bcfee74ce4ea72fab8bc5",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "4d0d305f2ed32f4cb61951292e14c86058592320c734f4cd06dc891855208087",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "4d82afb5bbf91206b2e58ee9d19b2da85b22908533f656410839d435d0ee605e",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "4ea471cd15b32439ec6eba0f30b6d58b19977cfd0bd0a9514d5ed656194c15d6",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "4ecd2cb0ffee9949e18f9e89e607a7d5f4c9c5c97f66120687c3d2bddb6ff374",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "5010316ee4d0291518d9f52e150365183e667e233d16fc64f5fcd8c63b8c834f",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "505dd813c6dcef25c8be81461a55cbbf3a92751425a5b93a6f012e4d556ae19d",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "52195b6a28bd38b52f0e8e515dfabf9f9ab58e4905b5913d195fcc7b4b41578a",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "528d2e9395082b763390507d000e9002d7e72f5245afa6b5469b28f668ca997a",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "534525f204af99e3496c739e0ba2d999e957b9a4b31bb6b32a23add4f04a58ea",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "5409d4d1a8c99067d9f422e879843641ecefc7abe34bb585f395da435ae14075",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "55da5bb979292c7e5774f006dcac8842c84129e11a120f0a0f175fce971c3a3c",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "56748d43d5737232af98f3d5487871e374d0fb26f8a126523586c70c97c6db0d",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "57d5e6c6eae7c490531ff8dddda90e94b34082582e9303cdf9e0ff03ebd5a8dc",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "5bad5da099f36bbca69aac3514d91e328956099023415742ff9a2c242e770412",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "5c927ed5c54c6525a3f5fb436a33d78ec816f27fe843b4bbdc02762330e096ea",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "5ecd2e3570dbcb3f10f04d26aed1ba691692252941cb71df6e8f7393d2e8e6b7",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "5f05bb2a2dfc03ff2248e70594ada73882921175de17d474abd880da399dc5e4",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "5f4b770b6b47f9a7f36c338e2362d0ce5db3b6a9d3653d032f4f6f070c93d7b4",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "5f638735f2954c2eb7b6275541ea9fc1d63b49f969a5708a5686286d5a986635",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "5f7651b8e964a95a42674bbb4572ecb4382f25a57bdfd40a4f72ead23c4ba5f7",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "60cb8f915f23947b0aa42989ad59c97605abb76122ec5469fa673034bed0d2d4",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "6139c39ce671ab1e8a156be8580800a275182c5e0b894b9ecb96edec908b9853",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "618dd9e6b81e2cc9d8df0dfa713483c0be7440a191a66d8e9c9901b22c9464a8",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "624402058ee4b16e46014643a5e6a45e58633b229d022af58d8344302b2c0148",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "62ca054861fdb2c9605f5f9988b22d33f4d8cfaf6955f62174ae32aab0ce1a5e",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "638e91f04ddc0e12a6bcd8f39be52964de961197947675d6636377b8b21bb68e",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "63e754dea523e832b5a33e73b9565045a288161fd19ac6b36700e92097526e66",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "652b72b9f99baed316c26da93b298880d3f507a9f3c1809cfb19bed5da78b86e",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "677eb4cabe264e4e725fe32f5cce82afa2d210e7428c4bb52791f06cc23f6b04",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "680196bcbe75f7858b6cd83a1d6073de9b08e4051db9021106325ef3bbab0feb",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "6826906c3a19f6b7b9316e8db8bd449689224be46a7811849754267b8b57d188",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "68a6a2c22bd3fbd5a66e9f63bcc4c735d5c58997c21d7ea0d90656b70f5ce95c",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "6904730c5a408542cea2f6be926d18375ce09d7d864c65019c5e91d3c22464a2",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "694dda921a13ab7d2883b8bdba12d032663926d668233de32d29b0ed9b430d8f",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "696820d3842c4392108aa97f8d9e1a7974639625d5cabd53dfbba44dfc46ad66",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "6a07fe2ce471134cb3bf0d55ed1f55e0e61b3b25b799b23a92e6de7f87349a6a",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "6d7c9ec3dd914bc2e812ffcb5b5c091475d8355add96e653db37f046e3dd1c2f",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "6e9b22903673190c8bebb8f88c98c781256b8088cfc4bab1ebfb44b2ef1a2b0a",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "705032874683f407531d650ba7424b3649fe2d5f96c95351f3d2b4ee6225b17d",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "7249815c932b9bb7230515c938ea553b6c378d6672f7c3227f6de6087e929551",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "731135fac01733b4ea7f1df513daf45ccad74911ba988d11f5a04dd42899472b",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "7318b53f20f7d3f3f097ffda53b5bb2230c2df8cb21a169b12fab10319510b96",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "7326730158a5e6f64f4e5761d3ec2360bf9cd8f624fa8ac4e604df6aacd8f9d3",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "738203e40b3666c9c70c912ee7a72a287171ca67e53263d665c85e759bff5614",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "742f57641cad8f530e9a4286aa835d4c451d70e7c755a1e9a31d07baf668a460",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "74a32c28381e312f11e9368ca74b04dd05cf0aca5f9ce478863be4932a4ce54c",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "75d2f93bdb5e6dedb5f2a10b7f42741e9f19452c0917f33d250d287a64e51584",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "75df32512ecb286b3fd929f9af277b46a02251d254089a8624e159c93a9a633b",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "765731bcb3faf5477403063a6308ec28e6c5d002c4a41109e3d492b486797d12",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "765d6a2d049b37e8d89bf16dd23b8b6715573d18b50939bb2752c7483b580229",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "77af25baa9a815c9f456954ec4d8d13ffc2d02830c84b7c32868ca0a00701d61",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "787b01125d5625122adfad28481330a0db92c701d9b49966d6e15fdbcd31be3b",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "796d1d9622bac5dc7dba16ba085adb10480299797d9f1d8dba1a8327e1d4e8bb",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "7b257277514014f8ff9eeba1fe8303c59943201ae5bd843e2cbacf464479a4d4",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "7b5f0b97c38f67e7f23c6d32fb3277e0f992493dfc8b4271022c636887df6b83",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "7c8a266dff4c77d7e963b03d6f42ec1c7b638f4339ef1de4f7fa600827d04cd5",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "7e54b835365f51964c198f0e9bb9f135193a0024c2fffc8460a60229e40a5d05",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "7e5a65ad4397c9b943b465ea1a2ae75cf057b92b0e387f89bbda9cbb3d89556f",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "7eb5de786deb1ebbe7ffc38801e4ac64fa5f8e087a13b810b7220d79eadde259",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "80c0647566999a57031f120fdf17889412357ac466cce2ae13d4e2dadc209a67",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "8193ff9961043e4f8be6ff054c02a861c30f9009ebefaa5fe6f37ddfac04b103",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "81e8af7124045bd790695116c5b4786ad58b181b7c2069e1894e14f47eb70082",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "8259e60fca1727c5f09557a01a1b3936096f3335f4f1a9f5b88556a4a0f08f7d",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "82c15800d9d6a2fb1b7318ea7e120ab33295ee88af4f4440edb1dd3eba419e57",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "82f1550c90b562b7d69209a30731829c14239d1b90b4a6759af3df3255bf470c",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "8352c24729f9dfe70104e93de6d51eb25abd321c271fc4494251dabf154dfeaf",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "8420174c23e678712a5eafaa5d2bfc3658d834c64770243cb2cd1d34df7f7008",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "861e9b34df2d6ff216a0cb34ad42e65b3f4313f9126e390acb7aad34ebb3283c",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "864eba54d73bfcbdac4c3ee9e63cddbe78a65acd54ae979baaa0109fa7c335f8",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "88e4d1d3401e18bece4003fc0c176d1dd0e7a21f1966ce0d9cf180dab446bb54",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "8a3672da431898b6e457ad57922147ac7cab0264ace933430d647f51a7edc0a3",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "8a53c9bcae6ffdee4d257cfbc3b09c3bae017161d9077a798a9bc3625e193dce",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "8bba948dd15cb18f1984b82a3ed4794913c0621278b86f14b421e36d33eb9020",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "8bff6ccfede09b095da10408f7e3103b1f5187e6b95b9dd80bac1c1e634da1b4",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "8d52390a696abf87a52ee78b7e7cd9470deb8033138f3f87bd6176f6502c546a",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "8d629ee37ef0d96e4567074eb8944822ffb2d3f809305651f09d87bebb1ae119",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "8e06aae9303ed100a02fcce08ec22c055afb0f4771ee9f66fbd0976ae5f3fcfb",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "8ef1c7377df62834e349d335d746f1611797ab5dae788331f53110668946a46d",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "9089d1e7da6647624bbb6c044a7592956cff9c1cf8ac37e1d005e3e1862a3953",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "9096ed30506968f253d93050a1d3bf793644ad29471a7c864deac76771c084d5",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "911149299511a819827095bda95793da3239c94eb1ff316bfc4cc281cd210f06",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "911dc801bb403f5d2a5fdb9ed38dc2a295c1f59041fee24da40399c6dc05013f",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "933412dcde9acff84f60f6e4b36a79e1d35191171d0fec9ef54709d9f4593ec2",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "9455063fdfc79b3f6b348d90ef25b85c3dcd296cc4f52e7a828c510ed3bc3de9",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "953200fb599848db9a70010d3548bd20354617d398e9b910c77a2d6443a403fb",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "957aedf75f79f499babc19d035c2514962ec0cf04c450c3e71a2a4f554b3f77f",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "9593767ebaafcb463e0ec6ed6152921f5f3c515d26e68ab9ded6c95788dabbfe",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "95d8bb3ae88643275b080cbae90cda5bd58ec4381856b2317d4ae70f11bddda4",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "9927df3c776978ab372be2575bddf9bae5546c1f200550ce2ce28ba96afa7770",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "9c414edba954e11d47efab1667b93c1630f190d8b129cdfb000e0d0104a3dd10",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "9dc5e78f501ce9bb15712c7013b22953e83bcb6def19334accc18e71f2086d36",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "9f6d5b2f2ee25c6cd9093059d3b6bb0da9f62c23afb0b26e52f6bba317453de0",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "a014e7eb4907bd55641bb3b0e373eb87191e6af9a37f90b2b7f20ff8435e4602",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "a12a45f1b4e5dae8955b01aa2737b561113d1133e7fdcc4edcd331a5d4e40ddf",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "a1caf898d64597a7aab7b8cd98997694a0904d9b170340b4ffd91d4cd3a1c546",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "a1d95dfdf4b63821952bb188f67f7aa0ca7e3f80f19a0ad9a1bfadf90817f6ac",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "a5a1c65457312836c1ba85a4d74d5ccd26d000b8f9b0f55314916cb3b3f7fa1b",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "a66eb87ebfb05668269f6f3497d28f749b37b093336760c44614a0728a2fc168",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "a696ace3d99221a613233eddb243330af1eacbfe71fc742aab00306db03654b1",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "a70fa8b5338986fab765982a80eeb4af50022e73974373066abc2f75a28933bb",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "a81a55580334fceeaaeea55fec23119e3c25e516f80e7279288f978079ec4654",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "a8626e7c3106a58fa36c194dc877f915d972954da2667fa010bb3a67504c51f6",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "aa9693b316f6af17a2ff0dc00de3a632ef0a28e1e7cfc08e8916392046dd8fbb",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "abbd41002c2d6775a52041a6bd6cb52b3efff84026ccbde9f0765b5569946910",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "ace119062efde9dca46d58f0c452fcbca9d8b2670d8b5085b1eb7b8a736447b5",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "ad200ba78135d216bdad9d6ca445b67081448909fe2d41872314b5842c74f27f",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "adbd5c0c5eba8cca2081bc75dcdde7dfbca04a909759429a573cada6661a634c",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "ae25233cba015c55931c700fcc32f959562ff5f4c56056bfb2a90dfb7ad31a39",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "ae51f4496fcc1b818f980ddc2a65d527d813bb3eb87bb6b3076dd3e88ddca040",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "ae955c2d8c2a36e4cf6376d5ba6e2018462d3173bc31780a29942af733e150cb",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "b07f5c3396143952d7bbfd3a40917fcbf627e4bc7487d3328ff56eb645f19e00",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "b2471fe1d2dbbb7e6a4097d1137b429417e6bf1a24d85381b4b7a1148297533a",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "b2b52cd25f3b13e4db38c4f699eeb8fd93da9b4131366babd8fe45078d0e4b71",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "b2f88ac8c76a779c846be7436402425bed45587ff6adbc9ec4d1070014755d2e",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "b45e0b6b5df8462d93bf3403eeea20fb9d502d735d738d654cc210161fd2f6c7",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "b4b95555277aee1bc03c118be0a88e3eb2da7418f6681a32dd5cb589a7a178bd",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "b4f37ae5f4a0c121e927b1f252fbda96d79ee481b587693a8541cb0e001c0c11",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "b521b298fe77e36b99ff2a774944a6a675bda3a6a471057ee4e437eb1ae4dad1",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "b541e6cfd223d38a378448d16d739593c9914094ec4208806f9cf09e33a0404c",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "b776f0f33bb2158308d1b46fb5efbd58a262d721c5c42a2cf9d99623019094b3",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "b7f22a78eea5edfcfd9de1210b031c186da386a4afad4d2692de0f00a86286a0",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "b88d7bdbfda756e4a585e64b8449c45e908d7e553bca80a82a8cd2feb68b876b",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "b97a4660cf5c9072c16b4bcbb431277a9c9ffac454867f7b09273c99421cdd41",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "bb7d75cd174a22837fe37ccc0c803e49f5b2efc217357fcf3ea233f00fb94e96",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "bd7b9e414f4368fd4f3c4b72cd81de6e2b2852d0158344461c6fa168b12bc701",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "be93b33008de77fbd7945205d321fa0bdae99a082807ae5799ff3d87c9032284",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "be97af5e4b93068bd7538608b3ef6fd3745127f3937130ba2819af130e8b146b",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "bfd2d8a02d782ac311c93017fd3434bafd3b5fad3ee78eb014acbf5d1b04ca42",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "c1af6d040ace8188d93238fe1c3c83e9757287a40897d1270408409efa5d5d07",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "c226d04f7a6ee9c102c331ea222cbbcf73ec75ff83ff2ffdb6a10811d73222d5",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "c27149716aa49050417ad48af08a061f2ab11fcd5fac1faa0efb8a0d13de6461",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "c71c58af2d65ae364d7789a6310f3182bf207592e41736be18bb4907411e59ec",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "c861bcaae3f8ade67a9e00c64c6962a2fdc60746a5007f3a71e77d3082c256b1",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "c86938f16e028672153a94387fa190705a337b52b0bb9c378189fd22c5b429fe",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "c900c7e669c36c3f1aeae232036de6931063acd162b9b06c37123404bdc5360b",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "c927d53e28e1b6a24f925382a9992bc55a2306dc0671924e993e4988fa383cfa",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "c9c7966a331691060a24165097e92bea2c0f70673b706fe8210a493c170b4147",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "ca4d5d526611ff4296dfdfaa325c3d1bdb18b7932cff885547d6b8ca7e3e06b8",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "cc5e9e52e6f1c74b384991b83719b04917f158c758ef38d47df5c7dfed41528c",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "cc7ecb2d77aebb8ed54da21192c5d1d8eb75ea2f6cda4865b54b538ee22e3025",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "cd31f0e139085067e4962e49997724080c1dff9f13b4a25d3a6ae38e0e9e3b51",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "cdf5caec169d7bc6bad1964869cb51e403b40af882bff525f3f25f8e0378b7f3",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "ced616507c8ccacaa24866bb58cb8b84832dbd743ac9cd59889e86d47d2b0aaf",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "cf5d1e8978c8f194eb177ab86f783b369e9b4daf119e430b3c14c1f788a7f35c",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "cfc69ff24fe038108af0e88824b4ea99d6c1119be036d6bc3cf2577eda36f2a5",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "cfdd74459f69092b96e4e00b5e5dc32f96464d869ef298b7e72c9d2d008ab6e5",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "d051eb85732c1a2410e82467c83a807bffcab76e8fad6fc53be1737b3950afeb",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "d2a154b438efe2d8d937959b4721d5615364189c8cca691b30396af87f6b3b77",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "d2b19fe9fb674550742007ea3faf2c0f93bbb4e422c6f4f210443ddac1042ed1",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "d2b7b591199b27e1457bc362bf12dc644071dddabd11476a2b3acaa7ecc565c1",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "d2c878d298c98aef1e8a3c6e1463c4de511f1c66ceda5021203bf5eb33529c86",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "d36dd64efee6d796c777bd470c08bab95ccc8ac34b2d47addb8c0c131c60f227",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "d3b841723a43def8b6d2a140e320ec96508d549ed206ddef8f49c01d7e33bdc3",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "d50e76864ec2407273564ab5260d8c9065f80d1725d51ba5f3b2ed851431bd5a",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "d6a613d4936d234f3401214b1e5d03026bb42f1a1bc79770fe3f81f140e11460",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "d81c3fcaf9ed0cb1ffe1cd27871f9a647b29c1852692d4d10119cdf7d292f927",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "dbf8cfbb2d1a5f12368ae36abf97fa3107ea3af6187910fc28b8d557ce8041c7",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "dd69d70cc25693f5450189fe317b62dec30c1e0fe3a358038255276e635c3bd6",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "debc5c4a20db428881094538d2700040f20dd1a8c0addafcdfb19a912f255969",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "e0b4d5701dace6334335995224d1f88963290480fee47387401956f8cdc71fff",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "e0cd0fd47cd73cc55d9ab780a7dcedfe678ebd8cbb7058056f7e977e25dabf5b",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "e14382e858c34481a17e761c7ac5f90e3b6a3947f18bb2c690d159861676c804",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "e26f08bc1fead715033835745ba296975b0a9b90dfa7d83dd4abefce28cfa6d7",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "e360fa8d2f109d293ecca059a92166448d8ae324fc7a9bfed34a15654dde6bfa",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "e3f51c3f9a13b7f7888d092d9fffbf1cc96e586e6d3aca2642406fcced43b9a6",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "e6067610abbc41cb541bc13e4501dc5f9c5c166ce71ba261165437b5bcd7ea1d",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "e67ba5c4bd804412d2912236bbe7cb554be06a169e4384b20a7d51be9ce04817",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "e83c92ece0e6d7d774da6647792e9a64ec1c961179ecabd6556d18733d81145f",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "ec0da1589bdd7bcdf4850b0aff31fd144c455d29b757e4d44d16f88b3992786a",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "ec79a2b035838b5fb02b2b9dbe525153cf60a5a25b905bb3410c07685595c891",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "ec95ea4e622e8e2b4bf32f7555b9b141126cfaec279ac60f80bc519ea7e162ec",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "edb8e240126d27a67a84d38a9b4b3d7502b7320f8d9aa4aea9417e364b350967",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "ee7b40afc4855023b79f201eb2480021f02c7a9bb51ec52cafb6036516084b97",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "efdea5b3e232cf30839eeb9afd29e4fb4bad660c2cf41931de21214368cf5d0d",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "f0a442ff90b62019302d255ce496ff7fbcf3178d4a173ba5ca091807263e2cc4",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "f2b87a599bd1b09a2a13c9f1bf0fd19048627e04937e6aa65fc78a917dca94a2",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "f39eb4ebad612f6380a0b3f2f9af15a2d1ca65250e886a8ce51e899ed2c8a94c",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "f3ba47705f4d780740daeab3a9889b76c14a90f080b148f22481addb1c0febc1",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "f4b3556ece9b89ba80fdbbd05c8b2e300544bfdfdca815fa9bc0116070d74e49",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "f6cc1ab02c00ab2e08820e8540929feb3680930544c66261d0cbac05b634ee52",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "f710eaa55f74d1a8f942de818f9867bf275ebcd5856caedef47e9079d99ea65b",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "f99fd0cfb9ca521c2057e1e2fed20778a186cba9a4f7ccf3eb0cc78870fbc765",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "f9a732e6340908b0edd11e4e8f050be4daf5063c40f2e2a3c060ada40396ec8c",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "f9ea2b2b623b21965ad6dba1beff0d0f6ff3e44484773901d2d91986bf69e41d",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "faa6bc95c98077bdcfd6a8bccd579698b7e754b54ac8a2c284dd05c16cdbd778",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "fc5478664ce6ac92a87d9d5a9a7e634c707e856db691784258ddd7b90f4a8f08",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "feea1e70de1912e180bcbec4d53eb6ae31aa768bc0857437ccb2724a147d8685",
+            "weight": 1
+          },
+          {
+            "algorithm": "ed25519",
+            "curve_id": 1,
+            "public_key_hex": "ff6c46ebb8fb11b06dd3c5258df7367ccccc488c05677cde945c7c6c8b31ebc3",
+            "weight": 1
+          }
+        ],
+        "threshold": 256,
+        "version": 1
+      }
+    }
+  ],
+  "schema": "iroha.account.multisig-wire.v1"
+}

@@ -1,16 +1,25 @@
 #!/usr/bin/env python3
-"""Submit transaction pings in parallel (optionally sharded).
+"""Submit transaction pings in parallel using the client authority for fees.
 
-The script prefers to estimate admitted/committed throughput using `/status` and `/metrics`, but those
-endpoints may be operator-protected. When they are unavailable (for example HTTP 401/403), the script
-still drives load and prints a "submitted" throughput summary from CLI results.
+Requires Python 3.11+, the matching Iroha CLI and a funded test client in a
+writable directory. Per-peer client files are owner-only and temporary.
+
+The script estimates admitted/committed throughput using `/status` and `/metrics`. Those endpoints may
+be operator-protected. Without `/metrics` the committed estimate is marked as assumed. Without `/status`
+(for example HTTP 401/403) the script still drives load and prints a "submitted" throughput summary from
+CLI results, but the run fails, because nothing shows that a transaction was committed.
+
+The exit code is 0 only when every submission succeeded, the queue drained before --drain-timeout and
+`/status` counts at least as many approved transactions as the run was asked to submit. A transaction
+that was refused, rejected or lost is a shortfall, which is printed and fails the run. The exit code is
+3 when the queues refused every missing transaction and the node approved all that they accepted, and 1
+for every other failure. The script compares no rate with a target.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
-import math
 import re
 import subprocess
 import tempfile
@@ -25,6 +34,8 @@ from typing import Optional
 
 DEFAULT_STATUS_URL = "http://127.0.0.1:8080/status"
 DEFAULT_METRICS_URL = "http://127.0.0.1:8080/metrics"
+# The load fell short only because the transaction queues were full.
+QUEUE_REFUSED_EXIT_CODE = 3
 
 
 def parse_metric_value(metrics_text: str, metric: str) -> Optional[float]:
@@ -56,13 +67,97 @@ def parse_metric_value(metrics_text: str, metric: str) -> Optional[float]:
 
 def extract_status_snapshot(payload: dict) -> dict:
     """Extract core counters from a /status JSON payload."""
+    sumeragi = payload.get("sumeragi") or {}
     return {
         "blocks": int(payload.get("blocks", 0) or 0),
         "blocks_non_empty": int(payload.get("blocks_non_empty", 0) or 0),
         "txs_approved": int(payload.get("txs_approved", 0) or 0),
         "txs_rejected": int(payload.get("txs_rejected", 0) or 0),
         "queue_size": int(payload.get("queue_size", 0) or 0),
+        "queue_retained_bytes": int(
+            payload.get("queue_retained_bytes", sumeragi.get("tx_queue_retained_bytes", 0)) or 0
+        ),
+        "queue_max_retained_bytes": int(
+            payload.get(
+                "queue_max_retained_bytes",
+                sumeragi.get("tx_queue_max_retained_bytes", 0),
+            )
+            or 0
+        ),
+        "queue_saturated": bool(
+            payload.get("queue_saturated", sumeragi.get("tx_queue_saturated", False))
+        ),
     }
+
+
+def extract_status_snapshot_with_delta(payload: dict, baseline_queue_size: int) -> tuple[dict, int]:
+    """Extract a /status snapshot and its queue-size delta from a baseline."""
+    status = extract_status_snapshot(payload)
+    return status, status["queue_size"] - baseline_queue_size
+
+
+def has_drained(sample: dict, baseline_status: dict, submit_end: float, submitted: int) -> bool:
+    """Whether a sample taken after the last submission shows the load processed.
+
+    An empty queue alone is not enough: the transactions may not have reached the sampled peer yet, or
+    may have been lost, so as many as were submitted must have been approved or rejected.
+    """
+    status = sample["status"]
+    processed = sum(
+        status[name] - baseline_status[name] for name in ("txs_approved", "txs_rejected")
+    )
+    return (
+        sample["ts"] >= submit_end
+        and status["queue_size"] <= baseline_status["queue_size"]
+        and processed >= max(submitted, 1)
+    )
+
+
+@dataclass(frozen=True)
+class CommittedEstimate:
+    txs: int
+    new_blocks: int
+    assumed_blocks: int
+    first_block_ts: Optional[float]
+    last_block_ts: Optional[float]
+
+    def basis(self, block_max: int) -> str:
+        """Say what the number is made of."""
+        if self.assumed_blocks:
+            return (
+                f"ASSUMED, not measured: {self.assumed_blocks} of {self.new_blocks} new blocks "
+                f"counted as --block-max {block_max} inputs because /metrics gave no input count"
+            )
+        return "new blocks times the inputs of the latest block at each sample"
+
+
+def estimate_committed(
+    samples: list[dict], baseline_status: dict, block_max: int
+) -> CommittedEstimate:
+    """Estimate committed inputs from new non-empty blocks, counting the blocks with no input count."""
+    txs = 0
+    new_blocks = 0
+    assumed_blocks = 0
+    last_block = baseline_status["blocks_non_empty"]
+    first_block_ts = None
+    last_block_ts = None
+    for sample in samples:
+        blocks = sample["status"]["blocks_non_empty"]
+        if blocks <= last_block:
+            continue
+        added = blocks - last_block
+        block_inputs = sample["block_inputs"]
+        if block_inputs is None:
+            assumed_blocks += added
+            txs += block_max * added
+        else:
+            txs += int(round(block_inputs)) * added
+        new_blocks += added
+        last_block = blocks
+        if first_block_ts is None:
+            first_block_ts = sample["ts"]
+        last_block_ts = sample["ts"]
+    return CommittedEstimate(txs, new_blocks, assumed_blocks, first_block_ts, last_block_ts)
 
 
 @dataclass(frozen=True)
@@ -86,6 +181,7 @@ class LoadShardResult:
     elapsed: float
     rate_limit_hits: int
     submitted: int
+    queue_refused: int
     timed_out: bool
 
 
@@ -107,6 +203,11 @@ def torii_url_from_status(status_url: str) -> str:
     if not parsed.scheme or not parsed.netloc:
         raise ValueError(f"status url must include scheme and host: {status_url}")
     return normalize_torii_url(f"{parsed.scheme}://{parsed.netloc}")
+
+
+def request_with_accept(url: str, accept: str) -> urllib.request.Request:
+    """Build a URL request that asks Torii for a specific response format."""
+    return urllib.request.Request(url, headers={"Accept": accept})
 
 
 def render_client_config(base_text: str, torii_url: str) -> str:
@@ -139,11 +240,29 @@ def count_rate_limit_hits(output: str) -> int:
     return hits
 
 
+def is_backpressure_output(output: str) -> bool:
+    """Return true when CLI output shows Torii rejected load due queue pressure."""
+    if not output:
+        return False
+    lowered = output.lower()
+    return any(
+        marker in lowered
+        for marker in (
+            "status: 429",
+            "too many requests",
+            "prtry:queue_full",
+            "queue_full",
+            "queue=saturated",
+            "transaction queue is at capacity",
+        )
+    )
+
+
 PING_SUBMIT_RE = re.compile(r"Submitted\s+(?P<submitted>\d+)\s*/\s*(?P<attempted>\d+)\s+ping transactions", re.IGNORECASE)
 
 
 def parse_ping_submitted(output: str) -> Optional[tuple[int, int]]:
-    """Return (submitted, attempted) for `iroha ledger transaction ping` output."""
+    """Return (submitted, attempted) for `iroha tx ping` output."""
     if not output:
         return None
     last = None
@@ -163,8 +282,9 @@ def parse_ping_submitted(output: str) -> Optional[tuple[int, int]]:
 def main() -> int:
     parser = argparse.ArgumentParser(
         description=(
-            "Drive transaction ping load via iroha CLI. When available, estimate admitted/committed "
-            "throughput from /status and /metrics; otherwise fall back to submission stats."
+            "Drive transaction ping load via iroha CLI and estimate admitted/committed throughput "
+            "from /status and /metrics. Exit 0 only when /status counts every requested transaction "
+            "as approved."
         )
     )
     parser.add_argument("--iroha-bin", default="target/release/iroha")
@@ -214,7 +334,7 @@ def main() -> int:
         type=float,
         default=60.0,
         help=(
-            "Maximum seconds to wait for each `iroha ledger transaction ping` subprocess "
+            "Maximum seconds to wait for each `iroha tx ping` subprocess "
             "(0 = wait forever)."
         ),
     )
@@ -245,7 +365,15 @@ def main() -> int:
             "aborting that shard batch (0 = wait forever)."
         ),
     )
-    parser.add_argument("--block-max", type=int, default=10_000)
+    parser.add_argument(
+        "--block-max",
+        type=int,
+        default=10_000,
+        help=(
+            "Inputs assumed for a new block when /metrics gives no input count. The summary marks "
+            "an estimate made this way as assumed."
+        ),
+    )
     parser.add_argument("--log-level", default="INFO")
     parser.add_argument(
         "--continue-on-failure",
@@ -346,11 +474,13 @@ def main() -> int:
         print(f"Parallel per shard: {shard_parallel}")
 
     def fetch_json(url: str) -> dict:
-        with urllib.request.urlopen(url, timeout=5) as resp:
+        request = request_with_accept(url, "application/json")
+        with urllib.request.urlopen(request, timeout=5) as resp:
             return json.loads(resp.read().decode("utf-8"))
 
     def fetch_text(url: str) -> str:
-        with urllib.request.urlopen(url, timeout=5) as resp:
+        request = request_with_accept(url, "text/plain")
+        with urllib.request.urlopen(request, timeout=5) as resp:
             return resp.read().decode("utf-8")
 
     preferred_status_url = status_urls[0]
@@ -412,24 +542,26 @@ def main() -> int:
 
     def poller() -> None:
         while not stop_event.is_set():
+            # The sample's time is when it was asked for, so none counts as later than it is.
+            requested = time.monotonic()
             try:
                 status_raw, status_source = fetch_status_with_fallback()
                 status = extract_status_snapshot(status_raw)
             except Exception:
                 time.sleep(args.poll_interval)
                 continue
-            dag_vertices = None
+            block_inputs = None
             try:
                 metrics_raw = fetch_text(status_to_metrics_url.get(status_source, args.metrics_url))
-                dag_vertices = parse_metric_value(metrics_raw, "pipeline_dag_vertices")
+                block_inputs = parse_metric_value(metrics_raw, "sumeragi_global_work_block_inputs")
             except Exception:
                 pass
             with lock:
                 snapshots.append(
                     {
-                        "ts": time.monotonic(),
+                        "ts": requested,
                         "status": status,
-                        "dag_vertices": dag_vertices,
+                        "block_inputs": block_inputs,
                         "status_source": status_source,
                     }
                 )
@@ -441,42 +573,25 @@ def main() -> int:
         thread.start()
 
     baseline_queue_by_peer: dict[str, int] = {}
+    baseline_queue_by_status_url: dict[str, int] = {}
     if status_enabled:
+        if baseline_source is not None:
+            baseline_queue_by_status_url[baseline_source] = baseline_status["queue_size"]
         for torii_url in peer_urls:
             status_url = urllib.parse.urljoin(torii_url, "status")
             try:
                 status_raw = fetch_json(status_url)
-                baseline_queue_by_peer[torii_url] = int(status_raw.get("queue_size", 0) or 0)
+                peer_baseline = extract_status_snapshot(status_raw)["queue_size"]
             except Exception:
-                baseline_queue_by_peer[torii_url] = baseline_status["queue_size"]
+                peer_baseline = baseline_status["queue_size"]
+            baseline_queue_by_peer[torii_url] = peer_baseline
+            baseline_queue_by_status_url[status_url] = peer_baseline
     else:
         baseline_queue_by_peer = {torii_url: 0 for torii_url in peer_urls}
 
     base_config_text = Path(args.client_config).read_text(encoding="utf-8")
     temp_configs: list[Path] = []
     shards: list[LoadShard] = []
-    for torii_url, count, parallel, batch_size in shard_specs:
-        rendered = render_client_config(base_config_text, torii_url)
-        with tempfile.NamedTemporaryFile("w", delete=False, suffix=".toml") as handle:
-            handle.write(rendered)
-            temp_path = Path(handle.name)
-        temp_configs.append(temp_path)
-        shards.append(
-            LoadShard(
-                torii_url=torii_url,
-                status_url=urllib.parse.urljoin(torii_url, "status"),
-                count=count,
-                parallel=parallel,
-                batch_size=batch_size,
-                batch_interval=args.batch_interval,
-                client_config=temp_path,
-                baseline_queue_size=baseline_queue_by_peer.get(
-                    torii_url,
-                    baseline_status["queue_size"] if baseline_status is not None else 0,
-                ),
-            )
-        )
-
     queue_gating_disabled: set[str] = set()
 
     def wait_for_queue(shard: LoadShard) -> bool:
@@ -492,19 +607,27 @@ def main() -> int:
         while True:
             try:
                 status_raw = fetch_json(shard.status_url)
-                status = extract_status_snapshot(status_raw)
-                delta = status["queue_size"] - shard.baseline_queue_size
+                status, delta = extract_status_snapshot_with_delta(
+                    status_raw,
+                    shard.baseline_queue_size,
+                )
             except Exception:
-                fallback_delta = None
+                fallback = None
                 try:
-                    fallback_raw, _ = fetch_status_with_fallback()
-                    fallback_status = extract_status_snapshot(fallback_raw)
-                    fallback_delta = fallback_status["queue_size"] - baseline_status["queue_size"]
+                    fallback_raw, fallback_source = fetch_status_with_fallback()
+                    fallback_baseline_queue_size = baseline_queue_by_status_url.get(
+                        fallback_source,
+                        baseline_status["queue_size"],
+                    )
+                    fallback = extract_status_snapshot_with_delta(
+                        fallback_raw,
+                        fallback_baseline_queue_size,
+                    )
                 except Exception:
-                    fallback_delta = None
+                    fallback = None
 
-                if fallback_delta is not None:
-                    delta = fallback_delta
+                if fallback is not None:
+                    status, delta = fallback
                 else:
                     if deadline is not None and time.monotonic() >= deadline:
                         print(
@@ -522,6 +645,18 @@ def main() -> int:
                     f"{args.queue_hard_limit}; aborting shard."
                 )
                 return False
+            if status["queue_saturated"]:
+                if deadline is not None and time.monotonic() >= deadline:
+                    retained = status["queue_retained_bytes"]
+                    retained_limit = status["queue_max_retained_bytes"]
+                    print(
+                        f"Shard {shard.torii_url}: queue stayed saturated before timeout "
+                        f"(retained_bytes={retained}, max_retained_bytes={retained_limit}); "
+                        "aborting shard."
+                    )
+                    return False
+                time.sleep(args.poll_interval)
+                continue
             if args.queue_soft_limit > 0 and delta > args.queue_soft_limit:
                 if deadline is not None and time.monotonic() >= deadline:
                     print(
@@ -538,8 +673,9 @@ def main() -> int:
             args.iroha_bin,
             "--config",
             str(shard.client_config),
-            "ledger",
-            "transaction",
+            "--fee-payer",
+            "authority",
+            "tx",
             "ping",
             "--msg",
             args.msg,
@@ -556,6 +692,7 @@ def main() -> int:
         rate_limit_hits = 0
         returncode = 0
         submitted = 0
+        queue_refused = 0
         timed_out = False
         start = time.monotonic()
 
@@ -608,105 +745,73 @@ def main() -> int:
                 return attempted
             return 0
 
-        if shard.batch_size > 0 and shard.batch_interval > 0:
-            parallel = shard.parallel
-            attempted = 0
-            planned_batches = int(math.ceil(shard.count / shard.batch_size))
-            while attempted < shard.count:
-                if not wait_for_queue(shard):
-                    returncode = 2
-                    break
-                batch = min(shard.batch_size, shard.count - attempted)
-                attempted += batch
-                batch_start = time.monotonic()
-                result = run_batch(batch, parallel)
-                stdout = result.stdout or ""
-                stderr = result.stderr or ""
-                stdout_chunks.append(stdout)
-                stderr_chunks.append(stderr)
-                combined = stdout + stderr
-                batch_rate_limits = count_rate_limit_hits(combined)
-                rate_limit_hits += batch_rate_limits
-                batch_submitted = extract_submitted(combined, batch, result.returncode)
-                submitted += batch_submitted
-                if result.returncode == 124:
+        paced = shard.batch_size > 0 and shard.batch_interval > 0
+        parallel = shard.parallel
+        batch_size = shard.batch_size if paced else shard.count
+        attempted = 0
+        while attempted < shard.count:
+            if not wait_for_queue(shard):
+                returncode = 2
+                break
+            batch = min(batch_size, shard.count - attempted)
+            attempted += batch
+            batch_start = time.monotonic()
+            result = run_batch(batch, parallel)
+            stdout = result.stdout or ""
+            stderr = result.stderr or ""
+            stdout_chunks.append(stdout)
+            stderr_chunks.append(stderr)
+            combined = stdout + stderr
+            batch_rate_limits = count_rate_limit_hits(combined)
+            batch_backpressure = is_backpressure_output(combined)
+            rate_limit_hits += batch_rate_limits
+            batch_submitted = extract_submitted(combined, batch, result.returncode)
+            submitted += batch_submitted
+            if result.returncode == 124:
+                timed_out = True
+            # A full queue does not end the load window: keep attempting the remaining batches.
+            # What the queue refused is still a shortfall at the end of the run.
+            if returncode == 0 and result.returncode != 0 and not batch_backpressure:
+                returncode = result.returncode
+
+            missing = batch - batch_submitted
+            refused_by_queue = batch_backpressure
+            if (
+                missing > 0
+                and not batch_backpressure
+                and batch_rate_limits == 0
+                and result.returncode not in (124, 2)
+                and parallel > 1
+            ):
+                retry_parallel = max(1, parallel // 2)
+                retry = run_batch(missing, retry_parallel)
+                r_stdout = retry.stdout or ""
+                r_stderr = retry.stderr or ""
+                stdout_chunks.append(r_stdout)
+                stderr_chunks.append(r_stderr)
+                r_combined = r_stdout + r_stderr
+                r_limits = count_rate_limit_hits(r_combined)
+                r_backpressure = is_backpressure_output(r_combined)
+                rate_limit_hits += r_limits
+                r_submitted = extract_submitted(r_combined, missing, retry.returncode)
+                submitted += r_submitted
+                missing -= r_submitted
+                refused_by_queue = r_backpressure
+                if retry.returncode == 124:
                     timed_out = True
-                if returncode == 0 and result.returncode != 0:
-                    returncode = result.returncode
+                if returncode == 0 and retry.returncode != 0 and not r_backpressure:
+                    returncode = retry.returncode
+                # If the retry also fails, reduce parallelism for subsequent batches.
+                if missing > 0 and not r_backpressure and retry_parallel > 1:
+                    parallel = retry_parallel
+            if refused_by_queue:
+                queue_refused += missing
 
-                missing = batch - batch_submitted
-                if (
-                    missing > 0
-                    and batch_rate_limits == 0
-                    and result.returncode not in (124, 2)
-                    and parallel > 1
-                ):
-                    retry_parallel = max(1, parallel // 2)
-                    retry = run_batch(missing, retry_parallel)
-                    r_stdout = retry.stdout or ""
-                    r_stderr = retry.stderr or ""
-                    stdout_chunks.append(r_stdout)
-                    stderr_chunks.append(r_stderr)
-                    r_combined = r_stdout + r_stderr
-                    r_limits = count_rate_limit_hits(r_combined)
-                    rate_limit_hits += r_limits
-                    r_submitted = extract_submitted(r_combined, missing, retry.returncode)
-                    submitted += r_submitted
-                    missing -= r_submitted
-                    if retry.returncode == 124:
-                        timed_out = True
-                    if returncode == 0 and retry.returncode != 0:
-                        returncode = retry.returncode
-                    # If the retry also fails, reduce parallelism for subsequent batches.
-                    if missing > 0 and retry_parallel > 1:
-                        parallel = retry_parallel
-
-                if missing > 0 and planned_batches > 0:
-                    # We do not extend the run; load windows are time-based. Missing txs stay
-                    # missing to avoid turning perf runs into multi-hour retries.
-                    pass
-
+            if paced:
                 elapsed = time.monotonic() - batch_start
                 sleep_for = shard.batch_interval - elapsed
                 if sleep_for > 0:
                     time.sleep(sleep_for)
-        else:
-            if not wait_for_queue(shard):
-                returncode = 2
-            else:
-                parallel = shard.parallel
-                result = run_batch(shard.count, parallel)
-                stdout = result.stdout or ""
-                stderr = result.stderr or ""
-                stdout_chunks.append(stdout)
-                stderr_chunks.append(stderr)
-                combined = stdout + stderr
-                batch_rate_limits = count_rate_limit_hits(combined)
-                rate_limit_hits += batch_rate_limits
-                returncode = result.returncode
-                submitted = extract_submitted(combined, shard.count, result.returncode)
-                if result.returncode == 124:
-                    timed_out = True
-                missing = shard.count - submitted
-                if (
-                    missing > 0
-                    and batch_rate_limits == 0
-                    and result.returncode not in (124, 2)
-                    and parallel > 1
-                ):
-                    retry_parallel = max(1, parallel // 2)
-                    retry = run_batch(missing, retry_parallel)
-                    r_stdout = retry.stdout or ""
-                    r_stderr = retry.stderr or ""
-                    stdout_chunks.append(r_stdout)
-                    stderr_chunks.append(r_stderr)
-                    r_combined = r_stdout + r_stderr
-                    rate_limit_hits += count_rate_limit_hits(r_combined)
-                    submitted += extract_submitted(r_combined, missing, retry.returncode)
-                    if retry.returncode == 124:
-                        timed_out = True
-                    if returncode == 0 and retry.returncode != 0:
-                        returncode = retry.returncode
 
         elapsed = time.monotonic() - start
         return LoadShardResult(
@@ -717,13 +822,40 @@ def main() -> int:
             elapsed=elapsed,
             rate_limit_hits=rate_limit_hits,
             submitted=submitted,
+            queue_refused=queue_refused,
             timed_out=timed_out,
         )
 
-    submit_start = time.monotonic()
     results = []
     submit_failed = False
     try:
+        for torii_url, count, parallel, batch_size in shard_specs:
+            rendered = render_client_config(base_config_text, torii_url)
+            # Preserve the generated client's relative genesis.expected_hash binding.
+            with tempfile.NamedTemporaryFile(
+                "w", dir=Path(args.client_config).parent, delete=False, suffix=".toml",
+                encoding="utf-8",
+            ) as handle:
+                temp_path = Path(handle.name)
+                temp_configs.append(temp_path)
+                handle.write(rendered)
+            shards.append(
+                LoadShard(
+                    torii_url=torii_url,
+                    status_url=urllib.parse.urljoin(torii_url, "status"),
+                    count=count,
+                    parallel=parallel,
+                    batch_size=batch_size,
+                    batch_interval=args.batch_interval,
+                    client_config=temp_path,
+                    baseline_queue_size=baseline_queue_by_peer.get(
+                        torii_url,
+                        baseline_status["queue_size"] if baseline_status is not None else 0,
+                    ),
+                )
+            )
+
+        submit_start = time.monotonic()
         with ThreadPoolExecutor(max_workers=len(shards)) as executor:
             for result in executor.map(run_ping_shard, shards):
                 results.append(result)
@@ -733,7 +865,8 @@ def main() -> int:
                     print(result.stderr, end="")
                 if result.returncode != 0:
                     submit_failed = True
-        submit_elapsed = time.monotonic() - submit_start
+        submit_end = time.monotonic()
+        submit_elapsed = submit_end - submit_start
     finally:
         for path in temp_configs:
             path.unlink(missing_ok=True)
@@ -745,14 +878,17 @@ def main() -> int:
         print("load submission failed")
         return 1
 
+    submitted_total = sum(result.submitted for result in results)
+    drained = False
     if status_enabled:
         drain_deadline = time.monotonic() + args.drain_timeout
-        while time.monotonic() < drain_deadline:
+        while True:
             with lock:
-                if snapshots:
-                    last = snapshots[-1]["status"]
-                    if last["queue_size"] <= baseline_status["queue_size"]:
-                        break
+                drained = bool(snapshots) and has_drained(
+                    snapshots[-1], baseline_status, submit_end, submitted_total
+                )
+            if drained or time.monotonic() >= drain_deadline:
+                break
             time.sleep(args.poll_interval)
 
     stop_event.set()
@@ -762,7 +898,6 @@ def main() -> int:
     with lock:
         samples = list(snapshots)
 
-    submitted_total = sum(result.submitted for result in results)
     submit_tps = submitted_total / max(submit_elapsed, 1e-6)
     total_rate_limits = sum(result.rate_limit_hits for result in results)
     total_timeouts = sum(1 for result in results if result.timed_out)
@@ -775,9 +910,14 @@ def main() -> int:
             print(f"- cli_timeouts: {total_timeouts} shard(s)")
         if not status_enabled:
             print("- status: unavailable (skipping admitted/committed estimates)")
-        else:
-            print("- status: sampling failed (skipping admitted/committed estimates)")
-        return 1 if submit_failed else 0
+            print(
+                "load run failed: /status was not readable, so nothing shows that a transaction "
+                "was committed"
+            )
+            return 1
+        print("- status: sampling failed (skipping admitted/committed estimates)")
+        print("load run failed: /status gave no sample after the baseline")
+        return 1
 
     start_ts = samples[0]["ts"]
     end_ts = samples[-1]["ts"]
@@ -788,38 +928,22 @@ def main() -> int:
     rejected = final_status["txs_rejected"] - baseline_status["txs_rejected"]
     admit_tps = admitted / elapsed
 
-    committed = 0
-    last_block = baseline_status["blocks_non_empty"]
-    first_block_ts = None
-    last_block_ts = None
-    for sample in samples:
-        status = sample["status"]
-        blocks = status["blocks_non_empty"]
-        if blocks <= last_block:
-            continue
-        dag_vertices = sample["dag_vertices"]
-        txs_in_block = (
-            int(round(dag_vertices))
-            if dag_vertices is not None
-            else args.block_max
-        )
-        committed += txs_in_block * (blocks - last_block)
-        last_block = blocks
-        if first_block_ts is None:
-            first_block_ts = sample["ts"]
-        last_block_ts = sample["ts"]
-
+    estimate = estimate_committed(samples, baseline_status, args.block_max)
+    first_block_ts = estimate.first_block_ts
+    last_block_ts = estimate.last_block_ts
     if first_block_ts is None or last_block_ts is None or last_block_ts <= first_block_ts:
         commit_window = elapsed
     else:
         commit_window = last_block_ts - first_block_ts
-    commit_tps = committed / max(commit_window, 1e-6)
+    commit_tps = estimate.txs / max(commit_window, 1e-6)
 
     print("Load summary")
     print(f"- submitted: {submitted_total} tx in {submit_elapsed:.2f}s ({submit_tps:.1f} tps)")
-    print(f"- admitted: {admitted} tx (rejected: {rejected}) in {elapsed:.2f}s ({admit_tps:.1f} tps)")
+    print(f"- admitted: {admitted} tx in {elapsed:.2f}s ({admit_tps:.1f} tps)")
+    print(f"- rejected: {rejected} tx")
     print(
-        f"- committed estimate: {committed} tx in {commit_window:.2f}s ({commit_tps:.1f} tps)"
+        f"- committed estimate: {estimate.txs} tx in {commit_window:.2f}s ({commit_tps:.1f} tps); "
+        f"{estimate.basis(args.block_max)}"
     )
     print(
         f"- blocks_non_empty delta: {final_status['blocks_non_empty'] - baseline_status['blocks_non_empty']}"
@@ -828,7 +952,32 @@ def main() -> int:
     print(f"- rate_limit_hits (status 429): {total_rate_limits}")
     if total_timeouts:
         print(f"- cli_timeouts: {total_timeouts} shard(s)")
-    return 1 if submit_failed else 0
+
+    problems = []
+    if submit_failed:
+        problems.append("a submission failed")
+    if not drained:
+        problems.append(f"the load was not processed within --drain-timeout {args.drain_timeout:g}s")
+    requested = sum(shard.count for shard in shards)
+    if admitted < requested:
+        problems.append(
+            f"{requested - admitted} of {requested} requested transactions were not approved in a "
+            f"block (submitted {submitted_total}, rejected {rejected})"
+        )
+    if problems:
+        print(f"load run failed: {'; '.join(problems)}")
+        queue_refused = sum(result.queue_refused for result in results)
+        if (
+            not submit_failed
+            and not total_timeouts
+            and drained
+            and admitted >= submitted_total
+            and queue_refused == requested - submitted_total
+        ):
+            print(f"the queues refused all {queue_refused} missing transactions")
+            return QUEUE_REFUSED_EXIT_CODE
+        return 1
+    return 0
 
 
 if __name__ == "__main__":

@@ -4,131 +4,33 @@
 //! driving manifest lifecycle, alias bindings, replication orders, and
 //! governance policy snapshots. Validation helpers ensure the records obey
 //! canonical encoding and governance constraints before they are persisted.
-
-use std::collections::HashSet;
-
+use crate::{
+    BLAKE3_256_MULTIHASH_CODE, CouncilSignature, chunker_registry,
+    provider_admission::{
+        ProviderAdmissionCouncilPolicy, ProviderAdmissionSignatureError,
+        verify_council_signatures_over_digest, verify_council_signatures_without_trust,
+    },
+    validation::{ManifestValidationError, validate_manifest_root_cid},
+};
 use blake3::Hasher;
-use iroha_crypto::{Algorithm, PublicKey, Signature};
 use norito::{
     Error as NoritoError,
-    derive::{JsonDeserialize, JsonSerialize, NoritoDeserialize, NoritoSerialize},
+    derive::{NoritoDeserialize, NoritoSerialize},
 };
 use thiserror::Error;
-
-use crate::{
-    CouncilSignature, PinPolicy, chunker_registry,
-    validation::{ManifestValidationError, PinPolicyConstraints, validate_pin_policy},
-};
-
-/// Canonical pin registry record for a manifest.
-#[derive(
-    Debug, Clone, NoritoSerialize, NoritoDeserialize, JsonSerialize, JsonDeserialize, PartialEq, Eq,
-)]
-pub struct PinRecordV1 {
-    /// IPLD/CID of the manifest (binary multibase form).
-    pub manifest_cid: Vec<u8>,
-    /// SHA3-256 digest of the ordered chunk plan emitted during build.
-    pub chunk_plan_digest: [u8; 32],
-    /// Merkle root of the Proof-of-Retrievability transcript.
-    pub por_root: [u8; 32],
-    /// Canonical chunker profile handle (`namespace.name@semver`).
-    pub profile_handle: String,
-    /// Epoch when the manifest was approved (inclusive).
-    pub approved_at: u64,
-    /// Epoch (inclusive) until which the manifest must remain pinned.
-    pub retention_epoch: u64,
-    /// Governance-enforced pin policy captured at approval time.
-    pub pin_policy: PinPolicy,
-    /// Optional predecessor manifest CID for succession chains.
-    #[norito(default)]
-    pub successor_of: Option<Vec<u8>>,
-    /// Optional digest of the council envelope that approved the manifest.
-    #[norito(default)]
-    pub governance_envelope_hash: Option<[u8; 32]>,
+fn validate_first_release_manifest_cid(cid: &[u8]) -> Result<(), ManifestValidationError> {
+    validate_manifest_root_cid(
+        cid,
+        chunker_registry::MANIFEST_DAG_CODEC,
+        BLAKE3_256_MULTIHASH_CODE,
+    )
 }
-
-impl PinRecordV1 {
-    /// Validates structural invariants for the pin record.
-    pub fn validate(&self) -> Result<(), PinRecordValidationError> {
-        if self.manifest_cid.is_empty() {
-            return Err(PinRecordValidationError::EmptyManifestCid);
-        }
-        if self.chunk_plan_digest.iter().all(|&byte| byte == 0) {
-            return Err(PinRecordValidationError::InvalidChunkPlanDigest);
-        }
-        if self.por_root.iter().all(|&byte| byte == 0) {
-            return Err(PinRecordValidationError::InvalidPorRoot);
-        }
-        let descriptor =
-            chunker_registry::lookup_by_handle(&self.profile_handle).ok_or_else(|| {
-                PinRecordValidationError::UnknownProfileHandle {
-                    handle: self.profile_handle.clone(),
-                }
-            })?;
-        let canonical = format!(
-            "{}.{}@{}",
-            descriptor.namespace, descriptor.name, descriptor.semver
-        );
-        if self.profile_handle != canonical {
-            return Err(PinRecordValidationError::NonCanonicalProfileHandle {
-                provided: self.profile_handle.clone(),
-                canonical,
-            });
-        }
-        if self.retention_epoch < self.approved_at {
-            return Err(PinRecordValidationError::RetentionBeforeApproval {
-                approved_at: self.approved_at,
-                retention_epoch: self.retention_epoch,
-            });
-        }
-        validate_pin_policy(&self.pin_policy, &PinPolicyConstraints::default())
-            .map_err(PinRecordValidationError::InvalidPinPolicy)?;
-        if self
-            .successor_of
-            .as_ref()
-            .is_some_and(|parent| parent.is_empty())
-        {
-            return Err(PinRecordValidationError::InvalidSuccessorCid);
-        }
-        if let Some(hash) = self.governance_envelope_hash
-            && hash.iter().all(|&byte| byte == 0)
-        {
-            return Err(PinRecordValidationError::InvalidGovernanceEnvelopeHash);
-        }
-        Ok(())
-    }
-}
-
-/// Errors produced when a [`PinRecordV1`] fails validation.
-#[derive(Debug, Error)]
-pub enum PinRecordValidationError {
-    #[error("manifest CID must not be empty")]
-    EmptyManifestCid,
-    #[error("chunk plan digest must be non-zero")]
-    InvalidChunkPlanDigest,
-    #[error("PoR root must be non-zero")]
-    InvalidPorRoot,
-    #[error("unknown chunker profile handle `{handle}`")]
-    UnknownProfileHandle { handle: String },
-    #[error("non-canonical profile handle `{provided}` (expected `{canonical}`)")]
-    NonCanonicalProfileHandle { provided: String, canonical: String },
-    #[error("retention epoch {retention_epoch} precedes approval epoch {approved_at}")]
-    RetentionBeforeApproval {
-        approved_at: u64,
-        retention_epoch: u64,
-    },
-    #[error("pin policy invalid: {0}")]
-    InvalidPinPolicy(ManifestValidationError),
-    #[error("successor manifest CID must not be empty")]
-    InvalidSuccessorCid,
-    #[error("governance envelope hash must be non-zero")]
-    InvalidGovernanceEnvelopeHash,
-}
-
 /// Alias binding that maps a human-friendly alias to a manifest CID.
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "sorafs_manifest::pin_registry::AliasBindingV1")]
 #[derive(Debug, Clone, NoritoSerialize, NoritoDeserialize, PartialEq, Eq)]
 pub struct AliasBindingV1 {
-    /// Alias identifier (`namespace/name` style, lower-case ASCII).
+    /// Alias identifier (`namespace/name` or account-style `name@domain` lower-case ASCII).
     pub alias: String,
     /// Manifest CID bound to the alias at `bound_at`.
     pub manifest_cid: Vec<u8>,
@@ -137,7 +39,6 @@ pub struct AliasBindingV1 {
     /// Epoch (inclusive) when the alias expires unless renewed.
     pub expiry_epoch: u64,
 }
-
 impl AliasBindingV1 {
     /// Checks alias syntax and lifetime ordering.
     pub fn validate(&self) -> Result<(), AliasBindingValidationError> {
@@ -145,6 +46,11 @@ impl AliasBindingV1 {
         if self.manifest_cid.is_empty() {
             return Err(AliasBindingValidationError::EmptyManifestCid);
         }
+        validate_first_release_manifest_cid(&self.manifest_cid).map_err(|error| {
+            AliasBindingValidationError::MalformedManifestCid {
+                reason: error.to_string(),
+            }
+        })?;
         if self.expiry_epoch < self.bound_at {
             return Err(AliasBindingValidationError::ExpiryBeforeBound {
                 bound_at: self.bound_at,
@@ -154,7 +60,6 @@ impl AliasBindingV1 {
         Ok(())
     }
 }
-
 fn validate_alias(alias: &str) -> Result<(), AliasBindingValidationError> {
     let trimmed = alias.trim();
     if trimmed.is_empty() {
@@ -165,10 +70,9 @@ fn validate_alias(alias: &str) -> Result<(), AliasBindingValidationError> {
             length: trimmed.len(),
         });
     }
-    if !trimmed
-        .chars()
-        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '-' | '_' | '/'))
-    {
+    if !trimmed.chars().all(|c| {
+        c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '-' | '_' | '/' | '@')
+    }) {
         return Err(AliasBindingValidationError::InvalidAliasCharacters {
             alias: trimmed.to_owned(),
         });
@@ -178,7 +82,6 @@ fn validate_alias(alias: &str) -> Result<(), AliasBindingValidationError> {
     }
     Ok(())
 }
-
 /// Errors raised while validating [`AliasBindingV1`].
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum AliasBindingValidationError {
@@ -192,11 +95,14 @@ pub enum AliasBindingValidationError {
     AliasHasWhitespace,
     #[error("manifest CID must not be empty")]
     EmptyManifestCid,
+    #[error("manifest CID is not canonical first-release CIDv1: {reason}")]
+    MalformedManifestCid { reason: String },
     #[error("alias expiry {expiry_epoch} precedes binding epoch {bound_at}")]
     ExpiryBeforeBound { bound_at: u64, expiry_epoch: u64 },
 }
-
 /// Alias proof bundle propagated alongside SoraFS responses.
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "sorafs_manifest::pin_registry::AliasProofBundleV1")]
 #[derive(Debug, Clone, NoritoSerialize, NoritoDeserialize, PartialEq, Eq)]
 #[norito(decode_from_slice)]
 pub struct AliasProofBundleV1 {
@@ -217,38 +123,68 @@ pub struct AliasProofBundleV1 {
     #[norito(default)]
     pub council_signatures: Vec<CouncilSignature>,
 }
-
+/// Maximum encoded alias proof accepted by first-release consumers.
+pub const MAX_ALIAS_PROOF_ENCODED_BYTES: usize = 1024 * 1024;
+/// Maximum Merkle-tree height represented by an alias inclusion proof.
+pub const MAX_ALIAS_PROOF_MERKLE_DEPTH: usize = 64;
+/// Maximum distinct council signatures carried by one alias proof.
+pub const MAX_ALIAS_PROOF_COUNCIL_SIGNATURES: usize = 64;
 impl AliasProofBundleV1 {
     /// Validates structural invariants for the bundle.
     pub fn validate(&self) -> Result<(), AliasProofBundleValidationError> {
         self.binding
             .validate()
             .map_err(AliasProofBundleValidationError::InvalidAliasBinding)?;
-
         if self.registry_root.iter().all(|&byte| byte == 0) {
             return Err(AliasProofBundleValidationError::EmptyRegistryRoot);
         }
-
-        if self.expires_at_unix < self.generated_at_unix {
+        if self.generated_at_unix == 0 {
+            return Err(AliasProofBundleValidationError::InvalidGeneratedAt);
+        }
+        if self.expires_at_unix <= self.generated_at_unix {
             return Err(AliasProofBundleValidationError::GeneratedAfterExpiry {
                 generated_at_unix: self.generated_at_unix,
                 expires_at_unix: self.expires_at_unix,
             });
         }
-
+        if self.merkle_path.len() > MAX_ALIAS_PROOF_MERKLE_DEPTH {
+            return Err(AliasProofBundleValidationError::MerklePathTooDeep {
+                found: self.merkle_path.len(),
+                maximum: MAX_ALIAS_PROOF_MERKLE_DEPTH,
+            });
+        }
+        if self.council_signatures.len() > MAX_ALIAS_PROOF_COUNCIL_SIGNATURES {
+            return Err(AliasProofBundleValidationError::TooManyCouncilSignatures {
+                found: self.council_signatures.len(),
+                maximum: MAX_ALIAS_PROOF_COUNCIL_SIGNATURES,
+            });
+        }
+        let mut previous_signer = None;
         for (index, signature) in self.council_signatures.iter().enumerate() {
             if signature.signer.iter().all(|&byte| byte == 0) {
                 return Err(AliasProofBundleValidationError::EmptyCouncilSigner { index });
             }
-            if signature.signature.is_empty() {
-                return Err(AliasProofBundleValidationError::EmptyCouncilSignature { index });
+            if previous_signer.is_some_and(|previous| previous >= signature.signer) {
+                return Err(
+                    AliasProofBundleValidationError::NonCanonicalCouncilSignerOrder { index },
+                );
+            }
+            previous_signer = Some(signature.signer);
+            if signature.signature.len() != 64 {
+                return Err(
+                    AliasProofBundleValidationError::InvalidCouncilSignatureLength {
+                        index,
+                        found: signature.signature.len(),
+                    },
+                );
+            }
+            if crate::inert_bytes(&signature.signature) {
+                return Err(AliasProofBundleValidationError::InertCouncilSignature { index });
             }
         }
-
         Ok(())
     }
 }
-
 /// Errors produced when an [`AliasProofBundleV1`] fails validation.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum AliasProofBundleValidationError {
@@ -256,24 +192,34 @@ pub enum AliasProofBundleValidationError {
     InvalidAliasBinding(AliasBindingValidationError),
     #[error("registry root must not be zero")]
     EmptyRegistryRoot,
-    #[error("expires_at_unix {expires_at_unix} precedes generated_at_unix {generated_at_unix}")]
+    #[error("generated_at_unix must be positive")]
+    InvalidGeneratedAt,
+    #[error(
+        "expires_at_unix {expires_at_unix} must be greater than generated_at_unix {generated_at_unix}"
+    )]
     GeneratedAfterExpiry {
         generated_at_unix: u64,
         expires_at_unix: u64,
     },
+    #[error("alias proof Merkle path has {found} entries; maximum is {maximum}")]
+    MerklePathTooDeep { found: usize, maximum: usize },
+    #[error("alias proof has {found} council signatures; maximum is {maximum}")]
+    TooManyCouncilSignatures { found: usize, maximum: usize },
     #[error("council signature at index {index} has a zeroed signer identifier")]
     EmptyCouncilSigner { index: usize },
-    #[error("council signature at index {index} must not be empty")]
-    EmptyCouncilSignature { index: usize },
+    #[error("council signers must be distinct and strictly ascending (violation at index {index})")]
+    NonCanonicalCouncilSignerOrder { index: usize },
+    #[error("council signature at index {index} must contain 64 bytes (found {found})")]
+    InvalidCouncilSignatureLength { index: usize, found: usize },
+    #[error("council signature at index {index} must not be all zero")]
+    InertCouncilSignature { index: usize },
 }
-
 /// Domain separator applied when hashing alias leaves.
 const ALIAS_LEAF_DOMAIN: &[u8] = b"sorafs:alias:leaf:v1";
 /// Domain separator applied when hashing alias parent nodes.
 const ALIAS_PARENT_DOMAIN: &[u8] = b"sorafs:alias:parent:v1";
 /// Domain separator applied when deriving the signature digest.
 const ALIAS_SIGNATURE_DOMAIN: &[u8] = b"sorafs:alias:root:v1";
-
 /// Errors produced when verifying an [`AliasProofBundleV1`].
 #[derive(Debug, Error)]
 pub enum AliasProofVerificationError {
@@ -290,31 +236,11 @@ pub enum AliasProofVerificationError {
     },
     #[error("alias proof is missing council signatures")]
     MissingCouncilSignatures,
-    #[error("alias proof signature at index {index} must contain 64 bytes (found {length})")]
-    InvalidSignatureLength {
-        /// Signature position inside the bundle.
-        index: usize,
-        /// Actual signature length encountered.
-        length: usize,
-    },
-    #[error("alias proof signer at index {index} invalid ({reason})")]
-    InvalidSignerPublicKey {
-        /// Signature position inside the bundle.
-        index: usize,
-        /// Failure reason (includes signer identifier).
-        reason: String,
-    },
-    #[error("alias proof signature verification failed at index {index}: {reason}")]
-    SignatureVerificationFailed {
-        /// Signature position inside the bundle.
-        index: usize,
-        /// Verification failure reason (includes signer identifier).
-        reason: String,
-    },
+    #[error("alias proof council authorization failed: {0}")]
+    CouncilAuthorization(#[source] ProviderAdmissionSignatureError),
 }
-
 fn alias_binding_leaf_hash(binding: &AliasBindingV1) -> Result<[u8; 32], NoritoError> {
-    let bytes = norito::to_bytes(binding)?;
+    let bytes = norito::encode_canonical(binding)?;
     let mut hasher = Hasher::new();
     hasher.update(ALIAS_LEAF_DOMAIN);
     hasher.update(&bytes);
@@ -322,7 +248,6 @@ fn alias_binding_leaf_hash(binding: &AliasBindingV1) -> Result<[u8; 32], NoritoE
     output.copy_from_slice(hasher.finalize().as_bytes());
     Ok(output)
 }
-
 fn merkle_parent_hash(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
     let (a, b) = if left <= right {
         (left, right)
@@ -337,7 +262,6 @@ fn merkle_parent_hash(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
     output.copy_from_slice(hasher.finalize().as_bytes());
     output
 }
-
 fn recompute_merkle_root(
     binding: &AliasBindingV1,
     path: &[[u8; 32]],
@@ -348,7 +272,6 @@ fn recompute_merkle_root(
     }
     Ok(node)
 }
-
 #[must_use]
 fn alias_signature_message(bundle: &AliasProofBundleV1) -> [u8; 32] {
     let mut hasher = Hasher::new();
@@ -361,7 +284,6 @@ fn alias_signature_message(bundle: &AliasProofBundleV1) -> [u8; 32] {
     output.copy_from_slice(hasher.finalize().as_bytes());
     output
 }
-
 /// Recompute the Merkle root for an alias binding and its Merkle path.
 ///
 /// # Errors
@@ -374,25 +296,53 @@ pub fn alias_merkle_root(
 ) -> Result<[u8; 32], AliasProofVerificationError> {
     recompute_merkle_root(binding, path).map_err(AliasProofVerificationError::EncodeAliasBinding)
 }
-
-/// Compute the digest that council members sign for an alias proof bundle.
+/// Compute the digest that council members sign for an alias-registry root.
+///
+/// Council signatures deliberately authorize the root and its lifetime rather than each leaf
+/// independently. [`verify_alias_proof_bundle`] authenticates a particular binding by recomputing
+/// its leaf-to-root Merkle path before it verifies the trusted council quorum over this digest.
 #[must_use]
 pub fn alias_proof_signature_digest(bundle: &AliasProofBundleV1) -> [u8; 32] {
     alias_signature_message(bundle)
 }
-
-/// Perform cryptographic verification of an alias proof bundle.
+/// Verify an alias proof bundle against an operator-controlled council policy.
 ///
 /// # Errors
 ///
 /// Returns [`AliasProofVerificationError`] when the bundle fails structural
-/// validation, the Merkle root does not match, or council signatures fail to
-/// verify.
+/// validation, its binding is not a member of the signed registry root, or the
+/// configured trusted council quorum did not authorize that root.
 pub fn verify_alias_proof_bundle(
     bundle: &AliasProofBundleV1,
+    policy: &ProviderAdmissionCouncilPolicy,
 ) -> Result<(), AliasProofVerificationError> {
+    verify_alias_proof_bundle_inner(bundle, |signatures, digest| {
+        verify_council_signatures_over_digest(signatures, digest, policy)
+    })
+}
+/// Verify alias-proof integrity without establishing signer trust.
+///
+/// This helper is reserved for fixture generation, language-neutral reference validation, and
+/// cache-freshness tooling. A node or gateway making an admission decision must use
+/// [`verify_alias_proof_bundle`] with an operator-controlled [`ProviderAdmissionCouncilPolicy`].
+///
+/// # Errors
+///
+/// Returns [`AliasProofVerificationError`] when the bundle fails structural,
+/// Merkle-membership, or embedded-signature validation.
+pub fn verify_alias_proof_bundle_untrusted_signers(
+    bundle: &AliasProofBundleV1,
+) -> Result<(), AliasProofVerificationError> {
+    verify_alias_proof_bundle_inner(bundle, verify_council_signatures_without_trust)
+}
+fn verify_alias_proof_bundle_inner<F>(
+    bundle: &AliasProofBundleV1,
+    verify_signatures: F,
+) -> Result<(), AliasProofVerificationError>
+where
+    F: FnOnce(&[CouncilSignature], &[u8; 32]) -> Result<(), ProviderAdmissionSignatureError>,
+{
     bundle.validate()?;
-
     let computed_root = alias_merkle_root(&bundle.binding, &bundle.merkle_path)?;
     if computed_root != bundle.registry_root {
         return Err(AliasProofVerificationError::MerkleRootMismatch {
@@ -400,124 +350,16 @@ pub fn verify_alias_proof_bundle(
             computed_hex: hex::encode(computed_root),
         });
     }
-
     if bundle.council_signatures.is_empty() {
         return Err(AliasProofVerificationError::MissingCouncilSignatures);
     }
-
     let message = alias_signature_message(bundle);
-    for (index, signature) in bundle.council_signatures.iter().enumerate() {
-        if signature.signature.len() != 64 {
-            return Err(AliasProofVerificationError::InvalidSignatureLength {
-                index,
-                length: signature.signature.len(),
-            });
-        }
-        let signer_hex = hex::encode(signature.signer);
-        let public_key =
-            PublicKey::from_bytes(Algorithm::Ed25519, &signature.signer).map_err(|err| {
-                AliasProofVerificationError::InvalidSignerPublicKey {
-                    index,
-                    reason: format!("signer {signer_hex}: {err}"),
-                }
-            })?;
-        let sig = Signature::from_bytes(&signature.signature);
-        sig.verify(&public_key, message.as_ref()).map_err(|err| {
-            AliasProofVerificationError::SignatureVerificationFailed {
-                index,
-                reason: format!("signer {signer_hex}: {err}"),
-            }
-        })?;
-    }
-
-    Ok(())
+    verify_signatures(&bundle.council_signatures, &message)
+        .map_err(AliasProofVerificationError::CouncilAuthorization)
 }
-
-/// Replication order emitted by the pin registry for storage providers.
-#[derive(Debug, Clone, NoritoSerialize, NoritoDeserialize, PartialEq, Eq)]
-pub struct ReplicationOrderV1 {
-    /// Governance-controlled order identifier (BLAKE3-256 digest).
-    pub order_id: [u8; 32],
-    /// Manifest CID providers must pin.
-    pub manifest_cid: Vec<u8>,
-    /// Provider identifiers targeted by the order.
-    pub providers: Vec<[u8; 32]>,
-    /// Required redundancy (minimum number of successful providers).
-    pub redundancy: u16,
-    /// Unix timestamp (seconds) when the order expires.
-    pub deadline: u64,
-    /// Governance policy digest in effect when the order was issued.
-    pub policy_hash: [u8; 32],
-}
-
-impl ReplicationOrderV1 {
-    /// Validates order structure and policy references.
-    pub fn validate(&self) -> Result<(), ReplicationOrderValidationError> {
-        if self.order_id.iter().all(|&byte| byte == 0) {
-            return Err(ReplicationOrderValidationError::InvalidOrderId);
-        }
-        if self.manifest_cid.is_empty() {
-            return Err(ReplicationOrderValidationError::EmptyManifestCid);
-        }
-        if self.providers.is_empty() {
-            return Err(ReplicationOrderValidationError::MissingProviders);
-        }
-        let mut seen: HashSet<[u8; 32]> = HashSet::new();
-        for provider in &self.providers {
-            if provider.iter().all(|&byte| byte == 0) {
-                return Err(ReplicationOrderValidationError::InvalidProviderId);
-            }
-            if !seen.insert(*provider) {
-                return Err(ReplicationOrderValidationError::DuplicateProvider {
-                    provider_id: *provider,
-                });
-            }
-        }
-        if self.redundancy == 0 {
-            return Err(ReplicationOrderValidationError::ZeroRedundancy);
-        }
-        if usize::from(self.redundancy) > self.providers.len() {
-            return Err(
-                ReplicationOrderValidationError::RedundancyExceedsProviders {
-                    redundancy: self.redundancy,
-                    providers: self.providers.len() as u16,
-                },
-            );
-        }
-        if self.deadline == 0 {
-            return Err(ReplicationOrderValidationError::InvalidDeadline);
-        }
-        if self.policy_hash.iter().all(|&byte| byte == 0) {
-            return Err(ReplicationOrderValidationError::InvalidPolicyHash);
-        }
-        Ok(())
-    }
-}
-
-/// Errors produced when a [`ReplicationOrderV1`] fails validation.
-#[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]
-pub enum ReplicationOrderValidationError {
-    #[error("order identifier must not be zero")]
-    InvalidOrderId,
-    #[error("manifest CID must not be empty")]
-    EmptyManifestCid,
-    #[error("replication order must target at least one provider")]
-    MissingProviders,
-    #[error("provider identifier must not be zero")]
-    InvalidProviderId,
-    #[error("duplicate provider entry in replication order")]
-    DuplicateProvider { provider_id: [u8; 32] },
-    #[error("redundancy must be at least one")]
-    ZeroRedundancy,
-    #[error("redundancy target {redundancy} exceeds provider list ({providers})")]
-    RedundancyExceedsProviders { redundancy: u16, providers: u16 },
-    #[error("deadline must be a positive unix timestamp")]
-    InvalidDeadline,
-    #[error("policy hash must be non-zero")]
-    InvalidPolicyHash,
-}
-
 /// Provider acknowledgement for a replication order.
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "sorafs_manifest::pin_registry::ReplicationReceiptV1")]
 #[derive(Debug, Clone, Copy, NoritoSerialize, NoritoDeserialize, PartialEq, Eq)]
 pub struct ReplicationReceiptV1 {
     /// Order identifier being acknowledged.
@@ -532,7 +374,6 @@ pub struct ReplicationReceiptV1 {
     #[norito(default)]
     pub por_sample_digest: Option<[u8; 32]>,
 }
-
 impl ReplicationReceiptV1 {
     /// Validates structural invariants for the receipt.
     pub fn validate(&self) -> Result<(), ReplicationReceiptValidationError> {
@@ -558,8 +399,9 @@ impl ReplicationReceiptV1 {
         Ok(())
     }
 }
-
 /// Receipt status outcomes reported by providers.
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "sorafs_manifest::pin_registry::ReplicationReceiptStatus")]
 #[derive(Debug, Clone, Copy, NoritoSerialize, NoritoDeserialize, PartialEq, Eq)]
 #[repr(u8)]
 pub enum ReplicationReceiptStatus {
@@ -570,7 +412,6 @@ pub enum ReplicationReceiptStatus {
     /// Provider rejected the order (capacity issues, policy mismatch, etc.).
     Rejected = 3,
 }
-
 /// Errors produced when a [`ReplicationReceiptV1`] fails validation.
 #[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]
 pub enum ReplicationReceiptValidationError {
@@ -585,8 +426,9 @@ pub enum ReplicationReceiptValidationError {
     #[error("PoR sample digest must be non-zero when present")]
     InvalidPorSampleDigest,
 }
-
 /// Governance policy snapshot associated with the pin registry.
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "sorafs_manifest::pin_registry::ManifestPolicyV1")]
 #[derive(Debug, Clone, NoritoSerialize, NoritoDeserialize, PartialEq, Eq)]
 pub struct ManifestPolicyV1 {
     /// Minimum replica count required for approval.
@@ -599,7 +441,6 @@ pub struct ManifestPolicyV1 {
     /// Fee charged for pinning, expressed in basis points.
     pub pin_fee_basis_points: u16,
 }
-
 impl ManifestPolicyV1 {
     /// Validates governance policy structure and constraints.
     pub fn validate(&self) -> Result<(), ManifestPolicyValidationError> {
@@ -639,7 +480,6 @@ impl ManifestPolicyV1 {
         Ok(())
     }
 }
-
 /// Errors produced when a [`ManifestPolicyV1`] fails validation.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum ManifestPolicyValidationError {
@@ -656,75 +496,51 @@ pub enum ManifestPolicyValidationError {
     #[error("pin fee {basis_points} basis points exceeds 100%")]
     FeeOutOfRange { basis_points: u16 },
 }
-
 #[cfg(test)]
 mod tests {
-    use std::convert::TryInto;
-
-    use iroha_crypto::{Algorithm, KeyPair, PrivateKey, Signature};
-    use norito::{decode_from_bytes, to_bytes};
-
     use super::*;
-
+    use iroha_crypto::{Algorithm, KeyPair, PrivateKey, Signature};
+    use std::convert::TryInto;
+    const SMALL_ORDER_R: [u8; 32] = [
+        1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0,
+    ];
+    const NONCANONICAL_R: [u8; 32] = [
+        0xee, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0x7f,
+    ];
+    fn canonical_cid(seed: u8) -> Vec<u8> {
+        crate::canonical_manifest_root_cid([seed; 32])
+    }
     fn sample_alias_binding() -> AliasBindingV1 {
         AliasBindingV1 {
             alias: "docs/main".into(),
-            manifest_cid: b"bafyexamplecid".to_vec(),
+            manifest_cid: canonical_cid(0x10),
             bound_at: 1_700_000_000,
             expiry_epoch: 1_700_086_400,
         }
     }
-
-    fn sample_pin_policy() -> PinPolicy {
-        PinPolicy {
-            min_replicas: 3,
-            storage_class: crate::StorageClass::Hot,
-            retention_epoch: 1_700_086_400,
-        }
-    }
-
-    fn sample_pin_record() -> PinRecordV1 {
-        PinRecordV1 {
-            manifest_cid: b"bafyexamplecid".to_vec(),
-            chunk_plan_digest: [0x11; 32],
-            por_root: [0x22; 32],
-            profile_handle: "sorafs.sf1@1.0.0".to_owned(),
-            approved_at: 1_700_000_000,
-            retention_epoch: 1_700_172_800,
-            pin_policy: sample_pin_policy(),
-            successor_of: None,
-            governance_envelope_hash: Some([0x33; 32]),
-        }
-    }
-
-    #[test]
-    fn pin_record_roundtrip_and_validate() {
-        let record = sample_pin_record();
-        record.validate().expect("valid pin record");
-        let bytes = to_bytes(&record).expect("encode");
-        let decoded: PinRecordV1 = decode_from_bytes(&bytes).expect("decode");
-        assert_eq!(decoded, record);
-    }
-
-    #[test]
-    fn pin_record_rejects_empty_cid() {
-        let mut record = sample_pin_record();
-        record.manifest_cid.clear();
-        let err = record.validate().unwrap_err();
-        assert!(matches!(err, PinRecordValidationError::EmptyManifestCid));
-    }
-
     #[test]
     fn alias_binding_validation() {
         let binding = sample_alias_binding();
         binding.validate().expect("valid alias binding");
     }
-
+    #[test]
+    fn alias_binding_accepts_account_style_alias() {
+        let binding = AliasBindingV1 {
+            alias: "alias@capability.dataspace".into(),
+            manifest_cid: canonical_cid(0x30),
+            bound_at: 1,
+            expiry_epoch: 2,
+        };
+        binding.validate().expect("account-style alias");
+    }
     #[test]
     fn alias_binding_rejects_whitespace() {
         let binding = AliasBindingV1 {
             alias: " docs ".into(),
-            manifest_cid: b"cid".to_vec(),
+            manifest_cid: canonical_cid(0x30),
             bound_at: 1,
             expiry_epoch: 2,
         };
@@ -734,7 +550,15 @@ mod tests {
             AliasBindingValidationError::AliasHasWhitespace
         ));
     }
-
+    #[test]
+    fn alias_binding_rejects_noncanonical_manifest_cid() {
+        let mut binding = sample_alias_binding();
+        binding.manifest_cid[0] = 2;
+        assert!(matches!(
+            binding.validate(),
+            Err(AliasBindingValidationError::MalformedManifestCid { .. })
+        ));
+    }
     fn sample_alias_proof_bundle() -> AliasProofBundleV1 {
         AliasProofBundleV1 {
             binding: sample_alias_binding(),
@@ -745,11 +569,10 @@ mod tests {
             merkle_path: vec![[0xBB; 32], [0xCC; 32]],
             council_signatures: vec![crate::CouncilSignature {
                 signer: [0xDD; 32],
-                signature: vec![0x01, 0x02, 0x03],
+                signature: vec![0x01; 64],
             }],
         }
     }
-
     fn signed_alias_proof_bundle() -> (AliasProofBundleV1, KeyPair) {
         let mut bundle = AliasProofBundleV1 {
             binding: sample_alias_binding(),
@@ -766,8 +589,13 @@ mod tests {
             alias_merkle_root(&bundle.binding, &bundle.merkle_path).expect("compute merkle root");
         bundle.registry_root = root;
         let digest = alias_proof_signature_digest(&bundle);
-        let signature = Signature::new(keypair.private_key(), digest.as_ref());
-        let signer_vec = keypair.public_key().to_bytes().1;
+        let signature = Signature::try_new(keypair.private_key(), digest.as_ref())
+            .expect("sign SoraFS alias proof fixture");
+        let signer_vec = keypair
+            .public_key()
+            .try_to_bytes()
+            .expect("fixture public key must be valid")
+            .1;
         let signer: [u8; 32] = signer_vec
             .try_into()
             .expect("ed25519 public key must be 32 bytes");
@@ -777,13 +605,57 @@ mod tests {
         });
         (bundle, keypair)
     }
-
+    fn council_policy_for(keypair: &KeyPair) -> ProviderAdmissionCouncilPolicy {
+        let signer: [u8; 32] = keypair
+            .public_key()
+            .try_to_bytes()
+            .expect("fixture public key must be valid")
+            .1
+            .try_into()
+            .expect("ed25519 public key must be 32 bytes");
+        ProviderAdmissionCouncilPolicy::new([signer], 1).expect("valid fixture council policy")
+    }
+    #[test]
+    fn alias_leaf_and_signed_merkle_root_ignore_caller_layout() {
+        let (bundle, signer) = signed_alias_proof_bundle();
+        let policy = council_policy_for(&signer);
+        let canonical = norito::encode_canonical(&bundle.binding).expect("canonical binding");
+        let mut hasher = Hasher::new();
+        hasher.update(ALIAS_LEAF_DOMAIN);
+        hasher.update(&canonical);
+        let expected_leaf = *hasher.finalize().as_bytes();
+        let mut substituted = bundle.clone();
+        substituted.binding.bound_at += 1;
+        let mut alternate_count = 0;
+        for flags in 0..=u8::MAX {
+            if norito::core::validate_header_flags(flags).is_err() {
+                continue;
+            }
+            let _caller = norito::core::DecodeFlagsGuard::enter(flags);
+            let before = norito::to_bytes(&bundle.binding).expect("ambient binding");
+            alternate_count += usize::from(before != canonical);
+            assert_eq!(
+                alias_binding_leaf_hash(&bundle.binding).unwrap(),
+                expected_leaf
+            );
+            assert_eq!(
+                alias_merkle_root(&bundle.binding, &bundle.merkle_path).unwrap(),
+                bundle.registry_root
+            );
+            verify_alias_proof_bundle(&bundle, &policy).expect("same signed alias proof");
+            assert!(matches!(
+                verify_alias_proof_bundle(&substituted, &policy),
+                Err(AliasProofVerificationError::MerkleRootMismatch { .. })
+            ));
+            assert_eq!(norito::to_bytes(&bundle.binding).unwrap(), before);
+        }
+        assert!(alternate_count > 0);
+    }
     #[test]
     fn alias_proof_bundle_validate() {
         let bundle = sample_alias_proof_bundle();
         bundle.validate().expect("valid proof bundle");
     }
-
     #[test]
     fn alias_proof_bundle_rejects_zero_root() {
         let mut bundle = sample_alias_proof_bundle();
@@ -794,7 +666,6 @@ mod tests {
             AliasProofBundleValidationError::EmptyRegistryRoot
         ));
     }
-
     #[test]
     fn alias_proof_bundle_rejects_generated_after_expiry() {
         let mut bundle = sample_alias_proof_bundle();
@@ -805,7 +676,58 @@ mod tests {
             AliasProofBundleValidationError::GeneratedAfterExpiry { .. }
         ));
     }
-
+    #[test]
+    fn alias_proof_bundle_rejects_zero_generation_and_zero_lifetime() {
+        let mut zero_generation = sample_alias_proof_bundle();
+        zero_generation.generated_at_unix = 0;
+        assert!(matches!(
+            zero_generation.validate(),
+            Err(AliasProofBundleValidationError::InvalidGeneratedAt)
+        ));
+        let mut zero_lifetime = sample_alias_proof_bundle();
+        zero_lifetime.expires_at_unix = zero_lifetime.generated_at_unix;
+        assert!(matches!(
+            zero_lifetime.validate(),
+            Err(AliasProofBundleValidationError::GeneratedAfterExpiry { .. })
+        ));
+    }
+    #[test]
+    fn alias_proof_bundle_rejects_resource_exhaustion_shapes() {
+        let mut deep = sample_alias_proof_bundle();
+        deep.merkle_path = vec![[0xA5; 32]; MAX_ALIAS_PROOF_MERKLE_DEPTH + 1];
+        assert!(matches!(
+            deep.validate(),
+            Err(AliasProofBundleValidationError::MerklePathTooDeep { .. })
+        ));
+        let mut signature_flood = sample_alias_proof_bundle();
+        signature_flood.council_signatures = (0..=MAX_ALIAS_PROOF_COUNCIL_SIGNATURES)
+            .map(|index| crate::CouncilSignature {
+                signer: [u8::try_from(index + 1).expect("test index fits u8"); 32],
+                signature: vec![0x01; 64],
+            })
+            .collect();
+        assert!(matches!(
+            signature_flood.validate(),
+            Err(AliasProofBundleValidationError::TooManyCouncilSignatures { .. })
+        ));
+    }
+    #[test]
+    fn alias_proof_bundle_rejects_duplicate_and_unsorted_signers() {
+        for signers in [vec![[0x11; 32], [0x11; 32]], vec![[0x22; 32], [0x11; 32]]] {
+            let mut bundle = sample_alias_proof_bundle();
+            bundle.council_signatures = signers
+                .into_iter()
+                .map(|signer| crate::CouncilSignature {
+                    signer,
+                    signature: vec![0x01; 64],
+                })
+                .collect();
+            assert!(matches!(
+                bundle.validate(),
+                Err(AliasProofBundleValidationError::NonCanonicalCouncilSignerOrder { .. })
+            ));
+        }
+    }
     #[test]
     fn alias_proof_bundle_rejects_empty_council_signature() {
         let mut bundle = sample_alias_proof_bundle();
@@ -813,38 +735,104 @@ mod tests {
         let err = bundle.validate().unwrap_err();
         assert!(matches!(
             err,
-            AliasProofBundleValidationError::EmptyCouncilSignature { .. }
+            AliasProofBundleValidationError::InvalidCouncilSignatureLength { found: 0, .. }
         ));
     }
-
     #[test]
     fn alias_proof_bundle_verification_succeeds() {
-        let (bundle, _) = signed_alias_proof_bundle();
-        verify_alias_proof_bundle(&bundle).expect("bundle must verify");
+        let (bundle, keypair) = signed_alias_proof_bundle();
+        let policy = council_policy_for(&keypair);
+        verify_alias_proof_bundle(&bundle, &policy).expect("bundle must verify");
+        verify_alias_proof_bundle_untrusted_signers(&bundle)
+            .expect("untrusted fixture verification must preserve integrity checks");
     }
-
+    #[test]
+    fn alias_proof_bundle_rejects_self_asserted_council() {
+        let (bundle, _) = signed_alias_proof_bundle();
+        let trusted_private = PrivateKey::from_bytes(Algorithm::Ed25519, &[0x22; 32])
+            .expect("parse trusted fixture private key");
+        let trusted =
+            KeyPair::from_private_key(trusted_private).expect("derive trusted fixture keypair");
+        let policy = council_policy_for(&trusted);
+        let err = verify_alias_proof_bundle(&bundle, &policy)
+            .expect_err("a self-signed bundle outside the trust set must fail");
+        assert!(matches!(
+            err,
+            AliasProofVerificationError::CouncilAuthorization(
+                ProviderAdmissionSignatureError::UntrustedSigner { .. }
+            )
+        ));
+    }
+    #[test]
+    fn signed_alias_proof_bundle_checked_signature_verifies_digest() {
+        let (bundle, keypair) = signed_alias_proof_bundle();
+        let digest = alias_proof_signature_digest(&bundle);
+        let signature = &bundle.council_signatures[0].signature;
+        let signature = Signature::try_from_bytes(signature)
+            .expect("checked alias proof fixture signature passes admission");
+        signature
+            .verify(keypair.public_key(), digest.as_ref())
+            .expect("checked alias proof fixture signature verifies");
+    }
     #[test]
     fn alias_proof_bundle_verification_rejects_root_mismatch() {
-        let (mut bundle, _) = signed_alias_proof_bundle();
+        let (mut bundle, keypair) = signed_alias_proof_bundle();
+        let policy = council_policy_for(&keypair);
         bundle.registry_root[0] ^= 0xFF;
-        let err = verify_alias_proof_bundle(&bundle).expect_err("verification must fail");
+        let err = verify_alias_proof_bundle(&bundle, &policy).expect_err("verification must fail");
         assert!(matches!(
             err,
             AliasProofVerificationError::MerkleRootMismatch { .. }
         ));
     }
-
     #[test]
     fn alias_proof_bundle_verification_rejects_bad_signature() {
-        let (mut bundle, _) = signed_alias_proof_bundle();
+        let (mut bundle, keypair) = signed_alias_proof_bundle();
+        let policy = council_policy_for(&keypair);
         bundle.council_signatures[0].signature[0] ^= 0xFF;
-        let err = verify_alias_proof_bundle(&bundle).expect_err("verification must fail");
+        let err = verify_alias_proof_bundle(&bundle, &policy).expect_err("verification must fail");
         assert!(matches!(
             err,
-            AliasProofVerificationError::SignatureVerificationFailed { .. }
+            AliasProofVerificationError::CouncilAuthorization(
+                ProviderAdmissionSignatureError::Verification { .. }
+            )
         ));
     }
-
+    #[test]
+    fn alias_proof_bundle_verification_rejects_all_zero_signature_material() {
+        let (mut bundle, keypair) = signed_alias_proof_bundle();
+        let policy = council_policy_for(&keypair);
+        bundle.council_signatures[0].signature.fill(0);
+        let err = verify_alias_proof_bundle(&bundle, &policy).expect_err("verification must fail");
+        assert!(matches!(
+            err,
+            AliasProofVerificationError::Validation(
+                AliasProofBundleValidationError::InertCouncilSignature { .. }
+            )
+        ));
+    }
+    #[test]
+    fn alias_proof_bundle_verification_rejects_malformed_signature_r() {
+        for (label, replacement_r, expected_reason) in [
+            ("small-order", SMALL_ORDER_R, "small-order"),
+            ("noncanonical", NONCANONICAL_R, "not a canonical"),
+        ] {
+            let (mut bundle, keypair) = signed_alias_proof_bundle();
+            let policy = council_policy_for(&keypair);
+            bundle.council_signatures[0].signature[..32].copy_from_slice(&replacement_r);
+            let err =
+                verify_alias_proof_bundle(&bundle, &policy).expect_err("verification must fail");
+            assert!(
+                matches!(
+                    &err,
+                    AliasProofVerificationError::CouncilAuthorization(
+                        ProviderAdmissionSignatureError::Verification { reason, .. }
+                    ) if reason.contains(expected_reason)
+                ),
+                "{label} signature R produced unexpected error: {err}"
+            );
+        }
+    }
     #[test]
     fn alias_proof_bundle_rejects_zero_council_signer() {
         let mut bundle = sample_alias_proof_bundle();
@@ -855,7 +843,6 @@ mod tests {
             AliasProofBundleValidationError::EmptyCouncilSigner { .. }
         ));
     }
-
     #[test]
     fn alias_proof_bundle_rewraps_alias_binding_error() {
         let mut bundle = sample_alias_proof_bundle();
@@ -868,35 +855,6 @@ mod tests {
             )
         ));
     }
-
-    fn sample_replication_order() -> ReplicationOrderV1 {
-        ReplicationOrderV1 {
-            order_id: [0x44; 32],
-            manifest_cid: b"bafyexamplecid".to_vec(),
-            providers: vec![[0x55; 32], [0x66; 32], [0x77; 32]],
-            redundancy: 2,
-            deadline: 1_700_090_000,
-            policy_hash: [0x88; 32],
-        }
-    }
-
-    #[test]
-    fn replication_order_validate() {
-        let order = sample_replication_order();
-        order.validate().expect("valid order");
-    }
-
-    #[test]
-    fn replication_order_rejects_duplicate_provider() {
-        let mut order = sample_replication_order();
-        order.providers[1] = order.providers[0];
-        let err = order.validate().unwrap_err();
-        assert!(matches!(
-            err,
-            ReplicationOrderValidationError::DuplicateProvider { .. }
-        ));
-    }
-
     #[test]
     fn receipt_requires_digest_for_completed() {
         let mut receipt = ReplicationReceiptV1 {
@@ -914,7 +872,6 @@ mod tests {
             ReplicationReceiptValidationError::MissingPorSampleDigest
         );
     }
-
     #[test]
     fn manifest_policy_validate() {
         let policy = ManifestPolicyV1 {
@@ -925,7 +882,6 @@ mod tests {
         };
         policy.validate().expect("valid policy");
     }
-
     #[test]
     fn manifest_policy_rejects_unknown_profile() {
         let policy = ManifestPolicyV1 {
@@ -941,3 +897,6 @@ mod tests {
         ));
     }
 }
+
+#[cfg(test)]
+include!("pin_registry/captured_owner_identity_tests.rs");

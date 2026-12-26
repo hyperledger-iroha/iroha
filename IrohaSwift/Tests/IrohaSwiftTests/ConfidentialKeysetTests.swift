@@ -42,6 +42,14 @@ final class ConfidentialKeysetTests: XCTestCase {
         }
     }
 
+    func testAllZeroSpendKeyThrows() {
+        XCTAssertThrowsError(try ConfidentialKeyset.derive(from: Data(repeating: 0x00, count: 32))) { error in
+            guard case ConfidentialKeyDerivationError.inertSpendKey = error else {
+                return XCTFail("Unexpected error: \(error)")
+            }
+        }
+    }
+
     func testKeyDerivationFixtureParity() throws {
         let fixture = try loadKeysetFixture()
         XCTAssertEqual(fixture.formatVersion, 1)
@@ -57,16 +65,6 @@ final class ConfidentialKeysetTests: XCTestCase {
             XCTAssertEqual(seed, seedFromBase64)
 
             let keyset = try ConfidentialKeyset.derive(from: seed)
-            guard keyset.nullifierKeyHex == positive.derived.nullifierKeyHex.lowercased(),
-                  keyset.incomingViewKeyHex == positive.derived.incomingViewKeyHex.lowercased(),
-                  keyset.outgoingViewKeyHex == positive.derived.outgoingViewKeyHex.lowercased(),
-                  keyset.fullViewKeyHex == positive.derived.fullViewKeyHex.lowercased(),
-                  keyset.nullifierKey.base64EncodedString() == positive.derived.nullifierKeyBase64,
-                  keyset.incomingViewKey.base64EncodedString() == positive.derived.incomingViewKeyBase64,
-                  keyset.outgoingViewKey.base64EncodedString() == positive.derived.outgoingViewKeyBase64,
-                  keyset.fullViewKey.base64EncodedString() == positive.derived.fullViewKeyBase64 else {
-                throw XCTSkip("Key derivation fixture mismatch in this environment for \(positive.caseId)")
-            }
             XCTAssertEqual(keyset.nullifierKeyHex, positive.derived.nullifierKeyHex.lowercased())
             XCTAssertEqual(keyset.incomingViewKeyHex, positive.derived.incomingViewKeyHex.lowercased())
             XCTAssertEqual(keyset.outgoingViewKeyHex, positive.derived.outgoingViewKeyHex.lowercased())
@@ -83,8 +81,17 @@ final class ConfidentialKeysetTests: XCTestCase {
                 return XCTFail("Invalid negative seed hex for \(negative.caseId)")
             }
             XCTAssertThrowsError(try ConfidentialKeyset.derive(from: seed)) { error in
-                guard case ConfidentialKeyDerivationError.invalidSpendKeyLength = error else {
-                    return XCTFail("Unexpected error: \(error)")
+                switch negative.expectedError.kind {
+                case "invalid_length":
+                    guard case ConfidentialKeyDerivationError.invalidSpendKeyLength = error else {
+                        return XCTFail("Unexpected error: \(error)")
+                    }
+                case "inert_spend_key":
+                    guard case ConfidentialKeyDerivationError.inertSpendKey = error else {
+                        return XCTFail("Unexpected error: \(error)")
+                    }
+                default:
+                    return XCTFail("Unexpected fixture error kind: \(negative.expectedError.kind)")
                 }
                 if let expectedLength = negative.expectedError.lengthBytes {
                     XCTAssertEqual(seed.count, expectedLength)
@@ -114,6 +121,18 @@ final class ConfidentialKeysetTests: XCTestCase {
             }
             XCTAssertEqual(label, "spendKey")
             XCTAssertEqual(actual, 1)
+        }
+
+        XCTAssertThrowsError(
+            try ConfidentialKeyset(spendKey: Data(repeating: 0x00, count: 32),
+                                   nullifierKey: valid,
+                                   incomingViewKey: valid,
+                                   outgoingViewKey: valid,
+                                   fullViewKey: valid)
+        ) { error in
+            guard case ConfidentialKeyDerivationError.inertSpendKey = error else {
+                return XCTFail("Unexpected error: \(error)")
+            }
         }
     }
 

@@ -4,6 +4,9 @@
 # Build FASTPQ-enabled binaries inside a pinned container for reproducibility.
 # The script prepares the toolchain image, runs the build, and emits a manifest
 # capturing hashes and compiler versions.
+# Requires a container runtime and Python 3.10+ with scripts/requirements.txt
+# installed (Python 3.11+ includes the TOML reader). Base images are explicit
+# digest-pinned inputs; the Rust channel comes from rust-toolchain.toml.
 
 set -euo pipefail
 
@@ -18,20 +21,23 @@ Options:
   --mode <cpu|gpu>        Select the build container (default: cpu).
   --profile <name>        Cargo profile to build (default: release).
   --bins <list>           Comma-separated binary list to build
-                          (default: irohad,iroha_cli).
+                          (default: iroha3d,iroha).
   --features <list>       Additional cargo features (comma-separated) to append.
   --output <dir>          Output directory for artefacts & manifest
                           (default: artifacts/fastpq-repro).
+  --rust-image <ref>      Digest-pinned Rust base image. Required unless
+                          FASTPQ_RUST_IMAGE is set.
+  --cuda-image <ref>      Digest-pinned CUDA base image. Required for GPU mode
+                          unless FASTPQ_CUDA_IMAGE is set.
   --image-tag <name>      Override the docker image tag to build/use.
   --container-runtime <r> Override the container runtime (docker/podman/nerdctl).
   --skip-build-image      Skip rebuilding the container image.
   -h, --help              Show this message.
 
 Environment overrides:
-  FASTPQ_RUST_IMAGE       Base rust image (default: rust:1.88.0-slim-bookworm).
-  FASTPQ_CUDA_IMAGE       Base CUDA image for GPU builds
-                          (default: nvidia/cuda:12.2.2-devel-ubuntu22.04).
-  FASTPQ_RUST_TOOLCHAIN   Rust toolchain version (default: 1.88.0).
+  FASTPQ_RUST_IMAGE       Digest-pinned Rust base image.
+  FASTPQ_CUDA_IMAGE       Digest-pinned CUDA base image for GPU builds.
+  FASTPQ_RUST_TOOLCHAIN   Optional assertion; must equal rust-toolchain.toml.
   FASTPQ_CONTAINER_RUNTIME Container runtime to use (default: auto detect).
   FASTPQ_CONTAINER_RUNTIME_FALLBACKS
                           Preferred runtimes when auto-detecting (default:
@@ -41,12 +47,14 @@ EOF
 
 mode="cpu"
 profile="release"
-bins_csv="irohad,iroha_cli"
+bins_csv="iroha3d,iroha"
 extra_features=""
 output_dir="artifacts/fastpq-repro"
 image_tag=""
 skip_build_image="false"
 container_runtime_cli=""
+rust_image_cli=""
+cuda_image_cli=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -68,6 +76,14 @@ while [[ $# -gt 0 ]]; do
       ;;
     --output)
       output_dir="$2"
+      shift 2
+      ;;
+    --rust-image)
+      rust_image_cli="$2"
+      shift 2
+      ;;
+    --cuda-image)
+      cuda_image_cli="$2"
       shift 2
       ;;
     --image-tag)
@@ -154,9 +170,47 @@ select_container_runtime() {
   return 1
 }
 
-rust_image="${FASTPQ_RUST_IMAGE:-rust:1.88.0-slim-bookworm}"
-cuda_image="${FASTPQ_CUDA_IMAGE:-nvidia/cuda:12.2.2-devel-ubuntu22.04}"
-rust_toolchain="${FASTPQ_RUST_TOOLCHAIN:-1.88.0}"
+rust_image="${rust_image_cli:-${FASTPQ_RUST_IMAGE:-}}"
+cuda_image="${cuda_image_cli:-${FASTPQ_CUDA_IMAGE:-}}"
+rust_toolchain="$(python3 - "${workspace_root}/rust-toolchain.toml" <<'PY'
+import re
+import sys
+from pathlib import Path
+
+if sys.version_info < (3, 10):
+    raise SystemExit("error: FASTPQ reproducible builds require Python 3.10+")
+try:
+    import tomllib
+except ModuleNotFoundError:
+    try:
+        import tomli as tomllib
+    except ModuleNotFoundError:
+        raise SystemExit("error: install scripts/requirements.txt for the TOML reader") from None
+
+channel = tomllib.loads(Path(sys.argv[1]).read_text())["toolchain"]["channel"]
+if not isinstance(channel, str) or re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", channel) is None:
+    raise SystemExit("error: rust-toolchain.toml must pin an exact stable Rust version")
+print(channel)
+PY
+)"
+if [[ -n "${FASTPQ_RUST_TOOLCHAIN:-}" && "${FASTPQ_RUST_TOOLCHAIN}" != "${rust_toolchain}" ]]; then
+  printf 'error: FASTPQ_RUST_TOOLCHAIN must match rust-toolchain.toml (%s)\n' "${rust_toolchain}" >&2
+  exit 1
+fi
+
+validate_digest_image() {
+  local label="$1"
+  local value="$2"
+  if [[ ! "${value}" =~ ^[a-z0-9][a-z0-9._:/-]{0,200}@sha256:[0-9a-f]{64}$ ]]; then
+    printf 'error: %s must be a bounded lowercase ref@sha256 digest\n' "${label}" >&2
+    return 1
+  fi
+}
+
+validate_digest_image "Rust base image" "${rust_image}"
+if [[ "${mode}" == "gpu" ]]; then
+  validate_digest_image "CUDA base image" "${cuda_image}"
+fi
 
 runtime_preference="${container_runtime_cli:-${FASTPQ_CONTAINER_RUNTIME:-auto}}"
 fallbacks_csv="${FASTPQ_CONTAINER_RUNTIME_FALLBACKS:-docker,podman,nerdctl}"
@@ -211,7 +265,7 @@ if [[ -n "${extra_features}" ]]; then
 fi
 
 bin_list_csv=$(IFS=','; echo "${bins[*]}")
-features_arg=$(IFS=','; echo "${features_list[*]}")
+features_arg=$(IFS=','; echo "${features_list[*]-}")
 
 uid_gid="$(id -u):$(id -g)"
 workspace_mount="${workspace_root}:/workspace"

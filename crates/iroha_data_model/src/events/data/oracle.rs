@@ -1,48 +1,76 @@
 //! Oracle data events for feed aggregation outcomes.
-
 use super::*;
+
+use crate::{DeriveJsonDeserialize, DeriveJsonSerialize};
 use crate::{
     oracle::{
-        FeedEvent, FeedId, KeyedHash, OracleChangeClass, OracleChangeId, OracleChangeStage,
-        OracleChangeStatus, OracleDispute, OraclePenalty, OracleReward, TwitterBindingRecord,
+        DefiOracleAttestation, FeedEvent, FeedId, KeyedHash, OracleChangeClass, OracleChangeId,
+        OracleChangeStage, OracleChangeStatus, OracleDispute, OraclePenalty, OracleReward,
+        TwitterBindingRecord,
     },
     prelude::{AccountId, Hash},
 };
-
 /// Record emitted after aggregating a feed slot.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Decode, Encode, IntoSchema)]
-#[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Decode,
+    Encode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+    norito::NoritoSchema,
 )]
+#[norito_schema(name = "iroha_data_model::events::data::oracle::FeedEventRecord")]
 pub struct FeedEventRecord {
     /// Feed event describing the aggregation outcome.
     pub event: FeedEvent,
+    /// Consensus block time at which the event became durable.
+    pub recorded_at_ms: u64,
     /// Optional hashes of external evidence (e.g., `SoraFS` bundles).
-    #[cfg_attr(feature = "json", norito(default))]
+    #[norito(default)]
     pub evidence_hashes: Vec<Hash>,
 }
-
 /// Event emitted when a twitter binding attestation is recorded.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Decode, Encode, IntoSchema)]
-#[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Decode,
+    Encode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+    norito::NoritoSchema,
 )]
+#[norito_schema(name = "iroha_data_model::events::data::oracle::TwitterBindingRecorded")]
 pub struct TwitterBindingRecorded {
     /// Recorded binding.
     pub record: TwitterBindingRecord,
 }
-
 /// Event emitted when a twitter binding is revoked.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Decode, Encode, IntoSchema)]
-#[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Decode,
+    Encode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+    norito::NoritoSchema,
 )]
+#[norito_schema(name = "iroha_data_model::events::data::oracle::TwitterBindingRevoked")]
 pub struct TwitterBindingRevoked {
     /// Binding hash that was revoked.
     pub binding_hash: KeyedHash,
@@ -53,14 +81,22 @@ pub struct TwitterBindingRevoked {
     /// Timestamp (milliseconds) when the revocation was recorded.
     pub recorded_at_ms: u64,
 }
-
 /// Event emitted when an oracle change proposal is registered.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Decode, Encode, IntoSchema)]
-#[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Decode,
+    Encode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+    norito::NoritoSchema,
 )]
+#[norito_schema(name = "iroha_data_model::events::data::oracle::OracleChangeProposed")]
 pub struct OracleChangeProposed {
     /// Unique identifier of the change.
     pub change_id: OracleChangeId,
@@ -73,14 +109,22 @@ pub struct OracleChangeProposed {
     /// Account that submitted the proposal.
     pub proposer: AccountId,
 }
-
 /// Event emitted whenever a pipeline stage records votes or reaches a terminal state.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Decode, Encode, IntoSchema)]
-#[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Decode,
+    Encode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+    norito::NoritoSchema,
 )]
+#[norito_schema(name = "iroha_data_model::events::data::oracle::OracleChangeStageUpdated")]
 pub struct OracleChangeStageUpdated {
     /// Identifier of the change.
     pub change_id: OracleChangeId,
@@ -93,10 +137,29 @@ pub struct OracleChangeStageUpdated {
     /// Count of rejections recorded for the stage.
     pub rejections: u32,
     /// Evidence hashes attached during this update (if any).
-    #[cfg_attr(feature = "json", norito(default))]
+    #[norito(default)]
     pub evidence_hashes: Vec<Hash>,
 }
-
+/// Event emitted when a native `DeFi` oracle attestation is recorded.
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Decode,
+    Encode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+    norito::NoritoSchema,
+)]
+#[norito_schema(name = "iroha_data_model::events::data::oracle::DefiOracleAttestationRecorded")]
+pub struct DefiOracleAttestationRecorded {
+    /// Recorded attestation.
+    pub attestation: DefiOracleAttestation,
+}
 /// Oracle lifecycle events.
 #[derive(
     Debug,
@@ -110,8 +173,10 @@ pub struct OracleChangeStageUpdated {
     IntoSchema,
     iroha_data_model_derive::EventSet,
 )]
-#[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
-#[cfg_attr(feature = "json", norito(tag = "event", content = "payload"))]
+#[norito(tag = "event", content = "payload")]
+#[event_set(schema_name = "iroha_data_model::events::data::oracle::OracleEventSet")]
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_data_model::events::data::oracle::OracleEvent")]
 pub enum OracleEvent {
     /// Feed slot aggregated with an outcome.
     FeedProcessed(FeedEventRecord),
@@ -131,12 +196,17 @@ pub enum OracleEvent {
     ChangeProposed(OracleChangeProposed),
     /// Oracle change stage received a vote or terminal outcome.
     ChangeStageUpdated(OracleChangeStageUpdated),
+    /// Native `DeFi` compatibility oracle attestation recorded.
+    DefiAttestationRecorded(DefiOracleAttestationRecorded),
 }
-
 /// Prelude exports.
 pub mod prelude {
     pub use super::{
-        FeedEventRecord, OracleChangeProposed, OracleChangeStageUpdated, OracleEvent,
-        OracleEventSet, TwitterBindingRecorded, TwitterBindingRevoked,
+        DefiOracleAttestationRecorded, FeedEventRecord, OracleChangeProposed,
+        OracleChangeStageUpdated, OracleEvent, OracleEventSet, TwitterBindingRecorded,
+        TwitterBindingRevoked,
     };
 }
+
+#[cfg(test)]
+mod captured_event_boundary_identity_tests;

@@ -1,0 +1,107 @@
+{
+  "seiyaku_name": "CodeReadbackFixture",
+  "code_hash": "hash:4369166297A5D8B5D93384E0E285996A114FD5C2C1A585ECED461B822B402C89#0956",
+  "abi_hash": "hash:53704F53D8CA5EEF21077F3F678B89DCD3D248A7AD25EB5E33514743DCD72CA5#10A5",
+  "compiler_fingerprint": "kotodama_lang/2.0.0-rc.2.0",
+  "features_bitmap": 0,
+  "access_set_hints": null,
+  "permissions": [],
+  "events": [],
+  "entrypoints": [
+    {
+      "name": "inspect",
+      "kind": {
+        "kind": "View",
+        "value": null
+      },
+      "params": [],
+      "argument_schema": null,
+      "return_type": "int",
+      "return_schema": {
+        "nodes": [
+          {
+            "kind": "Leaf",
+            "value": {
+              "kind": "Int",
+              "value": null
+            }
+          }
+        ]
+      },
+      "authorization": {
+        "kind": "Anyone",
+        "value": null
+      },
+      "read_keys": [],
+      "write_keys": [],
+      "access_hints_complete": null,
+      "access_hints_skipped": [],
+      "triggers": []
+    }
+  ],
+  "states": [],
+  "error_types": [
+    {
+      "identity": "kotodama::ListError",
+      "variants": [
+        {
+          "name": "IndexOutOfBounds",
+          "code": 1
+        },
+        {
+          "name": "CapacityExceeded",
+          "code": 2
+        }
+      ]
+    },
+    {
+      "identity": "kotodama::NumericError",
+      "variants": [
+        {
+          "name": "MantissaOverflow",
+          "code": 1
+        },
+        {
+          "name": "ScaleOverflow",
+          "code": 2
+        },
+        {
+          "name": "DivisionByZero",
+          "code": 3
+        },
+        {
+          "name": "RepeatingDecimal",
+          "code": 4
+        },
+        {
+          "name": "ExactDivisionScaleOverflow",
+          "code": 5
+        },
+        {
+          "name": "InvalidScale",
+          "code": 6
+        },
+        {
+          "name": "InexactConversion",
+          "code": 7
+        },
+        {
+          "name": "NegativeQuantity",
+          "code": 8
+        },
+        {
+          "name": "QuantityUnderflow",
+          "code": 9
+        },
+        {
+          "name": "NegativeSquareRoot",
+          "code": 13
+        }
+      ]
+    }
+  ],
+  "enum_types": [],
+  "error_messages": null,
+  "kotoba": null,
+  "provenance": null
+}

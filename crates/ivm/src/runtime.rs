@@ -1,11 +1,6 @@
 //! Runtime façade for embedding the IVM safely.
 //!
-//! The goal of this module is to expose a compact interface that callers can
-//! depend on instead of touching the sprawling `IVM` implementation directly.
-//! Keeping the entry points narrow makes it easier to reason about security
-//! policies (syscalls, pointer checks) and lets future optimisations – such as
-//! alternate interpreters or JITs – slot in behind the same trait without
-//! compromising determinism.
+//! This module groups the VM construction types used by embedded hosts.
 //!
 //! Typical usage:
 //! ```
@@ -23,212 +18,364 @@
 //!     .build();
 //! // ... attach host, load programs, run, etc.
 //! ```
-
-use std::{
-    any::Any,
-    sync::{Arc, Mutex},
-};
-
+use crate::error::VmTrap;
 pub use crate::ivm::{
     AccelerationPolicy, HardwareCapabilities, IvmBuilder, IvmConfig, IvmConfigBuilder,
 };
-use crate::{VMError, host::IVMHost, ivm::IVM, metadata::ProgramMetadata, syscalls};
+pub use crate::stack_policy::IvmStackPolicy;
+use crate::{VMError, host::IVMHost};
 
-/// Runtime operations exposed by the VM core.
-pub trait VmEngine {
-    /// Attach a host implementation. Hosts are responsible for syscall handling
-    /// and should enforce any execution policy required by the deployment. The
-    /// generic parameter ensures strongly typed hosts can be attached without
-    /// forcing callers to allocate trait objects themselves.
-    fn set_host<H: IVMHost + Send + 'static>(&mut self, host: H);
+/// A host policy decision for one syscall. Keep the mutable borrow and the
+/// number together so the quote and execution cannot use a different host.
+pub(crate) struct AuthorizedSyscall<'a> {
+    host: &'a mut dyn IVMHost,
+    number: u32,
+}
 
-    /// Load a compiled program (`.to` bytecode) into the VM. Implementations
-    /// must preserve the existing INPUT buffer so that hosts can preload TLVs
-    /// deterministically prior to execution.
-    fn load_program(&mut self, program: &[u8]) -> Result<(), VMError>;
+impl<'a> AuthorizedSyscall<'a> {
+    /// Probe outside the caller's proof logger, including for implicit host calls.
+    pub(crate) fn probe(
+        host: &'a mut dyn IVMHost,
+        policy: crate::SyscallPolicy,
+        number: u32,
+    ) -> Option<Self> {
+        let _host_logger_mask = crate::zk::RegLoggerGuard::mask();
+        host.allows_syscall(policy, number)
+            .then_some(Self { host, number })
+    }
 
-    /// Execute the currently loaded program from the `pc`. Errors must surface
-    /// deterministically and leave the VM in a halted state.
-    fn run(&mut self) -> Result<(), VMError>;
+    /// Implicit calls have the same denial as a guest SCALL instruction.
+    pub(crate) fn require(
+        host: &'a mut dyn IVMHost,
+        policy: crate::SyscallPolicy,
+        number: u32,
+    ) -> Result<Self, VMError> {
+        Self::probe(host, policy, number).ok_or(VMError::Trap(VmTrap::UnknownSyscall(number)))
+    }
 
-    /// Access immutable program metadata as parsed from the bytecode header.
-    fn program_metadata(&self) -> &ProgramMetadata;
-
-    /// Convenience helper that sets a host, loads a program and immediately
-    /// executes it. Useful for embedding scenarios where the host lifecycle is
-    /// scoped to a single call.
-    fn execute_with_host<H: IVMHost + Send + 'static>(
-        &mut self,
-        host: H,
-        program: &[u8],
-    ) -> Result<(), VMError> {
-        self.set_host(host);
-        self.load_program(program)?;
-        self.run()
+    pub(crate) fn into_parts(self) -> (&'a mut dyn IVMHost, u32) {
+        (self.host, self.number)
     }
 }
 
-impl VmEngine for IVM {
-    fn set_host<H: IVMHost + Send + 'static>(&mut self, host: H) {
-        IVM::set_host(self, host);
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::IVM;
+    use crate::PreparedArgumentRecord;
+    use crate::error::VmTrap;
+    use iroha_primitives::json::Json;
+    use std::{any::Any, sync::Arc};
+
+    struct PolicyHost {
+        allow: bool,
+        calls: usize,
     }
-
-    fn load_program(&mut self, program: &[u8]) -> Result<(), VMError> {
-        IVM::load_program(self, program)
-    }
-
-    fn run(&mut self) -> Result<(), VMError> {
-        IVM::run(self)
-    }
-
-    fn program_metadata(&self) -> &ProgramMetadata {
-        IVM::metadata(self)
-    }
-}
-
-/// Wrapper that enforces syscall policy before delegating to the underlying host.
-///
-/// Future iterations will extend this struct with pointer-ABI validation tables
-/// so that hosts no longer need to duplicate TLV checks for well-known syscalls.
-pub struct SyscallDispatcher<H> {
-    inner: H,
-}
-
-impl<H> SyscallDispatcher<H> {
-    /// Create a dispatcher around `host`.
-    pub fn new(host: H) -> Self {
-        Self { inner: host }
-    }
-
-    /// Access the wrapped host.
-    pub fn inner(&self) -> &H {
-        &self.inner
-    }
-
-    /// Access the wrapped host mutably.
-    pub fn inner_mut(&mut self) -> &mut H {
-        &mut self.inner
-    }
-
-    /// Consume the dispatcher and return the wrapped host.
-    pub fn into_inner(self) -> H {
-        self.inner
-    }
-}
-
-impl<H: IVMHost> IVMHost for SyscallDispatcher<H> {
-    fn syscall(&mut self, number: u32, vm: &mut IVM) -> Result<u64, VMError> {
-        if !syscalls::is_syscall_allowed(vm.syscall_policy(), number) {
-            return Err(VMError::UnknownSyscall(number));
+    impl IVMHost for PolicyHost {
+        fn allows_syscall(&self, _policy: crate::SyscallPolicy, _number: u32) -> bool {
+            self.allow
         }
-        self.inner.syscall(number, vm)
+        fn prepare_syscall(
+            &self,
+            _number: u32,
+            _vm: crate::host::SyscallQuote<'_>,
+        ) -> Result<u64, VMError> {
+            assert!(self.allow, "denial must precede the host quote");
+            Ok(2)
+        }
+        fn syscall(
+            &mut self,
+            _number: u32,
+            _vm: &mut dyn crate::host::SyscallContext,
+        ) -> Result<u64, VMError> {
+            self.calls += 1;
+            panic!("host body unwound")
+        }
+        fn as_any(&mut self) -> &mut dyn Any {
+            self
+        }
     }
 
-    fn as_any(&mut self) -> &mut dyn Any
-    where
-        Self: 'static,
-    {
-        self.inner.as_any()
+    #[test]
+    fn implicit_root_input_respects_borrowed_and_owned_host_denials_before_quoting() {
+        let program = kotodama_lang::compiler::Compiler::new()
+            .compile_source(
+                "seiyaku Input { view fn echo(bool ready) authorize(anyone) -> bool { return ready; } }",
+            )
+            .unwrap();
+        let number = crate::syscalls::SYSCALL_GET_PUBLIC_INPUT;
+        let base = crate::gas::cost_of(crate::encoding::wide::encode_scall(number)).unwrap();
+        for owned in [false, true] {
+            let mut vm = IVM::new(100_000);
+            vm.load_program(&program).unwrap();
+            vm.select_entrypoint("echo").unwrap();
+            vm.set_register(10, 99);
+            let mut host = PolicyHost {
+                allow: false,
+                calls: 0,
+            };
+            let result = if owned {
+                vm.set_host(host);
+                vm.run()
+            } else {
+                vm.run_with_host(&mut host)
+            };
+            assert!(matches!(result, Err(VMError::Trap(VmTrap::UnknownSyscall(n))) if n == number));
+            assert_eq!(vm.register(10), 99);
+            assert_eq!(vm.remaining_gas(), 100_000 - base);
+            assert_eq!(vm.get_cycle_count(), 0);
+            assert!(vm.call_result_word_count().is_err());
+        }
     }
 
-    fn supports_concurrent_blocks(&self) -> bool {
-        self.inner.supports_concurrent_blocks()
-    }
-
-    fn checkpoint(&self) -> Option<Box<dyn Any + Send>> {
-        self.inner.checkpoint()
-    }
-
-    fn restore(&mut self, snapshot: &dyn Any) -> bool {
-        self.inner.restore(snapshot)
-    }
-
-    fn begin_tx(&mut self, declared: &crate::parallel::StateAccessSet) -> Result<(), VMError> {
-        self.inner.begin_tx(declared)
-    }
-
-    fn finish_tx(&mut self) -> Result<crate::host::AccessLog, VMError> {
-        self.inner.finish_tx()
-    }
-
-    fn access_logging_supported(&self) -> bool {
-        self.inner.access_logging_supported()
-    }
-}
-
-/// Shared host wrapper used when cloning VMs across worker threads.
-pub(crate) struct SharedHost {
-    inner: Arc<Mutex<Option<Box<dyn IVMHost + Send>>>>,
-}
-
-impl SharedHost {
-    fn new(inner: Arc<Mutex<Option<Box<dyn IVMHost + Send>>>>) -> Self {
-        Self { inner }
-    }
-}
-
-impl IVMHost for SharedHost {
-    fn syscall(&mut self, number: u32, vm: &mut IVM) -> Result<u64, VMError> {
-        let mut guard = self.inner.lock().unwrap_or_else(|err| err.into_inner());
-        let Some(host) = guard.as_mut() else {
-            return Err(VMError::HostUnavailable);
+    #[test]
+    fn permissive_host_cannot_treat_an_excluded_public_call_as_private() {
+        let profile = crate::IvmProfileId::C10_GENERIC_CARRIER;
+        let mut program = crate::ProgramMetadata::default().encode_for_profile(profile);
+        program.extend_from_slice(&crate::encoding::wide::encode_halt().to_le_bytes());
+        let mut vm = IVM::new(100);
+        vm.load_program_for_profile(&program, profile).unwrap();
+        let mut host = PolicyHost {
+            allow: true,
+            calls: 0,
         };
-        host.syscall(number, vm)
+        let number = crate::syscalls::SYSCALL_STATE_SCAN;
+        assert!(matches!(
+            vm.execute_syscall(&mut host, number),
+            Err(VMError::Trap(VmTrap::UnknownSyscall(n))) if n == number
+        ));
+        assert_eq!(vm.remaining_gas(), 100);
+        assert_eq!(host.calls, 0);
     }
 
-    fn as_any(&mut self) -> &mut dyn Any
-    where
-        Self: 'static,
-    {
-        self
+    #[test]
+    fn compact_proof_denial_preserves_guest_registers_without_charging_a_quote() {
+        let mut vm = IVM::new(100);
+        vm.set_host(PolicyHost {
+            allow: false,
+            calls: 0,
+        });
+        let registers = [10, 11, 12, 13];
+        for i in registers {
+            vm.set_register(i, i as u64 + 100);
+        }
+        for result in [
+            vm.get_memory_compact_bundle(0, Some(2)),
+            vm.get_registers_compact_bundle(1, Some(3)),
+        ] {
+            assert!(matches!(
+                result,
+                Err(VMError::Trap(VmTrap::UnknownSyscall(_)))
+            ));
+        }
+        assert_eq!(registers.map(|i| vm.register(i)), [110, 111, 112, 113]);
+        assert_eq!(vm.remaining_gas(), 100);
     }
 
-    fn supports_concurrent_blocks(&self) -> bool {
-        let guard = self.inner.lock().unwrap_or_else(|err| err.into_inner());
-        guard
+    #[test]
+    fn compact_proof_requests_restore_the_same_owned_host_after_unwind() {
+        let mut vm = IVM::new(100);
+        vm.set_host(PolicyHost {
+            allow: true,
+            calls: 0,
+        });
+        vm.set_register(10, 987);
+        for calls in 1..=2 {
+            let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if calls == 1 {
+                    vm.get_memory_compact_bundle(0, None)
+                } else {
+                    vm.get_registers_compact_bundle(0, None)
+                }
+            }));
+            assert!(panic.is_err());
+            let host = vm
+                .host_mut_any()
+                .unwrap()
+                .downcast_mut::<PolicyHost>()
+                .unwrap();
+            assert_eq!(host.calls, calls);
+            assert_eq!(vm.register(10), 987);
+            assert_eq!(vm.syscall_reserved_gas(), 0);
+            assert_eq!(vm.remaining_gas(), 100 - 2 * calls as u64);
+        }
+    }
+
+    struct PreparedHost(PreparedArgumentRecord);
+
+    impl IVMHost for PreparedHost {
+        fn prepared_entrypoint_arguments(&self) -> Option<PreparedArgumentRecord> {
+            Some(self.0.clone())
+        }
+
+        fn prepare_syscall(
+            &self,
+            _number: u32,
+            _vm: crate::host::SyscallQuote<'_>,
+        ) -> Result<u64, VMError> {
+            Err(VMError::Trap(VmTrap::PermissionDenied))
+        }
+
+        fn syscall(
+            &mut self,
+            _number: u32,
+            _vm: &mut dyn crate::host::SyscallContext,
+        ) -> Result<u64, VMError> {
+            panic!("prepared arguments must not request public input")
+        }
+
+        fn as_any(&mut self) -> &mut dyn Any {
+            self
+        }
+    }
+
+    #[test]
+    fn owned_host_retains_prepared_arguments_and_requires_exact_prepayment() {
+        let (program, _) = kotodama_lang::compiler::Compiler::new()
+            .compile_source_with_manifest(
+                "seiyaku Prepared { view fn echo(bool ready) authorize(anyone) -> bool { return ready; } }",
+            )
+            .expect("compile parameterized view");
+        let verified = crate::verify_contract_artifact(&program).expect("verify view");
+        let schema = verified
+            .contract_interface
+            .entrypoints
+            .iter()
+            .find(|entrypoint| entrypoint.name == "echo")
+            .expect("echo entrypoint")
+            .argument_schema
             .as_ref()
-            .map(|h| h.supports_concurrent_blocks())
-            .unwrap_or(false)
+            .expect("argument schema");
+        let canonical = ivm_abi::arguments::encode_argument_record_from_json(
+            schema,
+            &Json::from(norito::json!({"ready": true})),
+        )
+        .expect("encode arguments");
+        crate::reset_argument_record_decode_count();
+        let prepared =
+            crate::prepare_argument_record_with_gas_limit(schema, Arc::from(canonical), 100_000)
+                .expect("prepare arguments");
+
+        let mut vm = IVM::new(100_000);
+        vm.load_program(&program).expect("load view");
+        vm.select_entrypoint("echo").expect("select view");
+        prepared.precharge_vm(&mut vm).expect("prepay arguments");
+        vm.set_host(PreparedHost(prepared.clone()));
+        vm.run().expect("owned host retains preparation");
+        assert_eq!(vm.call_result_word_count().unwrap(), 1);
+        assert_eq!(vm.public_call_result_word(0).unwrap(), 1);
+        #[cfg(debug_assertions)]
+        assert_eq!(crate::argument_record_decode_count(), 1);
+
+        let mut unpaid = IVM::new(100_000);
+        unpaid.load_program(&program).unwrap();
+        unpaid.select_entrypoint("echo").unwrap();
+        unpaid.set_host(PreparedHost(prepared));
+        assert!(matches!(
+            unpaid.run(),
+            Err(VMError::Trap(VmTrap::DecodeError))
+        ));
+        assert!(unpaid.call_result_word_count().is_err());
+        #[cfg(debug_assertions)]
+        assert_eq!(crate::argument_record_decode_count(), 1);
     }
 
-    fn checkpoint(&self) -> Option<Box<dyn Any + Send>> {
-        let guard = self.inner.lock().unwrap_or_else(|err| err.into_inner());
-        guard.as_ref().and_then(|h| h.checkpoint())
+    struct SoracloudTemplateHost {
+        arguments: PreparedArgumentRecord,
+        inner: crate::host::DefaultHost,
     }
-
-    fn restore(&mut self, snapshot: &dyn Any) -> bool {
-        let mut guard = self.inner.lock().unwrap_or_else(|err| err.into_inner());
-        guard.as_mut().map(|h| h.restore(snapshot)).unwrap_or(false)
+    impl IVMHost for SoracloudTemplateHost {
+        fn prepared_entrypoint_arguments(&self) -> Option<PreparedArgumentRecord> {
+            Some(self.arguments.clone())
+        }
+        fn prepare_syscall(
+            &self,
+            number: u32,
+            vm: crate::host::SyscallQuote<'_>,
+        ) -> Result<u64, VMError> {
+            self.inner.prepare_syscall(number, vm)
+        }
+        fn syscall(
+            &mut self,
+            number: u32,
+            vm: &mut dyn crate::host::SyscallContext,
+        ) -> Result<u64, VMError> {
+            self.inner.syscall(number, vm)
+        }
+        fn as_any(&mut self) -> &mut dyn Any {
+            self
+        }
     }
-
-    fn begin_tx(&mut self, declared: &crate::parallel::StateAccessSet) -> Result<(), VMError> {
-        let mut guard = self.inner.lock().unwrap_or_else(|err| err.into_inner());
-        guard
-            .as_mut()
-            .map(|h| h.begin_tx(declared))
-            .unwrap_or(Ok(()))
-    }
-
-    fn finish_tx(&mut self) -> Result<crate::host::AccessLog, VMError> {
-        let mut guard = self.inner.lock().unwrap_or_else(|err| err.into_inner());
-        guard
-            .as_mut()
-            .map(|h| h.finish_tx())
-            .unwrap_or_else(|| Ok(crate::host::AccessLog::default()))
-    }
-
-    fn access_logging_supported(&self) -> bool {
-        let guard = self.inner.lock().unwrap_or_else(|err| err.into_inner());
-        guard
+    #[test]
+    fn compiler_soracloud_template_uses_exact_context_schema_and_completed_json_result() {
+        let source = include_str!(
+            "../../iroha_cli/src/soracloud/templates/v1/static/single_api_contract.ko"
+        )
+        .replace("__CONTRACT_NAME__", "CanonicalSoracloud")
+        .replace("__APP_NAME__", "canonical-app");
+        let (program, _) = kotodama_lang::compiler::Compiler::new()
+            .compile_source_with_manifest(&source)
+            .expect("compile actual CLI Soracloud template");
+        let contract =
+            crate::prepare_contract(Arc::from(program)).expect("canonical compiled contract");
+        let descriptor = contract
+            .entrypoint_descriptor("serve_healthz")
+            .expect("template query");
+        let schema = descriptor
+            .argument_schema
             .as_ref()
-            .map(|h| h.access_logging_supported())
-            .unwrap_or(false)
-    }
-}
-
-impl SyscallDispatcher<SharedHost> {
-    /// Clone-safe dispatcher that forwards calls through a shared host.
-    pub fn shared(host: Arc<Mutex<Option<Box<dyn IVMHost + Send>>>>) -> Self {
-        Self::new(SharedHost::new(host))
+            .expect("template context fields");
+        assert_eq!(
+            schema
+                .fields
+                .iter()
+                .map(|field| field.name.as_str())
+                .collect::<Vec<_>>(),
+            ["_request_body", "_request_meta", "observed_height"]
+        );
+        assert_eq!(
+            schema
+                .fields
+                .iter()
+                .map(|field| field.ty.nodes.as_slice())
+                .collect::<Vec<_>>(),
+            [
+                &[ivm_abi::entrypoint::EntrypointValueTypeNodeV1::Leaf(
+                    ivm_abi::entrypoint::EntrypointValueKindV1::Blob
+                )][..],
+                &[ivm_abi::entrypoint::EntrypointValueTypeNodeV1::Leaf(
+                    ivm_abi::entrypoint::EntrypointValueKindV1::Json
+                )][..],
+                &[ivm_abi::entrypoint::EntrypointValueTypeNodeV1::Leaf(
+                    ivm_abi::entrypoint::EntrypointValueKindV1::Int
+                )][..],
+            ]
+        );
+        let canonical = ivm_abi::arguments::encode_argument_record_from_json(schema,
+            &Json::from(norito::json!({"_request_body": "0x616263", "_request_meta": {"method": "GET"}, "observed_height": "17"})))
+            .expect("exact authenticated template fields");
+        let arguments =
+            crate::prepare_argument_record_with_gas_limit(schema, Arc::from(canonical), u64::MAX)
+                .expect("prepare canonical template input");
+        let mut vm = IVM::new(u64::MAX);
+        vm.load_prepared(&contract).unwrap();
+        vm.select_entrypoint("serve_healthz").unwrap();
+        arguments.precharge_vm(&mut vm).unwrap();
+        vm.set_host(SoracloudTemplateHost {
+            arguments,
+            inner: crate::host::DefaultHost::new(),
+        });
+        vm.run().expect("execute actual compiler-produced query");
+        assert_eq!(vm.call_result_word_count().unwrap(), 1);
+        let tlv = vm
+            .validate_tlv(vm.public_call_result_word(0).unwrap())
+            .unwrap();
+        assert_eq!(tlv.type_id, crate::pointer_abi::PointerType::Json);
+        let json: Json = norito::decode_canonical(tlv.payload).unwrap();
+        let value: norito::json::Value = norito::json::from_str(json.get()).unwrap();
+        assert_eq!(
+            value,
+            norito::json!({"app": "canonical-app", "observed_height": "17", "route": "/api/healthz", "status": "ready"})
+        );
     }
 }

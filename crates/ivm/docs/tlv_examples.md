@@ -1,46 +1,61 @@
-//! Pointer‑ABI TLV Examples (Norito)
+# Pointer-ABI V1 envelopes
 
-TLV Layout (INPUT region)
-- `type_id: u16` (big‑endian)
-- `version: u8`
-- `len: u32` (big‑endian)
-- `payload: [u8; len]` (canonical Norito encoding for the type)
-- `hash: [u8; 32]` (hash of `payload`; algorithm per type)
+The [pointer type](pointer_abi.md) determines how the receiving syscall
+interprets the payload. Every type uses the same envelope.
 
-Examples (hex, spaces added for readability)
+| Field | Encoding |
+| --- | --- |
+| Type ID | Two bytes, big-endian |
+| Version | One byte, `0x01` |
+| Payload length | Four bytes, big-endian, counting only payload bytes |
+| Payload | Exactly the declared number of bytes |
+| Digest | The 32 bytes of `iroha_crypto::Hash::new(payload)` |
 
-- AccountId (type_id=0x0001, version=1)
-  - Payload (UTF‑8): canonical encoded account literal (I105), for example:
-    - `sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE`
-  - TLV (no hash filled):
-    - `00 01` | `01` | `<len:be u32>` | `<utf8 bytes of encoded literal>` | `00..00 (32 bytes)`
+## Building an envelope
 
-- AssetDefinitionId (0x0002, v1)
-  - Payload: `"62Fk4FPcMuLvW5QjDGNF2a4jAmjM"` → `726f736523776f6e6465726c616e64`
-  - TLV: `00 02 01 00 00 00 10 72 6f 73 65 23 77 6f 6e 64 65 72 6c 61 6e 64 00..00`
+For a raw `Blob` containing `cursor`, the bytes before the digest are
+`00 06 01 00 00 00 06 63 75 72 73 6f 72`. The helper appends the digest.
 
-- Name (0x0003, v1)
-  - Payload: `"cursor"` → `637572736f72`
-  - TLV: `00 03 01 00 00 00 06 63 75 72 73 6f 72 00..00`
+```rust
+use ivm::{PointerType, pointer_abi::encode_tlv, validate_tlv_bytes};
 
-- Json (0x0004, v1)
-  - Payload (canonical JSON): `{"query":"sc_dummy","cursor":1}` → `7b227175657279223a2273635f64756d6d79222c22637572736f72223a317d`
-  - TLV: `00 04 01 00 00 00 23 7b 22 71 75 65 72 79 22 3a 22 73 63 5f 64 75 6d 6d 79 22 2c 22 63 75 72 73 6f 72 22 3a 31 7d 00..00`
+let blob = encode_tlv(PointerType::Blob, b"cursor").unwrap();
+let tlv = validate_tlv_bytes(&blob).unwrap();
+assert_eq!(tlv.type_id, PointerType::Blob);
+assert_eq!(tlv.payload, b"cursor");
+```
 
-- NftId (0x0005, v1)
-  - Payload: `"rose:uuid:0123$wonderland"` (example) → `726f73653a757569643a3031323324776f6e6465726c616e64`
-  - TLV: `00 05 01 00 00 00 19 72 6f 73 65 3a 75 75 69 64 3a 30 31 32 33 24 77 6f 6e 64 65 72 6c 61 6e 64 00..00`
+A typed `Name` for the same text carries a complete canonical Norito frame.
+Its length and digest cover the frame, including the Norito header.
 
-- AssetId (0x0007, v1)
-  - Payload: Norito-encoded `AssetId { definition, account }` bytes.
-  - Textual API representation is the canonical internal balance-bucket form:
-    `<base58-asset-definition-id>#<i105-account-id>` with optional `#dataspace:<id>` suffix.
-    Public asset ids remain bare Base58 asset-definition ids.
-  - TLV: `00 07 01 <len:be u32> <payload bytes> <hash:32>`
+```rust
+use iroha_model_base::name::Name;
+use ivm::{PointerType, pointer_abi::encode_tlv};
+use ivm_abi::codec::encode_canonical_norito;
 
-- DomainId (0x0008, v1)
-  - Payload: `"wonderland"` → Norito-encoded `DomainId`
-  - TLV: `00 08 01 <len:be u32> <payload bytes> <hash:32>`
+let name: Name = "cursor".parse().unwrap();
+let payload = encode_canonical_norito(&name).unwrap();
+let envelope = encode_tlv(PointerType::Name, &payload).unwrap();
+assert_eq!(envelope.len(), 7 + payload.len() + 32);
+```
 
-Hash field
-- Fill with the 32‑byte hash of `payload` according to the pointer‑ABI type table (e.g., blake2b‑32 for AccountId/AssetDefinitionId/Name/NftId; blake2b‑32 over canonical JSON bytes for Json). The VM validates TLVs on first dereference: version must be 1, `type_id` must be known, envelope must lie entirely in INPUT, and the hash must match. Invalid TLVs trap with `VMError::NoritoInvalid`.
+Core also decodes `AccountId`, `AssetDefinitionId`, `AssetId`, `DomainId`,
+`NftId` and `Json` from canonical typed frames. Parse textual identifiers
+into their model types before encoding. For numeric pointers, use
+[`encode_int`, `encode_decimal` or `encode_quantity`](../../ivm_abi/src/numeric_tlv.rs)
+to produce the complete envelope.
+
+## Checking a pointer
+
+[`validate_tlv_bytes`](../../ivm_abi/src/pointer_abi.rs) checks the envelope's
+exact length, version, digest and known type ID. A malformed envelope traps
+with `VmTrap::NoritoInvalid`. The receiving syscall checks the expected type
+and decodes its payload separately.
+
+[`IVM::validate_tlv`](../src/ivm.rs) checks public memory and the active
+profile's pointer policy. The complete envelope must lie in INPUT, in the
+allocated portion of HEAP, or at the exact start of a loader-validated
+literal in read-only code. Stack, OUTPUT and unused heap capacity are invalid.
+Use `IVM::validate_input_tlv` when the caller requires INPUT specifically.
+The lower-level [`Memory::validate_tlv`](../src/pointer_abi.rs) is also
+INPUT-only.

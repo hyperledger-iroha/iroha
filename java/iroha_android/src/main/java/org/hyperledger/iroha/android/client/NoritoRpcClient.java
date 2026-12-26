@@ -1,6 +1,7 @@
 package org.hyperledger.iroha.android.client;
 
 import java.io.IOException;
+import java.io.UnsupportedEncodingException;
 import java.net.URI;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
@@ -39,7 +40,7 @@ import org.hyperledger.iroha.android.client.transport.TransportResponse;
  */
 public final class NoritoRpcClient {
 
-  static final String DEFAULT_ACCEPT = "application/x-norito";
+  static final String DEFAULT_ACCEPT = WireFormatPreference.NORITO_PREFERRED.acceptHeader();
   private static final String DEFAULT_CONTENT_TYPE = "application/x-norito";
   private static final String RPC_CALL_SIGNAL = "android.norito_rpc.call";
   private static final String REDACTION_FAILURE_SIGNAL = "android.telemetry.redaction.failure";
@@ -54,6 +55,7 @@ public final class NoritoRpcClient {
   private final HttpTransportExecutor transportExecutor;
   private final List<ClientObserver> observers;
   private final NoritoRpcFlowController flowController;
+  private final WireFormatPreference wireFormatPreference;
   private final AtomicBoolean deviceProfileEmitted = new AtomicBoolean(false);
 
   private NoritoRpcClient(final Builder builder) {
@@ -83,11 +85,12 @@ public final class NoritoRpcClient {
         && observerList.stream().noneMatch(observer -> observer instanceof TelemetryObserver)) {
       observerList.add(new TelemetryObserver(telemetryOptions, telemetrySink));
     }
-    this.observers = List.copyOf(observerList);
+    this.observers = Collections.unmodifiableList(new ArrayList<>(observerList));
     this.flowController =
         builder.flowController != null
             ? builder.flowController
             : NoritoRpcFlowController.unlimited();
+    this.wireFormatPreference = builder.wireFormatPreference;
   }
 
   /** Creates a new builder for {@link NoritoRpcClient}. */
@@ -98,6 +101,11 @@ public final class NoritoRpcClient {
   /** Returns the base URI used to resolve request paths. */
   public URI baseUri() {
     return baseUri;
+  }
+
+  /** Returns the request negotiation preference used when no Accept override is supplied. */
+  public WireFormatPreference wireFormatPreference() {
+    return wireFormatPreference;
   }
 
   /** Issues a Norito RPC call with default request options. */
@@ -138,9 +146,7 @@ public final class NoritoRpcClient {
           final String message =
               "Norito RPC request failed with status "
                   + response.statusCode()
-                  + (response.body().length == 0
-                      ? ""
-                      : ": " + new String(response.body(), StandardCharsets.UTF_8));
+                  + responseBodyDetail(response.body());
           final NoritoRpcException error = new NoritoRpcException(message);
           notifyFailure(request, error);
           emitRpcCallTelemetry(
@@ -215,12 +221,12 @@ public final class NoritoRpcClient {
       return;
     }
     final Optional<DeviceProfile> profile = deviceProfileProvider.snapshot();
-    if (profile.isEmpty()) {
+    if (!profile.isPresent()) {
       return;
     }
     telemetrySink.emitSignal(
         "android.telemetry.device_profile",
-        Map.of("profile_bucket", profile.get().bucket()));
+        objectMapOf("profile_bucket", profile.get().bucket()));
   }
 
   private void emitNetworkContextTelemetry() {
@@ -228,7 +234,7 @@ public final class NoritoRpcClient {
       return;
     }
     final Optional<NetworkContext> context = networkContextProvider.snapshot();
-    if (context.isEmpty()) {
+    if (!context.isPresent()) {
       return;
     }
     telemetrySink.emitSignal(
@@ -252,7 +258,7 @@ public final class NoritoRpcClient {
     if (statusCode != null) {
       fields.put("status_code", statusCode);
     }
-    if (errorKind != null && !errorKind.isBlank()) {
+    if (errorKind != null && !errorKind.trim().isEmpty()) {
       fields.put("error_kind", errorKind);
     }
     fields.put("latency_ms", latencyMillis);
@@ -266,7 +272,7 @@ public final class NoritoRpcClient {
       return;
     }
     final String authority = resolveAuthority(request);
-    if (authority.isBlank()) {
+    if (authority.trim().isEmpty()) {
       emitRedactionFailure("blank_authority");
       return;
     }
@@ -315,7 +321,24 @@ public final class NoritoRpcClient {
       return;
     }
     telemetrySink.emitSignal(
-        REDACTION_FAILURE_SIGNAL, Map.of("signal_id", RPC_CALL_SIGNAL, "reason", reason));
+        REDACTION_FAILURE_SIGNAL, objectMapOf("signal_id", RPC_CALL_SIGNAL, "reason", reason));
+  }
+
+  private static Map<String, Object> objectMapOf(final String key, final Object value) {
+    final Map<String, Object> map = new LinkedHashMap<>();
+    map.put(key, value);
+    return Collections.unmodifiableMap(map);
+  }
+
+  private static Map<String, Object> objectMapOf(
+      final String key1,
+      final Object value1,
+      final String key2,
+      final Object value2) {
+    final Map<String, Object> map = new LinkedHashMap<>();
+    map.put(key1, value1);
+    map.put(key2, value2);
+    return Collections.unmodifiableMap(map);
   }
 
   private TransportResponse executeRequest(final TransportRequest request)
@@ -357,7 +380,7 @@ public final class NoritoRpcClient {
     final Map<String, String> merged = new LinkedHashMap<>(defaultHeaders);
     options.headers().forEach(merged::put);
     ensureContentType(merged);
-    applyAcceptHeader(merged, options);
+    applyAcceptHeader(merged, options, wireFormatPreference);
     return merged;
   }
 
@@ -368,7 +391,9 @@ public final class NoritoRpcClient {
   }
 
   private static void applyAcceptHeader(
-      final Map<String, String> headers, final NoritoRpcRequestOptions options) {
+      final Map<String, String> headers,
+      final NoritoRpcRequestOptions options,
+      final WireFormatPreference wireFormatPreference) {
     if (options.acceptConfigured()) {
       final String currentKey = findHeader(headers, "Accept");
       if (options.accept() == null) {
@@ -385,8 +410,34 @@ public final class NoritoRpcClient {
       return;
     }
     if (findHeader(headers, "Accept") == null) {
-      headers.put("Accept", DEFAULT_ACCEPT);
+      headers.put("Accept", wireFormatPreference.acceptHeader());
     }
+  }
+
+  private static String responseBodyDetail(final byte[] body) {
+    if (body.length == 0) {
+      return "";
+    }
+    final String text = new String(body, StandardCharsets.UTF_8).trim();
+    if (!text.isEmpty() && isPrintableText(text)) {
+      return ": " + text;
+    }
+    final int limit = Math.min(body.length, 256);
+    final StringBuilder hex = new StringBuilder(limit * 2);
+    for (int i = 0; i < limit; i++) {
+      hex.append(String.format("%02x", body[i] & 0xff));
+    }
+    return body.length > limit ? ": body_hex=" + hex + "..." : ": body_hex=" + hex;
+  }
+
+  private static boolean isPrintableText(final String text) {
+    for (int i = 0; i < text.length(); i++) {
+      final char ch = text.charAt(i);
+      if (Character.isISOControl(ch) && ch != '\n' && ch != '\r' && ch != '\t') {
+        return false;
+      }
+    }
+    return true;
   }
 
   private static String findHeader(final Map<String, String> headers, final String needle) {
@@ -399,7 +450,7 @@ public final class NoritoRpcClient {
   }
 
   private URI resolvePath(final String path) {
-    if (path == null || path.isBlank()) {
+    if (path == null || path.trim().isEmpty()) {
       return baseUri;
     }
     if (path.startsWith("http://") || path.startsWith("https://")) {
@@ -415,14 +466,19 @@ public final class NoritoRpcClient {
     if (params.isEmpty()) {
       return target;
     }
-    final StringBuilder builder = new StringBuilder(target.toString());
+    final String targetText = target.toString();
+    final int rawFragmentIndex = targetText.indexOf('#');
+    final int fragmentIndex = rawFragmentIndex >= 0 ? rawFragmentIndex : targetText.length();
+    final StringBuilder builder = new StringBuilder(targetText.length() + 1);
+    builder.append(targetText, 0, fragmentIndex);
     final String query = encodeQuery(params);
     if (target.getQuery() == null || target.getQuery().isEmpty()) {
-      builder.append(target.toString().contains("?") ? "&" : "?");
+      builder.append(builder.indexOf("?") >= 0 ? "&" : "?");
     } else {
       builder.append("&");
     }
     builder.append(query);
+    builder.append(targetText, fragmentIndex, targetText.length());
     return URI.create(builder.toString());
   }
 
@@ -434,12 +490,20 @@ public final class NoritoRpcClient {
         builder.append('&');
       }
       builder
-          .append(URLEncoder.encode(entry.getKey(), StandardCharsets.UTF_8))
+          .append(urlEncode(entry.getKey()))
           .append('=')
-          .append(URLEncoder.encode(entry.getValue(), StandardCharsets.UTF_8));
+          .append(urlEncode(entry.getValue()));
       first = false;
     }
     return builder.toString();
+  }
+
+  private static String urlEncode(final String value) {
+    try {
+      return URLEncoder.encode(value, StandardCharsets.UTF_8.name());
+    } catch (final UnsupportedEncodingException ex) {
+      throw new IllegalStateException("UTF-8 not supported", ex);
+    }
   }
 
   private void notifyRequest(final TransportRequest request) {
@@ -472,6 +536,7 @@ public final class NoritoRpcClient {
     private HttpTransportExecutor transportExecutor;
     private final List<ClientObserver> observers = new ArrayList<>();
     private NoritoRpcFlowController flowController = NoritoRpcFlowController.unlimited();
+    private WireFormatPreference wireFormatPreference = WireFormatPreference.NORITO_PREFERRED;
 
     private Builder() {}
 
@@ -548,6 +613,11 @@ public final class NoritoRpcClient {
 
     public Builder setMaxConcurrentRequests(final int maxConcurrentRequests) {
       this.flowController = NoritoRpcFlowController.semaphore(maxConcurrentRequests);
+      return this;
+    }
+
+    public Builder setWireFormatPreference(final WireFormatPreference preference) {
+      this.wireFormatPreference = Objects.requireNonNull(preference, "preference");
       return this;
     }
 

@@ -2,7 +2,6 @@ package org.hyperledger.iroha.sdk.connect.error
 
 import java.io.EOFException
 import java.io.UncheckedIOException
-import java.lang.reflect.UndeclaredThrowableException
 import java.net.ConnectException
 import java.net.NoRouteToHostException
 import java.net.PortUnreachableException
@@ -33,7 +32,7 @@ object ConnectErrors {
         val overrideStatus = options.httpStatus != null
         if (!overrideFatal && !overrideStatus) return base
         return base.toBuilder()
-            .fatal(if (overrideFatal) options.fatal!! else base.fatal)
+            .fatal(if (overrideFatal) options.fatal else base.fatal)
             .httpStatus(if (overrideStatus) options.httpStatus else base.httpStatus().orElse(null))
             .build()
     }
@@ -77,7 +76,6 @@ object ConnectErrors {
                 current is CompletionException && current.cause != null -> current.cause
                 current is ExecutionException && current.cause != null -> current.cause
                 current is UncheckedIOException && current.cause != null -> current.cause
-                current is UndeclaredThrowableException && current.cause != null -> current.cause
                 else -> return current
             }
         }

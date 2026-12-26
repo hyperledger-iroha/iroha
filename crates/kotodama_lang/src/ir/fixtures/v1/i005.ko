@@ -1,0 +1,5 @@
+
+            seiyaku Demo { permission Entry;
+                kotoage fn run(int count) authorize(Entry) -> int { return count; }
+            }
+        

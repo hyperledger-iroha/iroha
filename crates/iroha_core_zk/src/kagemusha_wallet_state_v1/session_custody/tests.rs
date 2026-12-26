@@ -1,0 +1,379 @@
+//! Local publication and clock-token adversarial tests; these do not qualify native proofs.
+
+use p256::ecdsa::{Signature, SigningKey, signature::Signer as _};
+
+use super::super::tests::{MemoryArchive, fixture};
+use super::*;
+
+fn key(name: &str) -> SigningKey {
+    let vectors: norito::json::Value = norito::json::from_str(include_str!(
+        "../../../../../fixtures/kagemusha/wallet_v1_vectors.json"
+    ))
+    .unwrap();
+    let row = vectors["keys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["name"].as_str() == Some(name))
+        .unwrap();
+    SigningKey::from_slice(&hex::decode(row["scalar_hex"].as_str().unwrap()).unwrap()).unwrap()
+}
+
+fn signature(key: &SigningKey, message: &[u8]) -> KagemushaDeviceSignatureV1 {
+    let signature: Signature = key.sign(message);
+    KagemushaDeviceSignatureV1::from_raw_bytes(&signature.normalize_s().to_bytes()).unwrap()
+}
+
+fn request() -> KagemushaWalletRequestV1 {
+    let vectors: norito::json::Value = norito::json::from_str(include_str!(
+        "../../../../../fixtures/kagemusha/wallet_v1_vectors.json"
+    ))
+    .unwrap();
+    let row = vectors["envelopes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["variant"].as_str() == Some("Request"))
+        .unwrap();
+    let envelope: KagemushaWalletEnvelopeV1 =
+        archive::decode(&hex::decode(row["canonical_hex"].as_str().unwrap()).unwrap()).unwrap();
+    let KagemushaWalletMessageV1::Request { request } = envelope.message else {
+        panic!("Request fixture")
+    };
+    request.validate_open().unwrap();
+    request
+}
+
+#[test]
+fn exact_requests_keep_their_original_and_survive_reopening() {
+    let mut store = MemoryArchive::new();
+    let request = request();
+    let empty = IndexRoot::default();
+    let issued = retain_request(&mut store, empty, &request).unwrap();
+    assert_eq!(
+        issued,
+        retain_request(&mut store, issued, &request).unwrap()
+    );
+    assert!(
+        empty
+            .get(&mut store, &request.request_digest())
+            .unwrap()
+            .is_none()
+    );
+    let value = issued
+        .get(&mut store, &request.request_digest())
+        .unwrap()
+        .unwrap();
+    let record: IssuedRequestCustodyV1 = archive::decode(&value).unwrap();
+    let (restored, original) = record
+        .read(
+            &mut store,
+            &request.body.scheme_id,
+            &request.body.receiver_wallet_id,
+            &request.request_digest(),
+        )
+        .unwrap();
+    assert_eq!(original, archive::encode(&request).unwrap());
+    assert_eq!(restored, request);
+    assert!(matches!(
+        record.read(
+            &mut store,
+            &[42; 32],
+            &request.body.receiver_wallet_id,
+            &request.request_digest()
+        ),
+        Err(Error::WitnessLost(_))
+    ));
+    assert!(matches!(
+        record.read(
+            &mut store,
+            &request.body.scheme_id,
+            &[42; 32],
+            &request.request_digest()
+        ),
+        Err(Error::WitnessLost(_))
+    ));
+    assert!(matches!(
+        record.read(
+            &mut store,
+            &request.body.scheme_id,
+            &request.body.receiver_wallet_id,
+            &[42; 32]
+        ),
+        Err(Error::WitnessLost(_))
+    ));
+    let mut reopened = store.clone();
+    assert_eq!(
+        reopened
+            .read_object(&record.request, KAGEMUSHA_WALLET_MESSAGE_MAX_BYTES_V1)
+            .unwrap(),
+        archive::encode(&request).unwrap()
+    );
+    store.remove(ArchiveKey::Object(record.request)).unwrap();
+    assert!(matches!(
+        store.read_object(&record.request, KAGEMUSHA_WALLET_MESSAGE_MAX_BYTES_V1),
+        Err(Error::WitnessLost(_))
+    ));
+}
+
+#[test]
+fn issued_request_custody_holds_only_the_open_request() {
+    // A payer's completion keeps the receiver signature and Request digest, but it is never
+    // the receiver's issued original: custody refuses to retain or restore it.
+    let mut store = MemoryArchive::new();
+    let request = request();
+    let mut completed = request.clone();
+    completed.body = completed.body.completed([0x71; 32], [0x72; 32], 3);
+    completed.validate().unwrap();
+    assert_eq!(completed.request_digest(), request.request_digest());
+    assert!(retain_request(&mut store, IndexRoot::default(), &completed).is_err());
+    let record = IssuedRequestCustodyV1 {
+        request: store
+            .write_object(
+                &archive::encode(&completed).unwrap(),
+                KAGEMUSHA_WALLET_MESSAGE_MAX_BYTES_V1,
+            )
+            .unwrap(),
+    };
+    assert!(matches!(
+        record.read(
+            &mut store,
+            &request.body.scheme_id,
+            &request.body.receiver_wallet_id,
+            &request.request_digest(),
+        ),
+        Err(Error::WitnessLost(_))
+    ));
+}
+
+fn clock_fixture() -> (
+    KagemushaWalletSchemeV1,
+    KagemushaWalletSignerCertificateV1,
+    KagemushaWalletStateV1,
+    KagemushaWalletTimeAnchorV1,
+) {
+    let scheme: KagemushaWalletSchemeV1 = fixture("KagemushaWalletSchemeV1");
+    let mut certificate: KagemushaWalletSignerCertificateV1 =
+        fixture("KagemushaWalletSignerCertificateV1");
+    certificate.body.role = KagemushaWalletSignerRoleV1::TimeAnchor;
+    certificate.body.key = KagemushaDevicePublicKeyV1::from_sec1_bytes(
+        key("time_anchor")
+            .verifying_key()
+            .to_sec1_point(false)
+            .as_bytes(),
+    )
+    .unwrap();
+    certificate.signature = signature(&key("scheme_root"), &certificate.body.signing_message());
+    certificate.verify(&scheme).unwrap();
+    let credential: KagemushaWalletCredentialV1 = fixture("KagemushaWalletCredentialV1");
+    let mut state =
+        KagemushaWalletStateV1::bootstrap(&credential, kagemusha_wallet_field_from_u128_v1(1))
+            .unwrap();
+    // The time-bound helper is tested independently of credential renewal/proof admission.
+    state.core.time_anchor_max_response_ms = 5000;
+    let mut anchor: KagemushaWalletTimeAnchorV1 = fixture("KagemushaWalletTimeAnchorV1");
+    anchor.body.wallet_id = state.core.wallet_id;
+    anchor.body.signer_certificate = certificate.certificate_digest();
+    anchor.signature = signature(&key("time_anchor"), &anchor.body.signing_message());
+    anchor.verify(&scheme, &certificate).unwrap();
+    (scheme, certificate, state, anchor)
+}
+
+fn exchange(
+    state: &KagemushaWalletStateV1,
+    anchor: &KagemushaWalletTimeAnchorV1,
+) -> DirectTimeExchangeV1 {
+    DirectTimeExchangeV1 {
+        scheme: state.core.scheme_id,
+        wallet: state.core.wallet_id,
+        nonce: anchor.body.nonce,
+        sent: KagemushaWalletMonotonicReadingV1 {
+            boot_id: [9; 32],
+            monotonic_ms: 1000,
+        },
+        maximum_response_ms: 5000,
+    }
+}
+
+#[test]
+fn direct_exchange_uses_a_fresh_native_nonce_and_verifies_the_signed_reply() {
+    let (scheme, certificate, state, mut anchor) = clock_fixture();
+    let scope = (scheme.scheme_id(), state.core.wallet_id);
+    let sent = KagemushaWalletMonotonicReadingV1 {
+        boot_id: [9; 32],
+        monotonic_ms: 1_000,
+    };
+    let arrived = KagemushaWalletMonotonicReadingV1 {
+        monotonic_ms: 1_010,
+        ..sent
+    };
+    let first = DirectTimeExchangeV1::start(scope.0, scope.1, 10, || Ok(sent)).unwrap();
+    let second = DirectTimeExchangeV1::start(scope.0, scope.1, 10, || Ok(sent)).unwrap();
+    assert_ne!(first.nonce(), second.nonce());
+    anchor.body.nonce = first.nonce();
+    anchor.signature = signature(&key("time_anchor"), &anchor.body.signing_message());
+    assert!(
+        second
+            .complete_for_wallet(anchor, &certificate, &scheme, scope, 10, arrived)
+            .is_err()
+    );
+    let observed = first
+        .complete_for_wallet(anchor, &certificate, &scheme, scope, 10, arrived)
+        .unwrap();
+    assert_eq!(observed.anchor, anchor);
+    assert_eq!(observed.request_monotonic_ms, sent.monotonic_ms);
+    assert_eq!(observed.receive_monotonic_ms, arrived.monotonic_ms);
+    assert_eq!(observed.boot_id, sent.boot_id);
+}
+
+#[test]
+fn direct_exchange_rejects_cached_foreign_late_and_rebooted_responses() {
+    let (scheme, certificate, state, anchor) = clock_fixture();
+    let received = KagemushaWalletMonotonicReadingV1 {
+        boot_id: [9; 32],
+        monotonic_ms: 6000,
+    };
+    assert_eq!(exchange(&state, &anchor).nonce(), anchor.body.nonce);
+    let accepted = exchange(&state, &anchor)
+        .complete_for_wallet(
+            anchor,
+            &certificate,
+            &scheme,
+            (state.core.scheme_id, state.core.wallet_id),
+            state.core.time_anchor_max_response_ms,
+            received,
+        )
+        .unwrap();
+    assert_eq!(accepted.response_width_ms().unwrap(), 5000);
+    for reading in [
+        KagemushaWalletMonotonicReadingV1 {
+            monotonic_ms: 6001,
+            ..received
+        },
+        KagemushaWalletMonotonicReadingV1 {
+            monotonic_ms: 999,
+            ..received
+        },
+        KagemushaWalletMonotonicReadingV1 {
+            boot_id: [8; 32],
+            ..received
+        },
+    ] {
+        assert!(
+            exchange(&state, &anchor)
+                .complete_for_wallet(
+                    anchor,
+                    &certificate,
+                    &scheme,
+                    (state.core.scheme_id, state.core.wallet_id),
+                    state.core.time_anchor_max_response_ms,
+                    reading
+                )
+                .is_err()
+        );
+    }
+    let mut token = exchange(&state, &anchor);
+    token.nonce[0] ^= 1;
+    assert!(
+        token
+            .complete_for_wallet(
+                anchor,
+                &certificate,
+                &scheme,
+                (state.core.scheme_id, state.core.wallet_id),
+                state.core.time_anchor_max_response_ms,
+                received
+            )
+            .is_err()
+    );
+    let mut token = exchange(&state, &anchor);
+    token.wallet[0] ^= 1;
+    assert!(
+        token
+            .complete_for_wallet(
+                anchor,
+                &certificate,
+                &scheme,
+                (state.core.scheme_id, state.core.wallet_id),
+                state.core.time_anchor_max_response_ms,
+                received
+            )
+            .is_err()
+    );
+    let mut tightened = state;
+    tightened.core.time_anchor_max_response_ms = 4999;
+    assert!(
+        exchange(&state, &anchor)
+            .complete_for_wallet(
+                anchor,
+                &certificate,
+                &scheme,
+                (tightened.core.scheme_id, tightened.core.wallet_id),
+                tightened.core.time_anchor_max_response_ms,
+                received
+            )
+            .is_err()
+    );
+    let mut forged = anchor;
+    forged.signature = signature(&key("payer_payment"), &anchor.body.signing_message());
+    assert!(
+        exchange(&state, &anchor)
+            .complete_for_wallet(
+                forged,
+                &certificate,
+                &scheme,
+                (state.core.scheme_id, state.core.wallet_id),
+                state.core.time_anchor_max_response_ms,
+                received
+            )
+            .is_err()
+    );
+}
+
+#[test]
+fn direct_anchor_index_is_exact_and_never_restarts_elapsed_time() {
+    let (scheme, certificate, state, anchor) = clock_fixture();
+    let anchored = exchange(&state, &anchor)
+        .complete_for_wallet(
+            anchor,
+            &certificate,
+            &scheme,
+            (state.core.scheme_id, state.core.wallet_id),
+            state.core.time_anchor_max_response_ms,
+            KagemushaWalletMonotonicReadingV1 {
+                boot_id: [9; 32],
+                monotonic_ms: 1100,
+            },
+        )
+        .unwrap();
+    let mut store = MemoryArchive::new();
+    let empty = IndexRoot::default();
+    let index = retain_anchor(&mut store, empty, &anchored).unwrap();
+    assert_eq!(index, retain_anchor(&mut store, index, &anchored).unwrap());
+    let mut shifted = anchored;
+    shifted.request_monotonic_ms += 100;
+    shifted.receive_monotonic_ms += 100;
+    assert!(matches!(
+        retain_anchor(&mut store, index, &shifted),
+        Err(Error::WitnessLost(_))
+    ));
+    assert!(
+        empty
+            .get(&mut store, &anchor.time_anchor_digest())
+            .unwrap()
+            .is_none()
+    );
+    let address: [u8; 32] = index
+        .get(&mut store, &anchor.time_anchor_digest())
+        .unwrap()
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let restored: KagemushaWalletAnchoredTimeV1 = archive::decode(
+        &store
+            .read_object(&address, ANCHOR_CUSTODY_MAX_BYTES)
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(restored, anchored);
+}

@@ -1,0 +1,380 @@
+--- a/src/codec.rs
++++ b/src/codec.rs
+@@ -190,7 +190,6 @@
+
+ /// Decode a terminal proof under independently constructed circuit data.
+ /// The caller must verify it and check its expected public statement.
+-#[cfg(test)]
+ pub(crate) fn decode_from_common(bytes: &[u8], common: &CommonCircuitData<F, 2>) -> Result<P> {
+     decode_checked(bytes, common, None)
+ }
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -78,6 +78,7 @@
+ }
+
+ fn run(engine: &Engine, dir: Option<&Path>) -> Result<()> {
++    engine.prepare_residues()?;
+     let keys = [
+         Key::generate()?,
+         Key::generate()?,
+@@ -150,6 +151,7 @@
+         ] {
+             File::create_new(dir.join(format!("{name}.bin")))?.write_all(data)?;
+         }
++        engine.write_residues(dir)?;
+     }
+     Ok(())
+ }
+@@ -179,12 +181,27 @@
+
+ // Recheck the exported test session, whose public roster is supplied by the test.
+ // An application must get its trust anchors independently.
+-fn audit(engine: &Verifier, dir: &Path) -> Result<()> {
++fn audit(engine: &Verifier, dir: &Path, packed_only: bool) -> Result<()> {
++    engine.prepare_residues()?;
+     let bytes = read(dir, "pins")?;
+     let (public, rest) = bytes.as_chunks::<1952>();
+     ensure!(rest.is_empty());
+     let pins = AuthoritySet::new(public.try_into()?)?;
+     let grant = Grant::verify(&pins, scope(), engine.key_id(), 100, &read(dir, "grant")?)?;
++    let check = || {
++        engine.verify_packed_exchange(
++            &grant,
++            [&read(dir, "request1")?, &read(dir, "request2")?],
++            [
++                &read(dir, "packed-payment1")?,
++                &read(dir, "packed-payment2")?,
++            ],
++            &read(dir, "packed-credit2")?,
++        )
++    };
++    if packed_only {
++        return check();
++    }
+     let book = reconcile(engine, &grant, &read(dir, "exit0")?, &read(dir, "exit1")?)?;
+     for (index, expected) in [(1, (0, 1, 10, 0)), (2, (1, 0, 4, 1))] {
+         let request = read(dir, &format!("request{index}"))?;
+@@ -196,7 +213,7 @@
+         );
+         println!("verified_leg={index}");
+     }
+-    Ok(())
++    check()
+ }
+
+ fn parse_hex<const N: usize>(value: &str) -> Result<[u8; N]> {
+@@ -254,7 +271,15 @@
+             );
+             return Ok(());
+         }
+-        ["verify", pin, path, file, hash, columns, checksum] => {
++        [
++            mode @ ("verify" | "verify-packed"),
++            pin,
++            path,
++            file,
++            hash,
++            columns,
++            checksum,
++        ] => {
+             let verifier = approved(file, hash, pin)?;
+             timed("install_columns", || {
+                 let mut bytes = Vec::new();
+@@ -264,12 +289,14 @@
+                 verifier.install_public_columns(&bytes, parse_hex(checksum)?, parse_hex(hash)?)
+             })?;
+             report(&verifier, &[]);
+-            return timed("verify_public", || audit(&verifier, Path::new(path)));
++            return timed("verify_public", || {
++                audit(&verifier, Path::new(path), *mode == "verify-packed")
++            });
+         }
+         ["verify", pin, path, file, hash] => {
+             let verifier = approved(file, hash, pin)?;
+             report(&verifier, &[]);
+-            return timed("verify_public", || audit(&verifier, Path::new(path)));
++            return timed("verify_public", || audit(&verifier, Path::new(path), false));
+         }
+         ["run", pin, _, _, file, hash, extra @ ..] if matches!(extra.len(), 0 | 2) => {
+             let verifier = approved(file, hash, pin)?;
+@@ -293,7 +320,7 @@
+             timed("compile", Engine::compile_with_stats)?
+         }
+         _ => bail!(
+-            "expected pin, prepare PIN FILE, run PIN ROUNDS NEW_DIR [SETUP SHA384 [COLUMNS SHA384]], columns PIN SETUP SHA384 OUTPUT, verify PIN DIR [SETUP SHA384 [COLUMNS SHA384]], or no arguments"
++            "expected pin, prepare PIN FILE, run PIN ROUNDS NEW_DIR [SETUP SHA384 [COLUMNS SHA384]], columns PIN SETUP SHA384 OUTPUT, verify PIN DIR [SETUP SHA384 [COLUMNS SHA384]], verify-packed PIN DIR SETUP SHA384 COLUMNS SHA384, or no arguments"
+         ),
+     };
+     report(&engine, &counts);
+@@ -328,7 +355,7 @@
+             }
+             Ok(())
+         }
+-        ["verify", _, path] => timed("verify_public", || audit(&engine, Path::new(path))),
++        ["verify", _, path] => timed("verify_public", || audit(&engine, Path::new(path), false)),
+         [] => timed("round", || run(&engine, None)),
+         _ => bail!("unexpected command"),
+     }
+--- a/src/recursive/compact.rs
++++ b/src/recursive/compact.rs
+@@ -211,6 +211,28 @@
+         );
+         Ok((proof, statement, signature.to_vec()))
+     }
++}
++
++// The profile marker is part of the ML-DSA signing input. Decode it
++// only through the explicit packed verifier. The control decoder is unchanged.
++const PACKED: &[u8] = b"KP/RETURN/RESIDUE4/1";
++
++pub(super) fn enclose(public: &[F], opening: &[u8]) -> Result<Vec<u8>> {
++    let full = CompactProofV1::project(PACKED.to_vec(), &public[..WIDTH], opening.to_vec())?;
++    Ok(norito::encode_canonical(&full)?)
++}
++
++pub(super) fn separate(bytes: &[u8]) -> Result<(Vec<F>, Vec<u8>)> {
++    let n = bytes.len();
++    ensure!((1..=200 * 1024).contains(&n));
++    let full: CompactProofV1 =
++        norito::decode_canonical_with_limits(bytes, DecodeLimits::new(n, n, n, 4 * n + 4096, 8))?;
++    let public = full.statement()?;
++    ensure!(
++        enclose(&public, &full.openings)? == bytes,
++        "noncanonical packed statement or profile"
++    );
++    Ok((public, full.openings))
+ }
+
+ impl CompactProofV1 {
+--- a/src/recursive/setup.rs
++++ b/src/recursive/setup.rs
+@@ -118,6 +118,7 @@
+             "inactive inputs are not zero"
+         );
+         let verifier = Self {
++            packed: OnceLock::new(),
+             data,
+             base_key,
+             fixed: OnceLock::new(),
+--- a/src/recursive.rs
++++ b/src/recursive.rs
+@@ -25,6 +25,7 @@
+ use std::sync::{Arc, OnceLock};
+
+ mod compact;
++mod packed;
+ pub(crate) use compact::Transfer;
+ mod fixed;
+ #[cfg(test)]
+@@ -63,6 +64,7 @@
+ /// A pinned verification context. No spending secrets. A standalone verifier
+ /// lazily reconstructs and keeps the public constants and copy constraints.
+ pub struct Verifier {
++    packed: OnceLock<packed::Study>,
+     data: VerificationData,
+     base_key: Key,
+     base: Proof,
+@@ -224,6 +226,7 @@
+             return Ok((
+                 Self {
+                     verifier: Verifier {
++                        packed: OnceLock::new(),
+                         data: data.verifier_data(),
+                         base_key,
+                         length: base.to_bytes().len(),
+@@ -264,6 +267,12 @@
+     pub(crate) fn read(&self, bytes: &[u8]) -> Result<(Proof, Statement)> {
+         let p = self.expand(bytes)?;
+         let statement = self.verify(&p)?;
++        if let Some(study) = self.packed.get()
++            && (statement.op == crate::relation::SEND
++                || (statement.op == RECEIVE && statement.slot == 0))
++        {
++            study.record(&p.public_inputs, statement.op == RECEIVE)?;
++        }
+         Ok((p, statement))
+     }
+ }
+@@ -287,8 +296,24 @@
+         pw.set_verifier_data_target(&t.key, &self.data.verifier_only)?;
+         pw.set_proof_with_pis_target(&t.own, previous.unwrap_or(&self.base))?;
+         pw.set_proof_with_pis_target(&t.peer, incoming.unwrap_or(&self.base))?;
++        let send =
++            (step.op == crate::relation::SEND && self.packed.get().is_some()).then(|| pw.clone());
+         let proof = self.data.prove(pw)?;
+         self.verify(&proof)?;
++        if let Some(study) = self.packed.get() {
++            if let Some(inputs) = send {
++                study.generate(self, inputs, &proof.public_inputs)?;
++            } else if let (Some(own), Some(peer)) = (previous, incoming) {
++                study.bind_parents(
++                    self,
++                    [&own.public_inputs, &peer.public_inputs],
++                    &proof.public_inputs,
++                    owner,
++                    step,
++                    signature,
++                )?;
++            }
++        }
+         Ok(proof)
+     }
+ }
+--- a/src/relation.rs
++++ b/src/relation.rs
+@@ -28,9 +28,9 @@
+
+ // Public input order is immutable. Final columns after the history are the cyclic verifier key.
+ const ROOT: usize = 0;
+-const SLOT: usize = 4;
++pub(crate) const SLOT: usize = 4;
+ const SEQ: usize = 5;
+-const OP: usize = 6;
++pub(crate) const OP: usize = 6;
+ const HEAD: usize = 7;
+ const TAG: usize = 11;
+ const EVENT: usize = 15;
+--- a/src/wallet.rs
++++ b/src/wallet.rs
+@@ -272,6 +272,18 @@
+     )
+     .context("payment substitution or invalid credit")?;
+     let (_, received) = engine.read(&proof)?;
++    check_received(grant, t, sent, sent_approvals, bound, received)
++}
++
++fn check_received(
++    grant: &Grant,
++    t: &Terms,
++    sent: &Statement,
++    sent_approvals: &Approvals,
++    bound: Authenticated,
++    received: Statement,
++) -> Result<Statement> {
++    let recipient = t.recipient;
+     ensure!(
+         received.op == RECEIVE
+             && received.root == grant.root()
+@@ -291,6 +303,75 @@
+     );
+     bound.verify(grant, &received, Delivery::Credit(sent_approvals))?;
+     Ok(received)
++}
++
++const PACKED_LIMIT: usize = 200 * 1024;
++
++impl Verifier {
++    /// Authenticate the two quoted packed Sends and terminal credit in this
++    /// diagnostic. This method cannot credit, redeem or settle a payment.
++    pub fn verify_packed_exchange(
++        &self,
++        grant: &Grant,
++        requests: [&[u8]; 2],
++        payments: [&[u8]; 2],
++        credit: &[u8],
++    ) -> Result<()> {
++        ensure!(grant.circuit() == self.key_id(), "unexpected grant circuit");
++        let terms = [
++            Terms::parse(grant, requests[0])?,
++            Terms::parse(grant, requests[1])?,
++        ];
++        let authenticate = |i: usize, expected: (u32, u32, u128, u128)| {
++            let t = &terms[i];
++            ensure!(
++                (t.sender, t.recipient, t.amount, t.fee) == expected,
++                "unexpected test terms"
++            );
++            authenticate_transfer(
++                &grant.entry(t.sender)?.key,
++                t.payment(grant),
++                requests[i],
++                payments[i],
++                PACKED_LIMIT,
++            )
++        };
++        let (own_auth, own) = authenticate(0, (0, 1, 10, 0))?;
++        let (peer_auth, peer) = authenticate(1, (1, 0, 4, 1))?;
++        // Derive the credit signing input from the exact authenticated debit.
++        let (_, sent, _) = terms[1].payment(grant).unpack(payments[1], PACKED_LIMIT)?;
++        let (receipt_auth, receipt) = authenticate_transfer(
++            &grant.entry(terms[1].recipient)?.key,
++            terms[1].credit(&sent),
++            payments[1],
++            credit,
++            PACKED_LIMIT,
++        )?;
++        let [first, second, received] = self.verify_residues([&own, &peer], &receipt)?;
++        ensure!(second == sent);
++        for (state, t) in [(&first, &terms[0]), (&second, &terms[1])] {
++            ensure!(
++                state.op == SEND
++                    && state.root == grant.root()
++                    && state.slot == t.sender
++                    && state.tag == t.tag(grant),
++                "packed debit mismatch"
++            );
++        }
++        own_auth.verify(grant, &first, terms[0].delivery())?;
++        let approved = peer_auth.verify(grant, &second, terms[1].delivery())?;
++        check_received(grant, &terms[1], &second, &approved, receipt_auth, received)?;
++        println!(
++            "verified_packed_payments={},{} verified_packed_credit={} standalone_proofs={},{},{}",
++            payments[0].len(),
++            payments[1].len(),
++            credit.len(),
++            own.len(),
++            peer.len(),
++            receipt.len()
++        );
++        Ok(())
++    }
+ }
+
+ /// Check a public transcript under locally pinned verification data. Returns
+@@ -567,6 +648,18 @@
+         let payment = t
+             .payment(self.grant)
+             .pack(&compact, approvals.signature()?)?;
++        // Same authorized Send and quote, separately signed comparison frame.
++        // This does not advance the wallet or consume another Lamport leaf.
++        self.engine
++            .sign_residue_send(&proof.public_inputs, |packed| {
++                let signed = self.approvals.seal(
++                    t.delivery(),
++                    &self.key,
++                    &state,
++                    &[&Sha384::digest(request), packed],
++                )?;
++                t.payment(self.grant).pack(packed, signed.signature()?)
++            })?;
+         let pending = Pending {
+             terms: t,
+             payment: payment.clone(),
+@@ -642,6 +735,26 @@
+             &[&Sha384::digest(payment), &compact],
+         )?;
+         let status = t.credit(&sent).pack(&compact, approvals.signature()?)?;
++        self.engine
++            .sign_residue_return(&proof.public_inputs, |packed_payment, packed| {
++                let (auth, _) = authenticate_transfer(
++                    &self.grant.entry(t.sender)?.key,
++                    t.payment(self.grant),
++                    self.requested
++                        .as_deref()
++                        .context("missing reserved quote")?,
++                    packed_payment,
++                    PACKED_LIMIT,
++                )?;
++                let debit = auth.verify(self.grant, &sent, t.delivery())?;
++                let signed = self.approvals.seal(
++                    Delivery::Credit(&debit),
++                    &self.key,
++                    &state,
++                    &[&Sha384::digest(packed_payment), packed],
++                )?;
++                t.credit(&sent).pack(packed, signed.signature()?)
++            })?;
+         self.credits
+             .push((Sha384::digest(payment).into(), status.clone()));
+         self.requested = None;

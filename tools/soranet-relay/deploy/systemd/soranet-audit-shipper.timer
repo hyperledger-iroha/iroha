@@ -1,0 +1,10 @@
+[Unit]
+Description=Ship the compliance records of the SoraNet relay every five minutes
+
+[Timer]
+OnCalendar=*:0/5
+RandomizedDelaySec=30s
+Persistent=true
+
+[Install]
+WantedBy=timers.target

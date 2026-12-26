@@ -3,7 +3,7 @@ name = "kaigi_zk"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Halo2 circuits for Kaigi roster privacy proofs"
+description = "Final V1 native PIPA-R circuits for Kaigi authorization and usage proofs"
 repository.workspace = true
 categories = ["cryptography"]
 
@@ -12,8 +12,14 @@ name = "kaigi_zk"
 path = "src/lib.rs"
 
 [dependencies]
-iroha_crypto = { path = "../iroha_crypto", default-features = false, features = ["std"] }
-halo2_proofs = { version = "0.5.1", package = "halo2-axiom", features = ["circuit-params"] }
+iroha_crypto = { path = "../iroha_crypto", default-features = false }
+iroha_pasta = { path = "../iroha_pasta", default-features = false }
+iroha_plonk = { path = "../iroha_plonk", default-features = false }
+ff = "0.14.0"
+zeroize = { workspace = true }
 
-[dev-dependencies]
-rand_core_06 = { workspace = true }
+[lints.clippy]
+# Reported by the Rust 1.99.1 clippy at the toolchain bump. TODO: fix the
+# flagged sites and remove each allow.
+chunks_exact_to_as_chunks = "allow"
+while_let_loop = "allow"

@@ -1,6 +1,9 @@
+import { AsyncLocalStorage } from "node:async_hooks";
+import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
+import { parseStrictLosslessJson } from "./strictLosslessJson.js";
 
 const SCHEMA_VERSION = 1;
 const CONNECT_QUEUE_ROOT_ENV = "IROHA_CONNECT_QUEUE_ROOT";
@@ -48,11 +51,10 @@ function normalizeByteArray(value, context) {
     throw new TypeError(`${context} must be non-empty`);
   }
   const normalized = bytes.map((entry, index) => {
-    const numeric = Number(entry);
-    if (!Number.isInteger(numeric) || numeric < 0 || numeric > 0xff) {
+    if (!Number.isInteger(entry) || entry < 0 || entry > 0xff) {
       throw new TypeError(`${context}[${index}] must be a byte`);
     }
-    return numeric;
+    return entry;
   });
   return Buffer.from(normalized);
 }
@@ -109,7 +111,9 @@ function connectQueueRootFromConfig(connectConfig) {
   }
   const candidate =
     connectConfig.connect?.queue?.root ??
+    connectConfig.connect?.queue?.queue_root ??
     connectConfig.connect?.queue_root ??
+    connectConfig.connect?.queueRoot ??
     connectConfig.connect_queue_root ??
     connectConfig.connectQueueRoot;
   if (typeof candidate === "string" && candidate.trim().length > 0) {
@@ -149,31 +153,21 @@ export function defaultConnectQueueRoot(options = {}) {
   return resolveConnectQueueRoot(options);
 }
 
-export function deriveConnectSessionDirectory({ sid, rootDir, connectConfig, allowEnvOverride: allowEnv }) {
-  const normalized = toBase64Url(bufferFromSessionId(sid));
-  const resolvedRoot = resolveConnectQueueRoot({ rootDir, connectConfig, allowEnvOverride: allowEnv });
-  return path.join(resolvedRoot, normalized);
+function sessionPaths(sid, options) {
+  const bytes = bufferFromSessionId(sid);
+  const key = createHash("sha256").update(bytes).digest("hex");
+  const directory = path.join(resolveConnectQueueRoot(options), key);
+  return { id: toBase64Url(bytes), directory, statePath: path.join(directory, "state.json") };
 }
 
-function statePathFor(options) {
-  if (options.snapshotPath) {
-    return options.snapshotPath;
-  }
-  const rootDir = resolveConnectQueueRoot(options);
-  const sessionDir = deriveConnectSessionDirectory({
-    sid: options.sid,
-    rootDir,
-    connectConfig: options.connectConfig,
-    allowEnvOverride: options.allowEnvOverride,
-  });
-  return path.join(sessionDir, "state.json");
+export function deriveConnectSessionDirectory(options) {
+  return sessionPaths(options.sid, options).directory;
 }
 
-function createDefaultSnapshot(sid, options = {}) {
-  const sessionBytes = bufferFromSessionId(sid);
+function createDefaultSnapshot(id, options) {
   return {
     schema_version: SCHEMA_VERSION,
-    session_id_base64: toBase64Url(sessionBytes),
+    session_id_base64: id,
     state: "disabled",
     reason: null,
     warning_watermark: options.warningWatermark ?? 0.6,
@@ -198,66 +192,150 @@ function createDefaultSnapshot(sid, options = {}) {
   };
 }
 
-export async function readConnectQueueSnapshot(options) {
-  const resolvedPath = statePathFor(options);
-  try {
-    const content = await fs.readFile(resolvedPath, "utf8");
-    return { snapshot: JSON.parse(content), statePath: resolvedPath };
-  } catch (error) {
-    if (error && error.code === "ENOENT") {
-      return {
-        snapshot: createDefaultSnapshot(options.sid ?? "unknown", options),
-        statePath: resolvedPath,
-      };
+const pendingWrites = new Map();
+const activeWrites = new AsyncLocalStorage();
+const queueStates = new Set(["healthy", "throttled", "quarantined", "disabled"]);
+const U64_MAX = (1n << 64n) - 1n;
+const I64_MAX = (1n << 63n) - 1n;
+
+// Serialize the complete read/modify/write cycle in this process. Use the
+// canonical SID so different byte views and paths to the same root agree.
+async function serializeWrite(key, action) {
+  const parent = activeWrites.getStore();
+  for (let current = parent; current; current = current.parent) {
+    if (current.active && current.key === key) {
+      throw new TypeError("cannot nest a Connect queue write for the same session");
     }
+  }
+  const previous = pendingWrites.get(key) ?? Promise.resolve();
+  const scope = { key, parent, active: true };
+  const result = previous.then(() => activeWrites.run(scope, action));
+  const tail = result.then(() => {}, () => {});
+  pendingWrites.set(key, tail);
+  try {
+    return await result;
+  } finally {
+    scope.active = false;
+    if (pendingWrites.get(key) === tail) pendingWrites.delete(key);
+  }
+}
+
+function checkInteger(value, field, max = U64_MAX) {
+  if ((!Number.isSafeInteger(value) && typeof value !== "bigint") || value < 0 || value > max) {
+    throw new RangeError(`invalid Connect queue ${field}`);
+  }
+}
+
+function checkState({ state, reason }) {
+  if (!queueStates.has(state) ||
+      (reason !== null && (typeof reason !== "string" || !reason.isWellFormed()))) {
+    throw new TypeError("invalid Connect queue state or reason");
+  }
+}
+
+function checkSnapshot(snapshot, expectedId) {
+  if (snapshot?.schema_version !== SCHEMA_VERSION) {
+    throw new TypeError("invalid Connect queue schema_version");
+  }
+  const id = snapshot.session_id_base64;
+  const bytes = typeof id === "string" && tryDecodeBase64Url(id);
+  if (!bytes || toBase64Url(bytes) !== id || (expectedId !== undefined && expectedId !== id)) {
+    throw new TypeError("invalid or mismatched Connect queue session_id_base64");
+  }
+  checkState(snapshot);
+  checkInteger(snapshot.last_updated_ms, "last_updated_ms");
+  for (const key of ["warning_watermark", "drop_watermark"]) {
+    if (!Number.isFinite(snapshot[key])) throw new TypeError(`invalid Connect queue ${key}`);
+  }
+  for (const key of ["app_to_wallet", "wallet_to_app"]) {
+    const stats = snapshot[key];
+    checkInteger(stats?.depth, `${key}.depth`, I64_MAX);
+    checkInteger(stats?.bytes, `${key}.bytes`, I64_MAX);
+    for (const field of ["oldest_sequence", "newest_sequence", "oldest_timestamp_ms", "newest_timestamp_ms"]) {
+      if (stats[field] !== null) checkInteger(stats[field], `${key}.${field}`);
+    }
+  }
+  return snapshot;
+}
+
+function encodeDiagnostics(value, indent) {
+  return JSON.stringify(value, (_, field) =>
+    typeof field === "bigint" ? JSON.rawJSON(field.toString()) : field, indent);
+}
+
+async function loadSnapshot(statePath, id, options) {
+  let content;
+  try {
+    content = await fs.readFile(statePath, "utf8");
+  } catch (error) {
+    if (error.code !== "ENOENT" || id === undefined) throw error;
+    return checkSnapshot(createDefaultSnapshot(id, options), id);
+  }
+  const snapshot = parseStrictLosslessJson(content, "Connect queue snapshot", {
+    floatingPointPaths: [["warning_watermark"], ["drop_watermark"]],
+  });
+  return structuredClone(checkSnapshot(snapshot, id));
+}
+
+export async function readConnectQueueSnapshot(options) {
+  const session = options.sid === undefined ? undefined : sessionPaths(options.sid, options);
+  const statePath = options.snapshotPath ?? session?.statePath;
+  if (!statePath) throw new TypeError("Connect diagnostics require sid or snapshotPath");
+  return { snapshot: await loadSnapshot(statePath, session?.id, options), statePath };
+}
+
+// Publish a complete file by renaming within its directory. An interrupted
+// write must leave the previous snapshot available to independent readers.
+async function replaceFile(destination, content) {
+  const temporary = `${destination}.${randomUUID()}.tmp`;
+  const handle = await fs.open(temporary, "wx", 0o600);
+  try {
+    try {
+      await handle.writeFile(content);
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+    await fs.rename(temporary, destination);
+  } catch (error) {
+    await fs.unlink(temporary).catch(() => {});
     throw error;
   }
 }
 
-async function ensureSessionDirectory(sid, rootDir) {
-  const sessionDir = deriveConnectSessionDirectory({ sid, rootDir });
-  await fs.mkdir(sessionDir, { recursive: true });
-  return sessionDir;
+async function saveSnapshot(session, snapshot) {
+  const bytes = encodeDiagnostics(checkSnapshot(snapshot, session.id), 2);
+  await fs.mkdir(session.directory, { recursive: true });
+  await replaceFile(session.statePath, bytes);
 }
 
 export async function writeConnectQueueSnapshot(snapshot, options = {}) {
-  const rootDir = resolveConnectQueueRoot(options);
-  const sessionDir = await ensureSessionDirectory(snapshot.session_id_base64 ?? options.sid, rootDir);
-  const statePath = path.join(sessionDir, "state.json");
-  const payload = {
+  const session = sessionPaths(options.sid ?? snapshot.session_id_base64, options);
+  const payload = structuredClone({
     ...snapshot,
+    session_id_base64: snapshot.session_id_base64 ?? session.id,
     schema_version: snapshot.schema_version ?? SCHEMA_VERSION,
     last_updated_ms: snapshot.last_updated_ms ?? Date.now(),
-  };
-  await fs.writeFile(statePath, JSON.stringify(payload, null, 2), "utf8");
-  return { snapshot: payload, statePath };
+  });
+  await serializeWrite(session.id, () => saveSnapshot(session, payload));
+  return { snapshot: payload, statePath: session.statePath };
 }
 
 export async function updateConnectQueueSnapshot(sid, updater, options = {}) {
-  const rootDir = resolveConnectQueueRoot(options);
-  const sessionDir = await ensureSessionDirectory(sid, rootDir);
-  const statePath = path.join(sessionDir, "state.json");
-  let current = createDefaultSnapshot(sid, options);
-  try {
-    const content = await fs.readFile(statePath, "utf8");
-    current = JSON.parse(content);
-  } catch (error) {
-    if (!error || error.code !== "ENOENT") {
-      throw error;
-    }
-  }
-  const updated = typeof updater === "function" ? updater({ ...current }) : { ...current, ...updater };
-  updated.schema_version = SCHEMA_VERSION;
-  updated.session_id_base64 = updated.session_id_base64 ?? toBase64Url(bufferFromSessionId(sid));
-  updated.last_updated_ms = Date.now();
-  await fs.writeFile(statePath, JSON.stringify(updated, null, 2), "utf8");
-  return updated;
+  const session = sessionPaths(sid, options);
+  const update = typeof updater === "function" ? updater : structuredClone(updater);
+  return serializeWrite(session.id, async () => {
+    const draft = await loadSnapshot(session.statePath, session.id, options);
+    const result = typeof update === "function" ? await update(draft) : { ...draft, ...update };
+    const snapshot = { ...(result === undefined ? draft : result), last_updated_ms: Date.now() };
+    await saveSnapshot(session, snapshot);
+    return snapshot;
+  });
 }
 
 export async function appendConnectQueueMetric(sid, sample, options = {}) {
-  const rootDir = resolveConnectQueueRoot(options);
-  const sessionDir = await ensureSessionDirectory(sid, rootDir);
-  const metricsPath = path.join(sessionDir, "metrics.ndjson");
+  const session = sessionPaths(sid, options);
+  const metricsPath = path.join(session.directory, "metrics.ndjson");
   const payload = {
     timestamp_ms: sample.timestamp_ms ?? Date.now(),
     state: sample.state ?? "disabled",
@@ -265,48 +343,135 @@ export async function appendConnectQueueMetric(sid, sample, options = {}) {
     wallet_to_app_depth: sample.wallet_to_app_depth ?? 0,
     reason: sample.reason ?? null,
   };
-  await fs.appendFile(metricsPath, `${JSON.stringify(payload)}\n`, "utf8");
-  return metricsPath;
+  checkState(payload);
+  checkInteger(payload.timestamp_ms, "timestamp_ms");
+  checkInteger(payload.app_to_wallet_depth, "app_to_wallet_depth", I64_MAX);
+  checkInteger(payload.wallet_to_app_depth, "wallet_to_app_depth", I64_MAX);
+  return serializeWrite(session.id, async () => {
+    await fs.mkdir(session.directory, { recursive: true });
+    const handle = await fs.open(metricsPath, "a+", 0o600);
+    try {
+      const { size } = await handle.stat();
+      const last = Buffer.alloc(1);
+      if (size > 0) await handle.read(last, 0, 1, size - 1);
+      const separator = size > 0 && last[0] !== 0x0a ? "\n" : "";
+      await handle.appendFile(`${separator}${encodeDiagnostics(payload)}\n`);
+    } finally {
+      await handle.close();
+    }
+    return metricsPath;
+  });
 }
 
-async function copyIfExists(sourceDir, fileName, targetDir) {
-  const src = path.join(sourceDir, fileName);
+const evidenceMembers = {
+  app_queue_filename: "app_to_wallet.queue",
+  wallet_queue_filename: "wallet_to_app.queue",
+  metrics_filename: "metrics.ndjson",
+};
+
+async function existingFile(directory, name) {
   try {
-    await fs.access(src);
+    const stat = await fs.lstat(path.join(directory, name));
+    if (!stat.isFile()) throw new TypeError(`expected a regular file for ${name}`);
+    return true;
   } catch (error) {
-    if (error && error.code === "ENOENT") {
-      return null;
-    }
+    if (error.code === "ENOENT") return false;
     throw error;
   }
-  const dest = path.join(targetDir, fileName);
-  await fs.copyFile(src, dest);
-  return fileName;
+}
+
+async function checkDestination(target, id, files) {
+  if (await existingFile(target, "state.json")) {
+    throw new Error("cannot export evidence over a live Connect queue");
+  }
+  let previous;
+  if (await existingFile(target, "manifest.json")) {
+    previous = parseStrictLosslessJson(
+      await fs.readFile(path.join(target, "manifest.json"), "utf8"),
+      "Connect queue manifest",
+      { floatingPointPaths: [["snapshot", "warning_watermark"], ["snapshot", "drop_watermark"]] },
+    );
+    if (previous?.schema_version !== SCHEMA_VERSION || previous.session_id_base64 !== id) {
+      throw new Error("evidence destination does not belong to this Connect session");
+    }
+    checkSnapshot(previous.snapshot, id);
+    checkInteger(previous.created_at_ms, "created_at_ms");
+    if (!previous.files || typeof previous.files !== "object" || Array.isArray(previous.files)) {
+      throw new Error("invalid Connect queue evidence file list");
+    }
+  }
+  const existing = [];
+  if (previous) existing.push("manifest.json");
+  for (const [key, name] of Object.entries(evidenceMembers)) {
+    if (await existingFile(target, name)) {
+      if (previous?.files[key] !== name || files[key] !== name) {
+        throw new Error(`refusing stale or unrelated evidence file ${name}`);
+      }
+      existing.push(name);
+    }
+  }
+  return existing;
+}
+
+// Finish every copy before replacing any part of a previous export. Publish
+// the manifest last, and restore prior files if a rename fails.
+async function publishEvidence(session, target, manifest) {
+  const existing = await checkDestination(target, session.id, manifest.files);
+  const stage = await fs.mkdtemp(path.join(target, ".connect-"));
+  const members = Object.values(manifest.files);
+  const moved = [];
+  const published = [];
+  try {
+    for (const name of members) {
+      await fs.copyFile(path.join(session.directory, name), path.join(stage, name));
+    }
+    await fs.writeFile(path.join(stage, "manifest.json"), encodeDiagnostics(manifest, 2));
+    for (const name of existing) {
+      await fs.rename(path.join(target, name), path.join(stage, `previous-${name}`));
+      moved.push(name);
+    }
+    for (const name of [...members, "manifest.json"]) {
+      await fs.rename(path.join(stage, name), path.join(target, name));
+      published.push(name);
+    }
+  } catch (error) {
+    // Keep the backup directory if restoration itself cannot complete.
+    for (const name of published.reverse()) await fs.unlink(path.join(target, name));
+    for (const name of moved.reverse()) {
+      await fs.rename(path.join(stage, `previous-${name}`), path.join(target, name));
+    }
+    await fs.rm(stage, { recursive: true, force: true });
+    throw error;
+  }
+  await fs.rm(stage, { recursive: true, force: true });
 }
 
 export async function exportConnectQueueEvidence(sid, targetDir, options = {}) {
-  const rootDir = resolveConnectQueueRoot(options);
-  const sessionDir = deriveConnectSessionDirectory({ sid, rootDir });
-  await fs.mkdir(targetDir, { recursive: true });
-  const { snapshot } = await readConnectQueueSnapshot({ sid, rootDir });
-  const files = {};
-  const appQueue = await copyIfExists(sessionDir, "app_to_wallet.queue", targetDir);
-  if (appQueue) files.app_queue_filename = appQueue;
-  const walletQueue = await copyIfExists(sessionDir, "wallet_to_app.queue", targetDir);
-  if (walletQueue) files.wallet_queue_filename = walletQueue;
-  const metrics = await copyIfExists(sessionDir, "metrics.ndjson", targetDir);
-  if (metrics) files.metrics_filename = metrics;
-  const manifest = {
-    schema_version: SCHEMA_VERSION,
-    session_id_base64: snapshot.session_id_base64,
-    created_at_ms: Date.now(),
-    snapshot,
-    files,
-  };
-  await fs.writeFile(
-    path.join(targetDir, "manifest.json"),
-    JSON.stringify(manifest, null, 2),
-    "utf8",
-  );
-  return { manifest, targetDir };
+  const session = sessionPaths(sid, options);
+  const destination = path.resolve(targetDir);
+  return serializeWrite(session.id, async () => {
+    const snapshot = await loadSnapshot(session.statePath, session.id, options);
+    await fs.mkdir(destination, { recursive: true });
+    const target = await fs.realpath(destination);
+    const live = await fs.realpath(session.directory).catch((error) => {
+      if (error.code === "ENOENT") return undefined;
+      throw error;
+    });
+    if (target === live) throw new Error("cannot export evidence over a live Connect queue");
+    return serializeWrite(`export:${target}`, async () => {
+      const files = {};
+      for (const [key, name] of Object.entries(evidenceMembers)) {
+        if (await existingFile(session.directory, name)) files[key] = name;
+      }
+      const manifest = {
+        schema_version: SCHEMA_VERSION,
+        session_id_base64: session.id,
+        created_at_ms: Date.now(),
+        snapshot,
+        files,
+      };
+      await publishEvidence(session, target, manifest);
+      return { manifest, targetDir };
+    });
+  });
 }

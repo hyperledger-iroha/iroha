@@ -1,0 +1,5 @@
+
+        seiyaku Treasury { permission TreasuryOperator;
+            kotoage fn sweep() authorize(TreasuryOperator) {}
+        }
+        

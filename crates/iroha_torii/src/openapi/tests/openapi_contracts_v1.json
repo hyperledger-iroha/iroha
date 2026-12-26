@@ -1,0 +1,453 @@
+{
+  "version": 1,
+  "sections": [
+    {
+      "id": "evidence.audit.description",
+      "values": [
+        "only accepted genesis query wire",
+        "expected_checkpoint_digest_hex then limit",
+        "after_sequence and after_receipt_digest_hex must be supplied together",
+        "sequence-only or digest-only continuation is rejected",
+        "checkpoint change returns 409",
+        "signed checkpoint_anchor",
+        "digest-bound page_limit",
+        "predecessor and next_cursor",
+        "projection_digest_hex",
+        "never emits a sequence-only continuation"
+      ]
+    },
+    {
+      "id": "evidence.audit.success",
+      "values": [
+        "checkpoint_anchor",
+        "digest-bound page_limit",
+        "predecessor and next_cursor",
+        "receipt_digest_hex",
+        "projection_norito_b64",
+        "projection_digest_hex",
+        "No sequence-only continuation"
+      ]
+    },
+    {
+      "id": "evidence.schemas",
+      "values": [
+        "SorafsEvidenceReceiptCursorV1",
+        "SorafsEvidenceSignedCheckpointAnchorV1",
+        "SorafsEvidenceSignedReceiptV1",
+        "SorafsEvidenceAuditProjectionV1",
+        "SorafsEvidenceAuditStatusV1",
+        "SorafsEvidenceApiErrorV1"
+      ]
+    },
+    {
+      "id": "pin.register.description",
+      "values": [
+        "caller-signed",
+        "exactly one native `RegisterPinManifest`",
+        "queues the original transaction unchanged",
+        "Submitted never means committed or finalized",
+        "not a finality, fee, custody, or pin-status receipt",
+        "never accepts or handles a private key"
+      ]
+    },
+    {
+      "id": "pin.list.description",
+      "values": [
+        "exclusive keyset cursor",
+        "O(1) consensus-maintained",
+        "Offset pagination",
+        "bounded detail route"
+      ]
+    },
+    {
+      "id": "pin.manifest.description",
+      "values": [
+        "exact native Norito JSON `PinManifestFinalizedRecordV1`",
+        "must be supplied together",
+        "stale anchor returns 409",
+        "retired projection `limit`"
+      ]
+    },
+    {
+      "id": "pin.manifest.retired",
+      "values": [
+        "limit",
+        "attestation",
+        "aliases",
+        "alias_count",
+        "aliases_returned",
+        "aliases_truncated",
+        "replication_orders",
+        "replication_order_count",
+        "replication_orders_returned",
+        "replication_orders_truncated"
+      ]
+    },
+    {
+      "id": "replication.description",
+      "values": [
+        "fresh committed registry projection",
+        "assignment revision",
+        "provider owner",
+        "governed completion signer",
+        "signer-policy identity/revision/digest chain",
+        "finalized block anchor",
+        "unknown, duplicate, empty, aliased, or out-of-range"
+      ]
+    },
+    {
+      "id": "proof.por.required",
+      "values": [
+        "payload_len",
+        "chunk_count",
+        "chunk_index",
+        "chunk_offset",
+        "chunk_length",
+        "chunk_digest_hex",
+        "chunk_root_hex",
+        "segment_index",
+        "segment_offset",
+        "segment_length",
+        "segment_digest_hex",
+        "leaf_index",
+        "leaf_offset",
+        "leaf_length",
+        "leaf_bytes_hex",
+        "leaf_digest_hex",
+        "segment_leaves_hex",
+        "chunk_segments_hex",
+        "chunk_merkle_path_hex"
+      ]
+    },
+    {
+      "id": "proof.pdp.failures",
+      "values": [
+        "deadline_expired",
+        "submission_late",
+        "future_timestamp",
+        "invalid_proof",
+        "admission_revoked",
+        "admission_inactive",
+        "storage_unavailable"
+      ]
+    },
+    {
+      "id": "proof.potr.failures",
+      "values": [
+        "missed_deadline",
+        "provider_error",
+        "gateway_error",
+        "client_cancelled"
+      ]
+    },
+    {
+      "id": "bridge.proof.required",
+      "values": [
+        "block_header",
+        "block_wire",
+        "committee"
+      ]
+    },
+    {
+      "id": "bridge.attestation.required",
+      "values": [
+        "body",
+        "signature"
+      ]
+    },
+    {
+      "id": "bridge.bundle.required",
+      "values": [
+        "network_id",
+        "finality_proof"
+      ]
+    },
+    {
+      "id": "block.header.required",
+      "values": [
+        "height",
+        "prev_block_hash",
+        "merkle_root",
+        "da_proof_policies_hash",
+        "da_commitments_hash",
+        "da_pin_intents_hash",
+        "npos_effects_hash",
+        "creation_time_ms",
+        "view_change_index",
+        "confidential_features",
+        "execution_context_hash",
+        "global_beacon_pulse_hash"
+      ]
+    },
+    {
+      "id": "block.header.nullable",
+      "values": [
+        "prev_block_hash",
+        "merkle_root",
+        "da_proof_policies_hash",
+        "da_commitments_hash",
+        "da_pin_intents_hash",
+        "npos_effects_hash",
+        "confidential_features",
+        "execution_context_hash",
+        "global_beacon_pulse_hash"
+      ]
+    },
+    {
+      "id": "ledger.state_finality.required",
+      "values": [
+        "height",
+        "block_hash",
+        "witnessed_post_state_root",
+        "block_header",
+        "finality_proof"
+      ]
+    },
+    {
+      "id": "ledger.state_finality.retired",
+      "values": [
+        "source",
+        "commit_qc",
+        "state_root",
+        "finality_artifact"
+      ]
+    },
+    {
+      "id": "ledger.state_finality.retired_paths",
+      "values": [
+        "/v1/sumeragi/checkpoints",
+        "/v1/sumeragi/commit-certificates",
+        "/v1/sumeragi/commit-qcs/{block_hash}",
+        "/v1/sumeragi/validator-sets",
+        "/v1/sumeragi/validator-sets/{height}"
+      ]
+    },
+    {
+      "id": "ledger.state_finality.retired_schemas",
+      "values": [
+        "QcList",
+        "ValidatorSetCheckpoint",
+        "ValidatorSetCheckpointList",
+        "ValidatorSetSnapshot",
+        "ValidatorSetSnapshotList"
+      ]
+    },
+    {
+      "id": "fixture.header.required",
+      "values": [
+        "height",
+        "prev_block_hash",
+        "merkle_root",
+        "da_proof_policies_hash",
+        "da_commitments_hash",
+        "da_pin_intents_hash",
+        "npos_effects_hash",
+        "creation_time_ms",
+        "view_change_index",
+        "confidential_features",
+        "execution_context_hash",
+        "global_beacon_pulse_hash"
+      ]
+    },
+    {
+      "id": "fixture.retired",
+      "values": [
+        "height",
+        "chain_id",
+        "block_hash",
+        "commit_qc",
+        "validator_set_pops",
+        "authority_set",
+        "next_authority_set",
+        "justification",
+        "signatures",
+        "validator_set_hash",
+        "validator_set_hash_version",
+        "validator_set",
+        "subject_block_hash",
+        "parent_state_root",
+        "post_state_root",
+        "mode_tag",
+        "highest_qc",
+        "aggregate",
+        "signers_bitmap",
+        "bls_aggregate_signature"
+      ]
+    },
+    {
+      "id": "lifecycle.required",
+      "values": [
+        "version",
+        "lane_count",
+        "lanes",
+        "catalog_hash",
+        "incarnations",
+        "incarnation_root",
+        "runtime_catalog_hash"
+      ]
+    },
+    {
+      "id": "status.required",
+      "values": [
+        "protocol_version",
+        "config_fingerprint",
+        "beacon_horizon",
+        "instance",
+        "height",
+        "view",
+        "stage",
+        "leader",
+        "proxy_tail",
+        "high_qc_view",
+        "level",
+        "start_level",
+        "t_retx_ms",
+        "committed_height",
+        "applied_height",
+        "awaiting",
+        "signer",
+        "unanchored",
+        "abstaining",
+        "halted",
+        "footprint"
+      ]
+    },
+    {
+      "id": "status.absent",
+      "values": [
+        "node_fingerprint",
+        "build_fingerprint",
+        "phase",
+        "height_context_id",
+        "height_context",
+        "restart_required",
+        "pending_persistence_id",
+        "last_committed_subject",
+        "last_commit_qc",
+        "liveness",
+        "lane_settlement_commitments",
+        "lane_relay_envelopes",
+        "rbc_status",
+        "missing_qc_total"
+      ]
+    },
+    {
+      "id": "hf.headers",
+      "values": [
+        "X-Iroha-Account",
+        "X-Iroha-Signature",
+        "X-Iroha-Timestamp-Ms",
+        "X-Iroha-Nonce",
+        "X-Iroha-Witness",
+        "X-Iroha-Public-Key"
+      ]
+    },
+    {
+      "id": "app.page.required",
+      "values": [
+        "items",
+        "has_more",
+        "count_mode"
+      ]
+    },
+    {
+      "id": "app.page.properties",
+      "values": [
+        "total",
+        "has_more",
+        "count_mode",
+        "indexed_height",
+        "indexed_block_hash",
+        "query_source"
+      ]
+    },
+    {
+      "id": "repo.agreement.fields",
+      "values": [
+        "cash_source",
+        "collateral_custody_asset",
+        "settlement_timestamp_ms",
+        "status"
+      ]
+    },
+    {
+      "id": "collection.query.fields",
+      "values": [
+        "filter",
+        "sort",
+        "select",
+        "aggregate",
+        "limit",
+        "cursor",
+        "include_total"
+      ]
+    },
+    {
+      "id": "contract.alias.request.required",
+      "values": [
+        "contract_alias"
+      ]
+    },
+    {
+      "id": "contract.alias.binding.required",
+      "values": [
+        "alias",
+        "status",
+        "bound_at_ms"
+      ]
+    },
+    {
+      "id": "contract.alias.binding.optional",
+      "values": [
+        "lease_expiry_ms",
+        "grace_until_ms"
+      ]
+    },
+    {
+      "id": "contract.alias.response.required",
+      "values": [
+        "contract_alias",
+        "contract_address",
+        "contract_subject_account",
+        "dataspace",
+        "contract_alias_binding",
+        "source"
+      ]
+    },
+    {
+      "id": "governed.found.fields",
+      "values": [
+        "found",
+        "contract_address",
+        "contract_subject_account",
+        "dataspace",
+        "active",
+        "lifecycle",
+        "emergency_hold_active",
+        "code_hash_hex",
+        "abi_hash_hex",
+        "public_entrypoints"
+      ]
+    },
+    {
+      "id": "governed.inactive.fields",
+      "values": [
+        "found",
+        "contract_address",
+        "contract_subject_account",
+        "dataspace",
+        "active",
+        "lifecycle",
+        "emergency_hold_active"
+      ]
+    },
+    {
+      "id": "governed.missing.fields",
+      "values": [
+        "found",
+        "contract_address",
+        "dataspace"
+      ]
+    }
+  ]
+}

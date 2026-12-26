@@ -46,8 +46,9 @@ public final class RegisterVerifyingKeyInstruction implements InstructionTemplat
   }
 
   public static RegisterVerifyingKeyInstruction fromArguments(final Map<String, String> arguments) {
-    final String backend = VerifyingKeyInstructionUtils.require(arguments, "backend");
-    final String name = VerifyingKeyInstructionUtils.require(arguments, "name");
+    final String backend =
+        VerifyingKeyInstructionUtils.requireProductionBackend(arguments, "backend");
+    final String name = VerifyingKeyInstructionUtils.requireExact(arguments, "name");
     final VerifyingKeyRecordDescription record =
         VerifyingKeyInstructionUtils.parseRecord(arguments, backend);
     final Builder builder =
@@ -85,18 +86,13 @@ public final class RegisterVerifyingKeyInstruction implements InstructionTemplat
     private Builder() {}
 
     public Builder setBackend(final String backend) {
-      if (backend == null || backend.trim().isEmpty()) {
-        throw new IllegalArgumentException("backend must not be blank");
-      }
-      this.backend = backend.trim();
+      this.backend =
+          VerifyingKeyInstructionUtils.requireProductionBackend(backend, "backend");
       return this;
     }
 
     public Builder setName(final String name) {
-      if (name == null || name.trim().isEmpty()) {
-        throw new IllegalArgumentException("name must not be blank");
-      }
-      this.name = name.trim();
+      this.name = VerifyingKeyInstructionUtils.requireExactNonBlank(name, "name");
       return this;
     }
 
@@ -124,4 +120,3 @@ public final class RegisterVerifyingKeyInstruction implements InstructionTemplat
     }
   }
 }
-

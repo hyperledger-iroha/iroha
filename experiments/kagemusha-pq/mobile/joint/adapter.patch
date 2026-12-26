@@ -1,0 +1,220 @@
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -41,12 +41,12 @@
+ mod wire;
+ pub use wire::{MAX_RECORD_BYTES, verify_record};
+
+-fn params() -> ProtocolParameters {
++fn params(n: usize) -> ProtocolParameters {
+     ProtocolParameters {
+         security_level: 144,
+         pow_bits: 0,
+         round_log_inv_rates: vec![4, 6],
+-        folding_factor: FoldingFactor::PerRound(vec![6, 5, 4]),
++        folding_factor: FoldingFactor::PerRound(vec![6, 5, if n == 22 { 5 } else { 4 }]),
+         soundness_type: SecurityAssumption::JohnsonBound,
+         starting_log_inv_rate: 1,
+     }
+@@ -60,9 +60,9 @@
+ }
+
+ fn parameters(n: usize) -> Result<(Config, Tree)> {
+-    ensure!((19..=21).contains(&n), "unsupported arity");
+-    let config = Config::new(n, params(), masks())?;
+-    config.validate_initial_claims(4)?;
++    ensure!((19..=22).contains(&n), "unsupported arity");
++    let config = Config::new(n, params(n), masks())?;
++    config.validate_initial_claims(1)?;
+     let budget = config.randomized_terminal();
+     ensure!(
+         config.max_pow_bits() == 0 && budget.pow_bits == 0,
+@@ -118,7 +118,7 @@
+
+ fn transcript(n: usize) -> Challenger {
+     let mut ch = Challenger::new(default_goldilocks_poseidon2_16());
+-    for &b in b"WHIR-HVZK-P3-080-GL4-X4-7-J144-654" {
++    for &b in b"KP-JOINT-WHIR-1-P3-080-GL4-X4-7-J144-N22-655" {
+         ch.observe(F::new(u64::from(b)));
+     }
+     ch.observe(F::new(n as u64));
+@@ -158,7 +158,7 @@
+     commit_us: u128,
+ }
+
+-/// Commit one 19- to 21-variable multilinear evaluation table.
++/// Commit one 19- to 22-variable multilinear evaluation table.
+ pub fn commit(coefficients: Vec<u64>) -> Result<Committed> {
+     let start = Instant::now();
+     ensure!(coefficients.len().is_power_of_two(), "bad table size");
+@@ -208,10 +208,7 @@
+         let start = Instant::now();
+         let n = pcs.num_vars();
+         let count = points.len();
+-        ensure!(
+-            matches!(count, 2 | 4) && count == expected.len(),
+-            "invalid batch"
+-        );
++        ensure!(count == 1 && count == expected.len(), "invalid batch");
+         pcs.config.validate_initial_claims(count)?;
+         let points = points
+             .iter()
+@@ -243,7 +240,7 @@
+         ledger::record(&root, &proof);
+         println!(
+             "whir_verify n={n} points={count} verified=true altered_rejected={count} commit_us={commit_us} open_us={open_us} verify_us={verify_us} phase_target={} oracle_queries={:?} mask_queries={} max_pow_bits={} terminal_pow_bits={}",
+-            params().security_level,
++            params(n).security_level,
+             config.oracle_randomness(),
+             config.mask_queries(),
+             config.max_pow_bits(),
+@@ -255,7 +252,7 @@
+         let start = Instant::now();
+         verify_record(&bytes, public_root, raw_points, raw_expected)?;
+         println!(
+-            "whir_record n={n} points={count} bytes={} encode_us={encode_us} decode_verify_us={} root_external=true",
++            "whir_record n={n} points={count} bytes={} encode_us={encode_us} decode_verify_us={} root_in_transcript=true",
+             bytes.len(),
+             start.elapsed().as_micros()
+         );
+--- a/src/tests.rs
++++ b/src/tests.rs
+@@ -11,10 +11,10 @@
+
+ #[test]
+ fn admissible_tables() -> Result<()> {
+-    for n in 19..=21 {
++    for n in 19..=22 {
+         let pcs = scheme(n)?;
+         let cfg = &pcs.config;
+-        for claims in [2, 4] {
++        for claims in [1, 2, 4] {
+             cfg.validate_initial_claims(claims)?;
+         }
+         let report = cfg.hiding_base_case_security_report();
+@@ -28,10 +28,13 @@
+         );
+         // Config-only diagnostic. Even a generous grinding allowance cannot
+         // discharge the library's pre-grind batch check over a quadratic.
+-        let mut quad = params();
++        let mut quad = params(n);
+         quad.security_level = 128;
+         quad.pow_bits = 42;
+         let quad = ZkWhirConfig::<Q, F, Challenger>::new(n, quad, masks())?;
++        // A single opening does not batch initial claims. The proof
++        // profile still uses the full quartic challenge field throughout.
++        quad.validate_initial_claims(1)?;
+         for claims in [2, 4] {
+             let result = quad.validate_initial_claims(claims);
+             println!("quadratic n={n} status={result:?}");
+@@ -141,5 +144,5 @@
+     assert!(point(&[[1, 2]], 19).is_err());
+     assert!(commit(vec![0; 13]).is_err());
+     assert!(commit(vec![0; 16]).is_err());
+-    assert!(scheme(22).is_err());
++    assert!(scheme(23).is_err());
+ }
+--- a/src/wire.rs
++++ b/src/wire.rs
+@@ -19,7 +19,7 @@
+ type Queries = QueryOpenings<F, E, Frontier>;
+
+ #[derive(NoritoSchema, NoritoSerialize, NoritoDeserialize)]
+-#[norito_schema(name = "iroha::kagemusha_pq::HidingWhirOpeningV1")]
++#[norito_schema(name = "iroha::kagemusha_pq::JointWhirOpeningV1")]
+ struct Record {
+     version: u8,
+     arity: u8,
+@@ -295,12 +295,9 @@
+     expected: &[[u64; 2]],
+ ) -> Result<()> {
+     let count = points.len();
+-    ensure!(
+-        matches!(count, 2 | 4) && count == expected.len(),
+-        "invalid batch"
+-    );
++    ensure!(count == 1 && count == expected.len(), "invalid batch");
+     let n = points[0].len();
+-    ensure!((19..=21).contains(&n), "unsupported arity");
++    ensure!((19..=22).contains(&n), "unsupported arity");
+     let mut digest = [F::ZERO; 8];
+     for (x, word) in digest.iter_mut().zip(expected_root) {
+         *x = base(word)?;
+@@ -392,7 +389,7 @@
+         // Relax to every possible number of eliminated coordinates, including
+         // schedules the library cannot realize. Charge only the blinded main
+         // message and one blinded sumcheck mask per eliminated coordinate.
+-        for (n, minimum, best_k) in [(19, 12_224, 14), (21, 13_824, 16)] {
++        for (n, minimum, best_k) in [(19, 12_224, 14), (21, 13_824, 16), (22, 14_624, 17)] {
+             let cfg = parameters(n)?.0;
+             let bc = cfg.base_case_config();
+             let k: usize = cfg.folding_schedule().iter().sum();
+@@ -417,9 +414,68 @@
+     }
+
+     #[test]
++    fn joint_record_fits_existing_transcript_field() -> Result<()> {
++        let cfg = parameters(22)?.0;
++        assert_eq!(cfg.folding_schedule(), &[6, 5, 5]);
++        assert_eq!(cfg.oracle_randomness(), &[336, 75, 60]);
++        let bc = cfg.base_case_config();
++        assert_eq!(bc.mask_queries, 103);
++        // At depth i at most min(2^i,q) vertices are occupied. The
++        // frontier counts empty children, telescoping over all levels.
++        let mut paths = 0;
++        let mut rows = 0;
++        let mut groups = 0;
++        let mut batch = |height: usize, q: usize, width: usize| {
++            assert!(height.is_power_of_two() && q < height / 2);
++            let k = q.next_power_of_two();
++            paths += k + (height.ilog2() - k.ilog2() - 1) as usize * q;
++            rows += q * width;
++            groups += 1;
++        };
++        let mut scalars = 1 + 3 + 16 * (masks().ell_zk - 1);
++        for (i, round) in cfg.round_parameters().iter().enumerate() {
++            let width = 1 << cfg.round_folding_factor(i);
++            batch(
++                round.domain_size / width,
++                round.num_queries,
++                width * if i == 0 { 8 } else { 32 },
++            );
++            scalars += round.ood_samples;
++        }
++        batch(
++            bc.code.domain_size,
++            bc.num_queries,
++            32 << cfg.final_round_config().folding_factor,
++        );
++        batch(bc.code.domain_size, bc.num_queries, 32);
++        let mut reveals = 1 + bc.code.message_len + bc.code.randomness_len;
++        for g in &bc.mask_groups {
++            reveals += g.width * (g.shape.message_len + g.shape.randomness_len);
++            for _ in 0..2 {
++                batch(g.shape.domain_size, bc.mask_queries, g.width * 32);
++            }
++        }
++        assert_eq!((groups, paths, 32 * reveals), (14, 8203, 78080));
++        let roots = 3 + 4 + 1 + bc.mask_groups.len();
++        let fixed = rows + 32 * (scalars + reveals) + 64 * roots + 3 * 8;
++        assert_eq!(fixed, 511_000);
++        let bound = Record {
++            version: 1,
++            arity: 22,
++            claims: 1,
++            body: vec![0; fixed + groups * 2 + 64 * paths],
++        }
++        .bytes()?
++        .len();
++        assert_eq!(bound, 1_036_077);
++        assert!(bound + 1394 + 128 + 65 <= 1 << 20);
++        Ok(())
++    }
++
++    #[test]
+     fn configured_rows_match_observed_send_counts() -> Result<()> {
+         for (n, quartic, reveals) in [(19, 7619, 74464), (21, 6922, 74688)] {
+-            let cfg = Config::new(n, params(), masks())?;
++            let cfg = Config::new(n, params(n), masks())?;
+             let bc = cfg.base_case_config();
+             let groups = &bc.mask_groups;
+             assert_eq!(cfg.folding_schedule(), &[6, 5, 4]);

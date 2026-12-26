@@ -1,0 +1,58 @@
+{
+  "scenario": "npos_baseline_cadence_1s",
+  "network": {
+    "seed": "npos-baseline-cadence-1s",
+    "peers": 6
+  },
+  "timing": {
+    "block_cadence_ms": 1000,
+    "blocks_sampled": 12,
+    "elapsed_ms": 12580.0,
+    "throughput_blocks_per_sec": 0.95,
+    "observed_block_time_ms": 1048.3
+  },
+  "queue": {
+    "bg_post_depth": {
+      "samples": 18,
+      "min": 0.0,
+      "max": 6.0,
+      "mean": 1.8,
+      "median": 1.0
+    },
+    "bg_post_peer_max": {
+      "samples": 18,
+      "min": 0.0,
+      "max": 7.0,
+      "mean": 2.1,
+      "median": 1.0
+    }
+  },
+  "view_changes": {
+    "install_total": {
+      "samples": 18,
+      "min": 0.0,
+      "max": 1.0,
+      "mean": 0.1,
+      "median": 0.0
+    },
+    "status_view_changes": {
+      "value": 0
+    }
+  },
+  "telemetry_samples": 18,
+  "final_height": {
+    "total": 48,
+    "non_empty": 36
+  },
+  "environment": {
+    "os": "macos",
+    "arch": "arm64",
+    "family": "unix",
+    "hardware_model": "Apple M2 Ultra",
+    "cpu_cores_total": 24,
+    "memory_gb": 192,
+    "system_version": "Darwin 25.0.0",
+    "kernel": "Darwin Kernel Version 25.0.0",
+    "hostname": "baseline-harness"
+  }
+}

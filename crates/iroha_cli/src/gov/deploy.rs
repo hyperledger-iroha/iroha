@@ -1,6 +1,7 @@
 //! Governance deployment CLI helpers.
-
-use super::shared::{print_with_summary, resolve_contract_address_target};
+use super::shared::{
+    compute_proposal_id, decode_hex32, print_with_summary, resolve_contract_address_target,
+};
 use crate::{
     Run, RunContext,
     json_utils::{json_array, json_object, json_value},
@@ -8,278 +9,109 @@ use crate::{
 use eyre::{Result, eyre};
 use iroha::client::Client;
 use iroha::data_model::{
-    isi::{InstructionBox, SetParameter},
-    name::Name,
+    governance::types::{AbiVersion, ContractAbiHash, ContractCodeHash},
+    isi::{InstructionBox, SetParameter, governance::ProposeDeployContract},
     parameter::{CustomParameterId, Parameter, custom::CustomParameter},
 };
-
+use iroha_core::smartcontracts::code::{
+    PROTECTED_CONTRACT_NAMESPACES_PARAMETER, validate_protected_contract_namespaces,
+};
 #[derive(clap::Args, Debug)]
 pub struct ProposeDeployArgs {
+    /// Contract address to deploy to
     #[arg(long, conflicts_with = "contract_alias")]
     pub contract_address: Option<String>,
+    /// Contract alias to deploy to; the configured node resolves it to an address
     #[arg(long, conflicts_with = "contract_address")]
     pub contract_alias: Option<String>,
+    /// Code hash of the contract artifact (64 hexadecimal characters)
     #[arg(long)]
     pub code_hash: String,
+    /// ABI hash the artifact was built against (64 hexadecimal characters)
     #[arg(long)]
     pub abi_hash: String,
-    #[arg(long, default_value = "v1")]
-    pub abi_version: String,
-    /// Optional window lower bound (height)
-    #[arg(long)]
-    pub window_lower: Option<u64>,
-    /// Optional window upper bound (height)
-    #[arg(long)]
-    pub window_upper: Option<u64>,
-    /// Optional voting mode for the referendum: Zk or Plain (defaults to server policy)
-    #[arg(long, value_name = "MODE", value_parser = ["Zk", "Plain"])]
-    pub mode: Option<String>,
+    /// ABI version; only 1 exists
+    #[arg(long, default_value = "1")]
+    pub abi_version: u16,
 }
-
 impl Run for ProposeDeployArgs {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
-        let client: Client = context.client_from_config();
-        // Normalize and validate mode
-        let mode_norm = if let Some(mode) = self.mode.as_deref() {
-            match mode.to_ascii_lowercase().as_str() {
-                "zk" => Some("Zk".to_string()),
-                "plain" => Some("Plain".to_string()),
-                other => {
-                    return Err(eyre!(
-                        "invalid --mode '{}'; expected 'Zk' or 'Plain'",
-                        other
-                    ));
-                }
-            }
-        } else {
-            None
-        };
-        let window = match (self.window_lower, self.window_upper) {
-            (Some(lower), Some(upper)) => json_object(vec![
-                ("lower", json_value(&lower)?),
-                ("upper", json_value(&upper)?),
-            ])?,
-            _ => norito::json::Value::Null,
-        };
-        let mode_value = json_value(&mode_norm)?;
-        let mut pairs = vec![
-            ("code_hash", json_value(&self.code_hash)?),
-            ("abi_hash", json_value(&self.abi_hash)?),
-            ("abi_version", json_value(&self.abi_version)?),
-            ("window", window),
-            ("mode", mode_value),
-        ];
-        match (
+        if self.abi_version != 1 {
+            return Err(eyre!(
+                "unsupported --abi-version {}: only 1 exists",
+                self.abi_version
+            ));
+        }
+        let code_hash = decode_hex32(&self.code_hash)?;
+        let abi_hash = decode_hex32(&self.abi_hash)?;
+        let client: Client = context.client_from_config()?;
+        let contract_address = resolve_contract_address_target(
+            &client,
             self.contract_address.as_deref(),
             self.contract_alias.as_deref(),
-        ) {
-            (Some(_), Some(_)) => {
-                return Err(eyre!(
-                    "exactly one of --contract-address or --contract-alias must be provided"
-                ));
-            }
-            (Some(contract_address), None) => {
-                let contract_address: iroha::data_model::smart_contract::ContractAddress =
-                    contract_address
-                        .parse()
-                        .map_err(|err| eyre!("invalid --contract-address: {err}"))?;
-                pairs.push(("contract_address", json_value(&contract_address)?));
-            }
-            (None, Some(contract_alias)) => {
-                let contract_alias: iroha::data_model::smart_contract::ContractAlias =
-                    contract_alias
-                        .parse()
-                        .map_err(|err| eyre!("invalid --contract-alias: {err}"))?;
-                pairs.push(("contract_alias", json_value(&contract_alias)?));
-            }
-            (None, None) => {
-                return Err(eyre!(
-                    "provide exactly one contract target via --contract-address or --contract-alias"
-                ));
-            }
-        }
-        let body = json_object(pairs)?;
-        let value = client.post_gov_propose_deploy_json(&body)?;
-        let ok = value
-            .get("ok")
-            .and_then(norito::json::Value::as_bool)
-            .unwrap_or(false);
-        let pid = value
-            .get("proposal_id")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        let summary = Some(format!("deploy propose: ok={ok} proposal_id={pid}"));
-        print_with_summary(context, summary, &value)
-    }
-}
-
-#[derive(clap::Args, Debug)]
-pub struct FinalizeArgs {
-    /// Referendum id
-    #[arg(long)]
-    pub referendum_id: String,
-    /// Proposal id (hex 64)
-    #[arg(long, value_name = "ID_HEX")]
-    pub proposal_id: String,
-}
-
-fn build_finalize_body(args: &FinalizeArgs) -> Result<norito::json::Value> {
-    json_object(vec![
-        ("referendum_id", json_value(&args.referendum_id)?),
-        ("proposal_id", json_value(&args.proposal_id)?),
-    ])
-}
-
-impl Run for FinalizeArgs {
-    fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
-        let client: Client = context.client_from_config();
-        let body = build_finalize_body(&self)?;
-        let value = client.post_gov_finalize_json(&body)?;
-        let ok = value
-            .get("ok")
-            .and_then(norito::json::Value::as_bool)
-            .unwrap_or(false);
-        let n_instr = value
-            .get("tx_instructions")
-            .and_then(|v| v.as_array())
-            .map_or(0, Vec::len);
-        let summary = Some(format!(
-            "finalize: referendum_id={} ok={ok} tx_instrs={n_instr}",
-            self.referendum_id
-        ));
-        print_with_summary(context, summary, &value)
-    }
-}
-
-#[derive(clap::Args, Debug)]
-pub struct EnactArgs {
-    /// Proposal id (hex 64)
-    #[arg(long, value_name = "ID_HEX")]
-    pub proposal_id: String,
-    /// Optional preimage hash (hex 64)
-    #[arg(long)]
-    pub preimage_hash: Option<String>,
-    /// Optional window lower bound (height)
-    #[arg(long)]
-    pub window_lower: Option<u64>,
-    /// Optional window upper bound (height)
-    #[arg(long)]
-    pub window_upper: Option<u64>,
-}
-
-impl Run for EnactArgs {
-    fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
-        let client: Client = context.client_from_config();
-        let window = match (self.window_lower, self.window_upper) {
-            (Some(lower), Some(upper)) => json_object(vec![
-                ("lower", json_value(&lower)?),
-                ("upper", json_value(&upper)?),
-            ])?,
-            _ => norito::json::Value::Null,
+        )?;
+        let proposal_id = compute_proposal_id(
+            client.account(),
+            &contract_address,
+            &code_hash,
+            &abi_hash,
+            None,
+        );
+        let instruction = ProposeDeployContract {
+            contract_address: contract_address.clone(),
+            code_hash: ContractCodeHash::new(code_hash),
+            abi_hash: ContractAbiHash::new(abi_hash),
+            abi_version: AbiVersion::new(self.abi_version),
+            manifest_provenance: None,
         };
-        let body = json_object(vec![
-            ("proposal_id", json_value(&self.proposal_id)?),
-            ("preimage_hash", json_value(&self.preimage_hash)?),
-            ("window", window),
-        ])?;
-        let value = client.post_gov_enact_json(&body)?;
-        let ok = value
-            .get("ok")
-            .and_then(norito::json::Value::as_bool)
-            .unwrap_or(false);
-        let n_instr = value
-            .get("tx_instructions")
-            .and_then(|v| v.as_array())
-            .map_or(0, Vec::len);
-        let summary = Some(format!(
-            "enact: proposal_id={} ok={ok} tx_instrs={n_instr}",
-            self.proposal_id
-        ));
-        print_with_summary(context, summary, &value)
+        let metadata = context.transaction_metadata().cloned().unwrap_or_default();
+        context.submit_with_receipt_fields(
+            vec![InstructionBox::from(instruction)],
+            metadata,
+            true,
+            None,
+            &[
+                ("proposal_id", hex::encode(proposal_id)),
+                ("contract_address", contract_address.to_string()),
+            ],
+        )
     }
 }
-
+/// Build the one instruction that replaces the protected-namespace policy.
+///
+/// The list is checked before anything is signed, with the rule Core applies when it reads the
+/// policy back.
+fn protected_namespaces_instruction(namespaces: &[String]) -> Result<InstructionBox> {
+    validate_protected_contract_namespaces(namespaces)
+        .map_err(|error| eyre!("invalid --namespaces: {error}"))?;
+    let id = CustomParameterId::new(PROTECTED_CONTRACT_NAMESPACES_PARAMETER.parse()?);
+    let payload = iroha_primitives::json::Json::from(json_value(namespaces)?);
+    Ok(SetParameter::new(Parameter::Custom(CustomParameter::new(id, payload))).into())
+}
 #[derive(clap::Args, Debug)]
 pub struct ProtectedSetArgs {
-    /// Comma-separated namespaces (e.g., apps,system)
+    /// Complete new list, comma-separated without spaces (e.g., universal,dataspace:7)
     #[arg(long)]
     pub namespaces: String,
 }
-
 impl Run for ProtectedSetArgs {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
-        // Build a SetParameter(Custom) instruction for gov_protected_namespaces
-        let name: Name = "gov_protected_namespaces".parse()?;
-        let id = CustomParameterId(name);
-        let arr: Vec<String> = self
-            .namespaces
-            .split(',')
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect();
-        let json_arr = json_value(&arr)?;
-        let custom = CustomParameter::new(id, iroha_primitives::json::Json::from(json_arr));
-        let isi = SetParameter::new(Parameter::Custom(custom));
-        let boxed: InstructionBox = isi.into();
-        let bytes = norito::to_bytes(&boxed)?;
-        let (wire_id, payload_bytes) = norito::decode_from_bytes::<(String, Vec<u8>)>(&bytes)?;
-        let payload_hex = hex::encode(payload_bytes);
-        let tx_instruction = json_object(vec![
-            ("wire_id", json_value(&wire_id)?),
-            ("payload_hex", json_value(&payload_hex)?),
-        ])?;
-        let tx_instructions = json_array(vec![tx_instruction])?;
-        let out = json_object(vec![
-            ("ok", json_value(&true)?),
-            ("tx_instructions", tx_instructions),
-        ])?;
-        let count = self
-            .namespaces
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .count();
-        let summary = Some(format!("protected set: namespaces_count={count}"));
-        print_with_summary(context, summary, &out)
+        let namespaces: Vec<String> = self.namespaces.split(',').map(str::to_owned).collect();
+        context.finish(vec![protected_namespaces_instruction(&namespaces)?])
     }
 }
-
 #[derive(clap::Args, Debug)]
-pub struct ProtectedApplyArgs {
-    /// Comma-separated namespaces (e.g., apps,system)
-    #[arg(long)]
-    pub namespaces: String,
-}
-
-impl Run for ProtectedApplyArgs {
+pub struct ProtectedClearArgs {}
+impl Run for ProtectedClearArgs {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
-        let client: Client = context.client_from_config();
-        let namespaces: Vec<String> = self
-            .namespaces
-            .split(',')
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect();
-        let value = client.post_gov_protected_set_json(&namespaces)?;
-        let ok = value
-            .get("ok")
-            .and_then(norito::json::Value::as_bool)
-            .unwrap_or(false);
-        let applied = value
-            .get("applied")
-            .and_then(norito::json::Value::as_u64)
-            .unwrap_or(0);
-        let summary = Some(format!("protected apply: ok={ok} applied={applied}"));
-        print_with_summary(context, summary, &value)
+        context.finish(vec![protected_namespaces_instruction(&[])?])
     }
 }
-
 #[derive(clap::Args, Debug)]
 pub struct ProtectedGetArgs {}
-
 impl Run for ProtectedGetArgs {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
-        let client: Client = context.client_from_config();
+        let client: Client = context.client_from_config()?;
         let value = client.get_gov_protected_namespaces_json()?;
         let found = value
             .get("found")
@@ -293,7 +125,6 @@ impl Run for ProtectedGetArgs {
         print_with_summary(context, summary, &value)
     }
 }
-
 #[derive(clap::Args, Debug)]
 pub struct DeployMetaArgs {
     #[arg(long, conflicts_with = "contract_alias")]
@@ -304,19 +135,15 @@ pub struct DeployMetaArgs {
     #[arg(long = "approver", value_name = "ACCOUNT")]
     pub approvers: Vec<String>,
 }
-
 impl Run for DeployMetaArgs {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
-        let client: Client = context.client_from_config();
+        let client: Client = context.client_from_config()?;
         let contract_address = resolve_contract_address_target(
             &client,
             self.contract_address.as_deref(),
             self.contract_alias.as_deref(),
         )?;
-        let mut pairs = vec![
-            ("gov_contract_address", json_value(&contract_address)?),
-        ];
-
+        let mut pairs = vec![("gov_contract_address", json_value(&contract_address)?)];
         if !self.approvers.is_empty() {
             let mut accounts = Vec::with_capacity(self.approvers.len());
             for (idx, raw) in self.approvers.iter().enumerate() {
@@ -330,58 +157,56 @@ impl Run for DeployMetaArgs {
             }
             pairs.push(("gov_manifest_approvers", json_array(accounts)?));
         }
-
         let obj = json_object(pairs)?;
         context.print_data(&obj)?;
         Ok(())
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use blake3::Hasher as Blake3Hasher;
     use iroha::config::Config;
     use iroha::crypto::{Algorithm, KeyPair};
-    use iroha::data_model::isi::InstructionBox;
     use iroha::data_model::{
-        ChainId,
         account::AccountId,
-        metadata::Metadata,
         transaction::{Executable, IvmBytecode},
     };
     use iroha_i18n::{Bundle, Language, Localizer};
+    use iroha_model_base::chain::ChainId;
+    use iroha_model_base::metadata::Metadata;
     use norito::json::JsonSerialize;
     use url::Url;
-
     struct TestContext {
         cfg: Config,
         printed: Vec<norito::json::Value>,
-        submitted: Option<Vec<InstructionBox>>,
+        submitted: Vec<Vec<InstructionBox>>,
+        receipt_fields: Vec<(&'static str, String)>,
+        lines: Vec<String>,
         i18n: Localizer,
     }
-
     impl TestContext {
         fn new() -> Self {
-            let key_pair = KeyPair::from_seed(vec![0u8; 32], Algorithm::Ed25519);
+            let key_pair = fixture_key_pair(vec![0xA5; 32]);
             let account = AccountId::new(key_pair.public_key().clone());
             let cfg = Config {
                 chain: ChainId::from("00000000-0000-0000-0000-000000000000"),
+                network_id:
+                    "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+                        .parse()
+                        .expect("network id"),
                 account,
                 account_chain_discriminant:
                     iroha_config::parameters::defaults::common::chain_discriminant(),
                 key_pair,
                 basic_auth: None,
+                api_token: None,
+                http_transport_policy: iroha::config::HttpTransportPolicy::Ordinary,
                 torii_api_url: Url::parse("http://127.0.0.1/").unwrap(),
-                torii_api_version: iroha::config::default_torii_api_version(),
-                torii_api_min_proof_version: iroha::config::DEFAULT_TORII_API_MIN_PROOF_VERSION
-                    .to_string(),
                 torii_request_timeout: iroha::config::DEFAULT_TORII_REQUEST_TIMEOUT,
                 transaction_ttl: iroha::config::DEFAULT_TRANSACTION_TIME_TO_LIVE,
                 transaction_status_timeout: iroha::config::DEFAULT_TRANSACTION_STATUS_TIMEOUT,
                 transaction_add_nonce: iroha::config::DEFAULT_TRANSACTION_NONCE,
-                connect_queue_root: iroha::config::default_connect_queue_root(),
-                soracloud_http_witness_file: None,
                 sorafs_alias_cache: crate::config_utils::default_alias_cache_policy(),
                 sorafs_anonymity_policy: crate::config_utils::default_anonymity_policy(),
                 sorafs_rollout_phase: crate::config_utils::default_rollout_phase(),
@@ -389,33 +214,44 @@ mod tests {
             Self {
                 cfg,
                 printed: Vec::new(),
-                submitted: None,
+                submitted: Vec::new(),
+                receipt_fields: Vec::new(),
+                lines: Vec::new(),
                 i18n: Localizer::new(Bundle::Cli, Language::English),
             }
         }
     }
-
+    fn fixture_key_pair(seed: Vec<u8>) -> KeyPair {
+        KeyPair::try_from_seed(seed, Algorithm::Ed25519)
+            .expect("fixture seed must derive a valid keypair")
+    }
+    #[test]
+    fn fixture_key_pair_uses_checked_seed_derivation() {
+        assert_eq!(
+            fixture_key_pair(vec![0xA6; 32]).algorithm(),
+            Algorithm::Ed25519
+        );
+        assert!(
+            KeyPair::try_from_seed(vec![0; 32], Algorithm::Ed25519).is_err(),
+            "checked Ed25519 seed derivation must reject weak all-zero fixture seeds"
+        );
+    }
     impl RunContext for TestContext {
         fn config(&self) -> &Config {
             &self.cfg
         }
-
         fn transaction_metadata(&self) -> Option<&Metadata> {
             None
         }
-
         fn input_instructions(&self) -> bool {
             false
         }
-
         fn output_instructions(&self) -> bool {
             false
         }
-
         fn i18n(&self) -> &Localizer {
             &self.i18n
         }
-
         fn print_data<T>(&mut self, data: &T) -> Result<()>
         where
             T: JsonSerialize + ?Sized,
@@ -423,11 +259,10 @@ mod tests {
             self.printed.push(norito::json::to_value(data)?);
             Ok(())
         }
-
-        fn println(&mut self, _data: impl std::fmt::Display) -> Result<()> {
+        fn println(&mut self, data: impl std::fmt::Display) -> Result<()> {
+            self.lines.push(data.to_string());
             Ok(())
         }
-
         fn submit_with_metadata(
             &mut self,
             instructions: impl Into<Executable>,
@@ -436,11 +271,22 @@ mod tests {
         ) -> Result<()> {
             self.submit(instructions)
         }
-
+        fn submit_with_receipt_fields(
+            &mut self,
+            instructions: impl Into<Executable>,
+            _metadata: Metadata,
+            wait_for_confirmation: bool,
+            _gas_limit: Option<u64>,
+            fields: &[(&'static str, String)],
+        ) -> Result<()> {
+            assert!(wait_for_confirmation, "the chain's refusal must surface");
+            self.receipt_fields = fields.to_vec();
+            self.submit(instructions)
+        }
         fn submit(&mut self, instructions: impl Into<Executable>) -> Result<()> {
             match instructions.into() {
-                Executable::Instructions(list) => {
-                    self.submitted = Some(list.into_vec());
+                Executable::Instructions(instructions) => {
+                    self.submitted.push(instructions.into_vec());
                     Ok(())
                 }
                 Executable::ContractCall(_) => {
@@ -452,16 +298,155 @@ mod tests {
                 Executable::IvmProved(_) => {
                     eyre::bail!("unexpected proved IVM submission in test context")
                 }
+                Executable::Batch(_) => {
+                    eyre::bail!("unexpected mixed executable batch submission in test context")
+                }
             }
         }
     }
-
+    fn propose_deploy_args() -> ProposeDeployArgs {
+        ProposeDeployArgs {
+            contract_address: Some(
+                "irohac1qyqqqqqqqqqqqq95fes93ygegsv5enq9mqsz6x4lv4vp9gg4yxgjw".into(),
+            ),
+            contract_alias: None,
+            code_hash: "00".repeat(32),
+            abi_hash: "11".repeat(32),
+            abi_version: 1,
+        }
+    }
+    #[test]
+    fn deploy_propose_submits_exactly_the_requested_proposal() {
+        let mut ctx = TestContext::new();
+        propose_deploy_args().run(&mut ctx).expect("propose run");
+        let contract_address: iroha::data_model::smart_contract::ContractAddress =
+            "irohac1qyqqqqqqqqqqqq95fes93ygegsv5enq9mqsz6x4lv4vp9gg4yxgjw"
+                .parse()
+                .expect("contract address");
+        let expected = ProposeDeployContract {
+            contract_address: contract_address.clone(),
+            code_hash: ContractCodeHash::new([0x00; 32]),
+            abi_hash: ContractAbiHash::new([0x11; 32]),
+            abi_version: AbiVersion::new(1),
+            manifest_provenance: None,
+        };
+        assert_eq!(ctx.submitted, vec![vec![InstructionBox::from(expected)]]);
+        let proposal_id = compute_proposal_id(
+            &ctx.cfg.account,
+            &contract_address,
+            &[0x00; 32],
+            &[0x11; 32],
+            None,
+        );
+        assert_eq!(
+            ctx.receipt_fields,
+            [
+                ("proposal_id", hex::encode(proposal_id)),
+                ("contract_address", contract_address.to_string()),
+            ]
+        );
+        assert!(
+            ctx.printed.is_empty() && ctx.lines.is_empty(),
+            "the receipt is the command's only output"
+        );
+    }
+    #[test]
+    fn deploy_propose_submits_nothing_for_invalid_input() {
+        let invalid: [(&str, fn(&mut ProposeDeployArgs)); 4] = [
+            ("--abi-version", |args| args.abi_version = 2),
+            ("--contract-address", |args| {
+                args.contract_address = Some("not-an-address".into());
+            }),
+            ("exactly one contract target", |args| {
+                args.contract_address = None;
+            }),
+            ("hex", |args| args.code_hash = "00".into()),
+        ];
+        for (reason, change) in invalid {
+            let mut ctx = TestContext::new();
+            let mut args = propose_deploy_args();
+            change(&mut args);
+            let error = args
+                .run(&mut ctx)
+                .expect_err("invalid input must be refused")
+                .to_string();
+            assert!(error.contains(reason), "expected {reason}: {error}");
+            assert!(ctx.submitted.is_empty() && ctx.lines.is_empty(), "{reason}");
+        }
+    }
+    /// The policy Core reads back from the one instruction `ctx` submitted.
+    fn submitted_policy(ctx: &TestContext) -> Option<Vec<String>> {
+        assert!(
+            ctx.printed.is_empty(),
+            "only the submission pipeline may report a result"
+        );
+        let [transaction] = ctx.submitted.as_slice() else {
+            panic!("expected one submission, got {:?}", ctx.submitted);
+        };
+        let [instruction] = transaction.as_slice() else {
+            panic!("expected one instruction, got {transaction:?}");
+        };
+        let set = instruction
+            .as_any()
+            .downcast_ref::<SetParameter>()
+            .expect("SetParameter instruction");
+        let mut parameters = iroha::data_model::parameter::Parameters::default();
+        parameters.set_parameter(set.inner().clone());
+        iroha_core::smartcontracts::code::protected_contract_namespaces(&parameters)
+            .expect("canonical policy")
+    }
+    #[test]
+    fn protected_set_submits_the_policy_that_core_reads_back() {
+        let mut ctx = TestContext::new();
+        ProtectedSetArgs {
+            namespaces: "universal,dataspace:7".into(),
+        }
+        .run(&mut ctx)
+        .expect("protected set run");
+        assert_eq!(
+            submitted_policy(&ctx),
+            Some(vec!["universal".to_owned(), "dataspace:7".to_owned()])
+        );
+    }
+    #[test]
+    fn protected_clear_submits_an_empty_policy() {
+        let mut ctx = TestContext::new();
+        ProtectedClearArgs {}
+            .run(&mut ctx)
+            .expect("protected clear run");
+        assert_eq!(submitted_policy(&ctx), Some(Vec::new()));
+    }
+    #[test]
+    fn protected_set_submits_nothing_for_a_list_core_would_reject() {
+        for (namespaces, reason) in [
+            ("", "namespaces[0]"),
+            (",", "namespaces[0]"),
+            ("apps,", "namespaces[1]"),
+            ("apps, system", "namespaces[1]"),
+            ("syst\u{e8}m", "namespaces[0]"),
+            ("apps,apps", "duplicate namespace `apps`"),
+        ] {
+            let mut ctx = TestContext::new();
+            let error = ProtectedSetArgs {
+                namespaces: namespaces.into(),
+            }
+            .run(&mut ctx)
+            .expect_err("malformed policy must be rejected")
+            .to_string();
+            assert!(
+                error.contains("invalid --namespaces") && error.contains(reason),
+                "unexpected error for {namespaces:?}: {error}"
+            );
+            assert!(ctx.submitted.is_empty(), "submitted {namespaces:?}");
+            assert!(ctx.printed.is_empty(), "printed for {namespaces:?}");
+        }
+    }
     #[test]
     fn deploy_meta_args_outputs_expected_keys() {
         let mut ctx = TestContext::new();
         let args = DeployMetaArgs {
             contract_address: Some(
-                "tairac1qyqqqqqqqqqqqq95fes93ygegsv5enq9mqsz6x4lv4vp9ggff82m7".into(),
+                "irohac1qyqqqqqqqqqqqq95fes93ygegsv5enq9mqsz6x4lv4vp9gg4yxgjw".into(),
             ),
             contract_alias: None,
             approvers: Vec::new(),
@@ -471,11 +456,10 @@ mod tests {
         let value = &ctx.printed[0];
         assert_eq!(
             value.get("gov_contract_address").and_then(|v| v.as_str()),
-            Some("tairac1qyqqqqqqqqqqqq95fes93ygegsv5enq9mqsz6x4lv4vp9ggff82m7")
+            Some("irohac1qyqqqqqqqqqqqq95fes93ygegsv5enq9mqsz6x4lv4vp9gg4yxgjw")
         );
         assert!(value.get("gov_manifest_approvers").is_none());
     }
-
     #[test]
     fn deploy_meta_args_accepts_manifest_approvers() {
         let mut ctx = TestContext::new();
@@ -483,7 +467,7 @@ mod tests {
         let bob = sample_account_string("bob");
         let args = DeployMetaArgs {
             contract_address: Some(
-                "tairac1qyqqqqqqqqqqqq95fes93ygegsv5enq9mqsz6x4lv4vp9ggff82m7".into(),
+                "irohac1qyqqqqqqqqqqqq95fes93ygegsv5enq9mqsz6x4lv4vp9gg4yxgjw".into(),
             ),
             contract_alias: None,
             approvers: vec![validator.clone(), format!("   {bob}   ")],
@@ -500,13 +484,12 @@ mod tests {
             .collect();
         assert_eq!(collected, vec![validator, bob]);
     }
-
     #[test]
     fn deploy_meta_args_rejects_invalid_approver() {
         let mut ctx = TestContext::new();
         let args = DeployMetaArgs {
             contract_address: Some(
-                "tairac1qyqqqqqqqqqqqq95fes93ygegsv5enq9mqsz6x4lv4vp9ggff82m7".into(),
+                "irohac1qyqqqqqqqqqqqq95fes93ygegsv5enq9mqsz6x4lv4vp9gg4yxgjw".into(),
             ),
             contract_alias: None,
             approvers: vec!["not-an-id".into()],
@@ -519,13 +502,12 @@ mod tests {
             "unexpected error: {err}"
         );
     }
-
     #[test]
     fn deploy_meta_args_rejects_legacy_approver_with_domain_suffix() {
         let mut ctx = TestContext::new();
         let args = DeployMetaArgs {
             contract_address: Some(
-                "tairac1qyqqqqqqqqqqqq95fes93ygegsv5enq9mqsz6x4lv4vp9ggff82m7".into(),
+                "irohac1qyqqqqqqqqqqqq95fes93ygegsv5enq9mqsz6x4lv4vp9gg4yxgjw".into(),
             ),
             contract_alias: None,
             approvers: vec!["alice@invalid-domain".into()],
@@ -538,26 +520,12 @@ mod tests {
             "unexpected error: {err}"
         );
     }
-
-    #[test]
-    fn finalize_body_shape() {
-        let args = FinalizeArgs {
-            referendum_id: "ref-123".to_string(),
-            proposal_id: "0x".to_string() + &"aa".repeat(32),
-        };
-        let body = build_finalize_body(&args).expect("build finalize body");
-        let s = norito::json::to_json(&body).expect("serialize body");
-        let v: norito::json::Value = norito::json::from_str(&s).expect("roundtrip");
-        assert_eq!(v["referendum_id"].as_str(), Some("ref-123"));
-        assert_eq!(v["proposal_id"].as_str().unwrap().len(), 66);
-    }
-
     fn sample_account_string(name: &str) -> String {
         let mut hasher = Blake3Hasher::new();
         hasher.update(b"gov-deploy-account");
         hasher.update(name.as_bytes());
         let digest = hasher.finalize();
-        let key_pair = KeyPair::from_seed(digest.as_bytes().to_vec(), Algorithm::Ed25519);
+        let key_pair = fixture_key_pair(digest.as_bytes().to_vec());
         AccountId::new(key_pair.public_key().clone()).to_string()
     }
 }

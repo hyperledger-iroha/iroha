@@ -1,29 +1,34 @@
 //! Asset usage policy types shared between issuer/domain/dataspace enforcement paths.
 
-use std::collections::{BTreeMap, BTreeSet};
-
+use crate::{
+    DeriveFastJson as DeriveFast, DeriveJsonDeserialize as DeriveJsonDe,
+    DeriveJsonSerialize as DeriveJsonSer,
+};
+use crate::{account::AccountId, asset::AssetDefinitionId};
+use iroha_model_base::domain::DomainId;
+use iroha_model_base::topology::DataSpaceId;
 use iroha_schema::IntoSchema;
 use norito::codec::{Decode, Encode};
-
-use crate::{account::AccountId, asset::AssetDefinitionId, domain::DomainId, nexus::DataSpaceId};
-
+use std::collections::{BTreeMap, BTreeSet};
 /// Metadata key on an [`crate::asset::AssetDefinition`] storing [`AssetIssuerUsagePolicyV1`].
 pub const ASSET_ISSUER_USAGE_POLICY_METADATA_KEY: &str = "iroha:asset_issuer_usage_policy_v1";
 /// Metadata key on a [`crate::domain::Domain`] storing [`DomainAssetUsagePolicyV1`].
 pub const DOMAIN_ASSET_USAGE_POLICY_METADATA_KEY: &str = "iroha:domain_asset_usage_policy_v1";
-
 /// Issuer-controlled baseline policy for an asset definition.
-#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode, IntoSchema, Default)]
-#[cfg_attr(
-    feature = "json",
-    derive(
-        crate::DeriveJsonSerialize,
-        crate::DeriveJsonDeserialize,
-        crate::DeriveFastJson
-    )
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    Encode,
+    Decode,
+    IntoSchema,
+    Default,
+    DeriveJsonSer,
+    DeriveJsonDe,
+    DeriveFast,
 )]
-#[cfg_attr(feature = "json", norito(no_fast_from_json))]
-#[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
+#[norito(no_fast_from_json)]
 pub struct AssetIssuerUsagePolicyV1 {
     /// When `true`, every participating subject must have an explicit binding.
     #[norito(default)]
@@ -32,7 +37,6 @@ pub struct AssetIssuerUsagePolicyV1 {
     #[norito(default)]
     pub subject_bindings: BTreeMap<AccountId, AssetSubjectBindingV1>,
 }
-
 impl AssetIssuerUsagePolicyV1 {
     /// Retrieve the binding for `subject` if one is present.
     #[must_use]
@@ -40,19 +44,21 @@ impl AssetIssuerUsagePolicyV1 {
         self.subject_bindings.get(subject)
     }
 }
-
 /// Subject-level binding payload inside [`AssetIssuerUsagePolicyV1`].
-#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode, IntoSchema, Default)]
-#[cfg_attr(
-    feature = "json",
-    derive(
-        crate::DeriveJsonSerialize,
-        crate::DeriveJsonDeserialize,
-        crate::DeriveFastJson
-    )
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    Encode,
+    Decode,
+    IntoSchema,
+    Default,
+    DeriveJsonSer,
+    DeriveJsonDe,
+    DeriveFast,
 )]
-#[cfg_attr(feature = "json", norito(no_fast_from_json))]
-#[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
+#[norito(no_fast_from_json)]
 pub struct AssetSubjectBindingV1 {
     /// Domain memberships that may authorize this subject. Empty set means domain-neutral.
     /// Non-empty sets are matched against the subject's dataspace-qualified account aliases;
@@ -63,33 +69,33 @@ pub struct AssetSubjectBindingV1 {
     #[norito(default)]
     pub allowed_dataspaces: BTreeSet<DataSpaceId>,
 }
-
 impl AssetSubjectBindingV1 {
     /// Return `true` when this binding allows `domain`.
     #[must_use]
     pub fn allows_domain(&self, domain: &DomainId) -> bool {
         self.allowed_domains.is_empty() || self.allowed_domains.contains(domain)
     }
-
     /// Return `true` when this binding allows `dataspace`.
     #[must_use]
     pub fn allows_dataspace(&self, dataspace: DataSpaceId) -> bool {
         self.allowed_dataspaces.is_empty() || self.allowed_dataspaces.contains(&dataspace)
     }
 }
-
 /// Domain-owner overlay policy for asset usage inside a specific domain.
-#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode, IntoSchema, Default)]
-#[cfg_attr(
-    feature = "json",
-    derive(
-        crate::DeriveJsonSerialize,
-        crate::DeriveJsonDeserialize,
-        crate::DeriveFastJson
-    )
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    Encode,
+    Decode,
+    IntoSchema,
+    Default,
+    DeriveJsonSer,
+    DeriveJsonDe,
+    DeriveFast,
 )]
-#[cfg_attr(feature = "json", norito(no_fast_from_json))]
-#[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
+#[norito(no_fast_from_json)]
 pub struct DomainAssetUsagePolicyV1 {
     /// Optional allow-list. Empty means "allow any unless denied".
     #[norito(default)]
@@ -98,7 +104,6 @@ pub struct DomainAssetUsagePolicyV1 {
     #[norito(default)]
     pub denied_assets: BTreeSet<AssetDefinitionId>,
 }
-
 impl DomainAssetUsagePolicyV1 {
     /// Evaluate whether `asset_definition` is allowed by this overlay.
     #[must_use]

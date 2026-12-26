@@ -1,5 +1,6 @@
 package org.hyperledger.iroha.android.model.instructions;
 
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
@@ -8,6 +9,15 @@ import java.util.Objects;
 public final class RecordKaigiUsageInstruction implements InstructionTemplate {
 
   private static final String ACTION = "RecordKaigiUsage";
+  private static final java.util.Set<String> ALLOWED_ARGUMENTS =
+      KaigiInstructionUtils.argumentSet(
+          "action",
+          "call.domain_id",
+          "call.call_name",
+          "duration_ms",
+          "billed_gas",
+          "usage_commitment",
+          "proof");
 
   private final KaigiInstructionUtils.CallId callId;
   private final long durationMs;
@@ -26,7 +36,7 @@ public final class RecordKaigiUsageInstruction implements InstructionTemplate {
     this.billedGas = builder.billedGas;
     this.usageCommitment = builder.usageCommitment;
     this.proofBase64 = builder.proofBase64;
-    this.arguments = Map.copyOf(argumentOrder);
+    this.arguments = Collections.unmodifiableMap(new LinkedHashMap<>(argumentOrder));
   }
 
   public KaigiInstructionUtils.CallId callId() {
@@ -60,15 +70,20 @@ public final class RecordKaigiUsageInstruction implements InstructionTemplate {
   }
 
   public static RecordKaigiUsageInstruction fromArguments(final Map<String, String> arguments) {
+    KaigiInstructionUtils.requireKnownArguments(arguments, ALLOWED_ARGUMENTS);
+    KaigiInstructionUtils.requireAction(arguments, ACTION);
     final Builder builder = builder();
     builder.setCallId(KaigiInstructionUtils.parseCallId(arguments, "call"));
     builder.setDurationMs(
-        KaigiInstructionUtils.parsePositiveInt(arguments.get("duration_ms"), "duration_ms"));
+        KaigiInstructionUtils.parseUnsignedLong(arguments.get("duration_ms"), "duration_ms"));
     builder.setBilledGas(
         KaigiInstructionUtils.parseUnsignedLong(arguments.getOrDefault("billed_gas", "0"), "billed_gas"));
-    builder.setUsageCommitmentLiteral(arguments.get("usage_commitment"));
+    final String usageCommitment = arguments.get("usage_commitment");
+    if (usageCommitment != null) {
+      builder.setUsageCommitment(KaigiInstructionUtils.canonicalizeHash(usageCommitment));
+    }
     builder.setProofBase64(arguments.get("proof"));
-    return new RecordKaigiUsageInstruction(builder, new LinkedHashMap<>(arguments));
+    return builder.build();
   }
 
   public static Builder builder() {
@@ -117,7 +132,7 @@ public final class RecordKaigiUsageInstruction implements InstructionTemplate {
     }
 
     public Builder setDurationMs(final long durationMs) {
-      if (durationMs <= 0) {
+      if (durationMs == 0) {
         throw new IllegalArgumentException("durationMs must be greater than zero");
       }
       this.durationMs = durationMs;
@@ -125,9 +140,6 @@ public final class RecordKaigiUsageInstruction implements InstructionTemplate {
     }
 
     public Builder setBilledGas(final long billedGas) {
-      if (billedGas < 0) {
-        throw new IllegalArgumentException("billedGas must be non-negative");
-      }
       this.billedGas = billedGas;
       return this;
     }
@@ -162,11 +174,8 @@ public final class RecordKaigiUsageInstruction implements InstructionTemplate {
       if (callId == null) {
         throw new IllegalStateException("callId must be provided");
       }
-      if (durationMs <= 0) {
+      if (durationMs == 0) {
         throw new IllegalStateException("durationMs must be set and positive");
-      }
-      if (billedGas < 0) {
-        throw new IllegalStateException("billedGas must be non-negative");
       }
       return new RecordKaigiUsageInstruction(this);
     }

@@ -1,8 +1,8 @@
+//! VRF envelope type, decoding, and verification-status tests.
 #![cfg(feature = "ivm_vrf_tests")]
+use crate::common;
+use group::prime::PrimeCurveAffine;
 use ivm::{self, IVM, IVMHost, Memory, PointerType};
-
-mod common;
-
 fn build_tlv(ty: PointerType, payload: &[u8]) -> Vec<u8> {
     let payload = common::payload_for_type(ty, payload);
     let mut tlv = Vec::with_capacity(7 + payload.len() + 32);
@@ -14,7 +14,6 @@ fn build_tlv(ty: PointerType, payload: &[u8]) -> Vec<u8> {
     tlv.extend_from_slice(&h);
     tlv
 }
-
 #[test]
 fn vrf_verify_wrong_tlv_type_sets_err_type() {
     // DefaultHost with no special config
@@ -22,7 +21,7 @@ fn vrf_verify_wrong_tlv_type_sets_err_type() {
     let mut vm = IVM::new(0);
     vm.set_host(host);
     // Put a JSON TLV (wrong type) in INPUT and set r10
-    let payload = br#"{\"backend\":\"halo2/ipa\"}"#;
+    let payload = br#"{"backend":"halo2/ipa"}"#;
     let tlv = build_tlv(PointerType::Json, payload);
     vm.memory.preload_input(0, &tlv).expect("preload input");
     vm.set_register(10, Memory::INPUT_START);
@@ -39,7 +38,6 @@ fn vrf_verify_wrong_tlv_type_sets_err_type() {
     assert_eq!(vm.register(10), 0, "r10 should be 0 (no output)");
     assert_eq!(vm.register(11), 1, "r11 should be ERR_TYPE=1");
 }
-
 #[test]
 fn vrf_verify_malformed_payload_sets_err_decode() {
     let host = ivm::host::DefaultHost::new();
@@ -61,26 +59,25 @@ fn vrf_verify_malformed_payload_sets_err_decode() {
     assert_eq!(vm.register(10), 0, "r10 should be 0 (no output)");
     assert_eq!(vm.register(11), 2, "r11 should be ERR_DECODE=2");
 }
-
 #[test]
-fn vrf_verify_with_valid_lengths_and_chain_yields_verify_error() {
+fn vrf_verify_with_valid_lengths_and_network_yields_verify_error() {
     use blstrs::{G1Affine, G2Affine};
-    // Host with matching chain id
-    let host = ivm::host::DefaultHost::new().with_chain_id(b"net".to_vec());
+    let network_id = common::test_network_id(0x61);
+    let host = ivm::host::DefaultHost::new().with_network_id(network_id);
     let mut vm = IVM::new(0);
     vm.set_host(host);
-    // Build a request with decompressible pk/proof (generators), variant 1, and matching chain id
+    // Build a request with decompressible pk/proof and a matching network identity.
     let pk = G1Affine::generator().to_compressed();
     let sig = G2Affine::generator().to_compressed();
     let req = ivm::vrf::VrfVerifyRequest {
         variant: 1,
         pk: pk.to_vec(),
         proof: sig.to_vec(),
-        chain_id: b"net".to_vec(),
+        network_id,
         input: b"hello".to_vec(),
     };
     let body = norito::to_bytes(&req).expect("encode");
-    let tlv = super::super::build_tlv(ivm::PointerType::NoritoBytes, &body);
+    let tlv = build_tlv(ivm::PointerType::NoritoBytes, &body);
     vm.memory.preload_input(0, &tlv).expect("preload input");
     vm.set_register(10, Memory::INPUT_START);
     let _ = unsafe {

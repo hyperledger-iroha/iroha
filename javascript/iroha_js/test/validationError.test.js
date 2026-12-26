@@ -3,14 +3,16 @@ import assert from "node:assert/strict";
 
 import {
   AccountAddress,
+  AccountAddressError,
   ValidationError,
   ValidationErrorCode,
+  ensureCanonicalAccountId,
   normalizeAccountId,
   buildRegisterDomainInstruction,
 } from "../src/index.js";
 
 const SAMPLE_KEY = Buffer.from(
-  "B935AAF1F4E44B3DB79E5E5A9BA4569E6F3E2310C219F3DDD56D3277828D5480",
+  "68F4B6017D0F876A55C80A82B8388A54AAD264D367269E2DE8BE079C935B5F96",
   "hex",
 );
 
@@ -36,9 +38,9 @@ test("normalizeAccountId rejects '@domain' literals (no UTS-46 canonicalization 
   );
 });
 
-test("normalizeAccountId accepts default-domain literal without suffix", () => {
+test("normalizeAccountId accepts a canonical domainless literal", () => {
   const address = AccountAddress.fromAccount({
-    publicKey: SAMPLE_KEY,
+    algorithm: "ed25519", publicKey: SAMPLE_KEY,
   });
   const literalWithoutDomain = address.toI105();
   const normalized = normalizeAccountId(literalWithoutDomain, "accountId");
@@ -58,7 +60,7 @@ test("normalizeAccountId accepts default-domain literal without suffix", () => {
 
 test("normalizeAccountId rejects canonical hex account literals", () => {
   const address = AccountAddress.fromAccount({
-    publicKey: SAMPLE_KEY,
+    algorithm: "ed25519", publicKey: SAMPLE_KEY,
   });
   const canonicalHex = address.canonicalHex();
   assert.throws(
@@ -70,9 +72,9 @@ test("normalizeAccountId rejects canonical hex account literals", () => {
   );
 });
 
-test("normalizeAccountId accepts i105 default-domain literal without suffix", () => {
+test("normalizeAccountId accepts a canonical I105 literal", () => {
   const address = AccountAddress.fromAccount({
-    publicKey: SAMPLE_KEY,
+    algorithm: "ed25519", publicKey: SAMPLE_KEY,
   });
   const canonicalI105 = address.toI105();
   const normalized = normalizeAccountId(canonicalI105, "accountId");
@@ -84,9 +86,29 @@ test("normalizeAccountId accepts i105 default-domain literal without suffix", ()
   );
 });
 
+test("account normalization rejects shape-valid I105 text with an altered checksum", () => {
+  const address = AccountAddress.fromAccount({ algorithm: "ed25519", publicKey: SAMPLE_KEY });
+  // One network for each named I105 sentinel: sora, test and dev.
+  for (const chainDiscriminant of [753, 369, 0]) {
+    const canonical = address.toI105(chainDiscriminant);
+    const altered = `${canonical.slice(0, -1)}${canonical.endsWith("1") ? "2" : "1"}`;
+    assert.throws(() => AccountAddress.parseEncoded(altered), AccountAddressError);
+    for (const normalize of [normalizeAccountId, ensureCanonicalAccountId]) {
+      assert.equal(normalize(canonical, "accountId"), canonical);
+      assert.throws(
+        () => normalize(altered, "accountId"),
+        (error) =>
+          error instanceof ValidationError &&
+          error.code === ValidationErrorCode.INVALID_ACCOUNT_ID &&
+          error.path === "accountId",
+      );
+    }
+  }
+});
+
 test("normalizeAccountId canonicalizes i105 literal without suffix", () => {
   const address = AccountAddress.fromAccount({
-    publicKey: SAMPLE_KEY,
+    algorithm: "ed25519", publicKey: SAMPLE_KEY,
   });
   const i105 = address.toI105();
 
@@ -100,23 +122,23 @@ test("normalizeAccountId canonicalizes i105 literal without suffix", () => {
 
 test("normalizeAccountId preserves canonical i105 literals", () => {
   const address = AccountAddress.fromAccount({
-    publicKey: SAMPLE_KEY,
+    algorithm: "ed25519", publicKey: SAMPLE_KEY,
   });
   const literalWithoutDomain = address.toI105();
   const normalized = normalizeAccountId(literalWithoutDomain, "accountId");
   assert.equal(normalized, literalWithoutDomain);
 });
 
-test("normalizeAccountId preserves non-default i105 discriminants", () => {
+test("normalizeAccountId preserves explicit I105 chain discriminants", () => {
   const address = AccountAddress.fromAccount({
-    publicKey: SAMPLE_KEY,
+    algorithm: "ed25519", publicKey: SAMPLE_KEY,
   });
   const literalWithoutDomain = address.toI105(369);
   const normalized = normalizeAccountId(literalWithoutDomain, "accountId");
   assert.equal(normalized, literalWithoutDomain);
 });
 
-test("normalizeAccountId rejects invalid domain labels", () => {
+test("normalizeAccountId rejects alias-shaped literals", () => {
   assert.throws(
     () => normalizeAccountId("alice@bad domain", "accountId"),
     (error) =>
@@ -158,7 +180,7 @@ test("ValidationError preserves metadata", () => {
 
 test("normalizeAccountId rejects encoded addresses with domain suffixes", () => {
   const address = AccountAddress.fromAccount({
-    publicKey: SAMPLE_KEY,
+    algorithm: "ed25519", publicKey: SAMPLE_KEY,
   });
   const mismatchedId = `${address.toI105()}@dataspace`;
   assert.throws(
