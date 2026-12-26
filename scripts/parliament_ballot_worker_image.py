@@ -66,6 +66,7 @@ class Function:
     indirect: list[int] = field(default_factory=list)
     frame: int = 0
     largest_step: int = 0
+    decrements: set[int] = field(default_factory=set)
     pads: set[int] = field(default_factory=set)
     protected: list[tuple[int, int, int | None]] = field(default_factory=list)
 
@@ -265,22 +266,34 @@ class Image:
             function.blocks[head] = members
             # A call that never returns can end the function. There is no edge then.
             function.edges[head] = {target for target in following if target in inside}
+        if function.decrements:
+            loops = repeated(function)
+            require(not any(loops[head] and function.decrements.intersection(members)
+                            for head, members in function.blocks.items()),
+                    f"stack decrement inside a loop in {function.name[:60]}")
 
     @staticmethod
     def _stack(function: Function, address: int, op: str, operands: str) -> None:
         """Add every stack decrement, in any block. Refuse a variable one."""
         parts = split(operands)
         size = 0
-        if parts and parts[0] == "sp" and op == "sub":
-            require(parts[1] == "sp" and re.fullmatch(r"#(0x[0-9a-f]+|\d+)", parts[2]) is not None
+        if parts and parts[0] == "sp" and op in ("sub", "add"):
+            require(len(parts) >= 3 and parts[1] == "sp" and re.fullmatch(r"#(0x[0-9a-f]+|\d+)", parts[2]) is not None
                     and parts[3:] in ([], ["lsl #12"], ["lsl #0xc"]), f"variable stack frame at {address:#x}")
-            size = number(parts[2]) << (12 if len(parts) > 3 else 0)
-        elif parts and parts[0] == "sp" and op not in ("add", "cmp", "cmn", "tst"):
-            require(op == "mov" and parts[1] == "x29", f"unsupported stack write at {address:#x}")
+            if op == "sub":
+                size = number(parts[2]) << (12 if len(parts) > 3 else 0)
+        elif parts and parts[0] in ("sp", "wsp") and op not in ("cmp", "cmn", "tst"):
+            require(op == "mov" and parts == ["sp", "x29"], f"unsupported stack write at {address:#x}")
         elif "[sp" in operands and operands.endswith("]!"):
             match = re.search(r"\[sp, #(-?(?:0x[0-9a-f]+|\d+))\]!$", operands)
             require(match is not None, f"unsupported stack update at {address:#x}")
             size = max(0, -int(match[1], 0))
+        elif "[sp]" in parts[:-1]:
+            require(parts[-2] == "[sp]" and re.fullmatch(r"#-?(0x[0-9a-f]+|\d+)", parts[-1]),
+                    f"unsupported stack update at {address:#x}")
+            size = max(0, -number(parts[-1]))
+        if size:
+            function.decrements.add(address)
         function.frame += size
         function.largest_step = max(function.largest_step, size)
 

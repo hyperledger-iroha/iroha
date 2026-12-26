@@ -22,6 +22,70 @@ type PlanChange = Box<dyn Fn(&mut WorkflowPlanV1)>;
 type JournalChange = Box<dyn Fn(&mut WorkflowJournalV1)>;
 
 #[test]
+fn journal_writer_exhaustion_preserves_read_and_store_retry_without_relabeling_bad_bytes() {
+    use super::WorkflowStage;
+    use norito::core::{
+        BoundedEncodeWorkError, EncodeWorkBudget, EncodeWorkLimits, EncodeWorkRefusal,
+        with_bounded_encode_work, with_cumulative_encode_work,
+    };
+
+    let journal = journal();
+    let original = journal.encode_record().unwrap();
+    let limits = |max_operations| EncodeWorkLimits {
+        max_operations,
+        max_frame_bytes: usize::MAX,
+        max_byte_visits: usize::MAX,
+        max_depth: usize::MAX,
+    };
+    // Measure each complete path here so that the one-short case refuses
+    // during the final journal invariant check or final record write.
+    for stage in [WorkflowStage::Load, WorkflowStage::Store] {
+        let run = || match stage {
+            WorkflowStage::Load => WorkflowJournalV1::decode_record(&original).map(drop),
+            WorkflowStage::Store => journal.encode_record().map(drop),
+            _ => unreachable!(),
+        };
+        let mut budget = EncodeWorkBudget::new(usize::MAX, usize::MAX);
+        with_cumulative_encode_work(&mut budget, || {
+            with_bounded_encode_work(limits(usize::MAX), || {
+                run().unwrap();
+                Ok(())
+            })
+        })
+        .unwrap()
+        .unwrap();
+        let operations = usize::MAX - budget.remaining_operations();
+        assert!(operations > 1);
+        for allowance in [0, operations - 1] {
+            let refused = with_bounded_encode_work(limits(allowance), || {
+                let error = run().unwrap_err();
+                assert_eq!(error.code, WorkflowErrorCode::LocalResourceUnavailable);
+                assert_eq!(error.stage, stage);
+                assert!(error.is_resumable());
+                assert!(error.progress.is_none());
+                // The first refusal is sticky. It cannot authorize a later
+                // malformed input as retryable in the same scope.
+                let malformed = WorkflowJournalV1::decode_record(&[]).unwrap_err();
+                assert_eq!(malformed.code, WorkflowErrorCode::StorageCorrupted);
+                assert!(!malformed.is_resumable());
+                Ok(())
+            });
+            assert!(matches!(
+                refused,
+                Err(BoundedEncodeWorkError::Refused(
+                    EncodeWorkRefusal::Operations
+                ))
+            ));
+            assert_eq!(journal.encode_record().unwrap(), original);
+            assert_eq!(
+                WorkflowJournalV1::decode_record(&original).unwrap(),
+                journal
+            );
+        }
+    }
+}
+
+#[test]
 fn journal_decode_refusal_survives_retired_and_equal_foreign_scopes() {
     let mut journal = WorkflowJournalV1::new(&plan(), &binding(), 7).expect("journal");
     journal.sequence = 1;

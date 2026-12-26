@@ -1,3 +1,6 @@
+# args describes the registers accepted by Core. The ABI hash binds this text
+# directly except for the two named queries with a frozen descriptor_args field.
+
 [[syscall]]
 number = "0x01"
 args = "r10=status:u64"
@@ -842,7 +845,8 @@ gas = "G_scq + offset + query items + encoded bytes + (32 + AccountId payload by
 
 [[syscall]]
 number = "0x010006"
-args = "r10=&NoritoBytes(Name)"
+args = "r10=&Name"
+descriptor_args = "r10=&NoritoBytes(Name)"
 ret = "r10=ptr (&NoritoBytes(Parameter))"
 gas = "G_scq"
 
@@ -854,7 +858,8 @@ gas = "G_scq"
 
 [[syscall]]
 number = "0x010008"
-args = "r10=&NoritoBytes(ContractAddress | Name)"
+args = "r10=&NoritoBytes(ContractAddress) or &Name(alias)"
+descriptor_args = "r10=&NoritoBytes(ContractAddress | Name)"
 ret = "r10=ptr (&NoritoBytes(ContractInstance))"
 gas = "G_scq"
 

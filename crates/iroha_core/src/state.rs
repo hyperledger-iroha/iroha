@@ -353,6 +353,7 @@ mod account_key_refusal_tests;
 #[cfg(test)]
 mod acquisition_fixture_tests;
 mod axt_source_transfer;
+pub use axt_source_transfer::FinalizedAxtSourceTransferErrorV1;
 mod axt_spend_issuer;
 mod block_proofs;
 mod bounded_authority;
@@ -2255,10 +2256,11 @@ macro_rules! build_world_transaction_from_fields {
             retail_fee_pending_transcripts: Vec::new(),
             retail_fee_exempt_payments: Vec::new(),
             external_event_sink: &mut fields.external_event_buf,
-            external_event_buf: Vec::new(),
+            external_event_buf: core::mem::take(&mut scratch.events.external),
             #[cfg(feature = "telemetry")]
             telemetry: $telemetry,
-            internal_event_buf: Vec::new(),
+            internal_event_buf: core::mem::take(&mut scratch.events.internal),
+            event_scratch: &mut scratch.events,
         })
     }};
 }
@@ -5681,14 +5683,25 @@ pub struct WorldData {
     /// Included for formal correctness, although used only below the block level.
     external_event_buf: Cell<Vec<EventBox>>,
 }
-/// Reuse storage for private row replacements and transfer packing inside this executing block.
+/// Reuse storage for private row replacements, transfer packing and events inside this block.
 /// Neither the immutable World nor a captured or published block owns this workspace.
 #[derive(Default)]
 struct QuantityJournalScratch {
     balances: mv::storage::ValueScratch<AssetId, AssetValue>,
     definitions: mv::storage::ValueScratch<AssetDefinitionId, AssetDefinition>,
     transfer_digest: crate::fastpq::PoseidonDigestScratch,
+    events: TransactionEventScratch,
 }
+
+/// Only empty vectors return here. A discarded or unwinding child drops its own buffers.
+#[derive(Default)]
+struct TransactionEventScratch {
+    external: Vec<EventBox>,
+    internal: Vec<SharedDataEvent>,
+}
+
+// Cover a transfer, destination creation and fee events without retaining a large batch.
+const MAX_RETAINED_EVENT_CAPACITY: usize = 8;
 
 /// One World execution owner, including joint release of every field writer.
 pub struct WorldBlock<'world> {
@@ -8939,6 +8952,8 @@ pub struct WorldTransaction<'block, 'world> {
     /// Data events buffered during a single execution step
     /// -- either the initial step (transaction or time trigger) or a subsequent step (data trigger).
     pub(crate) internal_event_buf: Vec<SharedDataEvent>,
+    /// Block-local destination for empty event backing after successful application.
+    event_scratch: &'block mut TransactionEventScratch,
 }
 /// Test-seeding handle that keeps governance-lock expiry buckets synchronized.
 pub struct GovernanceLocksMutForTesting<'transaction, 'block, 'world> {
@@ -27574,6 +27589,7 @@ impl WorldTransaction<'_, '_> {
             consensus_evidence: _,
             external_event_sink: _,
             external_event_buf: _,
+            event_scratch: _,
             merge_hint_roots: _,
             merge_global_state_root: _,
             sccp_parameters: _,
@@ -27985,6 +28001,16 @@ impl WorldTransaction<'_, '_> {
         self.consensus_schedule.apply();
         self.state_accumulator.apply();
         self.parameters.apply();
+        // The append moved every external event to the block. Only reuse the
+        // internal vector if trigger dispatch already consumed all its events.
+        if self.external_event_buf.capacity() <= MAX_RETAINED_EVENT_CAPACITY {
+            self.event_scratch.external = self.external_event_buf;
+        }
+        if self.internal_event_buf.is_empty()
+            && self.internal_event_buf.capacity() <= MAX_RETAINED_EVENT_CAPACITY
+        {
+            self.event_scratch.internal = self.internal_event_buf;
+        }
     }
     /// Get `Domain` with an ability to modify it.
     ///
@@ -29035,6 +29061,36 @@ impl State {
     /// The shared handle does not create another Kura instance or publication authority.
     pub(crate) fn kura_handle(&self) -> Arc<Kura> {
         Arc::clone(&self.kura)
+    }
+    /// Match an active service route from a single published generation.
+    ///
+    /// Host routing only needs the deployment and revision tables. Pin both
+    /// before inspecting either so a rollout cannot mix two generations. The
+    /// predicate runs only after a stable capture, once per candidate at most.
+    pub fn any_active_soracloud_route(
+        &self,
+        matches: impl Fn(&iroha_data_model::soracloud::SoraRouteTargetV1) -> bool,
+    ) -> bool {
+        let (deployments, revisions) = loop {
+            let before = self.state_view_generation();
+            if before.is_multiple_of(2) {
+                let deployments = self.world.soracloud_service_deployments.view();
+                let revisions = self.world.soracloud_service_revisions.view();
+                if is_stable_state_view_generation(before, self.state_view_generation()) {
+                    break (deployments, revisions);
+                }
+            }
+            std::thread::yield_now();
+        };
+        deployments.iter().any(|(service_id, deployment)| {
+            revisions
+                .get(&(
+                    service_id.to_string(),
+                    deployment.current_service_version.clone(),
+                ))
+                .and_then(|bundle| bundle.service.route.as_ref())
+                .is_some_and(&matches)
+        })
     }
     /// Install or clear the node-local Soracloud runtime handle.
     pub fn set_soracloud_runtime(
@@ -42977,6 +43033,25 @@ mod state_view_lock_tests {
         time::Duration,
     };
     #[test]
+    fn soracloud_route_lookup_skips_unrelated_header_writer() {
+        let state = State::new_for_testing(
+            World::default(),
+            Kura::blank_kura_for_testing(),
+            crate::query::store::LiveQueryStore::start_test(),
+        );
+        thread::scope(|scope| {
+            state.with_held_header_for_reader_test(|_| {
+                let (tx, rx) = mpsc::channel();
+                let state = &state;
+                scope.spawn(move || {
+                    let found = state.any_active_soracloud_route(|_| panic!("no deployments"));
+                    let _ = tx.send(found);
+                });
+                assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(false));
+            });
+        });
+    }
+    #[test]
     fn state_view_waits_for_active_view_generation() {
         let kura = Kura::blank_kura_for_testing();
         let query = crate::query::store::LiveQueryStore::start_test();
@@ -46342,6 +46417,21 @@ impl StateTransaction<'_, '_> {
             ));
         }
         self.pending_axt_envelopes.push(record);
+        Ok(())
+    }
+    /// Stage an invocation's completions as a unit. Preserve the earlier
+    /// invocations in this transaction if a later envelope fails admission.
+    pub(crate) fn record_axt_envelopes(
+        &mut self,
+        records: impl IntoIterator<Item = AxtEnvelopeRecord>,
+    ) -> Result<(), Error> {
+        let start = self.pending_axt_envelopes.len();
+        for record in records {
+            if let Err(error) = self.record_axt_envelope(record) {
+                self.pending_axt_envelopes.truncate(start);
+                return Err(error);
+            }
+        }
         Ok(())
     }
     /// Stage one correlated native independent-batch leg outcome for block persistence.

@@ -2093,17 +2093,13 @@ async fn retained_catalog_recovery(
     runtime: &mut Runtime<'_>,
     prepared: &prepare::Prepared,
     peer_configs: &[PathBuf],
+    paid: super::runtime_catalog_transition::real_custody::paid::Deployment,
 ) -> Result<()> {
     use super::runtime_catalog_transition::real_custody::{
         CatalogScenario, replayed_complete_history,
     };
-    let mut scenario = CatalogScenario::begin(catalog_fixture(
-        prepared,
-        peer_configs,
-        runtime.clients,
-        runtime.api,
-    )?)
-    .await?;
+    let fixture = catalog_fixture(prepared, peer_configs, runtime.clients, runtime.api)?;
+    let mut scenario = CatalogScenario::begin(fixture, paid).await?;
     let replay_height = scenario.replay_height();
     let restart_deadline = Instant::now() + FUNCTIONAL_FINALITY_TIMEOUT;
     runtime.peers.stop(restart_deadline).await?;
@@ -2463,7 +2459,7 @@ async fn run_fresh_custody_bootstrap() -> Result<()> {
         // The first paid catalog transaction executes at the required pulse.
         // Its bounded initial observation must remain pending without providers; recovery
         // resumes the same signed transaction and native dispatch claim.
-        let catalog_entrypoint_hash = super::dataspace_deploy_cli::run_paid_deployment(super::dataspace_deploy_cli::PaidDeploymentFixture {
+        let paid = super::dataspace_deploy_cli::run_paid_deployment(super::dataspace_deploy_cli::PaidDeploymentFixture {
             binary: &cli, build_identity, config: &directory.join("deployment-owner.toml"),
             owner_key: &directory.join("runtime/deployment-owner.private_key"),
             parent_origin: &parent_origin, parent_root_der: &parent_root_der,
@@ -2509,10 +2505,11 @@ async fn run_fresh_custody_bootstrap() -> Result<()> {
             // The CLI must still authenticate the retained catalog on all four peers.
             Ok(())
         }).await?;
+        let catalog_entrypoint_hash = paid.phases[0].hash_as_entrypoint();
         {
             let mut runtime = Runtime { directory, daemon: &daemon, roster: &prepared.roster,
                 api, clients: &clients, peers: &mut peers, run: 2 };
-            retained_catalog_recovery(&mut runtime, &prepared, &peer_configs).await?;
+            retained_catalog_recovery(&mut runtime, &prepared, &peer_configs, paid).await?;
             both_public_sequences(&mut runtime, &peer_configs, &prepared.routed_client).await?;
         }
         let installed: beacon::FinalizedGlobalThresholdBeaconKeySessionRecordV1 =

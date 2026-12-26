@@ -280,7 +280,7 @@ fn payload_without_leading_padding(
 const TYPE_NAME_SCHEMA_HASH_DOMAIN: &[u8] = b"norito:v1:type-name\0";
 #[cfg(feature = "schema-structural")]
 const STRUCTURAL_SCHEMA_HASH_DOMAIN: &[u8] = b"norito:v1:structural-schema\0";
-/// Header flags stored in the final padding byte.
+/// Layout flags stored in the last byte of the 40-byte header.
 pub mod header_flags {
     /// Compact varint lengths are used for per-field/element length prefixes (including string/blob
     /// lengths). Does not affect the fixed u64 sequence count header.
@@ -557,14 +557,14 @@ pub fn varint_len_prefix_len(value: usize) -> usize {
 #[inline]
 /// Return the set of Norito header layout flags supported by this build.
 ///
-/// Only [`header_flags::COMPACT_LEN`] may be set in a v1 header. A flag byte of
-/// `0x00` selects fixed-width (8-byte) per-value length prefixes; every other
-/// bit is reserved, rejected by decoders and never emitted.
+/// Minor 0 allows [`header_flags::COMPACT_LEN`] or zero (fixed-width lengths).
+/// Minor 1 requires zero flags. Use [`WireLayout::from_header`] to validate
+/// the complete minor version and flags combination.
 pub const fn supported_header_flags() -> u8 {
     header_flags::COMPACT_LEN
 }
 #[inline]
-/// Validate that a Norito header flag byte uses only supported v1 layout bits.
+/// Validate the flags of a minor-0 Norito header.
 pub fn validate_header_flags(flags: u8) -> Result<(), Error> {
     if flags & !supported_header_flags() != 0 {
         return Err(Error::UnsupportedFeature("layout flag"));
@@ -573,9 +573,8 @@ pub fn validate_header_flags(flags: u8) -> Result<(), Error> {
 }
 /// Return the default v1 encode layout flags.
 ///
-/// The v1 minor byte remains fixed at [`VERSION_MINOR`]; payloads advertise layout selections
-/// through header flags. Compact per-value lengths are the default because they reduce wire size
-/// without changing collection offsets or sequence length headers.
+/// The default layout uses compact per-value lengths and fixed-width sequence
+/// counts. Dense frames select [`VERSION_MINOR_DENSE`] separately.
 #[inline]
 pub const fn default_encode_flags() -> u8 {
     header_flags::COMPACT_LEN
@@ -2054,8 +2053,9 @@ fn current_decode_flags_effective() -> Option<u8> {
 }
 /// Return the currently effective decode flags, if any.
 ///
-/// When a Norito header is being decoded this reflects the stored flag set.
-/// Otherwise it falls back to any explicitly configured `DecodeFlagsGuard`.
+/// An explicit [`DecodeFlagsGuard`] takes precedence over the payload context.
+/// Dense frames use [`WireLayout::Dense`]'s context code, even though their
+/// header flag byte is zero.
 pub fn effective_decode_flags() -> Option<u8> {
     current_decode_flags_effective()
 }
@@ -3673,10 +3673,8 @@ pub const VERSION_MAJOR: u8 = 0;
 /// Empty V1 layout-flag set, used by fixtures that intentionally disable all
 /// optional layouts.
 pub const V1_LAYOUT_FLAGS: u8 = 0;
-/// Current minor version of the format.
-///
-/// This stays `0` for v1. Header flags carry all active layout selections for a
-/// payload, including the compact-length default.
+/// Minor version used by the fixed and compact layouts.
+/// The header flags distinguish these two encodings.
 pub const VERSION_MINOR: u8 = 0;
 /// Minor version that declares the dense layout ([`WireLayout::Dense`]).
 ///
@@ -4110,7 +4108,7 @@ pub struct Header {
     pub length: u64,
     /// CRC64 checksum of the payload.
     pub checksum: u64,
-    /// Feature flags (stored in the final padding byte).
+    /// Layout flags in the final header byte, before any alignment padding.
     pub flags: u8,
 }
 impl Header {
@@ -4227,7 +4225,7 @@ impl Header {
         w.write_all(&[self.compression as u8])?;
         w.write_all(&self.length.to_le_bytes())?;
         w.write_all(&self.checksum.to_le_bytes())?;
-        w.write_all(&[self.flags])?; // flags in padding byte
+        w.write_all(&[self.flags])?;
         Ok(())
     }
     /// Emit the finalized header and the exact padding of its typed payload.
@@ -4740,7 +4738,7 @@ impl<'a, T> ArchivedFrame<'a, T> {
     pub fn bytes(&self) -> &'a [u8] {
         self.payload
     }
-    /// The header's layout flags.
+    /// The frame's [`WireLayout::code`], including the dense layout distinction.
     #[inline]
     pub fn flags(&self) -> u8 {
         self.flags
@@ -4812,7 +4810,7 @@ impl<T> ArchivedBox<T> {
     pub fn bytes(&self) -> &[u8] {
         &self.buffer
     }
-    /// The header's layout flags.
+    /// The frame's [`WireLayout::code`], including the dense layout distinction.
     #[inline]
     pub fn flags(&self) -> u8 {
         self.flags
@@ -6325,10 +6323,11 @@ impl Write for FixedCapacityVecWriter<'_> {
         Ok(())
     }
 }
-/// Frame a bare payload with a Norito header and explicitly supplied layout flags.
+/// Frame a bare payload using its explicitly supplied [`WireLayout::code`].
 ///
-/// The caller supplies the flags of the payload's one declared encoding. This
-/// helper does not infer them from ambient state or validate the payload's fields.
+/// Pass the layout code returned by [`crate::codec::encode_with_header_flags`].
+/// A dense code writes minor 1 and zero flags. This helper does not infer the
+/// layout from ambient state or validate the payload's fields.
 pub fn frame_bare_with_header_flags<T: NoritoSerialize>(
     payload: &[u8],
     flags: u8,
@@ -6778,7 +6777,7 @@ impl<'a> ArchiveView<'a> {
     pub fn as_bytes(&self) -> &'a [u8] {
         self.bytes
     }
-    /// Expose header layout flags.
+    /// Return the frame's [`WireLayout::code`], including the dense layout distinction.
     pub fn flags(&self) -> u8 {
         self.flags
     }

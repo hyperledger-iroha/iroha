@@ -1,5 +1,6 @@
 import Amx.Coordinator
 import Iroha.Isi.Amx.Backing
+import Iroha.Isi.Amx.Balances
 
 /-! Safety at different times and conditional settlement of a finite group of Yes escrows.
 Delivery is an attempt to execute Settle. Its certificate, transcript, fees and
@@ -12,6 +13,15 @@ checked custody transfer are explicit inputs to progress. -/
 -- Rust: crates/iroha_data_model/src/sumeragi_amx/native.rs::pub fn validate(
 -- Rust: crates/iroha_data_model/src/sumeragi_amx/participant.rs::pub fn entry(
 -- Rust: crates/iroha_core/src/sumeragi/amx/native.rs::fn execute_prepare_with_transfer(
+-- Rust: crates/iroha_core/src/retail_fee/amx.rs::pub(crate) fn native_amx_leg_supported(
+-- Rust: crates/iroha_core/src/retail_fee/amx.rs::pub(crate) fn native_amx_funding_amount(
+-- Rust: crates/iroha_core/src/retail_fee/amx.rs::pub(crate) fn admit_native_amx_fee(
+-- Rust: crates/iroha_core/src/retail_fee/amx.rs::pub(crate) fn payment_asset(
+-- Rust: crates/iroha_core/src/retail_fee/amx.rs::pub(crate) fn pending_native_amx_fees(
+-- Rust: crates/iroha_core/src/retail_fee/amx.rs::pub(super) fn pending_assessments(
+-- Rust: crates/iroha_core/src/sumeragi/amx/native.rs::pub fn retained_account(
+-- Rust: crates/iroha_core/src/retail_fee/amx.rs::pub(crate) fn commit_native_amx_payment(
+-- Rust: crates/iroha_core/src/retail_fee/amx.rs::fn collect_after_delivery(
 -- Rust: crates/iroha_core/src/smartcontracts/isi/asset.rs::pub(crate) fn admit_native_amx_delivery(
 -- Rust: crates/iroha_core/src/smartcontracts/isi/asset.rs::fn ensure_numeric_asset_holding_limit(
 -- Rust: crates/iroha_data_model/src/sumeragi_amx/participant.rs::fn prepare<E: AmxEscrow>(
@@ -83,12 +93,13 @@ scope and strict key ordering. We model the ordered scan on the supplied sequenc
 private def scan (effects : TransferLeg → Nat) : List Escrow → List PEntry → Bool
   | [], [] => true
   | s :: xs, e :: es =>
-    escrowBinding s == voteBinding e && s.effects == effects s.leg && scan effects xs es
+    escrowBinding s == voteBinding e && s.effects == effects s.leg &&
+      s.leg.assessmentMatches && scan effects xs es
   | _, _ => false
 
 private theorem scan_iff (effects : TransferLeg → Nat) (xs : List Escrow) (es : List PEntry) :
     scan effects xs es = true ↔ xs.map escrowBinding = es.map voteBinding ∧
-      ∀ s ∈ xs, s.effects = effects s.leg := by
+      ∀ s ∈ xs, s.effects = effects s.leg ∧ s.leg.assessmentMatches = true := by
   induction xs generalizing es with
   | nil => cases es <;> simp [scan]
   | cons s xs ih => cases es <;> simp [scan, ih, and_assoc, and_left_comm, and_comm]
@@ -101,7 +112,7 @@ bindings agree on transaction, effect and outcome, and each effect binds its ful
 theorem validate_iff (effects : TransferLeg → Nat) (p : Participant) (xs : List Escrow) :
     validate effects p xs = true ↔ p.prepared.length ≤ maxPending ∧
       xs.map escrowBinding = (yesRows p).map voteBinding ∧
-      ∀ s ∈ xs, s.effects = effects s.leg := by
+      ∀ s ∈ xs, s.effects = effects s.leg ∧ s.leg.assessmentMatches = true := by
   simp only [validate, Bool.and_eq_true, decide_eq_true_eq, scan_iff]
 
 /-- Exact resident count for a published candidate or restored snapshot. -/
@@ -187,11 +198,15 @@ theorem Trace.closed_later (r : Trace A c) (inj : ∀ a b, c.txId a = c.txId b �
 
 /-- The fee transfers can be paid, the transcript can be recorded, and the custody
 debit and destination credit can be posted. -/
-def MovementReady (ctx : PCtx A) (w : World (PState A)) (move : Move) : Prop :=
+def MovementReady (ctx : PCtx A) (w : World (PState A)) (s : Escrow) (o : Outcome) : Prop :=
+  let move := releaseMove s o
   let fees := ctx.kernel.charges w.fam.asset w.ledger move
   ∃ charged posted, replay (fees.1.map moveEvent) w.ledger = .ok charged ∧ move.2.2 ≠ 0 ∧
     ctx.kernel.transcript false fees.2 move = true ∧
-    charged.move move.1 move.2.1 move.2.2 = .ok posted
+    charged.move move.1 move.2.1 move.2.2 = .ok posted ∧
+    (∃ a, collectPayment ctx s o (ctx.kernel.apply false fees.2 move) = some a) ∧
+    ((feeMove s o).2.2 ≠ 0 → (feeMove s o).2.1.account ≠ s.custody ∧
+      ∃ paid, posted.move (feeMove s o).1 (feeMove s o).2.1 (feeMove s o).2.2 = .ok paid)
 
 /-- Applied result of a submitted settlement attempt. Rejected transactions leave the
 private root's ledger and escrow at the state preceding this instruction. -/
@@ -208,7 +223,7 @@ structure Ready (ctx : PCtx A) (args : SettleArgs) (w : World (PState A)) (d : D
   checks : Settles ctx args w p d
   escrow : p.escrow d.tx = some s
   matched : escrowMatches ctx p d.tx s = true
-  movement : MovementReady ctx w (releaseMove s d.outcome)
+  movement : MovementReady ctx w s d.outcome
 
 /-- Executing a ready attempt closes this particular escrow in the original handler model. -/
 theorem ready_closes {ctx : PCtx A} {args : SettleArgs} {w : World (PState A)} {d p s}
@@ -222,9 +237,11 @@ theorem ready_closes {ctx : PCtx A} {args : SettleArgs} {w : World (PState A)} {
       (show (p.entry d.tx).any (fun e => e.vote == some s.effects) = true from
         (Bool.and_eq_true_iff.mp matched).2)
   have yes : closes p d.tx = true := by simp [closes, he, hv]
-  obtain ⟨charged, posted, fees, nonzero, transcript, movement⟩ := funds
+  obtain ⟨charged, posted, fees, nonzero, transcript, movement, ⟨asset, receipt⟩, payment⟩ := funds
+  obtain ⟨l, hl⟩ := fee_posted_of_ready payment
   have released : ∃ m, Released ctx p d w m :=
-    ⟨_, .inr ⟨yes, s, es, matched, charged, posted, fees, nonzero, rfl, transcript, movement, rfl⟩⟩
+    ⟨_, .inr ⟨yes, s, es, matched, _, ⟨charged, posted, fees, nonzero, rfl, transcript,
+      movement, rfl⟩, asset, l, receipt, hl, rfl⟩⟩
   obtain ⟨m, released⟩ := released
   have ok := (settle_ok (u := ())).2 ⟨p, d, m, checks, released, rfl⟩
   simp only [attempt, ok, escrowsOf, settledState, Option.elim_some, settledNext,

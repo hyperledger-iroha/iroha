@@ -280,6 +280,26 @@ fn push_with_lane_with_state_rejects_unresolved_route() {
     }
 }
 #[test]
+fn contains_pending_hash_miss_skips_state_view() {
+    let state = State::new(
+        world_with_test_domains(),
+        Kura::blank_kura_for_testing(),
+        LiveQueryStore::start_test(),
+    );
+    let (_time_handle, time_source) = TimeSource::new_mock(Duration::default());
+    let queue = Queue::test(config_factory(), &time_source);
+    let hash = accepted_tx_by_someone(&time_source).hash_as_entrypoint();
+    let (reached_tx, reached_rx) = std::sync::mpsc::sync_channel(1);
+    *queue.pending_hash_state_view_handoff.lock() = Some(reached_tx);
+
+    assert!(!queue.contains_pending_hash(hash, &state));
+    assert_eq!(
+        reached_rx.try_recv(),
+        Err(std::sync::mpsc::TryRecvError::Empty),
+        "a missing resident should not reach the State view boundary"
+    );
+}
+#[test]
 fn contains_pending_hash_ignores_committed_entries() {
     let kura = Kura::blank_kura_for_testing();
     let query_handle = LiveQueryStore::start_test();

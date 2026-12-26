@@ -65,12 +65,56 @@ fn leg(source: AccountId, destination: AccountId, amount: Quantity) -> AmxTransf
             AssetBalanceScope::Dataspace(DataSpaceId::new(u64::MAX)),
         ),
         destination,
+        retail_assessment: None,
         amount,
     }
 }
 /// The completed leg's retained graph: the amount's digits.
 fn exact_retained(leg: &AmxTransferLegV1) -> usize {
     leg.amount.admission_clone_layout().unwrap().size()
+}
+
+#[test]
+fn funded_native_leg_preserves_the_exact_assessment_in_the_effects_commitment() {
+    let ordinary = leg(single(1), single(3), Quantity::from(17_u32));
+    let mut reviewed = ordinary.clone();
+    reviewed.retail_assessment = Some(RetailFeeAssessmentV1 {
+        account_id: ordinary.source.account().clone(),
+        retail_enrolled: true,
+        billing_month_start_ms: 1_793_451_600_000,
+        policy_revision: 3,
+        payments_used_before: 12,
+        qualifying_payments: 1,
+        fee_minor: 7,
+        state_commitment: [7; 32],
+        intent_hash: [8; 32],
+        expires_at_ms: 1_793_451_630_000,
+    });
+    let bytes = norito::encode_canonical(&reviewed).unwrap();
+    let pool = AllocationBudget::new(exact_retained(&reviewed) + controls());
+    let decoded = OneShotLegDecode::new(&bytes, &pool).try_decode().unwrap();
+    assert_eq!(decoded.canonical(), &reviewed);
+    assert_eq!(
+        norito::decode_canonical::<AmxTransferLegV1>(&bytes).unwrap(),
+        reviewed
+    );
+    let json = norito::json::to_json(&reviewed).unwrap();
+    assert_eq!(
+        norito::json::from_str::<AmxTransferLegV1>(&json).unwrap(),
+        reviewed
+    );
+    let effects = crate::sumeragi_amx::native_transfer_effects_hash(&reviewed).unwrap();
+    assert_ne!(
+        effects,
+        crate::sumeragi_amx::native_transfer_effects_hash(&ordinary).unwrap()
+    );
+    reviewed.retail_assessment.as_mut().unwrap().fee_minor += 1;
+    assert_ne!(
+        effects,
+        crate::sumeragi_amx::native_transfer_effects_hash(&reviewed).unwrap()
+    );
+    drop(decoded);
+    assert_eq!(pool.reserved_bytes(), 0);
 }
 fn controls() -> usize {
     PreparedDecodeWorkspace::allocation_layouts()
@@ -214,6 +258,9 @@ fn replace_amount(frame: &[u8], scale: u32) -> Vec<u8> {
         let mut offset = 0;
         let _source = ncore::framed_field::<AssetId>(view.as_bytes(), &mut offset).unwrap();
         let _destination = ncore::framed_field::<AccountId>(view.as_bytes(), &mut offset).unwrap();
+        let _assessment =
+            ncore::framed_field::<Option<RetailFeeAssessmentV1>>(view.as_bytes(), &mut offset)
+                .unwrap();
         let amount_start = offset;
         let amount = ncore::framed_field::<Quantity>(view.as_bytes(), &mut offset).unwrap();
         let mut amount_offset = 0;

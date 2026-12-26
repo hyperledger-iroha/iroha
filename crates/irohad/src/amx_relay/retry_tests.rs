@@ -374,6 +374,160 @@ async fn relay_replacement_bound_exhaustion_never_claims_delivery() {
 }
 
 #[tokio::test]
+async fn validated_backpressure_preserves_signed_custody_and_prior_ambiguity_on_restart() {
+    use iroha::workflow::contract::MAX_DISPATCHES_PER_IDENTITY_V1;
+
+    // Exercise the real relay adapter and file workflow. Only the transport
+    // response is scripted. The one admitted send still needs a native proof.
+    struct Transport {
+        account: Arc<Account>,
+        response: DispatchOutcome,
+        calls: AtomicUsize,
+    }
+    impl WorkflowLedger for Transport {
+        fn dispatch<'a>(
+            &'a self,
+            bytes: &'a [u8],
+            identity: &'a TransactionIdentityV1,
+        ) -> WorkflowFuture<'a, DispatchOutcome> {
+            Box::pin(async move {
+                assert_eq!(self.account.identify(bytes).unwrap(), *identity);
+                assert_eq!(self.calls.fetch_add(1, Ordering::Relaxed), 0);
+                self.response.clone()
+            })
+        }
+        fn committed_outcome<'a>(
+            &'a self,
+            _: &'a TransactionIdentityV1,
+        ) -> WorkflowFuture<'a, CommittedOutcome> {
+            panic!("transport cannot confirm delivery")
+        }
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let (mut ledger, account, digest) = retry_fixture(&[false], None);
+    let identity = account.identities[0];
+    let signed = account.transactions[0].encode_wire_v1().unwrap();
+    let driver = ReauthenticatedDriver {
+        payload: Mutex::new(Some(
+            norito::encode_canonical(account.transactions[0].payload()).unwrap(),
+        )),
+        ordinal: 1,
+    };
+    let plan = WorkflowPlanV1 {
+        kind: WorkflowKindV1::AmxRelay,
+        instance: "backpressure".into(),
+        driver: super::super::driver_identity(),
+        request_context_digest: *digest.as_ref(),
+        steps: vec![StepDescriptorV1::transaction("relay", *digest.as_ref())],
+    };
+    let refusals = MAX_DISPATCHES_PER_IDENTITY_V1 + 1;
+    // Lose a response after repeated deferral. Another definite deferral
+    // cannot undo the possible admission. A read-only turn must not resend.
+    for turn in 0..=refusals + 3 {
+        let admit = turn == refusals + 3;
+        let read_only = turn == refusals + 2;
+        let transport = Arc::new(Transport {
+            account: account.clone(),
+            response: if turn == refusals {
+                DispatchOutcome::Ambiguous {
+                    detail: "response lost".into(),
+                }
+            } else {
+                DispatchOutcome::NotAdmitted {
+                    code: WorkflowErrorCode::LocalResourceUnavailable,
+                    detail: "validated queue backpressure".into(),
+                }
+            },
+            calls: AtomicUsize::new(0),
+        });
+        ledger.dispatch = if admit {
+            account.clone()
+        } else {
+            transport.clone()
+        };
+        ledger.custody = ledger.custody.reopen_for_test();
+        ledger.begin_test_observation(digest, None).unwrap();
+        let current = Arc::new(ledger.clone());
+        let storage =
+            Arc::new(FileWorkflowStorage::open_or_create(directory.path().join("relay")).unwrap());
+        let handle = WorkflowEngine::new(
+            storage.clone(),
+            Arc::new(RelayAccount {
+                account: account.clone(),
+                ledger: current.clone(),
+            }),
+            current,
+            Arc::new(Clock::default()),
+        )
+        .workflow(plan.clone())
+        .unwrap();
+        let result = handle
+            .run(
+                &driver,
+                &WorkflowRunOptions {
+                    observation_timeout: Duration::ZERO,
+                    poll_interval: Duration::from_millis(1),
+                    retransmit_identical_bytes: turn > refusals && !read_only,
+                    retry_rejected_step: false,
+                },
+            )
+            .await;
+        assert_eq!(account.signs.load(Ordering::Relaxed), 1);
+        assert_eq!(account.sent.load(Ordering::Relaxed), usize::from(admit));
+        assert_eq!(
+            transport.calls.load(Ordering::Relaxed),
+            usize::from(!admit && !read_only)
+        );
+        let journal =
+            WorkflowJournalV1::decode_record(&storage.load(&handle.id()).unwrap().unwrap())
+                .unwrap();
+        let operation = journal.steps[0].transaction.as_ref().unwrap();
+        assert_eq!(operation.attempts.len(), 1);
+        let attempt = &operation.attempts[0];
+        assert_eq!(attempt.identity, Some(identity));
+        if admit {
+            assert_eq!(result.unwrap().partial_completion.confirmed_steps, [0]);
+            assert_eq!(
+                (attempt.dispatch_ordinal, attempt.possible_admissions),
+                (3, 2)
+            );
+            assert_eq!(attempt.evidence.as_ref().unwrap().block_height, Some(2));
+            break;
+        }
+        let error = result.unwrap_err();
+        assert_eq!(operation.signed_transaction.as_ref(), Some(&signed));
+        assert!(attempt.evidence.is_none());
+        let saved = ledger
+            .custody
+            .load(&Slot::Pending(ledger.carrier_key().unwrap()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.progress, Progress::SignedCarrier { identity });
+        if turn < refusals {
+            assert_eq!(
+                operation.state,
+                TransactionStateV1::Signed,
+                "validated backpressure must retain a never-admitted signed carrier"
+            );
+            assert_eq!(error.code, WorkflowErrorCode::LocalResourceUnavailable);
+            assert_eq!(
+                (attempt.dispatch_ordinal, attempt.possible_admissions),
+                (0, 0)
+            );
+        } else {
+            assert_eq!(operation.state, TransactionStateV1::OutcomeUnknown);
+            assert_eq!(error.code, WorkflowErrorCode::SubmissionOutcomeUnknown);
+            assert_eq!(
+                attempt.dispatch_ordinal,
+                if turn == refusals { 1 } else { 2 }
+            );
+            assert_eq!(attempt.possible_admissions, 1);
+        }
+    }
+}
+
+#[tokio::test]
 async fn relay_reopens_each_durable_workflow_boundary_with_one_exact_effect() {
     use TransactionStateV1 as S;
     const CHILD: &str = "IROHA_TEST_AMX_RELAY_CRASH_CUT";

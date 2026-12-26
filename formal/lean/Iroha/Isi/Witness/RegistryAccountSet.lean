@@ -17,7 +17,8 @@ def retailCodec : Codec :=
 
 def retailTables : Tables :=
   ⟨0, 0, retailCodec, fun _ => none, fun _ => none, none, fun _ => false, fun _ => .absent, .absent,
-   fun _ => .absent, fun _ => .absent, fun _ => .absent, ⟨.absent, fun _ => .absent⟩⟩
+   fun _ => .absent, fun _ => .absent, fun _ => .absent, ⟨.absent, fun _ => .absent⟩,
+   ⟨none, fun _ => false, fun _ => 0⟩⟩
 
 def retailAcctWorld : World Retail.State :=
   ⟨aliceLedger, emptyAuthz, ⟨⟨⟨5, 3, none⟩, fun _ _ => none⟩, retailTables⟩⟩

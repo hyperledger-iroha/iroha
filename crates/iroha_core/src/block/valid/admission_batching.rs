@@ -1027,6 +1027,79 @@ fn assert_same_metadata_and_hits(state: &Arc<State>, block: &SignedBlock, hits: 
 }
 
 #[test]
+fn signed_duplicate_detection_compares_envelopes_across_prepared_owners() {
+    let (state, authority, signer, txs) = evidence_fixture();
+    let block = presigned_block_with_creation_after_txs(&signer, txs.clone());
+    assert!(validate_admission(&block, &state, &authority).is_ok());
+    for idx in [0, 3, 6] {
+        let mut repeated = txs.clone();
+        repeated.push(txs[idx].clone());
+        let block = presigned_block_with_creation_after_txs(&signer, repeated);
+        assert!(matches!(
+            validate_admission(&block, &state, &authority),
+            Err(BlockValidationError::DuplicateTransactions)
+        ));
+    }
+}
+
+#[test]
+fn ed25519_windows_keep_group_boundaries_across_held_and_refused_inputs() {
+    use crate::tx::{BatchGate, PreparedSigned, SignatureCheck};
+
+    let (state, _, _, txs) = evidence_fixture();
+    let parameters = state.transaction_admission_parameters();
+    let gate = BatchGate {
+        expected_network_id: state.network_id_ref(),
+        max_clock_drift: parameters.sumeragi().max_clock_drift(),
+        limits: parameters.transaction(),
+        admission_policy: Some(parameters.require_crypto_policy().unwrap()),
+        now: txs
+            .iter()
+            .map(SignedTransaction::creation_time)
+            .max()
+            .unwrap(),
+    };
+    let wrong = checked_random_keypair();
+    let forged = crate::unit_test_support::forged_witness_transaction(&txs[0], &wrong);
+    let mut bad = txs[1].clone();
+    bad.set_signature(txs[2].signature().clone());
+    // With 1,022 good inputs before two skips, the sixteenth group
+    // of 64 spans the staging window boundary and ends at slot 1,025.
+    let mut inputs: Vec<_> = txs.iter().cycle().take(1_029).collect();
+    inputs[1_023] = &forged;
+    inputs[1_024] = &bad;
+    let workers = state.pipeline_parallelism().pool().unwrap();
+    let check = |pool| {
+        let prepared: Vec<_> = inputs
+            .iter()
+            .enumerate()
+            .map(|(idx, tx)| crate::block::PreparedBlockTransaction {
+                signed: (idx != 1_022).then(|| PreparedSigned::frame(tx)),
+                equation: None,
+            })
+            .collect();
+        let mut verdicts = vec![None; inputs.len()];
+        ValidBlock::verify_ed25519_groups(&inputs, &prepared, 64, pool, &gate, &mut verdicts);
+        for (idx, verdict) in verdicts.iter().enumerate() {
+            match idx {
+                1_024 => assert!(matches!(verdict, Some(SignatureCheck::Failed(_)))),
+                960..=1_023 | 1_025 => assert!(verdict.is_none(), "slot {idx}"),
+                _ => assert!(
+                    matches!(verdict, Some(SignatureCheck::Verified(receipt))
+                    if receipt.envelope() == crate::tx::StatelessValidationCacheKey::new(inputs[idx])),
+                    "slot {idx}"
+                ),
+            }
+        }
+    };
+    check(None);
+    check(Some(&workers));
+    norito::with_decode_limits_scope(norito::canonical_decode_limits(1 << 24), || {
+        check(Some(&workers))
+    });
+}
+
+#[test]
 fn grouped_equations_keep_original_slots_and_skip_existing_evidence() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -1736,20 +1809,28 @@ fn block_batches_spend_no_key_or_signature_work_on_refused_inputs() {
     for (limits, policy, over_limit, case) in ed_cases {
         let watch = Watch::new(&ed_authority);
         let mut verdicts = vec![None; 1];
-        ValidBlock::verify_ed25519_groups(
-            &[&ed_tx],
-            &rows(&ed_tx),
-            16,
-            None,
-            &crate::tx::BatchGate {
-                expected_network_id: &network,
-                max_clock_drift: Duration::ZERO,
-                limits,
-                admission_policy: Some(&policy),
-                now: ed_tx.creation_time(),
-            },
-            &mut verdicts,
-        );
+        let gate = crate::tx::BatchGate {
+            expected_network_id: &network,
+            max_clock_drift: Duration::ZERO,
+            limits,
+            admission_policy: Some(&policy),
+            now: ed_tx.creation_time(),
+        };
+        #[cfg(feature = "bls")]
+        {
+            ValidBlock::precheck_bls_transaction_signatures(
+                &[&ed_tx],
+                &rows(&ed_tx),
+                16,
+                &mut verdicts,
+                Default::default(),
+                iroha_model_base::topology::LaneId::SINGLE,
+                &gate,
+            );
+            assert!(verdicts[0].is_none());
+            assert_eq!(watch.work(), Work::default(), "BLS must skip {case}");
+        }
+        ValidBlock::verify_ed25519_groups(&[&ed_tx], &rows(&ed_tx), 16, None, &gate, &mut verdicts);
         if case == "Ed25519 admitted" {
             // The probe counts: the admitted input joins, decoded once and verified once.
             assert!(
@@ -1820,6 +1901,20 @@ fn block_batches_spend_no_key_or_signature_work_on_refused_inputs() {
         for (limits, policy, over_limit, case, cap) in cases {
             let watch = Watch::new(&authority);
             let mut verdicts = vec![None; 1];
+            let gate = crate::tx::BatchGate {
+                expected_network_id: &network,
+                max_clock_drift: Duration::ZERO,
+                limits,
+                admission_policy: Some(&policy),
+                now: tx.creation_time(),
+            };
+            ValidBlock::verify_ed25519_groups(&[&tx], &rows(&tx), 16, None, &gate, &mut verdicts);
+            assert!(verdicts[0].is_none());
+            assert_eq!(
+                watch.work(),
+                Work::default(),
+                "Ed25519 must skip {algorithm}"
+            );
             ValidBlock::precheck_bls_transaction_signatures(
                 &[&tx],
                 &rows(&tx),
@@ -1827,13 +1922,7 @@ fn block_batches_spend_no_key_or_signature_work_on_refused_inputs() {
                 &mut verdicts,
                 Default::default(),
                 iroha_model_base::topology::LaneId::SINGLE,
-                &crate::tx::BatchGate {
-                    expected_network_id: &network,
-                    max_clock_drift: Duration::ZERO,
-                    limits,
-                    admission_policy: Some(&policy),
-                    now: tx.creation_time(),
-                },
+                &gate,
             );
             if case == "batching disabled" {
                 assert!(verdicts[0].is_none(), "{algorithm} {case}");

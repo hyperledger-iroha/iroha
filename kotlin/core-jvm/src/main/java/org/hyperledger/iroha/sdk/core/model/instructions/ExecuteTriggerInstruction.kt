@@ -40,15 +40,9 @@ class ExecuteTriggerInstruction(
     companion object {
         @JvmStatic
         fun fromArguments(arguments: Map<String, String>): ExecuteTriggerInstruction {
-            val triggerId = requireArg(arguments, "trigger")
+            val triggerId = arguments.requiredArgument("trigger")
             val authority = arguments["authority"]
             return ExecuteTriggerInstruction(triggerId, authority)
-        }
-
-        private fun requireArg(arguments: Map<String, String>, key: String): String {
-            val value = arguments[key]
-            require(!value.isNullOrBlank()) { "Instruction argument '$key' is required" }
-            return value
         }
     }
 }

@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import math
 from itertools import repeat
-from operator import add, floordiv, mul
+from operator import add, floordiv
 from typing import Optional, Sequence, Tuple
 
 from ._numeric import NAN as _NAN
@@ -23,6 +23,36 @@ from ._numeric import ieee_div as _ieee_div
 from ._numeric import total_key as _total_key
 
 __all__ = ["Luma", "Rgb", "Homography", "Pose"]
+
+
+def _sample_luma(
+    data: bytes, width: int, last_x: float, last_y: float, x: float, y: float
+) -> float:
+    """Interpolate at pixel-edge coordinates with precomputed border limits."""
+    fx = x - 0.5
+    fy = y - 0.5
+    if fx != fx or fy != fy:
+        return _NAN
+    if fx < 0.0:
+        fx = 0.0
+    elif fx > last_x:
+        fx = last_x
+    if fy < 0.0:
+        fy = 0.0
+    elif fy > last_y:
+        fy = last_y
+    x0 = math.floor(fx)
+    y0 = math.floor(fy)
+    tx = fx - x0
+    ty = fy - y0
+    left = 1.0 - tx
+    # Repeat the border pixel when the next column or row is outside the image.
+    step = 1 if fx < last_x else 0
+    r0 = y0 * width + x0
+    r1 = r0 + width if fy < last_y else r0
+    top = data[r0] * left + data[r0 + step] * tx
+    bottom = data[r1] * left + data[r1 + step] * tx
+    return top * (1.0 - ty) + bottom * ty
 
 
 class Luma:
@@ -69,33 +99,9 @@ class Luma:
 
     def sample(self, x: float, y: float) -> float:
         """Bilinear sample at continuous pixel-edge coordinates, clamped to the border."""
-        w = self.width
-        fx = x - 0.5
-        fy = y - 0.5
-        if fx != fx or fy != fy:
-            return _NAN
-        wm1 = w - 1
-        hm1 = self.height - 1
-        if fx < 0.0:
-            fx = 0.0
-        elif fx > wm1:
-            fx = float(wm1)
-        if fy < 0.0:
-            fy = 0.0
-        elif fy > hm1:
-            fy = float(hm1)
-        x0 = int(fx)
-        y0 = int(fy)
-        x1 = x0 + 1 if x0 < wm1 else wm1
-        y1 = y0 + 1 if y0 < hm1 else hm1
-        tx = fx - x0
-        ty = fy - y0
-        data = self.data
-        r0 = y0 * w
-        r1 = y1 * w
-        top = data[r0 + x0] * (1.0 - tx) + data[r0 + x1] * tx
-        bottom = data[r1 + x0] * (1.0 - tx) + data[r1 + x1] * tx
-        return top * (1.0 - ty) + bottom * ty
+        return _sample_luma(
+            self.data, self.width, float(self.width - 1), float(self.height - 1), x, y
+        )
 
     def mirrored(self) -> "Luma":
         """The image flipped left to right (a front-camera preview)."""
@@ -149,6 +155,13 @@ class Luma:
         return f"Luma(width={self.width}, height={self.height})"
 
 
+def _rgb_luma(width: int, height: int, pixels: bytes, channels: int) -> Luma:
+    """Round Rec. 601 luma to the nearest byte, ignoring any alpha channel."""
+    rgb = zip(pixels[::channels], pixels[1::channels], pixels[2::channels], strict=False)
+    luma = bytes((299 * r + 587 * g + 114 * b + 500) // 1000 for r, g, b in rgb)
+    return Luma(width, height, luma)
+
+
 class Rgb:
     """An interleaved 8-bit RGB image."""
 
@@ -169,17 +182,7 @@ class Rgb:
 
     def to_luma(self) -> Luma:
         """Rec. 601 luma of the image: ``(299 R + 587 G + 114 B + 500) / 1000``."""
-        data = self.data
-        r = data[0::3]
-        g = data[1::3]
-        b = data[2::3]
-        weighted = map(
-            add,
-            map(add, map(mul, r, repeat(299)), map(mul, g, repeat(587))),
-            map(mul, b, repeat(114)),
-        )
-        luma = map(floordiv, map(add, weighted, repeat(500)), repeat(1000))
-        return Luma(self.width, self.height, bytes(luma))
+        return _rgb_luma(self.width, self.height, self.data, 3)
 
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, Rgb):

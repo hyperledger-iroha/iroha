@@ -147,6 +147,63 @@ fn both_credit_windows_fit_the_precharged_control_cells() {
     );
 }
 
+#[tokio::test]
+async fn enqueue_reuses_the_post_count_and_checks_grant_limits_before_encoding() {
+    let mut f = Fixture::new();
+    let (handle, mut receivers) = handles::test_peer_handle(1);
+    let payload = AdmissionFixture::Low(7);
+    let inner = norito::encode_canonical(&payload).unwrap().len();
+    let outer = run::materialized_data_message_wire_len(payload.clone()).unwrap();
+    assert_ne!(inner, outer);
+    handle.post(payload).unwrap();
+    let i = Class::Low.index();
+    let retained = receivers.classes[i].try_recv().unwrap();
+    assert_eq!(retained.payload_frame_len, inner);
+    let post_admission::Admission::Synthetic { low, .. } = &handle.post_admission else {
+        unreachable!()
+    };
+    assert_eq!(
+        low.retained_total(),
+        crate::frame_queue_charge(outer).unwrap()
+    );
+
+    f.stream.maximum[i] = inner - 1;
+    let (error, retained) = f.stream.enqueue(retained).unwrap_err();
+    assert!(matches!(error, Error::FrameTooLarge));
+    f.stream.maximum[i] = inner;
+    f.stream.caps = crate::network::TopicFrameCaps::uniform(inner - 1);
+    let (error, mut retained) = f.stream.enqueue(retained).unwrap_err();
+    assert!(matches!(error, Error::InboundTopicCapExceeded));
+
+    // A stale count must be caught by the actual write. Recounting in
+    // enqueue would silently replace this count and accept the post.
+    f.stream.caps = crate::network::TopicFrameCaps::uniform(inner);
+    retained.payload_frame_len -= 1;
+    let (error, mut retained) = f.stream.enqueue(retained).unwrap_err();
+    assert!(matches!(error, Error::Format));
+    retained.payload_frame_len = inner;
+    assert!(f.stream.enqueue(retained).is_ok());
+    assert!(f.stream.step().await.unwrap().is_none());
+    let request = f.read_control_record().await;
+    assert_eq!(request.sequence, 1);
+    assert_eq!(request.plaintext, inner as u64);
+}
+
+#[test]
+fn credit_length_keeps_the_global_encrypted_frame_limit() {
+    let max = crate::MAX_ENCRYPTED_FRAME_BYTES;
+    let plaintext = crate::frame_plaintext_cap(max);
+    assert!(run::check_receive_credit_len::<ChaCha20Poly1305>(plaintext, max).is_ok());
+    assert!(matches!(
+        run::check_receive_credit_len::<ChaCha20Poly1305>(plaintext + 1, max),
+        Err(Error::FrameTooLarge)
+    ));
+    assert!(matches!(
+        run::check_receive_credit_len::<ChaCha20Poly1305>(1, usize::MAX),
+        Err(Error::FrameTooLarge)
+    ));
+}
+
 #[tokio::test(start_paused = true)]
 async fn only_authenticated_low_grants_train_the_path_hint() {
     let mut f = Fixture::new();
@@ -344,6 +401,26 @@ async fn correlated_pong_retires_local_probe_with_empty_remote_ping_budget() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn idle_writer_preserves_rank_and_resumes_for_a_grant_with_a_probe_in_flight() {
+    let mut fixture = Fixture::new();
+    let ping = fixture.local_probe().await;
+    let stream = &mut fixture.stream;
+    let cursor = stream.cursor;
+    stream.schedule(false).unwrap();
+    assert!(stream.writing.is_none());
+    assert_eq!(stream.cursor, cursor);
+
+    let request = Header::request(stream.binding.incoming, Class::Low, 1, 200).unwrap();
+    stream.ledger.request(request).unwrap();
+    stream
+        .schedule(stream.ledger.has_grant_candidate())
+        .unwrap();
+    assert!(stream.writing.is_some());
+    assert_eq!(stream.ping, Some((ping, true)));
+    assert_eq!(fixture.flush_health().await, request.with_kind(Kind::Grant));
+}
+
+#[tokio::test(start_paused = true)]
 async fn delayed_pong_keeps_one_outstanding_local_probe() {
     let mut fixture = Fixture::new();
     let ping = fixture.local_probe().await;
@@ -363,6 +440,32 @@ async fn delayed_pong_keeps_one_outstanding_local_probe() {
     assert_eq!(fixture.stream.next_ping, 2);
     let next = fixture.local_probe().await;
     assert_eq!(next.sequence, 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn funded_grant_waits_only_for_the_socket_when_the_writer_is_full() {
+    use futures::FutureExt as _;
+
+    let p = pool(3);
+    let (mut socket, mut remote) = tokio::io::duplex(256);
+    socket.write_all(&[0; 256]).await.unwrap();
+    let mut stream = Fixture::endpoint::<AdmissionFixture>(&p, socket, 80, 81);
+    let request = Header::request(stream.binding.incoming, Class::Lane, 1, 200).unwrap();
+    stream.ledger.request(request).unwrap();
+    {
+        let step = stream.step();
+        tokio::pin!(step);
+        assert!(step.as_mut().now_or_never().is_none());
+        assert_eq!(p.blocked.load(Ordering::SeqCst), 0);
+        remote.read_exact(&mut [0; 256]).await.unwrap();
+        assert!(step.await.unwrap().is_none());
+    }
+    assert_eq!(stream.ledger.reservation_attempts[Class::Lane.index()], 1);
+    let mut fixture = Fixture { stream, remote };
+    assert_eq!(
+        fixture.read_control_record().await,
+        request.with_kind(Kind::Grant)
+    );
 }
 
 #[tokio::test(start_paused = true)]

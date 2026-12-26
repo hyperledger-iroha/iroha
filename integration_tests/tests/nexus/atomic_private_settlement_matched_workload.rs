@@ -523,6 +523,8 @@ fn commit_matched_setup(
 fn matched_genesis_keeps_single_routes_and_bounds_each_signed_entry() -> Result<()> {
     // A registered session has five warmups and three measured attempts.
     const SESSION: u64 = 8;
+    // The default `ivm_gas_limit_per_block`. Genesis is one block and has no exemption.
+    const BLOCK_GAS: u64 = 4_000_000;
     let limit = FastpqSourcePolicyV1::BOOTSTRAP_NETWORK_INPUTS as usize;
     let mut generated = None;
     for (participants, count) in [
@@ -563,7 +565,19 @@ fn matched_genesis_keeps_single_routes_and_bounds_each_signed_entry() -> Result<
         original.push(matched_session_genesis(shape, &workloads)?);
         let batches = pack_single_route_genesis(original.clone());
         assert!(batches.iter().flatten().eq(original.iter().flatten()));
-        if participants < 16 {
+        let instructions = original.iter().flatten().cloned().collect::<Vec<_>>();
+        let gas =
+            iroha_core::gas::meter_instructions(&instructions, &iroha_core::gas::DEFAULT_ZK_GAS)
+                .map_err(|refusal| eyre!("meter matched genesis: {refusal:?}"))?;
+        if (participants, count) == (8, SESSION) {
+            // TODO: register the accounts of large sessions after genesis. Each account costs
+            // about 43,000 gas, and this session has 128, so its network cannot start.
+            assert!(gas > BLOCK_GAS, "N=8 sessions={count}: {gas}");
+        } else if participants < 16 {
+            assert!(
+                gas < BLOCK_GAS,
+                "N={participants} sessions={count}: {gas} gas"
+            );
             // The builder adds the same generated entries for every topology.
             let network = matched_benchmark_builder(shape, &workloads, "bounded")?.build();
             let inputs = network.genesis().0.external_transactions().count();

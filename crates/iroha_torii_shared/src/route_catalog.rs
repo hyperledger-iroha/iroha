@@ -4588,7 +4588,7 @@ pub mod contracts_and_verification_keys {
             .with_authentication(AuthenticationPolicy::CanonicalAccountSignature)
             .with_admission(AdmissionPolicy::AuthenticatedAccount)
     }
-    const fn app_public_read_post(id: &'static str, path: &'static str) -> RouteDescriptor {
+    const fn public_read_post(id: &'static str, path: &'static str) -> RouteDescriptor {
         RouteDescriptor::new(
             id,
             HttpMethod::Post,
@@ -4598,14 +4598,19 @@ pub mod contracts_and_verification_keys {
             RouteEffect::ReadOnly,
             AdmissionPolicy::Public,
         )
-        .with_feature_gate(FeatureGate::Feature("app_api"))
         .with_projections(RouteProjections::OPENAPI_AND_SDK)
         .with_cors_options(true)
     }
-    const fn app_account_read_post(id: &'static str, path: &'static str) -> RouteDescriptor {
-        app_public_read_post(id, path)
+    const fn app_public_read_post(id: &'static str, path: &'static str) -> RouteDescriptor {
+        public_read_post(id, path).with_feature_gate(FeatureGate::Feature("app_api"))
+    }
+    const fn account_read_post(id: &'static str, path: &'static str) -> RouteDescriptor {
+        public_read_post(id, path)
             .with_authentication(AuthenticationPolicy::CanonicalAccountSignature)
             .with_admission(AdmissionPolicy::AuthenticatedAccount)
+    }
+    const fn app_account_read_post(id: &'static str, path: &'static str) -> RouteDescriptor {
+        account_read_post(id, path).with_feature_gate(FeatureGate::Feature("app_api"))
     }
     const fn app_account_compute_post(id: &'static str, path: &'static str) -> RouteDescriptor {
         app_account_read_post(id, path).with_effect(RouteEffect::ExpensiveCompute)
@@ -4761,7 +4766,7 @@ pub mod contracts_and_verification_keys {
         SORAFS_ORDERBOOK_EVENTS_WS_GET => app_unprojected_websocket_get("contracts.sorafs_orderbook_events_ws_get", "/v1/sorafs/orderbook/events/ws");
         SORAFS_RESERVE_POLICY_GET => app_account_read_sdk_get("contracts.sorafs_reserve_policy_get", "/v1/sorafs/reserve/policy");
         SORAFS_RESERVE_POLICY_PROOF_GET => app_account_read_sdk_get("contracts.sorafs_reserve_policy_proof_get", "/v1/sorafs/reserve/policy/{height}");
-        AMX_DEBIT_APPROVAL_PROOF_POST => app_account_read_post("contracts.amx_debit_approval_proof_post", "/v1/amx/debit-approval/{height}");
+        AMX_DEBIT_APPROVAL_PROOF_POST => account_read_post("contracts.amx_debit_approval_proof_post", "/v1/amx/debit-approval/{height}");
         KAGEMUSHA_ENROLLMENT_POST => app_account_mutation_post("contracts.kagemusha_enrollment_post", "/v1/kagemusha/enrollment");
         KAGEMUSHA_LOAD_ISSUANCE_GET => app_account_read_sdk_get("contracts.kagemusha_load_issuance_get", "/v1/kagemusha/{scheme}/wallets/{wallet}/loads/{request}").with_projections(RouteProjections::OPENAPI_AND_SDK);
         KAGEMUSHA_LOAD_FINALITY_GET => app_account_read_sdk_get("contracts.kagemusha_load_finality_get", "/v1/kagemusha/{scheme}/wallets/{wallet}/loads/{request}/finality").with_projections(RouteProjections::OPENAPI_AND_SDK);

@@ -3331,7 +3331,8 @@ pub mod torii {
             }
             /// Default rollout stage label for Norito-RPC.
             pub const STAGE: &str = "ga";
-            /// Default allowlist of clients permitted to use Norito-RPC (empty = unrestricted).
+            /// Default Norito-RPC canary allowlist. An empty list admits no canary tokens.
+            /// The `ga` stage ignores the allowlist.
             #[must_use]
             pub fn allowed_clients() -> Vec<String> {
                 Vec::new()

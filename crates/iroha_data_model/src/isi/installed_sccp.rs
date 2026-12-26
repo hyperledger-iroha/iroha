@@ -40,6 +40,7 @@ macro_rules! instruction {
 
 mod governance;
 mod registration;
+pub mod storage;
 pub use governance::*;
 pub use registration::*;
 

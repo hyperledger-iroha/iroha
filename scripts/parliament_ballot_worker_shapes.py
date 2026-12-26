@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare the worker's compiled heap requests with the typed model for every shape.
+"""Compare the compiled requests with the model along the roster and policy axes.
 
 Prerequisites: Python 3.11+, macOS or Linux on the worker's architecture, a finished
 canonical worker, and one public valid fixture directory of the canonical campaign.
@@ -10,7 +10,7 @@ frozen bond. `synthesize` writes the canonical context of any shape and recomput
 every derived field, so the worker checks it completely. Its stamp then fails, because
 a stamp binds the context. Up to that refusal the worker has made every request that
 depends on the policy, and it recorded each one. After it, requests depend on the
-number of seats only, which the valid fixtures cover (`parliament_ballot_worker_obligations.py`).
+number of seats only. The full proof is exercised at three roster sizes.
 
     parliament_ballot_worker_shapes.py --worker W --fixture DIR --output NEW_FILE
 """
@@ -22,6 +22,7 @@ from functools import cache
 import hashlib
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 
 if __package__:
     from . import (check_parliament_ballot_canonical_resources as probe,
@@ -52,6 +53,8 @@ def split(record: bytes) -> list[bytes]:
         size = shift = 0
         start = at
         while True:
+            if at == len(record) or shift >= 64:
+                raise ValueError("unterminated or oversized field length")
             byte = record[at]
             at += 1
             size |= (byte & 0x7F) << shift
@@ -72,6 +75,8 @@ def join(fields: list[bytes]) -> bytes:
 
 def sequence(payload: bytes) -> list[bytes]:
     """The items of a vector: a u64 count and one field for each item."""
+    if len(payload) < 8:
+        raise ValueError("missing sequence count")
     items = split(payload[8:])
     if len(items) != int.from_bytes(payload[:8], "little"):
         raise ValueError("sequence count differs from its items")
@@ -147,7 +152,7 @@ class Context:
         """Seats, bodies, encoded bond bytes and native bond limbs."""
         amount = split(split(self.policy[2])[4])[0]
         value = int.from_bytes(amount[4:], "little")
-        if int.from_bytes(amount[:4], "little") != len(amount) - 4 or signed(value) != amount[4:]:
+        if not 0 < value < 1 << 128 or int.from_bytes(amount[:4], "little") != len(amount) - 4 or signed(value) != amount[4:]:
             raise ValueError("bond is not a positive minimal integer")
         return len(self.commitments), len(sequence(self.policy[1])), len(amount) - 4, -(-value.bit_length() // 64)
 
@@ -195,24 +200,24 @@ def shapes() -> list[Shape]:
 
 
 def words(requests: list[allocations.Request]) -> bytes:
-    """The journal that these requests leave: the size above the logarithm of the alignment."""
+    """The ordered allocation projection, independent of addresses and free order."""
     return b"".join((size << 8 | align.bit_length() - 1).to_bytes(8, "little") for _, size, align in requests)
 
 
 def difference(journal: bytes, wanted: list[allocations.Request]) -> str | None:
     """Name the first request in which a journal leaves the model."""
-    if journal == words(wanted):
-        return None
     found = probe.read_journal(journal)
     for index, (name, size, align) in enumerate(wanted):
         if index >= len(found) or found[index] != (size, align):
             got = found[index] if index < len(found) else "the end"
             return f"request {index} ({name}) is {got} and not {(size, align)}"
+    if len(found) == len(wanted):
+        return None
     return f"{len(found) - len(wanted)} requests follow the modeled sequence, first {found[len(wanted)]}"
 
 
 def sweep(worker: Path, fixture: Path, timeout: float) -> dict:
-    """Run every shape once and keep the digest of each journal."""
+    """Retain replayable allocator traces and raw results for the scheduled shape sweep."""
     manifest = probe.strict_json((fixture / "manifest.json").read_text())
     envelope, original = ((fixture / name).read_bytes() for name in ("envelope.norito", "context.norito"))
     probe.validate_fixture(manifest, envelope, original)
@@ -233,27 +238,45 @@ def sweep(worker: Path, fixture: Path, timeout: float) -> dict:
             report, journal = probe.validate(case, result), paths["journal"].read_bytes()
             probe.validate_journal(report, journal)
             rows.append({"shape": list(shape), "context_sha256": probe.digest(context),
-                         "journal_sha256": probe.digest(journal), "native_charged_bytes": report["native_charged_bytes"],
+                         "journal_sha256": probe.digest(journal), "journal_hex": journal.hex(),
+                         "supervisor": result.supervisor_evidence,
                          "difference": difference(journal, allocations.requests(*shape, "stamp"))})
     if worker.read_bytes() != program:
         raise ValueError("worker changed during the sweep")
     return {"schema": "parliament-ballot-worker-shapes-v1", "worker_sha256": probe.digest(program),
-            "base_context_sha256": probe.digest(original), "rows": rows}
+            "base_context_sha256": probe.digest(original), "envelope_sha256": probe.digest(envelope), "rows": rows}
 
 
-def check(data: dict, worker_sha256: str, original: bytes) -> dict:
-    """Recompute every context and expected journal and require the recorded digests."""
-    if data["worker_sha256"] != worker_sha256 or data["base_context_sha256"] != probe.digest(original):
+def check(data: dict, worker_sha256: str, original: bytes, envelope: bytes) -> dict:
+    """Rebuild each stamp refusal and independently replay the raw lifetime trace."""
+    if (data["schema"] != "parliament-ballot-worker-shapes-v1" or data["worker_sha256"] != worker_sha256
+            or data["base_context_sha256"] != probe.digest(original)
+            or data["envelope_sha256"] != probe.digest(envelope)):
         raise ValueError("shapes of another worker or fixture")
-    base, rows = Context.read(original), {tuple(row["shape"]): row for row in data["rows"]}
-    if rows.keys() != set(shapes()) or len(rows) != len(data["rows"]):
-        raise ValueError("the sweep does not cover every shape once")
+    base = Context.read(original)
+    rows = {tuple(row["shape"]): row for row in data["rows"]}
+    if (rows.keys() != set(shapes()) or len(rows) != len(data["rows"])
+            or any(type(n) is not int for shape in rows for n in shape)):
+        raise ValueError("the sweep does not cover every scheduled shape once")
+    max_prefix = 0
     for shape, row in rows.items():
-        if row["context_sha256"] != probe.digest(synthesize(base, shape).write()):
+        context = synthesize(base, shape).write()
+        if row["context_sha256"] != probe.digest(context):
             raise ValueError(f"shape {shape} ran on another context")
-        if row["journal_sha256"] != probe.digest(words(allocations.requests(*shape, "stamp"))):
-            raise ValueError(f"shape {shape}: {row['difference'] or 'journal differs from the model'}")
-    return {"shapes": len(rows), "largest_native_charge_bytes": max(row["native_charged_bytes"] for row in rows.values())}
+        raw = row["supervisor"]
+        result = SimpleNamespace(returncode=raw["raw_exit"], stdout=raw["raw_stdout"],
+                                 stderr=raw["raw_stderr"], supervisor_evidence=raw)
+        report = probe.validate(probe.Case("shape", envelope, context, (), 1, "rejected", "stamp"), result)
+        journal = bytes.fromhex(row["journal_hex"])
+        if probe.digest(journal) != row["journal_sha256"]:
+            raise ValueError(f"shape {shape}: changed journal")
+        probe.validate_journal(report, journal)
+        found = difference(journal, allocations.requests(*shape, "stamp"))
+        if found is not None or row["difference"] is not None:
+            raise ValueError(f"shape {shape}: {found or 'inconsistent difference'}")
+        max_prefix = max(max_prefix, report["arena_max_block_end"])
+    return {"shapes": len(rows), "largest_stamp_prefix_bytes": max_prefix,
+            "all_shape_combinations_observed": False}
 
 
 def main(argv: list[str] | None = None) -> int:

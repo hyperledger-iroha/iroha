@@ -25,9 +25,9 @@ These guidelines apply to the `integration_tests/` crate.
   - Norito FEC parity/recovery regression coverage runs unconditionally in `nexus_and_streaming` using local GF(256) helpers.
   - `js_host_parity` mirrors Kotodama host tests inside JS targets.
 - Some tests require optional data:
-  - Set `IROHA_TEST_PREBUILD_DEFAULT_EXECUTOR=1` before building if you need the default executor sample in `fixtures/ivm`.
-  - Long-running or flaky suites stay `#[ignore]`; run with `IROHA_RUN_IGNORED=1 cargo test -p integration_tests -- --ignored --nocapture`.
-- The crate depends on `iroha_test_network` to spin up peers in-process; no external docker-compose environment is expected.
+  - The normal sample manifest excludes `default_executor`. Setting `IROHA_TEST_PREBUILD_DEFAULT_EXECUTOR=1` requires `fixtures/ivm/default_executor.to`, which is absent from this checkout.
+  - Long-running or flaky suites stay `#[ignore]`; run with `cargo test -p integration_tests -- --ignored --nocapture`.
+- The crate depends on `iroha_test_network` to start `iroha3d` child processes. It needs no external Docker Compose environment.
 
 ## Development workflow
 - Keep new tests deterministic: avoid wall-clock sleeps, unbounded retries, or randomness without a seeded RNG.
@@ -37,8 +37,8 @@ These guidelines apply to the `integration_tests/` crate.
 - Always run `cargo test -p integration_tests` before sending changes. To target a subset use `cargo test -p integration_tests --test <harness> <filter> -- --nocapture`.
 - Prefer `cargo test -p integration_tests --test <harness> <filter> -- --nocapture` for targeted reruns; exact filters are module-qualified inside each grouped harness.
 - `scripts/run_full_tests.sh` now reuses the workspace-built binaries for the network suite and provisions an isolated `IROHA_TEST_NETWORK_PERMIT_DIR` unless the caller already set one.
-- For WSL or memory-constrained VMs, the workspace defaults to a single Cargo job, no dev/test debug symbols, no test-profile incremental cache, and one libtest thread. `scripts/run_full_tests.sh --wsl-safe` adds package-segmented fast tests, `CARGO_INCREMENTAL=0`, serialized network tests, resource snapshots, and a `MemAvailable` guard before each Cargo step.
-- Keep high-count workspace integration suites grouped through explicit `tests/grouped/*.rs` harnesses instead of restoring Cargo's automatic one-file-one-binary test discovery.
+- Ordinary builds use Cargo and libtest concurrency defaults with incremental dev/test builds. For WSL or memory-constrained VMs, `scripts/run_full_tests.sh --wsl-safe` defaults to one Cargo job and one libtest thread, runs fast tests by package, disables incremental builds, serializes network tests, records resource snapshots and checks `MemAvailable` before each Cargo step.
+- Keep high-count workspace integration suites grouped through explicit `[[test]]` harnesses in `Cargo.toml` instead of restoring Cargo's automatic one-file-one-binary test discovery.
 - For local throughput, `scripts/run_full_tests.sh --fast` uses `scripts/cargo_fast.sh`; `--fast-zero-debug` and `--no-incremental` are available when you explicitly want that more aggressive mode.
 - If a test requires an external binary or script, assert its presence (e.g., via `which`) and provide a helpful error.
 

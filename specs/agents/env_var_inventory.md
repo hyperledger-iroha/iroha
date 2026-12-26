@@ -2235,7 +2235,7 @@ Total references: **1458** · Unique variables: **409**
 - prod: crates/ivm/src/ivm.rs — `include!(concat!(env!("OUT_DIR"), "/syscall_signatures.rs"));`
 - build: crates/kotodama_lang/build.rs — `let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo supplies OUT_DIR"));`
 - prod: crates/kotodama_lang/src/diagnostic.rs — `env!("OUT_DIR"),`
-- prod: crates/kotodama_lang/src/i18n/mod.rs — `include_bytes!(concat!(env!("OUT_DIR"), "/kotodama_i18n_v1_offsets.bin"));`
+- prod: crates/kotodama_lang/src/i18n/mod.rs — `include!(concat!(env!("OUT_DIR"), "/kotodama_i18n_v1.rs"));`
 - prod: crates/kotodama_lang/src/lexer.rs — `include!(concat!(env!("OUT_DIR"), "/kotodama_v1_lexical.rs"));`
 - test: crates/kotodama_lang/tests/compile_fail_goldens.rs — `include!(concat!(env!("OUT_DIR"), "/kotodama_compile_fail_cases.rs"));`
 - test: crates/kotodama_lang/tests/secret_security_diagnostics.rs — `include!(concat!(env!("OUT_DIR"), "/kotodama_secret_reject_cases.rs"));`

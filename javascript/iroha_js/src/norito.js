@@ -1,5 +1,4 @@
 import { PRIVACY_X509_WIRE_ID_V1, validatePrivacyX509FixtureBindingsV1 } from "./privacyX509Wire.js";
-import { contractDeclarationCodecsV1 } from "./noritoContractMetadata.js";
 import {
   TEXT_MUST_BE_AN_OBJECT_2,
   TEXT_MUST_CONTAIN,
@@ -573,16 +572,29 @@ function resolveNative(method, nativeRuntime) {
   return native;
 }
 
-const { isStrictGovernanceInstructionCandidate, validateGovernanceInstructionBoundary } = /* @__PURE__ */ createNoritoGovernanceInstructionBoundary({
-    assertExactNonEmptyString,
-    assertOnlyObjectKeys,
-    decodeExactStandardBase64,
-    decodeManifestProvenanceValue: (...args) =>
-      decodeManifestProvenanceValue(...args),
-    encodeManifestProvenanceValue: (...args) =>
-      encodeManifestProvenanceValue(...args),
-    isPlainObject,
-  });
+const {
+  encodeContractManifestSignaturePayloadValue,
+  encodeManifestProvenanceValue,
+  decodeManifestProvenanceValue,
+} = /* @__PURE__ */ createNoritoContractCodecs({
+  encodeHashValue,
+  encodeStringValue,
+  encodeU64Value,
+  parsePublicKeyLiteral,
+  publicKeyLiteralFromParts,
+});
+
+const {
+  isStrictGovernanceInstructionCandidate,
+  validateGovernanceInstructionBoundary,
+} = /* @__PURE__ */ createNoritoGovernanceInstructionBoundary({
+  assertExactNonEmptyString,
+  assertOnlyObjectKeys,
+  decodeExactStandardBase64,
+  decodeManifestProvenanceValue,
+  encodeManifestProvenanceValue,
+  isPlainObject,
+});
 
 function parsePublicPlainBallotInstructionJson(json, context) {
   const parsed = JSON.parse(json);
@@ -948,7 +960,7 @@ function encodeFeePaymentIntentValue(intent, context) {
   );
   const gasLimit = encodeOptionValue(
     intent.value.gas_limit ?? null,
-    encodeU64NumberValue,
+    encodeU64Value,
     `${context}.value.gas_limit`,
   );
   if (intent.value.gas_limit !== undefined && intent.value.gas_limit !== null) {
@@ -1071,7 +1083,7 @@ function encodeRetailFeeQuoteRequestValue(request) {
       }
       return encodeStructValue([
         [encodeExactRetailFeeAccountIdValue(leg.destination_account_id, `${label}.destination_account_id`)],
-        [encodeU64NumberValue(leg.amount_minor_units, `${label}.amount_minor_units`)],
+        [encodeU64Value(leg.amount_minor_units, `${label}.amount_minor_units`)],
       ]);
     })],
   ]);
@@ -1093,10 +1105,10 @@ function encodeRetailFeeAssessmentValue(value) {
       "payments_used_before",
       "qualifying_payments",
       "fee_minor",
-    ].map((name) => [encodeU64NumberValue(assessment[name], `${context}.${name}`)]),
+    ].map((name) => [encodeU64Value(assessment[name], `${context}.${name}`)]),
     [hash("state_commitment")],
     [hash("intent_hash")],
-    [encodeU64NumberValue(assessment.expires_at_ms, `${context}.expires_at_ms`)],
+    [encodeU64Value(assessment.expires_at_ms, `${context}.expires_at_ms`)],
   ]);
 }
 
@@ -2680,15 +2692,6 @@ function decodeByteVecValue(payload, context, maxLength = null) {
   return Buffer.from(bytes);
 }
 
-function encodeU64NumberValue(value, context) {
-  return encodeU64Value(value, context);
-}
-
-function decodeU64NumberValue(payload, context) {
-  const value = BigInt(decodeU64Value(payload, context));
-  return value <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(value) : value.toString(10);
-}
-
 function encodeDomainIdValue(value, context) {
   const literal = assertExactNonEmptyString(value, context);
   const [name, dataspace] = canonicalizeDomainId(literal, context).split(".");
@@ -3220,33 +3223,6 @@ const confidentialMemoValueCodecs =
     BufferReader, decodeUnsignedLeb128, encodeCompactLength, encodeFixedBytesValue,
     encodeU8Value, isPlainObject, normalizeFlexibleBytes,
   );
-
-const [encodeContractManifestSignaturePayloadValue, , , encodeManifestProvenanceValue, decodeManifestProvenanceValue] = /* @__PURE__ */ createNoritoContractCodecs(
-  contractDeclarationCodecsV1,
-  assertNonEmptyString,
-  assertOnlyObjectKeys,
-  decodeConstVecU8Value,
-  decodeHashValue,
-  decodeNoritoVec,
-  decodePublicKeyValue,
-  decodeStringValue,
-  decodeStructFields,
-  decodeU32Value,
-  decodeU64NumberValue,
-  encodeConstVecU8Value,
-  encodeHashValue,
-  encodeNoritoStringValue,
-  encodeNoritoVec,
-  encodeOptionValue,
-  encodePublicKeyValue,
-  encodeStringValue,
-  encodeStructValue,
-  encodeU32Value,
-  encodeU64NumberValue,
-  parsePublicKeyLiteral,
-  publicKeyLiteralFromParts,
-);
-
 
 const stakingCodecsV1 = /* @__PURE__ */ createNoritoStakingCodecs({
   encodeU32Value, decodeU32Value, encodeBoolValue, decodeBoolValue,

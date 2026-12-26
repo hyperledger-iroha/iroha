@@ -214,7 +214,7 @@ pub struct ReleaseCatalog {
     deferred_consent_compositions: BTreeMap<DefinitionId, deferred_consent::Composition>,
     contract_lifecycle_compositions: BTreeMap<DefinitionId, contract_lifecycle::Composition>,
     native_escrow_capture_compositions: BTreeMap<DefinitionId, native_escrow_capture::Composition>,
-    native_amx_capture_compositions: BTreeMap<DefinitionId, native_amx_capture::Composition>,
+    native_amx_capture_compositions: BTreeMap<DefinitionId, service_addition::Composition>,
     native_game_capture_compositions: BTreeMap<DefinitionId, native_game_capture::Composition>,
     retirement_compositions: BTreeMap<DefinitionId, service_addition::Composition>,
     c10_compositions: BTreeMap<DefinitionId, service_addition::Composition>,
@@ -274,6 +274,10 @@ impl AdditionDefinitions {
     }
 }
 
+/// Strict transport remains pinned for this frame, but the adopted foundation
+/// inventory contains no binding for it. Decodability grants no execution right.
+const RETAINED_SERVICE_REPORT: &str = "soracloud::SetSoracloudRuntimeState";
+
 /// Whether a wire ID belongs to the immutable foundation roster.
 pub(crate) fn is_baseline_instruction(wire_id: &str) -> bool {
     use iroha_data_model::isi::{
@@ -289,7 +293,8 @@ pub(crate) fn is_baseline_instruction(wire_id: &str) -> bool {
     };
     !matches!(
         wire_id,
-        iroha_data_model::isi::game::CommitStockCheckpointV1::WIRE_ID
+        RETAINED_SERVICE_REPORT
+            | iroha_data_model::isi::game::CommitStockCheckpointV1::WIRE_ID
             | iroha_data_model::isi::game::SettleStockSessionV1::WIRE_ID
             | BootstrapPrivacyIronwoodPoolV1::WIRE_ID
             | SubmitPrivacyIronwoodProofV1::WIRE_ID
@@ -411,7 +416,7 @@ fn baseline_digest(subject: &[&[u8]]) -> [u8; 32] {
 
 /// `H(ADDITION_LABEL ‖ module ‖ 0 ‖ subject)`: the fixed digest a descriptor of the addition
 /// `module` binds for `subject`.
-fn addition_digest(module: &str, subject: &[&[u8]]) -> [u8; 32] {
+pub(super) fn addition_digest(module: &str, subject: &[&[u8]]) -> [u8; 32] {
     let mut chunks = Vec::with_capacity(subject.len() + 3);
     chunks.push(ADDITION_LABEL);
     chunks.push(module.as_bytes());
@@ -1039,7 +1044,10 @@ impl ReleaseCatalog {
         catalog.compile_deferred_consent()?;
         catalog.compile_runtime_lifecycle_after_native_escrow()?;
         catalog.compile_native_amx_capture()?;
-        catalog.compile_runtime_lifecycle_after_native_amx()?;
+        // AMX is independent of consent and escrow. Compile their reverse
+        // transitions too, before the game and contract profiles inherit them.
+        catalog.compile_deferred_consent()?;
+        catalog.compile_native_escrow_capture()?;
         catalog.compile_native_game_capture()?;
         catalog.compile_runtime_lifecycle_after_native_game()?;
         catalog.compile_contract_lifecycle()?;
@@ -1062,6 +1070,10 @@ impl ReleaseCatalog {
         catalog.compile_kaigi_sessions()?;
         catalog.compile_citizen_referenda()?;
         catalog.compile_private_settlement_padding()?;
+        // A signed child starts with its own administrator service. Index AMX
+        // over those and all other compiled owners before Stock projects them
+        // onto migrated storage. This does not change either founding recipe.
+        catalog.compile_native_amx_capture()?;
         catalog.compile_stock_replay()?;
         catalog.publish_migrations(migrations)?;
         catalog.publish_sccp_profiles(

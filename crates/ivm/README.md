@@ -1,47 +1,15 @@
-# ivm
-Iroha Virtual Machine (IVM)
-
-ivm/                         # → Cargo workspace root (a single Rust library crate)
-├── Cargo.toml               # crate manifest (name = "ivm", edition = 2024, deps: sha2, halo2curves, etc.)
-├── README.md                # architecture overview, build & usage instructions
-├── benches/                 # Criterion performance benchmarks
-│   └── bench_vm.rs
-├── examples/                # small runnable demos
-│   └── add.rs               # “hello‑world” ADD / HALT program
-│
-│   Tuple return demo
-│   - Example: `koto_tuple_return_demo.rs` compiles an inline Kotodama function
-│     that returns a tuple and reads its completed result-table words.
-│   - Run: `cargo run -p ivm --example koto_tuple_return_demo`
-│   - Related source sample: `crates/kotodama_lang/src/samples/tuple_return_demo.ko` shows
-│     tuple creation and destructuring with `.0`/`.1`.
-├── src/
-│   ├── lib.rs               # public re‑exports and crate‑level docs
-│   ├── memory.rs            # region‑based memory manager (perm checks, loads/stores)
-│   ├── registers.rs         # 32 general‑purpose registers, privacy tags, Merkle commitment
-│   ├── gas.rs               # gas table and accounting utilities
-│   ├── error.rs             # `VMError`, `Perm` and other enums
-│   ├── instruction.rs       # opcode constants, field extractors, immed‑helpers
-│   ├── decoder.rs           # fixed-width 32-bit instruction decoder
-│   ├── host.rs              # `IVMHost` trait + default/dummy host impls
-│   ├── syscalls.rs          # Iroha‑specific syscall number map & helpers
-│   ├── vector.rs            # host‑side SIMD helpers, SHA‑256 compression adapter
-│   ├── zk.rs                # zero‑knowledge‑mode helpers (trace logging, padding)
-│   └── ivm.rs               # `IVM` struct, fetch-decode-execute loop, public API
-├── tests/                   # `cargo test` integration + property tests
-│   ├── arithmetic.rs        # ADD/SUB/MUL/… correctness
-│   ├── memory.rs            # loads/stores, OOB & alignment traps
-│   ├── control_flow.rs      # branches, jumps, JAL/JALR, HALT behaviour
-│   ├── syscalls.rs          # host interaction and error propagation
-│   └── zk_mode.rs           # padding to MAX_CYCLES, abort and cycle‑limit paths
-└── .github/
-    └── workflows/ci.yml     # continuous‑integration script (fmt, clippy, tests)
-
 # IVM – Iroha Virtual Machine
 
 **IVM** is a Rust library implementing the Iroha VM for executing Iroha smart contract bytecode. It implements the IVM instruction set (not RISC‑V) with a canonical 32‑bit wide instruction format, gas metering, and cryptographic helpers. Only aligned 32-bit IVM instructions are executable.
 
 Kotodama smart contracts compile to IVM bytecode (`.to`); they do not target “risc5”/RISC‑V as a standalone ISA. Observable behavior and outputs are defined by IVM across all hardware. For the current architecture and its proof-admission boundary, see [docs/architecture_spec.md](docs/architecture_spec.md).
+
+## Crate layout
+
+- `src/ivm.rs` implements the interpreter. `src/memory.rs`, `src/registers.rs`, `src/gas.rs` and `src/host.rs` implement memory, register state, metering and the host interface.
+- [ivm_abi](../ivm_abi/src/lib.rs) owns the instruction encoding, syscall numbers and program header. IVM re-exports these definitions.
+- [kotodama_lang](../kotodama_lang/src/lib.rs) compiles Kotodama source to IVM bytecode.
+- [Cargo.toml](Cargo.toml) lists the grouped integration tests and Criterion benchmarks. The [examples](examples) include an ADD/HALT program and a Kotodama tuple-return demo.
 
 ## Status
 
@@ -72,10 +40,7 @@ Kotodama smart contracts compile to IVM bytecode (`.to`); they do not target “
 Notes
 - Real proving is not performed on consensus paths; the host verifies proofs only. Any future proving flows should run off‑chain or outside consensus‑critical logic.
 - All paths remain deterministic across hardware (no nondeterministic parallel reductions). When acceleration is enabled, results are required to match scalar fallbacks bit‑for‑bit.
-- Acceleration milestones (see `roadmap.md`, sections **WP1–WP4**) include:
-  1. **CUDA helper surface present; release qualification pending** — the public CUDA helper surface covers vectors, SHA‑256/Merkle, Keccak, Poseidon2/6, AES rounds/batches, BN254, Ed25519, and bitonic sort, and downstream callers such as `iroha_core` use the stable `ivm` root exports instead of private module paths. Ordinary CUDA builds now require checked-in real PTX and fail closed because the 10 reproducible artifacts, full kernel qualification, and signed provenance manifest are not yet complete; see [`cuda/README.md`](cuda/README.md).
-  2. **CRC64 GPU back-ends (delivered)** — Chunked Metal/CUDA helpers now feed `hardware_crc64` with a 192 KiB default cutoff (`NORITO_GPU_CRC64_MIN_BYTES` override) and support explicit helper overrides via `NORITO_CRC64_GPU_LIB` (stubbed in tests). The CUDA path composes per-chunk CRC outputs on-host, Metal mirrors the same chunking, and Stage‑1 cutovers were re-benchmarked (`examples/stage1_cutover` → `benchmarks/norito_stage1/cutover.csv`), keeping the scalar cutover at 4 KiB while aligning the Stage‑1 GPU minimum to 192 KiB, closing WP4-A/B/C.
-  3. **Kotodama codegen completion (delivered)** — the Kotodama compiler now lives in `crates/kotodama_lang`, emits pointer-ABI-aware IVM bytecode, and generates first-release manifest metadata for permissions, state, triggers, and compiler-derived access hints. Dynamic or malformed helper payloads remain conservative instead of emitting guessed access descriptors.
+- CUDA bundle admission and the outstanding hardware qualification steps are documented in the [CUDA artifact record](cuda/README.md). Norito owns the separate [CRC64 and JSON acceleration paths](../norito/README.md#adaptive-acceleration-cpugpu-and-layout).
 
 ## Kotodama
 
@@ -97,7 +62,7 @@ selection and ABI hash. Nested contract calls stay within the caller's policy.
 - **Memory Management:** Region-based memory with permission checks. Code, heap, input, output and stack regions are predefined. Misaligned or out-of-bounds accesses cause traps.
 - **Indexed Literals:** `LDLIT` loads a validated pointer TLV and `LDI64` loads an exact signed scalar by a 16-bit table index, each in one word. Authenticated descriptor kinds, complete payload validation, and instruction-kind checks prevent aliases, malformed objects, and pointer/scalar confusion before execution.
 - **Relaxed Direct Transfers:** The compiler uses one-word `JAL` for nearby calls/jumps and automatically relaxes farther targets to signed 24-bit `JMP`/`JALS` forms. `JALS` uses `r1` as the implicit link register.
-- **Gas Accounting:** Each opcode has one fixed gas price charged against the invocation's gas budget; the terminating `HALT` is the only free opcode. Execution halts with an error if gas is exhausted before completion. A host derives an invocation's gas limit from its cycle limit with the fixed ABI constant `ivm::gas::GAS_PER_CYCLE` (5,000 gas per cycle, `ivm::gas::gas_limit_for_cycles`), which is bound into the gas-schedule hash and does not depend on the opcode price table.
+- **Gas Accounting:** The caller supplies the gas budget. Nested invocations draw from the parent's remaining gas. Each opcode has a fixed price, and only `HALT` is free. Exhausting gas before completion traps. The header's `max_cycles` field bounds the ZK trace and must be zero outside ZK mode.
 - **Extended Arithmetic:** Support for `DIVU`, `REMU`, `MULH` and `MULHU` instructions providing unsigned division, unsigned remainder and high-word multiplication.
 - **Host Interoperability (Syscalls):** A trait-based host interface (`IVMHost`) allows the VM to invoke host environment services via the `SCALL` instruction (opcode `0x60`) carrying a 24-bit syscall number. `DefaultHost` provides bounded local/test services only; production ledger authority is supplied by Iroha Core's execution host.
 - **Kotodama ABI V1 calls:** Every compiled function uses caller-owned argument and result tables, with addresses and counts in `r10`–`r13`. Each table is bounded to 8,192 words (64 KiB), and the runtime validates its ownership, initialization and lifetime. See the [calling convention](docs/calling_convention.md).
@@ -106,10 +71,8 @@ selection and ABI hash. Nested contract calls stay within the caller's policy.
  - **CUDA (feature: `cuda`):** Linux/Windows daemon dependencies select the existing CUDA feature automatically. One source-owned optional authenticated bundle retains exact bytes through admission and launch. Current absent approval permits CPU-capable ordinary builds in every profile; supplied unreviewed, incomplete or malformed material fails integrity. No ordinary build or startup invokes a CUDA compiler.
 - **ZK mode and execution proofs:** ZK mode tracks privacy tags, private memory and bounded diagnostic execution traces. Trace digests and Merkle logs do not prove execution correctness. Core rejects every `IvmProved` invocation and raw private-input access. Production private invocation requires the complete native STARK execution relation and authenticated finalized State foundation tracked in the [completion goals](../../specs/kotodama_ivm_completion.md).
 - **Program hashing** uses `contract_code_hash` over the entire self-describing artifact including its header. `IVM::load_code` hashes the raw instruction image.
-- **Turing Complete & Gas-Limited:** Branching, jumping and memory operations allow any algorithm to be expressed. A contract must also supply a gas budget, ensuring execution halts deterministically.
-- **Optimised for Financial Operations:** Fast 64-bit arithmetic and register access keep asset calculations efficient, suitable for high-throughput ledgers.
 - **Bulk Memory Helpers:** `load_bytes` and `store_bytes` efficiently copy contiguous regions, speeding up cryptographic hashing and serialization.
-- **Quantum-Resistant Signatures:** Deterministic ML‑DSA (Crystals Dilithium) verification ships in every IVM build. The shared `soranet_pq` verifier uses portable CLEAN verification when AArch64 NEON or SHA3 capability is unavailable; supported hardware retains acceleration with identical verification results. ISO 20022 ML-DSA signing uses the same guard while preserving its existing key decoding, empty FIPS context, and OS randomness behavior.
+- **Quantum-Resistant Signatures:** Deterministic ML‑DSA (Crystals Dilithium) verification ships in every IVM build. The shared `soranet_pq` verifier uses portable CLEAN verification when AArch64 NEON or SHA3 capability is unavailable; supported hardware retains acceleration with identical verification results.
 - **SIMD Poseidon Hashing:** The host-side `poseidon2` and `poseidon6` helpers hash two or six 64-bit words over BN254 and automatically use deterministic hardware acceleration when supported by the host CPU. No opcode or syscall exposes them to contracts, and their 64-bit outputs are not commitments.
 - **SIMD Field Arithmetic:** BN254 helpers are implemented on CPU with runtime SIMD detection plumbed through vector utilities. Wide reduction preserves four little-endian `u64` limbs on both 32-bit and 64-bit targets by decoding the reduced integer's fixed byte encoding. For benchmarking or deterministic testing, thread `AccelerationPolicy::with_forced_simd(Some(SimdChoice::{Scalar|Sse2|Avx2|Avx512|Neon}))` through `IvmConfig`, or call `ivm::set_forced_simd` in tests; unsupported requests automatically fall back to the scalar implementation to preserve safety. Future work: add architecture-specific intrinsics where beneficial.
 - **Apple Metal Acceleration:** The process-owned queue and pipelines are shared through allocation-lifetime leases. Per-pipeline completed-dispatch receipts exclude startup probes and diagnostic kernels; the required `metal-hardware-tests` gate checks real execution and CPU parity. See [GPU qualification](docs/gpu_offloading.md#required-metal-execution-evidence). On macOS the host-side helpers for vector lanes (`vadd32`/`vadd64`/`vand`/`vxor`/`vor`), SHA‑256 compression and tree reductions, Keccak‑f1600, AES rounds/batches, and Ed25519 batch verification use Metal when a compatible device is present. Production selection comes from the node's `[accel]` configuration; local embeddings may use `AccelerationPolicy::with_metal(true)`. Developer-only environment shims are ignored by release builds. CPU/SIMD fallbacks retain identical semantics.
@@ -140,10 +103,9 @@ read/write output buffer begins at `0x0021_0000` (32&nbsp;KB). Finally the stack
 begins at `0x0030_0000`; ABI V1 deterministically derives its active
 64&nbsp;KiB–4&nbsp;MiB limit from the invocation gas budget. All loads and stores are checked
 for permissions and proper
-alignment by [`Memory`](src/memory.rs).  The entire memory image is committed
-via a Merkle tree; pending writes are batched until `commit()` re-hashes only
-the dirty subtrees, enabling succinct ZK proofs of state without touching
-unchanged memory.
+alignment by [`Memory`](src/memory.rs).  Memory tracks pending writes in 32-byte leaves.
+Root and path queries materialize the Merkle tree on demand. Later commits
+can update affected paths or rebuild the tree for large batches.
 
 ## Opcode Reference
 
@@ -158,15 +120,15 @@ Every other primary opcode is unassigned and rejected.
 
 See [`docs/opcodes.md`](docs/opcodes.md) for the full opcode tables, operand conventions, and encoding details. The canonical helpers in `encoding::wide` and `instruction::wide` cover the entire surface and are used throughout Kotodama and the runtime.
 
-## Syscall Interface (ISI)
+## Syscall Interface
 
 Contracts invoke ledger services through `SCALL` (opcode `0x60`). Its 24-bit
 operand selects a syscall. The numeric assignments are listed in
-[`syscalls.rs`](src/syscalls.rs).  The host implementation determines the exact
-semantics and gas costs of these calls. Before dispatch, each host provides a
-side-effect-free upper gas quote; the VM reserves it before entering host code
-and refunds any difference from the reported actual cost. An unaffordable
-syscall therefore cannot partially apply host effects.
+[`ivm_abi/src/syscalls.rs`](../ivm_abi/src/syscalls.rs).  The host implementation determines the exact
+semantics and gas costs of these calls. For reserved calls, the host quotes an
+upper bound before dispatch. The VM reserves that amount and refunds the
+difference from the actual cost. Staged calls debit each work phase before
+performing it. See [syscall metering](docs/syscalls.md).
 
 ## Build and Usage
 
@@ -178,8 +140,8 @@ ivm = { path = "path/to/ivm" }
 Build the library and run the test-suite with Cargo:
 
 ```bash
-cargo build --release
-cargo test
+cargo build -p ivm --release
+cargo test -p ivm
 ```
 
 To enable the optional startup jingle, build `iroha3d` with the `beep` feature:
@@ -188,16 +150,16 @@ To enable the optional startup jingle, build `iroha3d` with the `beep` feature:
 cargo build -p irohad --bin iroha3d --features beep
 ```
 
-Beep runs by default; set `ivm.banner.beep = false` in your configuration to disable
+With this feature the jingle is enabled by default. Set `ivm.banner.beep = false` in your configuration to disable
 it for local runs.
 
 Linux/Windows daemon dependencies automatically select IVM CUDA; local IVM builds
 may select the existing `cuda` feature explicitly. Ordinary Cargo needs neither
 `nvcc` nor a driver. The current absent source approval keeps CPU fallback in
 every profile. With a genuine reviewed bundle, the sole canonical verifier
-authenticates exact immutable source/PTX bytes before runtime discovery. File
-configuration `[accel].enable_cuda` and `[accel].max_gpus` retains its current
-semantics (`0` means no device cap). Shipping CUDA requires genuine source approval,
+authenticates exact immutable source/PTX bytes before runtime discovery. Use
+`[accel].enable_cuda` to control device use and `[accel].max_gpus` to cap the
+device count (`0` means no cap). Shipping CUDA requires genuine source approval,
 complete signed material and separate actual-device completion evidence; ordinary
 CPU-capable builds provide none of that qualification.
 
@@ -208,16 +170,17 @@ The runtime validates that the requested backend is actually available; if not,
 the scalar path is used to avoid undefined behaviour.
 
 ```bash
-cargo build --features cuda
+cargo build -p ivm --features cuda
 ```
 
 See [docs/gpu_deployment.md](docs/gpu_deployment.md) for operational
-guidelines, including a rollout plan for clusters with eight A100 GPUs.
+policy, artifact requirements and hardware qualification checks.
 
 Several small examples are provided. They can be executed with `cargo run`:
 
 ```bash
-cargo run --example add       # simple ADD/HALT demo
+cargo run -p ivm --example add
+cargo run -p ivm --example koto_tuple_return_demo
 ```
 
 ### Kotodama toolchain
@@ -242,7 +205,7 @@ cargo run -p kotodama_toolchain --bin koto -- test path/to/contract.test.ko
 
 ## Benchmarking
 
-Criterion-based benchmarks live under `benches/` and are run with `cargo bench`.
+Run the Criterion benchmarks in `benches/` with `cargo bench -p ivm`.
 If the `gnuplot` command is missing you will see:
 
 ```
@@ -261,7 +224,7 @@ On macOS (Homebrew):
 ```bash
 brew install gnuplot
 ```
-The `bench_field` suite exercises the BN254 backends and shows the speedup from SIMD dispatch.
+Run `cargo bench -p ivm --features bench --bench bench_field` to compare the BN254 backends.
 
 
 The `bench_poseidon` benchmark measures performance of the Poseidon hashing
@@ -272,27 +235,29 @@ Additional suggestions for optimising performance can be found in
 
 ## Merkle Commitments: VM vs Ledger
 
-IVM maintains Merkle commitments during execution to complement ledger‑level commitments. These layers serve different purposes:
+IVM computes register and memory commitments on demand. These roots describe
+one execution state. They do not establish correct execution or ledger finality.
 
-- VM root: A Merkle tree over VM execution state (registers and/or memory regions). The VM recomputes this deterministically (and, when enabled, in a parallel but deterministic manner) to produce execution receipts and ZK‑friendly traces. VM roots are ephemeral and scoped to a program’s execution.
-- Ledger roots: The node/WSV maintains Merkle commitments for blocks (e.g., transactions in a block) and may expose a world‑state snapshot root for light‑client proofs. These are durable consensus objects and live outside the VM.
-- Compatibility: Both use the canonical `iroha_crypto::MerkleTree` type and the same hashing semantics (inner nodes are SHA‑256 of left||right; a missing right child promotes the left). Integration tests ensure roots and proofs match across crates so a proof built in one context verifies against a root computed in the other.
-- Determinism: The VM root computation is hardware‑independent. Optional parallel implementations avoid non‑deterministic reductions to preserve identical outputs on all nodes.
+IVM re-exports `iroha_crypto::MerkleTree` and `MerkleProof`. Choose the proof
+verifier for the tree's hash scheme. Both verifiers require a commitment
+containing the authenticated root and exact leaf count.
 
-In short, VM‑level commitments provide verifiable execution evidence, while ledger‑level commitments provide durable inclusion/state proofs. They are complementary, not competing.
+- For VM byte trees, `MerkleTree::<[u8; 32]>::from_byte_chunks(bytes, 32)?`
+  hashes zero-padded chunks with SHA-256. Internal nodes hash the concatenated
+  child digests with SHA-256. An unpaired left child is promoted unchanged.
+  Use `tree.get_proof(index)` and `proof.verify_sha256(&leaf, &commitment)`.
+- Typed application trees use domain-separated leaf and internal hashes.
+  Use `proof.verify(&leaf, &commitment)` for these proofs.
 
-Canonical helpers and re-exports:
-
-- Use `iroha_crypto::MerkleTree<[u8;32]>::from_byte_chunks(bytes, 32)?` (or `from_chunked_bytes_parallel` with the `rayon` feature) to build byte‑chunk trees. These helpers return `Result` and validate chunk sizes (`1..=32`).
-- Use `iroha_crypto::MerkleTree::get_proof(idx)` to obtain Merkle proofs; verify with `MerkleProof::<[u8;32]>::verify_sha256`.
-- The `ivm` crate re‑exports the canonical type as `ivm::MerkleTree` for convenience; VM adapters like `ivm::ByteMerkleTree` are thin wrappers that build on it.
+See the [shared Merkle implementation](../iroha_crypto/src/merkle.rs) for
+the constructors and proof checks.
 
 ## Documentation
 
 Generate HTML API docs using Cargo:
 
 ```bash
-cargo doc --open
+cargo doc -p ivm --open
 ```
 
 This builds the crate documentation and opens it in your browser so you can
@@ -304,13 +269,7 @@ You can skip building dependencies with `--no-deps`:
 cargo doc -p ivm --no-deps
 ```
 
-The rendered API documentation for the latest release is also available online
-at <https://docs.rs/ivm>. To include private items in the generated docs set
-`RUSTDOCFLAGS`:
-
-```bash
-RUSTDOCFLAGS="--document-private-items" cargo doc
-```
+To include private items, run `cargo doc -p ivm --no-deps --document-private-items`.
 
 The `instruction` module in the generated docs enumerates every opcode
 constant used by the VM. A convenient summary is also provided in
@@ -345,11 +304,11 @@ HALT             ; stop execution
 ### Conditional asset transfer
 
 ```asm
-BLTU x13, x12, abort    ; if balance < amount -> abort
-SCALL 0x2C              ; TRANSFER_ASSET_SCOPED (r14 = &DataSpaceId)
-HALT
-abort:
-SCALL 0x02             ; ABORT
+; x10..x14 hold TLV pointers to source, destination, asset definition,
+; quantity and data space. Compare the scalar values in x15 and x16.
+BLTU x15, x16, done     ; skip transfer when balance < amount
+SCALL 0x2C              ; TRANSFER_ASSET_SCOPED
+done:
 HALT
 ```
 

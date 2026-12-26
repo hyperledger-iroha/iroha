@@ -26,13 +26,14 @@ FILES = (
     "scripts/parliament_ballot_memory_supervisor.py",
     "scripts/check_parliament_ballot_canonical_resources.py",
     WORKER[:-1] + ".rs", *(WORKER + name + ".rs" for name in
-                           ("cli", "hook_scope", "verify", "workspace", "budget", "staging")),
+                           ("cli", "hook_scope", "verify", "workspace", "workspace/journal",
+                            "workspace/native_requests", "budget", "staging")),
     PROOF + "resource_contract/arena.rs", PROOF + "resource_contract/native.rs",
     PROOF + "memory_entry/fatal.rs",
 )
 # Recheck the native layout, routing interval, exit semantics and allocator
 # placement policy before accepting different worker or trace sources.
-REVIEWED = "10d71cdb8b114029608bed2c7de45bebdcf4e21bcf87d7b12953e8ec88c34efe"
+REVIEWED = "310ee37496fb4e1f314c8624c25ce7edc42765aca804d0fe2180e20bc786cb34"
 CONTROL = 64 << 10
 FATAL_HEADER_BYTES = 4 * 8  # memory_entry/fatal.rs::Control and supervisor HEADER (=4Q)
 LIMIT = 64 << 20
@@ -48,7 +49,7 @@ TYPED_FILES = (
     *(f"vendor/num-bigint-0.5.1/src/{name}.rs"
       for name in ("big_digit", "bigint", "biguint", "bigint/convert", "biguint/convert")),
 )
-TYPED_REVIEWED = "a26a8407108d02c7e4e1f4015fdbef4c2a707effdbeadfbd9918b86b109bab8f"
+TYPED_REVIEWED = "bfe21f09d3cdd82d2926be70f22a67bf9d88b5c80890311d8640eb07700fe591"
 
 
 def source_digest(repo: Path, files: tuple[str, ...] = FILES) -> str:
@@ -71,7 +72,7 @@ def partition(page: int) -> dict:
         raise ValueError("invalid native workspace partition")
     return {"page_bytes": page, "partitions": parts, "workspace_reserved_bytes": total,
             "unassigned_bytes": LIMIT - total, "tree_bytes_inside_metadata": tree,
-            "allocator_control_cap": 4096, "request_control_cap": CONTROL - 4096,
+            "allocator_control_cap": 4096, "request_control_cap": 4096, "journal_capacity_bytes": CONTROL - 8192,
             "max_tree_descent_edges": (HEAP_BYTES // MIN_BLOCK).bit_length() - 1}
 
 

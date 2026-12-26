@@ -47,7 +47,7 @@ private def residence (prior incoming : Nat) (inputs : List Nat) : Except String
   let prepared ← residentEntries 1 inputs
   let tracker : Tracker := ⟨0, true, ⟨0, 0, max prior incoming, 0⟩, none⟩
   let escrows := prepared.filterMap fun e => e.vote.map fun effect =>
-    let leg : TransferLeg := ⟨⟨⟨1⟩, ⟨3⟩, .dataspace ⟨1⟩⟩, ⟨2⟩, effect⟩
+    let leg : TransferLeg := ⟨⟨⟨1⟩, ⟨3⟩, .dataspace ⟨1⟩⟩, ⟨2⟩, none, effect⟩
     Escrow.mk e.tx effect leg ⟨99⟩ e.settled
   let p : Participant := ⟨1, 0, tracker, prior, prepared, [], [], ⟨99⟩, escrows⟩
   let next := p.observe incoming

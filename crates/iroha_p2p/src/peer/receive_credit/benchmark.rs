@@ -80,11 +80,11 @@ impl RecordFixture {
 
     /// Count and encode a byte vector into the wire buffer, then seal in place.
     pub fn encode_and_seal(&self) -> Vec<u8> {
-        let length = run::receive_credit_encoded_len::<_, ChaCha20Poly1305>(
-            &self.plaintext,
-            crate::MAX_ENCRYPTED_FRAME_BYTES,
-        )
-        .expect("count benchmark frame");
+        let length = run::checked_data_message_lengths(&self.plaintext)
+            .expect("count benchmark frame")
+            .payload_frame;
+        run::check_receive_credit_len::<ChaCha20Poly1305>(length, crate::MAX_ENCRYPTED_FRAME_BYTES)
+            .expect("check benchmark frame cap");
         let request = Header::request(BINDING, Class::Lane, 1, length).expect("benchmark request");
         record::PreparedRecord::data::<ChaCha20Poly1305>(
             request,

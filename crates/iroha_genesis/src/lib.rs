@@ -2458,7 +2458,8 @@ pub struct GenesisBuilder {
     consensus_fingerprint: Option<ConsensusFingerprint>,
     sumeragi_context: Option<SumeragiGenesisContextParameters>,
 }
-/// Domain editing mode of the [`GenesisBuilder`] to register accounts and assets under the domain.
+/// A [`GenesisBuilder`] with a domain selected for deriving asset definition IDs.
+/// Account registrations remain domainless.
 #[must_use]
 pub struct GenesisDomainBuilder {
     fee_source: GenesisFeeSource,
@@ -2575,11 +2576,11 @@ impl GenesisBuilder {
             .last_mut()
             .expect("at least one transaction exists")
     }
-    /// Entry a domain registration and transition to [`GenesisDomainBuilder`].
+    /// Register a domain and select it for subsequent asset definitions.
     pub fn domain(self, domain_id: DomainId) -> GenesisDomainBuilder {
         self.domain_with_metadata(domain_id, Metadata::default())
     }
-    /// Same as [`GenesisBuilder::domain`], but attach a metadata to the domain.
+    /// Register and select a domain with the supplied metadata.
     pub fn domain_with_metadata(
         mut self,
         domain_id: DomainId,
@@ -2842,18 +2843,18 @@ impl GenesisDomainBuilder {
             sumeragi_context: self.sumeragi_context,
         }
     }
-    /// Add an account to this domain.
+    /// Register a domainless account with empty metadata and no alias.
     pub fn account(self, signatory: PublicKey) -> Self {
         self.account_with_metadata(signatory, Metadata::default())
     }
-    /// Add an account (having provided `metadata`) to this domain.
+    /// Register a domainless account with the supplied metadata and no alias.
     pub fn account_with_metadata(mut self, signatory: PublicKey, metadata: Metadata) -> Self {
         let account_id = AccountId::new(signatory);
         let register = Register::account(Account::new(account_id.clone()).with_metadata(metadata));
         self.current_tx_mut().instructions.push(register.into());
         self
     }
-    /// Add [`AssetDefinition`] to this domain.
+    /// Register an [`AssetDefinition`] with an ID derived from this domain and `asset_name`.
     pub fn asset(mut self, asset_name: Name, asset_spec: NumericSpec) -> Self {
         let asset_display_name = asset_name.to_string();
         let asset_definition_id =

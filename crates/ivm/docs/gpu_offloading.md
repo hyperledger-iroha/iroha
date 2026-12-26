@@ -222,6 +222,8 @@ counts, real production Items calls, and the exported automatic helper using the
 genuinely measured profile. A measured CPU winner stays on CPU; a measured GPU
 winner must produce its exact physical receipt. This is component evidence.
 
+### Required Metal execution evidence
+
 The 16 production pipeline families cover vector arithmetic and bit operations,
 SHA-256 compression and Merkle helpers, Keccak, AES round/batch helpers, and
 Ed25519 verification. Startup probes and diagnostic commands produce no production
@@ -383,9 +385,9 @@ Shared profile/state and fixed Poseidon CPU tests run without a GPU and do not
 qualify native selection. Unit tests, admission probes and locally measured
 profiles neither supply the missing thirteen signed bundle artifacts nor qualify
 physical GPU performance.
-The missing genuine signed PTX bundle still prevents the CUDA-enabled consumer
-build, so the native calibration adapter and selected path require that build and
-physical device evidence before release.
+Without a reviewed signed PTX bundle, CUDA-enabled consumers build with CPU
+fallback. Qualifying the native calibration adapter and selected GPU path
+requires that bundle and evidence from physical devices.
 
 Run the mandatory CUDA hardware gate on each qualified CUDA runner:
 

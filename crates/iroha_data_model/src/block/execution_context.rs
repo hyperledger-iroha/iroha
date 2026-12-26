@@ -191,23 +191,25 @@ impl ncore::SerializePayload for BlockExecutionContextBundle {
     }
 }
 
-struct ExternalRows<'a>(&'a Vec<ExternalExecutionContext>);
+/// The full bundle or only the original proposal prefix, before any merged rows.
+#[derive(PartialEq, Eq)]
+pub(super) struct ExternalRows<'a>(pub(super) &'a [ExternalExecutionContext]);
 
 impl ncore::SerializePayload for ExternalRows<'_> {
     fn encoded_len_hint(&self) -> Option<usize> {
-        self.0.encoded_len_hint()
+        ncore::sequence_encoded_len_hint(self.0)
     }
 
     fn encoded_len_exact(&self) -> Option<usize> {
-        self.0.encoded_len_exact()
+        ncore::sequence_encoded_len_exact(self.0)
     }
 
     fn serialize(&self, writer: &mut ncore::Encoder<'_>) -> Result<(), ncore::Error> {
         // Only reuse an actual Norito row from this immutable sequence. Check
         // every routing field, including the supplied digest and the legs
         // separately. Neither a valid route nor a matching digest is assumed.
-        let [first, rest @ ..] = self.0.as_slice() else {
-            return self.0.serialize(writer);
+        let [first, rest @ ..] = self.0 else {
+            return ncore::write_element_slice(writer, self.0);
         };
         if rest.is_empty()
             || ncore::encode_work_accounting_active()
@@ -227,7 +229,7 @@ impl ncore::SerializePayload for ExternalRows<'_> {
                     && *routing_plan_legs == first.routing_plan_legs
             })
         {
-            return self.0.serialize(writer);
+            return ncore::write_element_slice(writer, self.0);
         }
 
         // The first field is the length-prefixed, fixed-width entrypoint hash.
@@ -235,13 +237,13 @@ impl ncore::SerializePayload for ExternalRows<'_> {
         // on a scratch miss, before emitting even the sequence count.
         let mut row = [0u8; 256];
         let Ok(Some(used)) = norito::codec::encode_adaptive_into_scratch(first, &mut row) else {
-            return self.0.serialize(writer);
+            return ncore::write_element_slice(writer, self.0);
         };
         let offset = ncore::len_prefix_len(Hash::LENGTH);
         let hash = offset..offset + Hash::LENGTH;
         let row = &mut row[..used];
         if row.get(hash.clone()) != Some(first.entrypoint_hash.as_ref().as_slice()) {
-            return self.0.serialize(writer);
+            return ncore::write_element_slice(writer, self.0);
         }
 
         ncore::write_seq_len(

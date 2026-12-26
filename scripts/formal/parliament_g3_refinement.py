@@ -367,12 +367,22 @@ rule("pub_stmt", "transaction.publish_parliament_enactment(selected, receipt, re
 
 # Unprojected State fields are opaque. The three G3 table commits are selected from
 # the actual ordered list of independent field applications in WorldTransaction::apply.
+# The final transfers recycle the emptied event vectors in block-local scratch.
+# Match their conditions and destinations exactly, after all table publications.
 rule("world", """#[allow(clippy::too_many_lines)] pub fn apply(mut self: Box<Self>) {
     if self.execution_deferral.borrow().is_refused() || !self.triggers.lifecycle_allows_apply() {return;}
     let Self {$($fields:tt)*} = self.as_ref();
     self.dataspace_catalog.apply();
     if !self.external_event_buf.is_empty() {self.external_event_sink.append(&mut self.external_event_buf);}
-    $(self.$field:ident.apply();)*}""",
+    $(self.$field:ident.apply();)*
+    if self.external_event_buf.capacity() <= MAX_RETAINED_EVENT_CAPACITY {
+        self.event_scratch.external = self.external_event_buf;
+    }
+    if self.internal_event_buf.is_empty()
+        && self.internal_event_buf.capacity() <= MAX_RETAINED_EVENT_CAPACITY {
+        self.event_scratch.internal = self.internal_event_buf;
+    }
+}""",
     """def rustWorldApply (h : Host) (world tx : Rows) : Rows := Id.run do
   if !h.executionReady || !h.triggerReady then return world
 """, ("table_sequence", "$($field)*"), "  return world\n\n")

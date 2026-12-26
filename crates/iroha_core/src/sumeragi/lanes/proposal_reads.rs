@@ -63,7 +63,13 @@ impl ProposalReadScope {
                 queue.bounded_lane_inputs(view, budget.direct_scan_limit(), Default::default())
         {
             let routing = super::routing::RoutingSnapshot::of(view)?;
-            budget.direct_share(&routing.inputs(view.world()), height, &pending, now)?
+            budget.direct_share(
+                &routing.inputs(view.world()),
+                height,
+                &pending,
+                now,
+                &mut Default::default(),
+            )?
         } else {
             0
         };

@@ -17,7 +17,7 @@ use iroha_torii_shared::{ErrorDetails, ErrorEnvelope};
 
 use super::*;
 use crate::{
-    client::workflow_ledger::{binding_for, identity_of},
+    client::workflow_ledger::{binding_for, decode_signed, identity_of},
     media::APPLICATION_JSON,
     mobile::{
         PaymentConfig,
@@ -175,6 +175,34 @@ async fn preflight_checks_both_identities_and_authorization_before_the_http_prob
     }
 
     let tx = decode_signed(bytes).unwrap();
+    let other_network = NetworkId::from_genesis_hash(HashOf::from_untyped_unchecked(Hash::new(
+        b"other-payment-network",
+    )));
+    for (network, authority, key) in [
+        (other_network, &*ALICE_ID, &*ALICE_KEYPAIR),
+        (
+            account.network_id,
+            &*BOB_ID,
+            &*iroha_test_samples::BOB_KEYPAIR,
+        ),
+    ] {
+        let foreign =
+            TransactionBuilder::new(network, authority.clone(), tx.fee_payment_intent().clone())
+                .try_sign(key.private_key())
+                .unwrap();
+        let wire = foreign.encode_wire_v1().unwrap();
+        assert_eq!(
+            account.identify(&wire).unwrap_err().code,
+            WorkflowErrorCode::BindingMismatch
+        );
+        assert!(matches!(
+            account.dispatch(&wire, &identity_of(&foreign)).await,
+            DispatchOutcome::NotAdmitted {
+                code: WorkflowErrorCode::BindingMismatch,
+                ..
+            }
+        ));
+    }
     let invalid = TransactionBuilder::from_payload(tx.payload().clone())
         .unwrap()
         .try_build_with_signature(
@@ -248,9 +276,13 @@ async fn incompatible_and_inconclusive_probes_are_local_nonadmissions() {
 async fn only_canonical_dispatch_evidence_can_establish_nonadmission() {
     let account = account("http://127.0.0.1:1".parse().unwrap());
     let step = signed(&account).await;
-    let expected = account
-        .submission_identity(&step.signed_transaction, &step.identity)
-        .unwrap();
+    let expected = verified_dispatch_identity(
+        &step.signed_transaction,
+        &account.network_id,
+        &account.authority,
+        &step.identity,
+    )
+    .unwrap();
     for row in DEFINITE_DISPATCH_ROWS {
         let envelope =
             ErrorEnvelope::new(row.envelope_code, "scripted").with_details(ErrorDetails {

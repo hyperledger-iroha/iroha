@@ -4,6 +4,7 @@ import java.math.BigDecimal
 import java.math.BigInteger
 import java.nio.charset.StandardCharsets
 import org.hyperledger.iroha.sdk.client.JsonParser
+import org.hyperledger.iroha.sdk.json.JsonWriter
 
 /** One canonical JSON value suitable for the signed Norito metadata wire. */
 class JsonValue private constructor(val canonicalJson: String) {
@@ -17,32 +18,8 @@ class JsonValue private constructor(val canonicalJson: String) {
     companion object {
         /** Encodes a string as one canonical JSON value. */
         @JvmStatic
-        fun string(value: String): JsonValue {
-            val sb = StringBuilder(value.length + 2)
-            sb.append('"')
-            for (c in value) {
-                when (c) {
-                    '"' -> sb.append("\\\"")
-                    '\\' -> sb.append("\\\\")
-                    '\b' -> sb.append("\\b")
-                    '\u000C' -> sb.append("\\f")
-                    '\n' -> sb.append("\\n")
-                    '\r' -> sb.append("\\r")
-                    '\t' -> sb.append("\\t")
-                    else -> {
-                        if (c < ' ') {
-                            sb.append("\\u00")
-                            sb.append(HEX_DIGITS[(c.code shr 4) and 0xF])
-                            sb.append(HEX_DIGITS[c.code and 0xF])
-                        } else {
-                            sb.append(c)
-                        }
-                    }
-                }
-            }
-            sb.append('"')
-            return parse(sb.toString())
-        }
+        fun string(value: String): JsonValue =
+            parse(buildString(value.length + 2) { JsonWriter.writeString(value, this) })
 
         /** Encodes an integer as one canonical JSON value. */
         @JvmStatic
@@ -72,11 +49,6 @@ class JsonValue private constructor(val canonicalJson: String) {
             }
             return JsonValue(canonical)
         }
-
-        private val HEX_DIGITS = charArrayOf(
-            '0', '1', '2', '3', '4', '5', '6', '7',
-            '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
-        )
     }
 }
 
@@ -105,38 +77,23 @@ private object CanonicalMetadataJson {
         return canonical
     }
 
-    @Suppress("UNCHECKED_CAST")
     private fun writeValue(out: StringBuilder, value: Any?) {
         when (value) {
             null -> out.append("null")
             is Boolean -> out.append(if (value) "true" else "false")
-            is String -> writeString(out, value)
+            is String -> JsonWriter.writeString(value, out)
             is Long -> out.append(value)
             is BigInteger -> writeBigInteger(out, value)
             is BigDecimal -> out.append(formatFinite(value.toDouble()))
             is Double -> out.append(formatFinite(value))
             is Map<*, *> -> {
-                out.append('{')
                 val keys = value.keys.map { key ->
                     require(key is String) { "JSON object keys must be strings" }
                     key
                 }.sortedWith(Comparator(::compareUnicodeScalars))
-                keys.forEachIndexed { index, key ->
-                    if (index > 0) out.append(',')
-                    writeString(out, key)
-                    out.append(':')
-                    writeValue(out, (value as Map<String, Any?>)[key])
-                }
-                out.append('}')
+                JsonWriter.writeObject(keys, out) { writeValue(out, value[it]) }
             }
-            is List<*> -> {
-                out.append('[')
-                value.forEachIndexed { index, item ->
-                    if (index > 0) out.append(',')
-                    writeValue(out, item)
-                }
-                out.append(']')
-            }
+            is List<*> -> JsonWriter.writeArray(value, out) { writeValue(out, it) }
             else -> throw IllegalArgumentException(
                 "unsupported parsed JSON value: ${value::class.java.name}",
             )
@@ -197,34 +154,4 @@ private object CanonicalMetadataJson {
         }
         return (left.length - leftIndex).compareTo(right.length - rightIndex)
     }
-
-    private fun writeString(out: StringBuilder, value: String) {
-        out.append('"')
-        for (character in value) {
-            when (character) {
-                '"' -> out.append("\\\"")
-                '\\' -> out.append("\\\\")
-                '\b' -> out.append("\\b")
-                '\u000C' -> out.append("\\f")
-                '\n' -> out.append("\\n")
-                '\r' -> out.append("\\r")
-                '\t' -> out.append("\\t")
-                else -> {
-                    if (character < ' ') {
-                        out.append("\\u00")
-                        out.append(HEX_DIGITS[(character.code shr 4) and 0xF])
-                        out.append(HEX_DIGITS[character.code and 0xF])
-                    } else {
-                        out.append(character)
-                    }
-                }
-            }
-        }
-        out.append('"')
-    }
-
-    private val HEX_DIGITS = charArrayOf(
-        '0', '1', '2', '3', '4', '5', '6', '7',
-        '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
-    )
 }

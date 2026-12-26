@@ -17692,6 +17692,16 @@
         }
       },
       {
+        "path": "crates/iroha_core/src/state.rs",
+        "reason": "Transaction scratch reuses empty event vectors up to this capacity after moving external events to the block and consuming internal events. Larger vectors are dropped. The capacity limits only the allocation retained for reuse.",
+        "symbols": [
+          "MAX_RETAINED_EVENT_CAPACITY"
+        ],
+        "exprs": {
+          "MAX_RETAINED_EVENT_CAPACITY": "8"
+        }
+      },
+      {
         "path": "crates/fastpq_isi/src/resource_limits.rs",
         "reason": "FASTPQ proof geometry and proof-frame ceilings derived from the transition capacity work_budget.fastpq_default_max_transitions. B.1 and B.2 own the proof-size accounting.",
         "symbols": [
@@ -17900,6 +17910,18 @@
         ],
         "exprs": {
           "MAX_GENESIS_TRANSACTIONS": "16"
+        }
+      },
+      {
+        "path": "crates/iroha_core/src/block.rs",
+        "reason": "Local Ed25519 candidate preparation stages at most one window at a time and splits worker ranges at this grain. The caller visits every candidate in input order across windows and can prepare them serially. Batch membership and transaction admission use the same gate in both paths.",
+        "symbols": [
+          "WINDOW",
+          "GRAIN"
+        ],
+        "exprs": {
+          "WINDOW": "1_024",
+          "GRAIN": "32"
         }
       },
       {
@@ -30391,6 +30413,28 @@
                 "missing < 32": 1,
                 "missing / pool.current_num_threads() < 16": 1,
                 "missing.div_ceil(pool.current_num_threads()).min(256)": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "Four grains select parallel preparation of Ed25519 candidates when a worker pool and scratch are available. Shorter inputs use the same ordered serial walk.",
+          "files": [
+            {
+              "path": "crates/iroha_core/src/block.rs",
+              "sites": {
+                "count >= 4 * GRAIN": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "A test-only admission fixture spans the 1,024-slot staging window to check that skipped and refused inputs preserve group boundaries. The iterator length sets only the test population.",
+          "files": [
+            {
+              "path": "crates/iroha_core/src/block/valid/admission_batching.rs",
+              "sites": {
+                "txs.iter().cycle().take(1_029)": 1
               }
             }
           ]

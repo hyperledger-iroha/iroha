@@ -676,9 +676,24 @@ pub(crate) mod three_items_json {
 mod tests {
     use super::*;
 
-    // `purpose ‖ u64_le(4) ‖ "body"`: an exactly framed committee preimage.
-    const PREIMAGE: &[u8] =
-        b"iroha:nexus:private-settlement:participant-phase-signature:v1\0\x04\0\0\0\0\0\0\0body";
+    // `purpose ‖ u64_le(4) ‖ "body"`: an exactly framed committee preimage. The purpose is the
+    // production constant, so this file holds no second copy of that domain.
+    const PURPOSE: &[u8] = super::super::PHASE_SIGNATURE_DOMAIN_V1;
+    const FRAMED_BODY: &[u8] = b"\x04\0\0\0\0\0\0\0body";
+    const PREIMAGE_BYTES: [u8; PURPOSE.len() + FRAMED_BODY.len()] = {
+        let mut bytes = [0_u8; PURPOSE.len() + FRAMED_BODY.len()];
+        let mut index = 0;
+        while index < PURPOSE.len() {
+            bytes[index] = PURPOSE[index];
+            index += 1;
+        }
+        while index < bytes.len() {
+            bytes[index] = FRAMED_BODY[index - PURPOSE.len()];
+            index += 1;
+        }
+        bytes
+    };
+    const PREIMAGE: &[u8] = &PREIMAGE_BYTES;
 
     fn committee(algorithm: Algorithm, first_seed: u8) -> Vec<KeyPair> {
         (0..4)
@@ -706,6 +721,16 @@ mod tests {
             PrivateSettlementMemberSignatureV1::sign(&keys[index], PREIMAGE).expect("sign")
         });
         PrivateSettlementQuorumSignatureV1::from_members(signatures.each_ref()).expect("quorum")
+    }
+
+    #[test]
+    fn the_preimage_is_the_phase_purpose_followed_by_one_framed_body() {
+        assert_eq!(PURPOSE.last(), Some(&0));
+        assert_eq!(PREIMAGE.len(), PURPOSE.len() + 12);
+        assert!(PREIMAGE.starts_with(PURPOSE));
+        assert_eq!(&PREIMAGE[PURPOSE.len()..], FRAMED_BODY);
+        assert_eq!(&FRAMED_BODY[..8], 4_u64.to_le_bytes().as_slice());
+        assert_eq!(&FRAMED_BODY[8..], b"body".as_slice());
     }
 
     #[test]
@@ -781,12 +806,7 @@ mod tests {
             }
             assert!(
                 certificate
-                    .verify(
-                        b"iroha:nexus:private-settlement:x",
-                        &validators,
-                        &pops,
-                        0b1101
-                    )
+                    .verify(b"another message", &validators, &pops, 0b1101)
                     .is_err()
             );
             let mut reordered = validators.clone();

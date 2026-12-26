@@ -81,6 +81,11 @@ proof. The `_with_readers` variant uses explicitly selected readers with one
 finite deadline and retries only unavailable transports; refusals, malformed
 responses and exact absence stop immediately.
 
+`Client::status().latest_ledger_height()` reads one header from
+`/v1/ledger/headers?limit=1` even when telemetry is disabled. The blocking
+client exposes the same method. Use the height to bound a scan. Settlement
+still requires independently authenticated finality and execution evidence.
+
 `Client::get_explorer_transaction_proof(entrypoint_hash)` reads selective Explorer
 evidence with the configured native account signature. Every response status has a 16 MiB body ceiling. Typed native decoding checks the network,
 selected input/output and header bindings. The returned `ExplorerTransactionProof`
@@ -227,6 +232,14 @@ remove every `X-API-Token` spelling from generic header defaults; clearing
 `builder.headers` alone does not clear the typed credential. The listener token
 and the fresh operator signature authorize separate gates. Transport replacement
 preserves an existing absolute request deadline.
+
+For Parliament, each signerless submission, public board read and public attempt
+read uses a fresh HTTP transport. It keeps the client's origin restrictions,
+trust roots, routing policy and deadline. Registration and other signed requests
+stay on the account transport. An injected backend must implement
+`HttpTransport::isolated_ballot_transport` to support these three public routes.
+The SDK refuses them before dispatch if isolation is unavailable. Separate
+connections still expose network addresses and timing to peers.
 
 `Config::http_transport_policy` defaults to `HttpTransportPolicy::Ordinary`.
 Generated owned localnets select `DirectLoopback` explicitly. It requires cleartext

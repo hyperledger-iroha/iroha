@@ -1237,68 +1237,43 @@ const SORAFS_HEDGING_PROJECTION_OPTION_KEYS = new Set([
   "limit",
   CANONICAL_AUTH_FIELD,
 ]);
-const SORAFS_ORDERBOOK_READ_OPTION_KEYS = new Set([
+const SORAFS_ORDERBOOK_PAGE_KEYS = [
   "limit",
   EXPECTED_FINALIZED_HEIGHT_FIELD,
   EXPECTED_FINALIZED_HASH_FIELD,
+];
+const SORAFS_ORDERBOOK_EVENT_CURSOR_KEYS = [
+  "afterSequence",
+  "afterBlockHeight",
+  "afterBlockHashHex",
+  "afterEventIndex",
+];
+const SORAFS_ORDERBOOK_READ_OPTION_KEYS = new Set([
+  ...SORAFS_ORDERBOOK_PAGE_KEYS,
   "afterIdHex",
   "headers",
 ]);
+const SORAFS_ORDERBOOK_STREAM_OPTION_KEYS = new Set([
+  ...SORAFS_ORDERBOOK_PAGE_KEYS,
+  ...SORAFS_ORDERBOOK_EVENT_CURSOR_KEYS,
+]);
 const SORAFS_ORDERBOOK_EVENT_OPTION_KEYS = new Set([
-  "limit",
-  EXPECTED_FINALIZED_HEIGHT_FIELD,
-  EXPECTED_FINALIZED_HASH_FIELD,
-  "afterSequence",
-  "afterBlockHeight",
-  "afterBlockHashHex",
-  "afterEventIndex",
+  ...SORAFS_ORDERBOOK_STREAM_OPTION_KEYS,
   "ifNoneMatch",
   "headers",
 ]);
-const SORAFS_ORDERBOOK_STREAM_OPTION_KEYS = new Set([
-  "limit",
-  EXPECTED_FINALIZED_HEIGHT_FIELD,
-  EXPECTED_FINALIZED_HASH_FIELD,
-  "afterSequence",
-  "afterBlockHeight",
-  "afterBlockHashHex",
-  "afterEventIndex",
-]);
 const SORAFS_ORDERBOOK_WEBSOCKET_OPTION_KEYS = new Set([
-  "limit",
-  EXPECTED_FINALIZED_HEIGHT_FIELD,
-  EXPECTED_FINALIZED_HASH_FIELD,
-  "afterSequence",
-  "afterBlockHeight",
-  "afterBlockHashHex",
-  "afterEventIndex",
+  ...SORAFS_ORDERBOOK_STREAM_OPTION_KEYS,
   "endpointPath",
 ]);
 const SORAFS_ORDERBOOK_WEBSOCKET_DIAL_OPTION_KEYS = new Set([
-  "limit",
-  EXPECTED_FINALIZED_HEIGHT_FIELD,
-  EXPECTED_FINALIZED_HASH_FIELD,
-  "afterSequence",
-  "afterBlockHeight",
-  "afterBlockHashHex",
-  "afterEventIndex",
-  "endpointPath",
+  ...SORAFS_ORDERBOOK_WEBSOCKET_OPTION_KEYS,
   "protocols",
   "websocketOptions",
   "WebSocketImpl",
 ]);
 const SORAFS_ORDERBOOK_WEBSOCKET_STREAM_OPTION_KEYS = new Set([
-  "limit",
-  EXPECTED_FINALIZED_HEIGHT_FIELD,
-  EXPECTED_FINALIZED_HASH_FIELD,
-  "afterSequence",
-  "afterBlockHeight",
-  "afterBlockHashHex",
-  "afterEventIndex",
-  "endpointPath",
-  "protocols",
-  "websocketOptions",
-  "WebSocketImpl",
+  ...SORAFS_ORDERBOOK_WEBSOCKET_DIAL_OPTION_KEYS,
   "signal",
   "closeOnReturn",
 ]);
@@ -3417,31 +3392,29 @@ export class ToriiClient {
     );
   }
 
+  async #readSorafsOrderbook(method, resource, options) {
+    const { signal, rest } = ToriiClient._normalizeOptionsWithSignal(options, method);
+    assertSupportedOptionKeys(rest, SORAFS_ORDERBOOK_READ_OPTION_KEYS, `${method} options`);
+    const response = await this._request("GET", `/v1/sorafs/orderbook/${resource}`, {
+      headers: buildSorafsOrderbookHeaders(rest, method),
+      params: buildSorafsOrderbookReadParams(rest, method),
+      signal,
+    });
+    await this._expectStatus(response, [200]);
+    const payload = await this._maybeJson(response);
+    if (!payload) {
+      rejectError(`sorafs orderbook ${resource} endpoint returned no payload`);
+    }
+    return payload;
+  }
+
   /**
    * Fetch authoritative orderbook status and a finalized order page.
    * @param {SorafsOrderbookReadOptions} [options]
    * @returns {Promise<SorafsOrderbookBookResponse>}
    */
   async getSorafsOrderbook(options = {}) {
-    const { signal, rest } = ToriiClient._normalizeOptionsWithSignal(
-      options,
-      "getSorafsOrderbook",
-    );
-    assertSupportedOptionKeys(
-      rest,
-      SORAFS_ORDERBOOK_READ_OPTION_KEYS,
-      "getSorafsOrderbook options",
-    );
-    const response = await this._request("GET", "/v1/sorafs/orderbook/book", {
-      headers: buildSorafsOrderbookHeaders(rest, "getSorafsOrderbook"),
-      params: buildSorafsOrderbookReadParams(rest, "getSorafsOrderbook"),
-      signal,
-    });
-    await this._expectStatus(response, [200]);
-    const payload = await this._maybeJson(response);
-    if (!payload) {
-      rejectError("sorafs orderbook book endpoint returned no payload");
-    }
+    const payload = await this.#readSorafsOrderbook("getSorafsOrderbook", "book", options);
     return normalizeSorafsOrderbookBookResponse(payload);
   }
 
@@ -3451,31 +3424,12 @@ export class ToriiClient {
    * @returns {Promise<SorafsOrderbookTradesResponse>}
    */
   async listSorafsOrderbookTrades(options = {}) {
-    const { signal, rest } = ToriiClient._normalizeOptionsWithSignal(
-      options,
+    const payload = await this.#readSorafsOrderbook(
       "listSorafsOrderbookTrades",
-    );
-    assertSupportedOptionKeys(
-      rest,
-      SORAFS_ORDERBOOK_READ_OPTION_KEYS,
-      "listSorafsOrderbookTrades options",
-    );
-    const response = await this._request("GET", "/v1/sorafs/orderbook/trades", {
-      headers: buildSorafsOrderbookHeaders(rest, "listSorafsOrderbookTrades"),
-      params: buildSorafsOrderbookReadParams(rest, "listSorafsOrderbookTrades"),
-      signal,
-    });
-    await this._expectStatus(response, [200]);
-    const payload = await this._maybeJson(response);
-    if (!payload) {
-      rejectError("sorafs orderbook trades endpoint returned no payload");
-    }
-    return normalizeSorafsOrderbookPageResponse(
-      payload,
       "trades",
-      "next_after_trade_id",
-      "sorafs orderbook trades response",
+      options,
     );
+    return normalizeSorafsOrderbookPageResponse(payload, "trades", "next_after_trade_id");
   }
 
   /**
@@ -3484,31 +3438,12 @@ export class ToriiClient {
    * @returns {Promise<SorafsOrderbookChannelsResponse>}
    */
   async listSorafsOrderbookChannels(options = {}) {
-    const { signal, rest } = ToriiClient._normalizeOptionsWithSignal(
-      options,
+    const payload = await this.#readSorafsOrderbook(
       "listSorafsOrderbookChannels",
-    );
-    assertSupportedOptionKeys(
-      rest,
-      SORAFS_ORDERBOOK_READ_OPTION_KEYS,
-      "listSorafsOrderbookChannels options",
-    );
-    const response = await this._request("GET", "/v1/sorafs/orderbook/channels", {
-      headers: buildSorafsOrderbookHeaders(rest, "listSorafsOrderbookChannels"),
-      params: buildSorafsOrderbookReadParams(rest, "listSorafsOrderbookChannels"),
-      signal,
-    });
-    await this._expectStatus(response, [200]);
-    const payload = await this._maybeJson(response);
-    if (!payload) {
-      rejectError("sorafs orderbook channels endpoint returned no payload");
-    }
-    return normalizeSorafsOrderbookPageResponse(
-      payload,
       "channels",
-      "next_after_channel_id",
-      "sorafs orderbook channels response",
+      options,
     );
+    return normalizeSorafsOrderbookPageResponse(payload, "channels", "next_after_channel_id");
   }
 
   /**
@@ -3517,31 +3452,12 @@ export class ToriiClient {
    * @returns {Promise<SorafsOrderbookReceiptsResponse>}
    */
   async listSorafsOrderbookReceipts(options = {}) {
-    const { signal, rest } = ToriiClient._normalizeOptionsWithSignal(
-      options,
+    const payload = await this.#readSorafsOrderbook(
       "listSorafsOrderbookReceipts",
-    );
-    assertSupportedOptionKeys(
-      rest,
-      SORAFS_ORDERBOOK_READ_OPTION_KEYS,
-      "listSorafsOrderbookReceipts options",
-    );
-    const response = await this._request("GET", "/v1/sorafs/orderbook/receipts", {
-      headers: buildSorafsOrderbookHeaders(rest, "listSorafsOrderbookReceipts"),
-      params: buildSorafsOrderbookReadParams(rest, "listSorafsOrderbookReceipts"),
-      signal,
-    });
-    await this._expectStatus(response, [200]);
-    const payload = await this._maybeJson(response);
-    if (!payload) {
-      rejectError("sorafs orderbook receipts endpoint returned no payload");
-    }
-    return normalizeSorafsOrderbookPageResponse(
-      payload,
       "receipts",
-      "next_after_receipt_id",
-      "sorafs orderbook receipts response",
+      options,
     );
+    return normalizeSorafsOrderbookPageResponse(payload, "receipts", "next_after_receipt_id");
   }
 
   /**
@@ -3654,28 +3570,11 @@ export class ToriiClient {
     );
   }
 
-  /**
-   * Fetch the latest SoraFS reputation snapshot summary (`GET /v1/sorafs/reputation/latest`).
-   * Returns `null` when Torii has no snapshot yet or when `If-None-Match` returns 304.
-   * @param {{ifNoneMatch?: string, headers?: Record<string, string>, canonicalAuth?: CanonicalRequestAuth, signal?: AbortSignal}} options
-   * @returns {Promise<Record<string, unknown> | null>}
-   */
-  async getSorafsReputationLatest(options = {}) {
-    const { signal, rest } = ToriiClient._normalizeOptionsWithSignal(
-      options,
-      "getSorafsReputationLatest",
-    );
-    assertSupportedOptionKeys(
-      rest,
-      SORAFS_REPUTATION_CACHE_OPTION_KEYS,
-      "getSorafsReputationLatest options",
-    );
-    const auth = buildSorafsReputationRequestAuth(
-      rest,
-      this.#config.defaultHeaders,
-      "getSorafsReputationLatest",
-    );
-    const response = await this._request("GET", "/v1/sorafs/reputation/latest", {
+  async #readSorafsReputation(options, { method, path, context, parse }) {
+    const { signal, rest } = ToriiClient._normalizeOptionsWithSignal(options, method);
+    assertSupportedOptionKeys(rest, SORAFS_REPUTATION_CACHE_OPTION_KEYS, `${method} options`);
+    const auth = buildSorafsReputationRequestAuth(rest, this.#config.defaultHeaders, method);
+    const response = await this._request("GET", `/v1/sorafs/reputation/${path}`, {
       headers: auth.headers,
       canonicalAuth: auth.canonicalAuth,
       disableRetries: true,
@@ -3689,10 +3588,25 @@ export class ToriiClient {
     const payload = await this._readBoundedLosslessIntegerJson(
       response,
       SORAFS_REPUTATION_JSON_MAX_BYTES,
-      "sorafs reputation latest endpoint",
+      context,
       { signal },
     );
-    return parseSorafsReputationSnapshot(payload, "sorafs reputation latest endpoint");
+    return parse(payload, context);
+  }
+
+  /**
+   * Fetch the latest SoraFS reputation snapshot summary (`GET /v1/sorafs/reputation/latest`).
+   * Returns `null` when Torii has no snapshot yet or when `If-None-Match` returns 304.
+   * @param {{ifNoneMatch?: string, headers?: Record<string, string>, canonicalAuth?: CanonicalRequestAuth, signal?: AbortSignal}} options
+   * @returns {Promise<Record<string, unknown> | null>}
+   */
+  async getSorafsReputationLatest(options = {}) {
+    return this.#readSorafsReputation(options, {
+      method: "getSorafsReputationLatest",
+      path: "latest",
+      context: "sorafs reputation latest endpoint",
+      parse: parseSorafsReputationSnapshot,
+    });
   }
 
   /**
@@ -3707,46 +3621,13 @@ export class ToriiClient {
       providerId,
       "getSorafsReputationProvider.providerId",
     );
-    const { signal, rest } = ToriiClient._normalizeOptionsWithSignal(
-      options,
-      "getSorafsReputationProvider",
-    );
-    assertSupportedOptionKeys(
-      rest,
-      SORAFS_REPUTATION_CACHE_OPTION_KEYS,
-      "getSorafsReputationProvider options",
-    );
-    const auth = buildSorafsReputationRequestAuth(
-      rest,
-      this.#config.defaultHeaders,
-      "getSorafsReputationProvider",
-    );
-    const response = await this._request(
-      "GET",
-      `/v1/sorafs/reputation/providers/${normalizedProvider}`,
-      {
-        headers: auth.headers,
-        canonicalAuth: auth.canonicalAuth,
-        disableRetries: true,
-        redirect: "error",
-        signal,
-      },
-    );
-    await this._expectStatus(response, [200, 304, 404]);
-    if (response.status === 304 || response.status === 404) {
-      return null;
-    }
-    const payload = await this._readBoundedLosslessIntegerJson(
-      response,
-      SORAFS_REPUTATION_JSON_MAX_BYTES,
-      "sorafs reputation provider endpoint",
-      { signal },
-    );
-    return parseSorafsReputationProviderResponse(
-      payload,
-      "sorafs reputation provider endpoint",
-      normalizedProvider,
-    );
+    return this.#readSorafsReputation(options, {
+      method: "getSorafsReputationProvider",
+      path: `providers/${normalizedProvider}`,
+      context: "sorafs reputation provider endpoint",
+      parse: (payload, context) =>
+        parseSorafsReputationProviderResponse(payload, context, normalizedProvider),
+    });
   }
 
   /**
@@ -3761,46 +3642,13 @@ export class ToriiClient {
       snapshotIdHex,
       "getSorafsReputationSnapshot.snapshotIdHex",
     );
-    const { signal, rest } = ToriiClient._normalizeOptionsWithSignal(
-      options,
-      "getSorafsReputationSnapshot",
-    );
-    assertSupportedOptionKeys(
-      rest,
-      SORAFS_REPUTATION_CACHE_OPTION_KEYS,
-      "getSorafsReputationSnapshot options",
-    );
-    const auth = buildSorafsReputationRequestAuth(
-      rest,
-      this.#config.defaultHeaders,
-      "getSorafsReputationSnapshot",
-    );
-    const response = await this._request(
-      "GET",
-      `/v1/sorafs/reputation/snapshots/${normalizedSnapshotId}`,
-      {
-        headers: auth.headers,
-        canonicalAuth: auth.canonicalAuth,
-        disableRetries: true,
-        redirect: "error",
-        signal,
-      },
-    );
-    await this._expectStatus(response, [200, 304, 404]);
-    if (response.status === 304 || response.status === 404) {
-      return null;
-    }
-    const payload = await this._readBoundedLosslessIntegerJson(
-      response,
-      SORAFS_REPUTATION_JSON_MAX_BYTES,
-      "sorafs reputation snapshot endpoint",
-      { signal },
-    );
-    return parseSorafsReputationSnapshot(
-      payload,
-      "sorafs reputation snapshot endpoint",
-      { expectedSnapshotId: normalizedSnapshotId },
-    );
+    return this.#readSorafsReputation(options, {
+      method: "getSorafsReputationSnapshot",
+      path: `snapshots/${normalizedSnapshotId}`,
+      context: "sorafs reputation snapshot endpoint",
+      parse: (payload, context) =>
+        parseSorafsReputationSnapshot(payload, context, { expectedSnapshotId: normalizedSnapshotId }),
+    });
   }
 
   /**
@@ -3810,41 +3658,12 @@ export class ToriiClient {
    * @returns {Promise<Record<string, unknown> | null>}
    */
   async getSorafsReputationWeights(options = {}) {
-    const { signal, rest } = ToriiClient._normalizeOptionsWithSignal(
-      options,
-      "getSorafsReputationWeights",
-    );
-    assertSupportedOptionKeys(
-      rest,
-      SORAFS_REPUTATION_CACHE_OPTION_KEYS,
-      "getSorafsReputationWeights options",
-    );
-    const auth = buildSorafsReputationRequestAuth(
-      rest,
-      this.#config.defaultHeaders,
-      "getSorafsReputationWeights",
-    );
-    const response = await this._request("GET", "/v1/sorafs/reputation/weights", {
-      headers: auth.headers,
-      canonicalAuth: auth.canonicalAuth,
-      disableRetries: true,
-      redirect: "error",
-      signal,
+    return this.#readSorafsReputation(options, {
+      method: "getSorafsReputationWeights",
+      path: "weights",
+      context: "sorafs reputation weights endpoint",
+      parse: parseSorafsReputationWeightsResponse,
     });
-    await this._expectStatus(response, [200, 304, 404]);
-    if (response.status === 304 || response.status === 404) {
-      return null;
-    }
-    const payload = await this._readBoundedLosslessIntegerJson(
-      response,
-      SORAFS_REPUTATION_JSON_MAX_BYTES,
-      "sorafs reputation weights endpoint",
-      { signal },
-    );
-    return parseSorafsReputationWeightsResponse(
-      payload,
-      "sorafs reputation weights endpoint",
-    );
   }
 
   /**
@@ -22896,15 +22715,8 @@ function buildSorafsOrderbookHeaders(options = {}, context, { cache = false } = 
   return headers;
 }
 
-function normalizeSorafsOrderbookQueryLimit(value, context) {
-  const limit = ToriiClient._normalizeUnsignedInteger(value, context, {
-    allowZero: false,
-    max: 500,
-  });
-  return limit;
-}
-
-function appendSorafsOrderbookFinalizedAnchor(params, options, context) {
+function buildSorafsOrderbookPageParams(options, context) {
+  const params = {};
   const hasHeight =
     options.expectedFinalizedHeight !== undefined &&
     options.expectedFinalizedHeight !== null;
@@ -22918,29 +22730,29 @@ function appendSorafsOrderbookFinalizedAnchor(params, options, context) {
       `${context}.expectedFinalizedHeight`,
     );
   }
-  if (!hasHeight) {
-    return;
+  if (hasHeight) {
+    params.expected_finalized_height = ToriiClient._normalizeUnsignedInteger(
+      options.expectedFinalizedHeight,
+      `${context}.expectedFinalizedHeight`,
+      { allowZero: false },
+    );
+    params.expected_finalized_block_hash_hex = normalizeNonZeroHex32String(
+      options.expectedFinalizedBlockHashHex,
+      `${context}.expectedFinalizedBlockHashHex`,
+    );
   }
-  params.expected_finalized_height = ToriiClient._normalizeUnsignedInteger(
-    options.expectedFinalizedHeight,
-    `${context}.expectedFinalizedHeight`,
-    { allowZero: false },
-  );
-  params.expected_finalized_block_hash_hex = normalizeNonZeroHex32String(
-    options.expectedFinalizedBlockHashHex,
-    `${context}.expectedFinalizedBlockHashHex`,
-  );
+  if (options.limit !== undefined && options.limit !== null) {
+    params.limit = ToriiClient._normalizeUnsignedInteger(
+      options.limit,
+      `${context}.limit`,
+      { allowZero: false, max: 500 },
+    );
+  }
+  return params;
 }
 
 function buildSorafsOrderbookReadParams(options = {}, context) {
-  const params = {};
-  appendSorafsOrderbookFinalizedAnchor(params, options, context);
-  if (options.limit !== undefined && options.limit !== null) {
-    params.limit = normalizeSorafsOrderbookQueryLimit(
-      options.limit,
-      `${context}.limit`,
-    );
-  }
+  const params = buildSorafsOrderbookPageParams(options, context);
   if (options.afterIdHex !== undefined && options.afterIdHex !== null) {
     params.after_id_hex = normalizeHex32String(
       options.afterIdHex,
@@ -22951,24 +22763,18 @@ function buildSorafsOrderbookReadParams(options = {}, context) {
 }
 
 function appendSorafsOrderbookEventCursor(params, options, context) {
-  const cursorFields = [
-    ["afterSequence", "after_sequence"],
-    ["afterBlockHeight", "after_block_height"],
-    ["afterBlockHashHex", "after_block_hash_hex"],
-    ["afterEventIndex", "after_event_index"],
-  ];
-  const present = cursorFields.map(
-    ([field]) => options[field] !== undefined && options[field] !== null,
+  const present = SORAFS_ORDERBOOK_EVENT_CURSOR_KEYS.map(
+    (field) => options[field] !== undefined && options[field] !== null,
   );
-  if (present.some(Boolean) && !present.every(Boolean)) {
+  if (!present.some(Boolean)) {
+    return;
+  }
+  if (!present.every(Boolean)) {
     throw createValidationError(
       ValidationErrorCode.INVALID_OBJECT,
       `${context} requires the complete afterSequence/afterBlockHeight/afterBlockHashHex/afterEventIndex cursor`,
       `${context}.afterSequence`,
     );
-  }
-  if (!present.every(Boolean)) {
-    return;
   }
   params.after_sequence = ToriiClient._normalizeUnsignedInteger(
     options.afterSequence,
@@ -22992,14 +22798,7 @@ function appendSorafsOrderbookEventCursor(params, options, context) {
 }
 
 function buildSorafsOrderbookEventsParams(options = {}, context) {
-  const params = {};
-  appendSorafsOrderbookFinalizedAnchor(params, options, context);
-  if (options.limit !== undefined && options.limit !== null) {
-    params.limit = normalizeSorafsOrderbookQueryLimit(
-      options.limit,
-      `${context}.limit`,
-    );
-  }
+  const params = buildSorafsOrderbookPageParams(options, context);
   appendSorafsOrderbookEventCursor(params, options, context);
   return objectKeys(params).length === 0 ? undefined : params;
 }
@@ -23125,12 +22924,8 @@ function normalizeSorafsOrderbookBookResponse(
   };
 }
 
-function normalizeSorafsOrderbookPageResponse(
-  payload,
-  field,
-  nextField,
-  context,
-) {
+function normalizeSorafsOrderbookPageResponse(payload, field, nextField) {
+  const context = `sorafs orderbook ${field} response`;
   const record = ensureRecord(payload ?? {}, context);
   return {
     source: normalizeSorafsOrderbookFinalizedSource(
@@ -23149,33 +22944,14 @@ function normalizeSorafsOrderbookPageResponse(
 function normalizeSorafsOrderbookFinalizedEvent(payload, context) {
   const record = ensureRecord(payload ?? {}, context);
   return {
-    sequence: ToriiClient._normalizeUnsignedInteger(
-      record.sequence,
-      `${context}.sequence`,
-      { allowZero: false },
-    ),
-    block_height: ToriiClient._normalizeUnsignedInteger(
-      record.block_height,
-      `${context}.block_height`,
-      { allowZero: false },
-    ),
-    block_hash: normalizeNonZeroHex32String(
-      record.block_hash,
-      `${context}.block_hash`,
-    ),
-    event_index: ToriiClient._normalizeUnsignedInteger(
-      record.event_index,
-      `${context}.event_index`,
-      { allowZero: true, max: 0xffff_ffff },
-    ),
+    ...normalizeSorafsOrderbookFinalizedEventCursor(record, context),
     event: {
       ...ensureRecord(record.event, `${context}.event`),
     },
   };
 }
 
-function normalizeSorafsOrderbookFinalizedEventCursor(payload, context) {
-  const record = ensureRecord(payload ?? {}, context);
+function normalizeSorafsOrderbookFinalizedEventCursor(record, context) {
   return {
     sequence: ToriiClient._normalizeUnsignedInteger(
       record.sequence,
@@ -23211,12 +22987,13 @@ function normalizeSorafsOrderbookEventsResponse(
   if (typeof page.has_more !== "boolean") {
     rejectType(`${context}.events.has_more must be a boolean`);
   }
+  const cursorContext = `${context}.events.next_after`;
   const nextAfter =
     page.next_after === undefined || page.next_after === null
       ? null
       : normalizeSorafsOrderbookFinalizedEventCursor(
-          page.next_after,
-          `${context}.events.next_after`,
+          ensureRecord(page.next_after, cursorContext),
+          cursorContext,
         );
   if (page.has_more !== (nextAfter !== null)) {
     throw createValidationError(
@@ -28725,16 +28502,19 @@ function openSorafsOrderbookEventsWebSocketInternal(options, context) {
   const WebSocketClass = resolveWebSocketImplementation(WebSocketImpl, context);
   const resolvedOptions =
     websocketOptions === undefined || websocketOptions === null ? undefined : { ...websocketOptions };
-  if (resolvedOptions !== undefined) {
-    if (protocols !== undefined) {
-      return new WebSocketClass(url, protocols, resolvedOptions);
-    }
-    return new WebSocketClass(url, resolvedOptions);
+  return constructWebSocket(WebSocketClass, url, protocols, resolvedOptions);
+}
+
+// The two-argument form accepts either protocols or options.
+function constructWebSocket(WebSocketClass, url, protocols, options) {
+  if (options !== undefined) {
+    return protocols === undefined
+      ? new WebSocketClass(url, options)
+      : new WebSocketClass(url, protocols, options);
   }
-  if (protocols !== undefined) {
-    return new WebSocketClass(url, protocols);
-  }
-  return new WebSocketClass(url);
+  return protocols === undefined
+    ? new WebSocketClass(url)
+    : new WebSocketClass(url, protocols);
 }
 
 async function* streamWebSocketJsonEvents(socket, options = {}) {
@@ -29038,16 +28818,12 @@ function openConnectWebSocketInternal(options, context) {
   }
   const shouldPassOptions =
     websocketOptions !== undefined || objectKeys(headerContainer).length > 0;
-  if (shouldPassOptions) {
-    if (finalProtocols !== undefined) {
-      return new WebSocketClass(url, finalProtocols, resolvedOptions);
-    }
-    return new WebSocketClass(url, resolvedOptions);
-  }
-  if (finalProtocols !== undefined) {
-    return new WebSocketClass(url, finalProtocols);
-  }
-  return new WebSocketClass(url);
+  return constructWebSocket(
+    WebSocketClass,
+    url,
+    finalProtocols,
+    shouldPassOptions ? resolvedOptions : undefined,
+  );
 }
 
 function emitConnectInsecureTelemetry(hook, event) {

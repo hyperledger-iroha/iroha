@@ -1,7 +1,7 @@
 # SoraFS Chunker Registry Governance Charter
 
-> **Ratified:** 2025-10-29 by the Sora Parliament Infrastructure Panel (see
-> `specs/sorafs/council_minutes_2025-10-29.md`). Any amendments require a
+> **Ratified:** 2025-10-29 by the Sora Parliament Infrastructure Panel.
+> Any amendments require a
 > formal governance vote; implementation teams must treat this document as
 > normative until a superseding charter is approved.
 
@@ -41,10 +41,10 @@ CLIs, gateways, and SDKs. It tracks the invariants checked by
    - Include CLI output from:
      ```bash
      cargo run -p sorafs_car --features cli,dev-tools --bin sorafs_manifest_chunk_store -- --list-profiles
+     PROFILE_HANDLE=sorafs.sf1@1.0.0  # Replace with the registered candidate handle.
      cargo run -p sorafs_car --features cli,dev-tools --bin sorafs_manifest_chunk_store -- \
-       --promote-profile=<handle> --json-out=-
-     cargo run -p sorafs_car --bin sorafs_manifest_builder -- \
-       --chunker-profile=<handle> --json-out=-
+       --promote-profile="$PROFILE_HANDLE" --json-out=-
+     cargo run -p sorafs_car --features cli --bin sorafs_manifest_builder -- --list-chunker-profiles
      ```
    - Submit a PR containing fixtures, proposal, determinism report, and registry
      updates.
@@ -81,11 +81,11 @@ CLIs, gateways, and SDKs. It tracks the invariants checked by
 
 ## Tooling Expectations
 
-- `sorafs_manifest_chunk_store` and `sorafs_manifest_builder` expose:
-  - `--list-profiles` for registry inspection.
-  - `--promote-profile=<handle>` to generate the canonical metadata block used
-    when promoting a profile.
-  - `--json-out=-` to stream reports to stdout for reproducible review logs.
+- `sorafs_manifest_chunk_store --list-profiles` lists the registry. Use
+  `--promote-profile="$PROFILE_HANDLE" --json-out=-` with the same binary
+  to print the promotion report.
+- `sorafs_manifest_builder --list-chunker-profiles` lists the profiles
+  available to the builder.
 - `ensure_charter_compliance()` is invoked by registry-aware binaries. CI tests
   must fail if new entries violate the charter.
 

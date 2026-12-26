@@ -11,14 +11,27 @@ import {
 const LONG_DIGIT_RUN = /\d{16}/u;
 const U64_MAX = 18_446_744_073_709_551_615n;
 
-function protocolError(message, cause) {
+export function protocolError(message, cause) {
   return new ToriiError(message, { code: "invalid_response", cause });
 }
 
-function isPlainRecord(value) {
+export function isPlainRecord(value) {
   if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
   const prototype = Object.getPrototypeOf(value);
   return prototype === Object.prototype || prototype === null;
+}
+
+export function rejectUnknownFields(record, allowed, context) {
+  for (const key of Object.keys(record)) {
+    if (!allowed.includes(key)) throw protocolError(`${context} contains unknown field \`${key}\``);
+  }
+}
+
+export function requireText(value, context) {
+  if (typeof value !== "string" || value.length === 0) {
+    throw protocolError(`${context} must be a non-empty string`);
+  }
+  return value;
 }
 
 /**
@@ -108,11 +121,7 @@ export function decodePage(value, context = "collection page") {
   if (!isPlainRecord(value)) {
     throw protocolError(`${context} must be a JSON object`);
   }
-  for (const field of Object.keys(value)) {
-    if (!["items", "next_cursor", "total"].includes(field)) {
-      throw protocolError(`${context} contains unknown field \`${field}\``);
-    }
-  }
+  rejectUnknownFields(value, ["items", "next_cursor", "total"], context);
   if (!Array.isArray(value.items)) {
     throw protocolError(`${context} must contain an \`items\` array`);
   }

@@ -6,8 +6,8 @@
 //!
 //! Operands may be the prover's secrets. The word products that a kernel adds up are
 //! held in arrays, which are erased before it returns, as [`super`] does with its
-//! product buffers. Single registers are named values: where the compiler keeps or
-//! spills them is not under the control of this code.
+//! product buffers. An optimized build may keep them in registers instead: where the
+//! compiler keeps or spills a value is not under the control of this code.
 
 use zeroize::Zeroize;
 

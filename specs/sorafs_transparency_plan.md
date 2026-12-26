@@ -540,7 +540,7 @@ CARGO_INCREMENTAL=0 CARGO_TARGET_DIR=/tmp/iroha-codex-sorafs-privacy-cycle cargo
 CARGO_INCREMENTAL=0 CARGO_TARGET_DIR=/tmp/iroha-codex-sorafs-privacy-cycle cargo test -j 1 -p sorafs_node privacy_aggregate_source_event --lib -- --nocapture
 CARGO_INCREMENTAL=0 CARGO_TARGET_DIR=/tmp/iroha-codex-sorafs-privacy-stale-cycle cargo test -j 1 -p sorafs_node publish_due_privacy_aggregate_cycle_from_source_events --lib -- --nocapture
 CARGO_INCREMENTAL=0 CARGO_TARGET_DIR=/tmp/iroha-codex-sorafs-privacy-config cargo test -j 1 -p iroha_config sorafs_storage_privacy_aggregate_schedule_parses_and_clamps_cycle --lib -- --nocapture
-CARGO_INCREMENTAL=0 CARGO_TARGET_DIR=/tmp/iroha-codex-sorafs-privacy-config cargo test -j 1 -p iroha_config --test fixtures minimal_config_snapshot -- --nocapture
+CARGO_INCREMENTAL=0 CARGO_TARGET_DIR=/tmp/iroha-codex-sorafs-privacy-config cargo test -j 1 -p iroha_config --test iroha_config_integration fixtures::minimal_config_snapshot -- --nocapture
 CARGO_INCREMENTAL=0 CARGO_TARGET_DIR=/tmp/iroha-codex-sorafs-privacy-config cargo test -j 1 -p sorafs_node publish_due_configured_privacy_aggregate_cycle --lib -- --nocapture
 CARGO_INCREMENTAL=0 CARGO_TARGET_DIR=/tmp/iroha-codex-sorafs-privacy-config cargo test -j 1 -p sorafs_node conversion_from_actual_preserves_fields --lib -- --nocapture
 CARGO_INCREMENTAL=0 CARGO_TARGET_DIR=/tmp/iroha-codex-sorafs-privacy-config cargo test -j 1 -p sorafs_node privacy_aggregate_schedule --lib -- --nocapture

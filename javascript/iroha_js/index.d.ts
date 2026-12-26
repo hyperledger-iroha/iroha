@@ -265,7 +265,6 @@ export interface AccountAddressDisplay {
   i105Warning: string;
 }
 
-/** Normalized admitted controller with frozen records and caller-owned key-byte copies. */
 /**
  * One canonical account ID: the 50-byte commitment of
  * specs/account_id_commitment.md section 2. It carries no key or policy.

@@ -36,7 +36,7 @@ def permSpecial : Special :=
 def permState : Iroha.Isi.Registry.Permissions.State :=
   {toTables := ⟨fun _ => false, fun _ _ => none, fun _ => none⟩,
    special := permSpecial, names := default, reads := default, gateway := default,
-   fee := ⟨default, feeCodec, fun _ => false⟩,
+   fee := ⟨default, feeCodec, ⟨none, fun _ => false, fun _ => 0⟩⟩,
    height := 5, committedHashes := 3,
    domainOwner := fun _ => none, definitionOwner := fun _ => none, nftOwner := fun _ => none,
    aliasOwner := fun _ => none, roleName := fun _ => "operators",

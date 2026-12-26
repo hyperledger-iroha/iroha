@@ -928,7 +928,8 @@ Generate a TOML snippet with default gateway settings (rate limits and ACME host
 iroha app sorafs gateway template-config --host gateway-a.example.com --host gateway-b.example.com
 ```
 
-Pipe the output into your node configuration to bootstrap `torii.sorafs_gateway`.
+Review the sample ACME settings and merge the generated `[sorafs.gateway]`
+tables into the node configuration.
 
 Derive canonical and vanity hostnames for a provider (useful for direct-mode tooling):
 
@@ -938,25 +939,27 @@ iroha app sorafs gateway generate-hosts --provider-id 0xaaaaaaaaaaaaaaaaaaaaaaaa
 
 The command prints JSON with the canonical and vanity hostnames derived from the provider id.
 
-Plan a direct-mode rollout by inspecting manifest metadata and (optionally) admission envelopes:
+Set `MANIFEST` to the path of the Norito-encoded SoraFS manifest and
+`PROVIDER_ID` to the provider's 32-byte hexadecimal ID. To use the ID and
+capabilities from a provider admission envelope, replace `--provider-id`
+and its value with `--admission-envelope "$ENVELOPE"`.
 
 ```bash
-iroha app sorafs gateway direct-mode plan \
-  --manifest fixtures/sorafs_manifest/example_manifest.to \
-  --provider-id 1111111111111111111111111111111111111111111111111111111111111111
+iroha --output-format json app sorafs gateway direct-mode plan \
+  --manifest "$MANIFEST" --provider-id "$PROVIDER_ID" > direct-mode-plan.json
 ```
 
-The command returns a JSON plan capturing host mapping, direct-CAR endpoints, and capability flags
-detected from the manifest/admission bundle.
-
-Apply the plan to generate a configuration snippet (the snippet targets `torii.sorafs_gateway` and
-the new `torii.sorafs_gateway.direct_mode` table):
+Review the plan's hosts, direct-CAR endpoints and capability flags.
+`enable` requires the derived HTTPS endpoints, manifest-envelope enforcement
+and direct-CAR support (`capability.direct_car=true` in the manifest).
+It prints a TOML snippet for `[sorafs.gateway]` and `[sorafs.gateway.direct_mode]`.
 
 ```bash
 iroha app sorafs gateway direct-mode enable --plan direct-mode-plan.json
 ```
 
-To restore default gateway settings, emit the rollback snippet:
+To disable the overrides, remove `[sorafs.gateway.direct_mode]` and merge
+the enforcement settings printed by the rollback command.
 
 ```bash
 iroha app sorafs gateway direct-mode rollback
@@ -1108,12 +1111,13 @@ Submit governance transactions and query governance state. The CLI signs every t
   `ProposeDeployContract` transaction, waits for the result and prints one JSON
   receipt with `hash`, `transaction`, `fee_quote`, `proposal_id` and
   `contract_address`. The configured account needs `CanProposeContractDeployment`
-  for that address:
+  for that address. Set `CODE_HASH` and `ABI_HASH` to the artifact's
+  64-character lowercase hexadecimal hashes.
 
 ```bash
 iroha --fee-payer authority app gov deploy propose \
   --contract-address irohac1qyqqqqqqqqqqqq95fes93ygegsv5enq9mqsz6x4lv4vp9gg4yxgjw \
-  --code-hash <64-lowercase-hex> --abi-hash <64-lowercase-hex> \
+  --code-hash "$CODE_HASH" --abi-hash "$ABI_HASH" \
   --abi-version 1
 ```
 
@@ -1123,12 +1127,12 @@ configured node resolves the address, so check the printed address.
 
 - Cast a plain ballot on an existing standalone referendum. This signs and
   submits a `CastPlainBallot` transaction, waits for the result and prints the
-  transaction hash. `--owner` must be the configured account. The command fails
+  transaction hash. Set `OWNER` to the configured account's I105 address. The command fails
   when the chain refuses the ballot, for example because the referendum does not
   exist. Standalone ZK ballots are not supported:
 
 ```bash
-iroha --fee-payer authority app gov vote --referendum-id r1 --owner <canonical-i105-owner> \
+iroha --fee-payer authority app gov vote --referendum-id r1 --owner "$OWNER" \
   --amount 1000 --duration-blocks 6000 --direction Aye
 ```
 
@@ -1139,10 +1143,17 @@ expose client finalization or proposal-enactment drafts.
 - Replace or empty the list of protected contract namespaces. Each command signs
   and submits a `SetParameter` transaction with the complete new list, waits for
   the result and prints the transaction hash. The configured account needs
-  `CanSetParameters`:
+  `CanSetParameters`. Choose one operation.
 
+  ```bash
   iroha --fee-payer authority app gov protected set --namespaces universal
+  ```
+
+  To clear every protected namespace, use
+
+  ```bash
   iroha --fee-payer authority app gov protected clear
+  ```
 
   An entry protects a contract address if it is `*`, the exact address,
   `dataspace:<id>`, or a data space alias such as `universal`; any other entry
@@ -1165,41 +1176,49 @@ expose client finalization or proposal-enactment drafts.
 
 - Build governance metadata for protected-namespace admission:
 
+  ```bash
   iroha app gov deploy meta --contract-address irohac1qyqqqqqqqqqqqq95fes93ygegsv5enq9mqsz6x4lv4vp9gg4yxgjw
+  ```
 
 - Audit a governed contract binding by canonical address or alias:
 
+  ```bash
   iroha app gov deploy audit --contract-address irohac1qyqqqqqqqqqqqq95fes93ygegsv5enq9mqsz6x4lv4vp9gg4yxgjw
+  ```
 
-- Combined manifest command (prints or saves when --out is provided):
+- Fetch the contract manifest by its data space ID and canonical 32-byte
+  hexadecimal code hash. Set `DATA_SPACE_ID` to `0` for the universal data space.
+  Use `--out` to save the JSON.
 
-  iroha contract manifest get --code-hash 0xAA..AA
-  iroha contract manifest get --code-hash 0xAA..AA --out manifest.json
+  ```bash
+  iroha contract manifest get --dataspace-id "$DATA_SPACE_ID" --code-hash "$CODE_HASH"
+  iroha contract manifest get --dataspace-id "$DATA_SPACE_ID" --code-hash "$CODE_HASH" --out manifest.json
+  ```
 
-```
-
-- Read governance state:
+- Read governance state using a 64-character lowercase hexadecimal `PROPOSAL_ID`
+  and a referendum ID such as `r1`.
 
 ```bash
-iroha app gov proposal get --id 0123...ABCD
+iroha app gov proposal get --id "$PROPOSAL_ID"
 iroha app gov locks get --referendum-id r1
 iroha app gov referendum get --referendum-id r1
 iroha app gov tally get --referendum-id r1
-
-Governance events (subscribe via `iroha ledger events`)
-- ProposalSubmitted, ProposalRejected, ProposalEnacted
-- ParliamentAttemptCreated, ParliamentLifecycleTransitionApplied
-- ReferendumOpened, ReferendumClosed, ReferendumDecided
-- BallotAccepted { mode, weight }, BallotRejected { reason }
-- LockCreated { owner, amount, expiry }, LockExtended { ... }, LockUnlocked { ... },
-  LockSlashed { ... }, LockRestituted { ... }
-- CitizenRegistered, CitizenRevoked, ThresholdKeyLifecycleApplied
 ```
 
-- Stream governance events:
+The governance stream carries the following [event types](../iroha_data_model/src/events/data/governance.rs).
+
+- `ProposalSubmitted`, `ProposalRejected`, `ProposalEnacted`
+- `ParliamentAttemptCreated`, `ParliamentLifecycleTransitionApplied`
+- `ReferendumOpened`, `ReferendumClosed`, `ReferendumDecided`
+- `BallotAccepted`, `BallotRejected`
+- `LockCreated`, `LockExtended`, `LockUnlocked`, `LockSlashed`, `LockRestituted`
+- `CitizenRegistered`, `CitizenRevoked`, `ThresholdKeyLifecycleApplied`
+
+To stream events for one proposal or one referendum, use one of these filters.
 
 ```bash
-iroha ledger events governance [--proposal-id 0123...ABCD | --referendum-id r1]
+iroha ledger events governance --proposal-id "$PROPOSAL_ID"
+iroha ledger events governance --referendum-id r1
 ```
 
 

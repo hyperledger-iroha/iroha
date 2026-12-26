@@ -20,10 +20,11 @@ fn bench_impl_model(c: &mut Criterion) {
         }
     };
     c.bench_function("impl_model_expansion", |b| {
-        b.iter(|| {
-            let mut emitter = Emitter::new();
-            model::impl_model(&mut emitter, &module);
-        })
+        b.iter_batched(
+            || module.clone(),
+            |module| model::impl_model(&mut Emitter::new(), module),
+            criterion::BatchSize::SmallInput,
+        )
     });
 }
 /// Benchmark the cost of processing a single `Item` during macro expansion.

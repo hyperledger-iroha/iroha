@@ -24,6 +24,28 @@ const MAX_ATTEMPTS: u32 = 12;
 const NOTHING_TO_CLAIM: &str = "no funded reward entitlement is available to claim";
 const CONSUMED: &str = "fee reward claim";
 
+/// A generic rejection (including expiry) cannot establish consumption of a paid plan.
+pub(super) fn is_replay_refusal(reason: &TransactionRejectionReason) -> bool {
+    matches!(reason,
+        TransactionRejectionReason::Validation(ValidationFail::InstructionFailed(
+            InstructionExecutionError::InvariantViolation(message),
+        )) if matches!(message.as_ref(),
+            "signed fee reward claim has no eligible reserved credit"
+            | "fee reward claim differs from its exact current signed monetary plan")
+    )
+}
+
+/// Only a later block refusing the very same, still-valid plan proves a replay.
+fn replayed(paid: &ClaimRecord, claims: &[ClaimRecord]) -> bool {
+    claims.iter().any(|claim| {
+        !claim.applied
+            && claim.recipient == paid.recipient
+            && claim.plan == paid.plan
+            && claim.height > paid.height
+            && claim.height <= paid.plan.valid_until_height
+    })
+}
+
 /// Stakers that must each receive and claim their own funded share.
 fn stakers(network: &Network) -> Result<[(AccountId, Client); 3]> {
     let nominee = fees::nominee(network)?;
@@ -169,27 +191,12 @@ impl<'a> Settlement<'a> {
         fees::minor_units(&held.try_sub(&Quantity::from(payout::LIQUIDITY))?)
     }
 
-    /// Convert every fee of closed months and wait until each staker's share is funded.
+    /// Convert the closed months. Allocation may continue after a restart.
     pub async fn settle(&self, collected_minor: u64) -> Result<()> {
-        let claimants = stakers(self.ledger.network)?;
         for attempt in 1..=MAX_ATTEMPTS {
             let converted = self.converted_minor().await?;
             if converted >= collected_minor {
-                // The allocation is distributed over a bounded number of later blocks.
-                let limit = self.ledger.height().await? + EPOCH;
-                while self.ledger.height().await? < limit {
-                    let mut funded = true;
-                    for (recipient, _) in &claimants {
-                        funded &= self.claimable(recipient).await?.is_some();
-                    }
-                    if funded {
-                        return Ok(());
-                    }
-                    self.ledger
-                        .advance_to(self.ledger.height().await? + 1)
-                        .await?;
-                }
-                return Err(eyre!("the funded conversion left a staker without a claim"));
+                return Ok(());
             }
             eprintln!(
                 "settlement attempt {attempt}: {converted} of {collected_minor} hundredths converted"
@@ -199,7 +206,10 @@ impl<'a> Settlement<'a> {
             self.ledger
                 .advance_to(self.ledger.height().await? + 2)
                 .await?;
-            if self.converted_minor().await? < collected_minor {
+            if self.converted_minor().await? >= collected_minor {
+                return Ok(());
+            }
+            if attempt < MAX_ATTEMPTS {
                 tokio::time::sleep(std::time::Duration::from_millis(
                     self.binding.min_interval_ms,
                 ))
@@ -269,37 +279,59 @@ impl<'a> Settlement<'a> {
     ///
     /// A plan an earlier session already consumed is read back from its certified claim.
     pub async fn claim(&self) -> Result<()> {
-        for (recipient, signer) in &stakers(self.ledger.network)? {
-            let history = self.ledger.history(self.ledger.height().await?).await?;
-            let own = |applied| {
-                history
-                    .claims
-                    .iter()
-                    .find(move |claim| &claim.recipient == recipient && claim.applied == applied)
-            };
-            let plan = if let Some(consumed) = own(true) {
-                consumed.plan.clone()
-            } else {
-                let plan = self
-                    .claimable(recipient)
-                    .await?
-                    .ok_or_else(|| eyre!("{recipient} has no funded reward to claim"))?;
+        // A restart after conversion enters Claim directly. Check all unpaid recipients
+        // here before submitting any claim, including on a resumed partial payout.
+        let claimants = stakers(self.ledger.network)?;
+        let history = self.ledger.history(self.ledger.height().await?).await?;
+        // Finish an interrupted replay before advancing blocks for other recipients.
+        for (recipient, signer) in &claimants {
+            if let Some(paid) = history
+                .claims
+                .iter()
+                .find(|claim| claim.applied && &claim.recipient == recipient)
+                && !replayed(paid, &history.claims)
+            {
                 ensure!(
-                    plan.has_canonical_shape(recipient)
-                        && plan.fee_claim.source_asset
-                            == self.xor(self.binding.reward_pool_account_id.clone())
-                        && plan.fee_claim.destination_asset == self.xor(recipient.clone())
-                        && plan.fee_claim.expected_claim_sequence == 0,
-                    "a claim must pay its own staker from the enacted reward pool"
+                    self.ledger.height().await? < paid.plan.valid_until_height,
+                    "the paid plan for {recipient} expired before its replay"
                 );
-                self.submit_claim(signer, recipient, &plan, None).await?;
-                plan
-            };
-            if own(false).is_none() {
-                self.submit_claim(signer, recipient, &plan, Some(CONSUMED))
+                self.submit_claim(signer, recipient, &paid.plan, Some(CONSUMED))
                     .await
                     .wrap_err("a consumed claim plan was not refused")?;
             }
+        }
+        wait_for_allocations(
+            claimants.each_ref().map(|(recipient, _)| recipient),
+            &history.claims,
+            self.ledger.height().await?,
+            async |recipient: &AccountId| Ok(self.claimable(recipient).await?.is_some()),
+            async |target| self.ledger.advance_to(target).await,
+        )
+        .await?;
+        for (recipient, signer) in &claimants {
+            if history
+                .claims
+                .iter()
+                .any(|claim| claim.applied && &claim.recipient == recipient)
+            {
+                continue;
+            }
+            let plan = self
+                .claimable(recipient)
+                .await?
+                .ok_or_else(|| eyre!("{recipient} has no funded reward to claim"))?;
+            ensure!(
+                plan.has_canonical_shape(recipient)
+                    && plan.fee_claim.source_asset
+                        == self.xor(self.binding.reward_pool_account_id.clone())
+                    && plan.fee_claim.destination_asset == self.xor(recipient.clone())
+                    && plan.fee_claim.expected_claim_sequence == 0,
+                "a claim must pay its own staker from the enacted reward pool"
+            );
+            self.submit_claim(signer, recipient, &plan, None).await?;
+            self.submit_claim(signer, recipient, &plan, Some(CONSUMED))
+                .await
+                .wrap_err("a consumed claim plan was not refused")?;
         }
         self.audit_claims().await
     }
@@ -332,23 +364,57 @@ impl<'a> Settlement<'a> {
     }
 }
 
+/// A converted balance can precede the entitlement rows by several blocks.
+/// Paid claims no longer have an available plan. A refused replay alone proves no payment.
+async fn wait_for_allocations(
+    recipients: [&AccountId; 3],
+    claims: &[ClaimRecord],
+    height: u64,
+    mut funded: impl AsyncFnMut(&AccountId) -> Result<bool>,
+    mut advance: impl AsyncFnMut(u64) -> Result<()>,
+) -> Result<()> {
+    let outstanding = recipients.map(|recipient| {
+        (!claims
+            .iter()
+            .any(|claim| claim.applied && &claim.recipient == recipient))
+        .then_some(recipient)
+    });
+    for offset in 0..=EPOCH {
+        if offset > 0 {
+            advance(
+                height
+                    .checked_add(offset)
+                    .ok_or_else(|| eyre!("claim height overflow"))?,
+            )
+            .await?;
+        }
+        let mut ready = true;
+        for recipient in outstanding.iter().flatten() {
+            if !funded(recipient).await? {
+                ready = false;
+                break;
+            }
+        }
+        if ready {
+            return Ok(());
+        }
+    }
+    Err(eyre!("the funded conversion left a staker without a claim"))
+}
+
 /// Require one paid claim and one refused replay per staker, and a consistent split.
 fn verify_claims(stakers: &[AccountId; 3], claims: &[ClaimRecord]) -> Result<Quantity> {
     let mut amounts = Vec::new();
     for staker in stakers {
-        let own = claims
+        let paid = claims
             .iter()
-            .filter(|claim| &claim.recipient == staker)
+            .filter(|claim| &claim.recipient == staker && claim.applied)
             .collect::<Vec<_>>();
-        let paid = own.iter().filter(|claim| claim.applied).collect::<Vec<_>>();
         let [paid] = paid.as_slice() else {
             return Err(eyre!("{staker} must have exactly one paid claim"));
         };
         ensure!(
-            !paid.amount().is_zero()
-                && own
-                    .iter()
-                    .any(|claim| !claim.applied && claim.plan == paid.plan),
+            !paid.amount().is_zero() && replayed(paid, claims),
             "{staker} has no refused replay of its paid claim"
         );
         amounts.push(paid.amount().clone());
@@ -411,6 +477,7 @@ mod tests {
             .zip(["0.12", "0.003", "0.001"])
             .flat_map(|(recipient, amount)| {
                 [true, false].map(|applied| ClaimRecord {
+                    height: if applied { 50 } else { 51 },
                     recipient: recipient.clone(),
                     plan: plan(recipient, amount),
                     applied,
@@ -418,6 +485,127 @@ mod tests {
             })
             .collect();
         Ok((stakers, claims))
+    }
+
+    #[tokio::test]
+    async fn resumed_conversion_waits_only_for_unpaid_stakers_through_the_last_block() -> Result<()>
+    {
+        let (stakers, records) = claims()?;
+        // A converted ledger, a paid validator without a replay, and partial or complete claims.
+        for completed in 0_usize..=6 {
+            let height = std::cell::Cell::new(50_u64);
+            let mut observed: Vec<AccountId> = Vec::new();
+            wait_for_allocations(
+                stakers.each_ref(),
+                &records[..completed],
+                height.get(),
+                async |recipient: &AccountId| {
+                    observed.push(recipient.clone());
+                    Ok(height.get() == 50 + EPOCH)
+                },
+                async |next| {
+                    ensure!(next == height.get() + 1);
+                    height.set(next);
+                    Ok(())
+                },
+            )
+            .await?;
+            let paid = completed.div_ceil(2);
+            ensure!(height.get() == if paid == 3 { 50 } else { 50 + EPOCH });
+            ensure!(observed.ends_with(&stakers[paid..]));
+            ensure!(observed.iter().all(|id| !stakers[..paid].contains(id)));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn missing_allocation_is_bounded_and_a_refusal_does_not_count_as_paid() -> Result<()> {
+        let (stakers, records) = claims()?;
+        let mut last = 0;
+        let failed = wait_for_allocations(
+            stakers.each_ref(),
+            &records[1..],
+            0,
+            async |recipient: &AccountId| Ok(recipient != &stakers[0]),
+            async |next| {
+                last = next;
+                Ok(())
+            },
+        )
+        .await;
+        ensure!(failed.is_err() && last == EPOCH);
+        Ok(())
+    }
+
+    #[test]
+    fn certified_history_excludes_ineligible_rejections_and_expired_plans() -> Result<()> {
+        use iroha::data_model::transaction::{FeeChargeKind, FeeChargeLimit, TransactionBuilder};
+        init_instruction_registry();
+        let owner = fees::account(fees::WALLET)?;
+        let key = payout::named_key(fees::WALLET)?;
+        let payment = plan(&owner, "0.001");
+        let claim = ClaimPublicLaneRewards {
+            lane_id: LaneId::SINGLE,
+            account: owner.clone(),
+            claim_plan: payment,
+        };
+        let sign = |nonce: u32| -> Result<SignedTransaction> {
+            let limit = FeeChargeLimit::new(FeeChargeKind::Nexus, TAIRA_XOR.parse()?, 2_u64.into());
+            let mut builder = TransactionBuilder::new(
+                payout::test_network_id(),
+                owner.clone(),
+                FeePaymentIntent::authority(vec![limit], None),
+            );
+            builder.set_nonce(nonce.try_into()?);
+            Ok(builder
+                .with_instructions([claim.clone()])
+                .try_sign(key.private_key())?)
+        };
+        let mut history = History::default();
+        let unrelated = TransactionRejectionReason::Validation(ValidationFail::NotPermitted(
+            "denied".to_owned(),
+        ));
+        let consumed = TransactionRejectionReason::Validation(ValidationFail::InstructionFailed(
+            InstructionExecutionError::InvariantViolation(
+                "signed fee reward claim has no eligible reserved credit".into(),
+            ),
+        ));
+        history.record_transaction(49, &sign(1)?, Some(&consumed))?;
+        history.record_transaction(50, &sign(2)?, None)?;
+        history.record_transaction(51, &sign(3)?, Some(&unrelated))?;
+        ensure!(history.claims.len() == 2);
+        ensure!(!replayed(&history.claims[1], &history.claims));
+        history.record_transaction(100, &sign(4)?, Some(&consumed))?;
+        history.record_transaction(101, &sign(5)?, Some(&consumed))?;
+        ensure!(history.claims.len() == 3);
+        ensure!(replayed(&history.claims[1], &history.claims));
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_later_refusal_of_the_exact_unexpired_plan_proves_replay() -> Result<()> {
+        let rejected = |why: &'static str| {
+            TransactionRejectionReason::Validation(ValidationFail::InstructionFailed(
+                InstructionExecutionError::InvariantViolation(why.into()),
+            ))
+        };
+        for reason in [
+            "signed fee reward claim has no eligible reserved credit",
+            "fee reward claim differs from its exact current signed monetary plan",
+        ] {
+            ensure!(is_replay_refusal(&rejected(reason)));
+        }
+        ensure!(!is_replay_refusal(&rejected("fee reward claim expired")));
+        let (stakers, mut records) = claims()?;
+        for height in [49, 50, 101] {
+            records[1].height = height;
+            ensure!(verify_claims(&stakers, &records).is_err());
+        }
+        records[1].height = 100;
+        verify_claims(&stakers, &records)?;
+        records[1].plan.fee_claim.expected_claim_sequence += 1;
+        ensure!(verify_claims(&stakers, &records).is_err());
+        Ok(())
     }
 
     #[test]

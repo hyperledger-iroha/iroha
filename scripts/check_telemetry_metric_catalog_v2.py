@@ -14,6 +14,7 @@ import collections
 import hashlib
 import json
 import re
+from collections.abc import Iterator
 from pathlib import Path
 
 CATALOG = Path("crates/iroha_telemetry/src/metrics/catalog_v2.tsv")
@@ -114,51 +115,73 @@ class GuardError(ValueError):
     """Raised when the bounded Rust grammar used by this guard is violated."""
 
 
+def _comment_end(text: str, start: int) -> int | None:
+    """Return the end of a Rust comment, or None for an unclosed block."""
+    if text.startswith("//", start):
+        newline = text.find("\n", start + 2)
+        return len(text) if newline < 0 else newline
+
+    depth = 1
+    index = start + 2
+    while index < len(text):
+        if text.startswith("/*", index):
+            depth += 1
+            index += 2
+        elif text.startswith("*/", index):
+            depth -= 1
+            index += 2
+            if not depth:
+                return index
+        else:
+            index += 1
+    return None
+
+
+def _rust_tokens(text: str, start: int = 0) -> Iterator[tuple[int, str]]:
+    """Yield original offsets and characters, keeping quoted strings intact.
+
+    Replace each comment with a space and its line breaks so adjacent
+    identifiers stay separate even when the comment has no surrounding space.
+    """
+    index = start
+    while index < len(text):
+        char = text[index]
+        if char == '"':
+            quote = index
+            index += 1
+            while index < len(text) and text[index] != '"':
+                index += 2 if text[index] == "\\" else 1
+            if index >= len(text):
+                raise GuardError("unterminated string or block comment")
+            index += 1
+            yield quote, text[quote:index]
+        elif char == "/" and text.startswith(("//", "/*"), index):
+            end = _comment_end(text, index)
+            if end is None:
+                raise GuardError("unterminated string or block comment")
+            yield index, " " + "\n" * text.count("\n", index, end)
+            index = end
+        else:
+            yield index, char
+            index += 1
+
+
 def _matching_delimiter(text: str, opening: int, opener: str, closer: str) -> int:
     """Return the matching delimiter, respecting strings and comments."""
     if opening >= len(text) or text[opening] != opener:
         raise GuardError(f"expected `{opener}` at byte {opening}")
     depth = 0
-    quote: str | None = None
-    escaped = False
-    line_comment = False
-    block_depth = 0
-    index = opening
-    while index < len(text):
-        char = text[index]
-        pair = text[index : index + 2]
-        if line_comment:
-            if char == "\n":
-                line_comment = False
-        elif block_depth:
-            if pair == "/*":
-                block_depth += 1
-                index += 1
-            elif pair == "*/":
-                block_depth -= 1
-                index += 1
-        elif quote:
-            if escaped:
-                escaped = False
-            elif char == "\\":
-                escaped = True
-            elif char == quote:
-                quote = None
-        elif pair == "//":
-            line_comment = True
-            index += 1
-        elif pair == "/*":
-            block_depth = 1
-            index += 1
-        elif char == '"':
-            quote = char
-        elif char == opener:
-            depth += 1
-        elif char == closer:
-            depth -= 1
-            if depth == 0:
-                return index
-        index += 1
+    try:
+        for index, token in _rust_tokens(text, opening):
+            if token == opener:
+                depth += 1
+            elif token == closer:
+                depth -= 1
+                if depth == 0:
+                    return index
+    except GuardError:
+        # An unfinished string or comment also leaves the delimiter open.
+        pass
     raise GuardError(f"unclosed `{opener}` at byte {opening}")
 
 
@@ -172,51 +195,16 @@ def _split_top_level(arguments: str, separator: str = ",") -> list[str]:
     parts: list[str] = []
     start = 0
     stack: list[str] = []
-    quote: str | None = None
-    escaped = False
-    line_comment = False
-    block_depth = 0
     pairs = {")": "(", "]": "[", "}": "{"}
-    index = 0
-    while index < len(arguments):
-        char = arguments[index]
-        pair = arguments[index : index + 2]
-        if line_comment:
-            if char == "\n":
-                line_comment = False
-        elif block_depth:
-            if pair == "/*":
-                block_depth += 1
-                index += 1
-            elif pair == "*/":
-                block_depth -= 1
-                index += 1
-        elif quote:
-            if escaped:
-                escaped = False
-            elif char == "\\":
-                escaped = True
-            elif char == quote:
-                quote = None
-        elif pair == "//":
-            line_comment = True
-            index += 1
-        elif pair == "/*":
-            block_depth = 1
-            index += 1
-        elif char == '"':
-            quote = char
-        elif char in "([{":
-            stack.append(char)
-        elif char in ")]}" and stack:
-            expected = pairs[char]
-            if stack[-1] != expected:
+    for index, token in _rust_tokens(arguments):
+        if token in "([{":
+            stack.append(token)
+        elif token in pairs and stack:
+            if stack.pop() != pairs[token]:
                 raise GuardError("unbalanced Rust argument delimiters")
-            stack.pop()
-        elif char == separator and not stack:
+        elif token == separator and not stack:
             parts.append(arguments[start:index])
             start = index + 1
-        index += 1
     parts.append(arguments[start:])
     while parts and not _compact_rust(parts[-1]):
         parts.pop()
@@ -225,48 +213,7 @@ def _split_top_level(arguments: str, separator: str = ",") -> list[str]:
 
 def _compact_rust(text: str) -> str:
     """Remove comments and insignificant whitespace outside string literals."""
-    output: list[str] = []
-    quote: str | None = None
-    escaped = False
-    line_comment = False
-    block_depth = 0
-    index = 0
-    while index < len(text):
-        char = text[index]
-        pair = text[index : index + 2]
-        if line_comment:
-            if char == "\n":
-                line_comment = False
-        elif block_depth:
-            if pair == "/*":
-                block_depth += 1
-                index += 1
-            elif pair == "*/":
-                block_depth -= 1
-                index += 1
-        elif quote:
-            output.append(char)
-            if escaped:
-                escaped = False
-            elif char == "\\":
-                escaped = True
-            elif char == quote:
-                quote = None
-        elif pair == "//":
-            line_comment = True
-            index += 1
-        elif pair == "/*":
-            block_depth = 1
-            index += 1
-        elif char == '"':
-            quote = char
-            output.append(char)
-        elif not char.isspace():
-            output.append(char)
-        index += 1
-    if quote or block_depth:
-        raise GuardError("unterminated string or block comment")
-    return "".join(output)
+    return "".join(token for _, token in _rust_tokens(text) if not token.isspace())
 
 
 def _canonical_expression(text: str) -> str:
@@ -281,53 +228,7 @@ def _canonical_expression(text: str) -> str:
 
 def _strip_rust_comments(text: str) -> str:
     """Remove Rust comments while retaining strings and token separation."""
-    output: list[str] = []
-    quote: str | None = None
-    escaped = False
-    line_comment = False
-    block_depth = 0
-    index = 0
-    while index < len(text):
-        char = text[index]
-        pair = text[index : index + 2]
-        if line_comment:
-            if char == "\n":
-                line_comment = False
-                output.append(char)
-        elif block_depth:
-            if pair == "/*":
-                block_depth += 1
-                index += 1
-            elif pair == "*/":
-                block_depth -= 1
-                index += 1
-            elif char == "\n":
-                output.append(char)
-        elif quote:
-            output.append(char)
-            if escaped:
-                escaped = False
-            elif char == "\\":
-                escaped = True
-            elif char == quote:
-                quote = None
-        elif pair == "//":
-            line_comment = True
-            output.append(" ")
-            index += 1
-        elif pair == "/*":
-            block_depth = 1
-            output.append(" ")
-            index += 1
-        elif char == '"':
-            quote = char
-            output.append(char)
-        else:
-            output.append(char)
-        index += 1
-    if quote or block_depth:
-        raise GuardError("unterminated string or block comment")
-    return "".join(output)
+    return "".join(token for _, token in _rust_tokens(text))
 
 
 def _skip_trivia(text: str, index: int) -> int:
@@ -335,29 +236,13 @@ def _skip_trivia(text: str, index: int) -> int:
     while index < len(text):
         if text[index].isspace():
             index += 1
-            continue
-        pair = text[index : index + 2]
-        if pair == "//":
-            newline = text.find("\n", index + 2)
-            return len(text) if newline < 0 else _skip_trivia(text, newline + 1)
-        if pair == "/*":
-            depth = 1
-            cursor = index + 2
-            while cursor < len(text) and depth:
-                nested = text[cursor : cursor + 2]
-                if nested == "/*":
-                    depth += 1
-                    cursor += 2
-                elif nested == "*/":
-                    depth -= 1
-                    cursor += 2
-                else:
-                    cursor += 1
-            if depth:
+        elif text.startswith(("//", "/*"), index):
+            end = _comment_end(text, index)
+            if end is None:
                 raise GuardError(f"unclosed block comment at byte {index}")
-            index = cursor
-            continue
-        break
+            index = end
+        else:
+            break
     return index
 
 
@@ -718,6 +603,34 @@ def self_test(root: Path) -> list[str]:
     baseline = check_contents(catalog, source)
     if baseline:
         return ["self-test baseline failed: " + "; ".join(baseline)]
+
+    # Delimiters inside literals and nested comments must not shift the
+    # original argument slices or cause the scanner to read past a call.
+    literal = r'"escaped \", ) // /* \\"'
+    first = "left/* outer\n/* , ) */\n*/right"
+    arguments = f"{first}, {literal}, // , )\n"
+    call = f"fn({arguments})"
+    if _matching_paren(call + "/* unfinished", 2) != len(call) - 1:
+        failures.append("self-test lost the closing parenthesis offset")
+    if _split_top_level(arguments) != [first, f" {literal}"]:
+        failures.append("self-test changed argument boundaries")
+    if _strip_rust_comments(arguments) != f"left \n\nright, {literal},  \n":
+        failures.append("self-test changed comment spacing or literal contents")
+    if _compact_rust(arguments) != f"leftright,{literal},":
+        failures.append("self-test changed compacted Rust tokens")
+    for parse, expected in (
+        (lambda: _skip_trivia("x // ok\n/*", 1), "unclosed block comment at byte 8"),
+        (lambda: _matching_paren('fn(")', 2), "unclosed `(` at byte 2"),
+        (lambda: _compact_rust('"unfinished'), "unterminated string or block comment"),
+        (lambda: _split_top_level("([)]"), "unbalanced Rust argument delimiters"),
+    ):
+        try:
+            parse()
+        except GuardError as error:
+            if str(error) != expected:
+                failures.append(f"self-test expected {expected!r}, got {str(error)!r}")
+        else:
+            failures.append(f"self-test missed {expected!r}")
 
     # Match the real zero-or-more identifier grammar without accepting malformed
     # groups or using an empty group to hide a missing metric construction.

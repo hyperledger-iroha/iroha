@@ -3162,8 +3162,45 @@ mod tests {
             || committed_everywhere(&validators, hash),
         );
         assert_eq!(merged_everywhere(&validators, &disks), vec![2; 4]);
-        assert!(frontier(&validators)[0].height > merged[0].height);
+        let latest = frontier(&validators)[0];
+        assert!(latest.height > merged[0].height);
         shutdown(validators);
+
+        // The same key is seated in both committees and has real records on
+        // disk. Recovering them in a sync-only role must not reinstall a signer.
+        let disk = &disks[0];
+        let observers = vec![start_peer(
+            &chain,
+            0,
+            disk,
+            false,
+            empty_state(&chain.chain_id, &chain.genesis, &disk.kura),
+            &Arc::new(Registry::default()),
+            NodeRole::Observer,
+        )];
+        let node = &observers[0].node;
+        wait_until(
+            &observers,
+            Duration::from_secs(30),
+            "seated observer replay",
+            || {
+                committed_everywhere(&observers, hash)
+                    && node
+                        .lanes
+                        .handle()
+                        .statuses()
+                        .iter()
+                        .any(|status| status.record.lane == lane && status.instance.is_some())
+            },
+        );
+        assert_eq!(frontier(&observers), [latest]);
+        let global = node.handle().status().unwrap();
+        assert!(global.abstaining && global.signer.is_none());
+        let lanes = node.lanes.handle().statuses();
+        let native = lanes[0].instance.as_ref().unwrap();
+        assert!(native.applied_height >= latest.height);
+        assert!(native.abstaining && native.signer.is_none());
+        shutdown(observers);
     }
 
     // At the unchanged sixty-second burst deadline, 32 admitted inputs supply

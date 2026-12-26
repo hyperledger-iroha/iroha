@@ -250,11 +250,10 @@ pub(crate) use publication_lease::{
     KuraPublicationSlot, ScopedKuraPublicationLease,
 };
 
-/// The interface of Kura subsystem.
+/// Kura block storage and its publication and recovery state.
 ///
-/// Native persistence requirements are tracked in
-/// `specs/sumeragi_liveness_redesign_goals.md`; follow that plan when wiring
-/// global state checkpoints into storage.
+/// See `specs/sumeragi_goals.md` (S3) for the execution and storage contract
+/// and `specs/sumeragi.md` §12 for the node driver's persistence requirements.
 #[derive(Debug)]
 pub struct Kura {
     /// Configured finite maximum for an original native context archive record.

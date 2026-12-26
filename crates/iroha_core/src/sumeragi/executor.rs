@@ -4171,7 +4171,7 @@ impl<'s> Worker<'s> {
             exec_budget_ms,
         );
         if self.retained_payload_build_is_current(scope, &parent, &current_view, &merges)? {
-            return self.finish_payload_build();
+            return self.finish_payload_build(None);
         }
         if merges.merges.is_empty() {
             if let Some(original) =
@@ -4377,7 +4377,10 @@ impl<'s> Worker<'s> {
                         preparation_refusal: None,
                         proposal_admission: None,
                     });
-                    return self.finish_payload_build();
+                    // Only this synchronous call owns the count of the exact
+                    // selection above. Preparation funds the empty signature
+                    // collection without changing its wire representation.
+                    return self.finish_payload_build(Some(length));
                 }
                 Ok(_) if block.da_commitments().is_some() => {
                     // Retry the entire ordinary selection before reducing its paid work.
@@ -4405,7 +4408,10 @@ impl<'s> Worker<'s> {
         clippy::result_large_err,
         reason = "Resource refusals retain their original typed cause and custody without allocating an error box."
     )]
-    fn finish_payload_build(&mut self) -> Result<Option<PayloadBytes>, PublicationError> {
+    fn finish_payload_build(
+        &mut self,
+        fresh_wire_len: Option<usize>,
+    ) -> Result<Option<PayloadBytes>, PublicationError> {
         let creation_time = self
             .payload_build
             .as_ref()
@@ -4520,7 +4526,7 @@ impl<'s> Worker<'s> {
                 }
             };
         }
-        match job.finish_proposal(|source| &source.block) {
+        match job.finish_proposal(fresh_wire_len, |source| &source.block) {
             Ok((source, payload)) => {
                 iroha_logger::debug!(
                     height = scope.height,

@@ -31,8 +31,8 @@
 // allocates almost nothing.
 
 import { crc32c } from "./crc.js";
-import { PetalPose } from "./geometry.js";
-import { sampleLuma } from "./image.js";
+import { PetalPose, applyPoseInto } from "./geometry.js";
+import { requireLumaShape, sampleLuma } from "./image.js";
 import { ATOM_LEN, FIELD_BITS, decodeLaneCountedStatus, encodeLane, fieldLane } from "./lanes.js";
 import {
   BAND_COUNT,
@@ -52,7 +52,7 @@ import {
 } from "./layout.js";
 import { PetalXorshift32 } from "./prng.js";
 import { PetalReedSolomon, RS_INVALID_SHAPE, RS_UNCORRECTABLE, gfExp, gfInv, gfMul, rsCorrect } from "./rs.js";
-import { PetalError, clamp, fmax, fmin, requireIndex, toBytes, totalCmp } from "./support.js";
+import { PetalError, clamp, fmax, fmin, frameNumber, requireHeader, requireIndex, toBytes, totalCmp } from "./support.js";
 
 // Nothing at the top level of this module reads a binding of `lanes.js`, which imports this module
 // in turn: the two can be loaded in either order.
@@ -108,32 +108,6 @@ function requirePosition(position, name) {
     throw new RangeError(`${name} must be an integer in 0..=3`);
   }
   return position;
-}
-
-function isByte(value) {
-  return Number.isInteger(value) && value >= 0 && value <= 255;
-}
-
-/** Validates a lane header `{tag, frame}`. */
-function requireHeader(header) {
-  if (
-    header === null ||
-    typeof header !== "object" ||
-    !isByte(header.tag) ||
-    !Number.isInteger(header.frame) ||
-    header.frame < 0 ||
-    header.frame > 0xffff
-  ) {
-    throw new TypeError("lane header must be {tag: 0..=255, frame: 0..=65535}");
-  }
-  return header;
-}
-
-function frameNumber(frame) {
-  if (!Number.isInteger(frame)) {
-    throw new TypeError("frame must be an integer");
-  }
-  return ((frame % 65536) + 65536) % 65536;
 }
 
 /**
@@ -714,24 +688,6 @@ const MONOMIALS = new Float64Array(10);
 const NORMAL = new Float64Array(10 * 11);
 const SCORES = new Float64Array(TURN_POSITIONS);
 
-/** Maps canvas `(x, y)` through `pose` (exactly as `PetalPose.apply`) into `POINT`. */
-function applyPose(pose, x, y) {
-  const m = pose._m;
-  const w = m[6] * x + m[7] * y + m[8];
-  let px = (m[0] * x + m[1] * y + m[2]) / w;
-  let py = (m[3] * x + m[4] * y + m[5]) / w;
-  const k = pose.distortion;
-  if (k !== 0) {
-    const dx = px - pose._cx;
-    const dy = py - pose._cy;
-    const factor = 1 + (k * (dx * dx + dy * dy)) / pose.scale2;
-    px = pose._cx + dx * factor;
-    py = pose._cy + dy * factor;
-  }
-  POINT[0] = px;
-  POINT[1] = py;
-}
-
 /**
  * Samples the image on the window grid of the petal at `cell`, centred `(shiftX, shiftY)` canvas
  * units off the cell centre, in the petal's outward frame (grid rows across, columns along), into
@@ -744,13 +700,13 @@ function sampleWindow(image, pose, cell, shiftX, shiftY, out, offset) {
   const y = CELL_CENTER_Y[cell] + shiftY;
   const sin = CELL_SIN[cell];
   const cos = CELL_COS[cell];
-  applyPose(pose, x, y);
+  applyPoseInto(pose, x, y, POINT);
   const ox = POINT[0];
   const oy = POINT[1];
-  applyPose(pose, x + cos, y + sin);
+  applyPoseInto(pose, x + cos, y + sin, POINT);
   const ux = POINT[0] - ox;
   const uy = POINT[1] - oy;
-  applyPose(pose, x - sin, y + cos);
+  applyPoseInto(pose, x - sin, y + cos, POINT);
   const vx = POINT[0] - ox;
   const vy = POINT[1] - oy;
   const { data, width, height } = image;
@@ -1298,26 +1254,12 @@ function decodeCentered(sector, header, bins, counts, scores, adjusted) {
   return decodeExtension(sector, header, word, confidence, schedule);
 }
 
-function isByteArray(value) {
-  return value instanceof Uint8Array || value instanceof Uint8ClampedArray;
-}
-
 /**
  * Validates a luma plane and a decoded frame; returns whether the plane can be sampled (a plane
  * whose buffer does not match its size is read as nothing).
  */
 function readable(image, frame) {
-  if (
-    image === null ||
-    typeof image !== "object" ||
-    !Number.isInteger(image.width) ||
-    !Number.isInteger(image.height) ||
-    image.width < 0 ||
-    image.height < 0 ||
-    !isByteArray(image.data)
-  ) {
-    throw new TypeError("image must be a PetalLuma or {width, height, data: Uint8Array}");
-  }
+  requireLumaShape(image);
   if (
     frame === null ||
     typeof frame !== "object" ||

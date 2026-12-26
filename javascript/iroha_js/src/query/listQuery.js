@@ -6,10 +6,12 @@
  * Mirrors `iroha_torii_shared::list_query::ListQuery`.
  */
 import { FilterSyntaxError, ListQueryError } from "../toriiErrors.js";
+import { isPlainRecord } from "./page.js";
 import {
   Filter,
   SORT_MAX_KEYS,
   SortKey,
+  compareCodePoints,
   fieldPathProblem,
   parseSort,
   renderFieldPath,
@@ -71,29 +73,12 @@ const CURSOR_PATTERN = /^[A-Za-z0-9_-]+$/u;
 const LIMIT_TEXT = /^\+?[0-9]+$/u;
 const QUERY_TOKEN = Symbol("iroha.query.listQuery");
 
-function isPlainRecord(value) {
-  if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
-  const prototype = Object.getPrototypeOf(value);
-  return prototype === Object.prototype || prototype === null;
-}
-
-function compareCodePoints(left, right) {
-  const a = [...left];
-  const b = [...right];
-  const length = Math.min(a.length, b.length);
-  for (let index = 0; index < length; index += 1) {
-    const difference = a[index].codePointAt(0) - b[index].codePointAt(0);
-    if (difference !== 0) return difference;
-  }
-  return a.length - b.length;
-}
-
 function rejectUnknownMembers(record, allowed, parameter, noun) {
-  const unknown = Object.keys(record).filter((key) => !allowed.includes(key));
-  if (unknown.length > 0) {
+  const unknown = Object.keys(record).find((key) => !allowed.includes(key));
+  if (unknown !== undefined) {
     throw new ListQueryError(
       parameter,
-      `unknown ${noun} \`${unknown[0]}\`; expected one of: ${allowed.join(", ")}`,
+      `unknown ${noun} \`${unknown}\`; expected one of: ${allowed.join(", ")}`,
     );
   }
 }
@@ -111,16 +96,7 @@ function normalizeFilterInput(filter, parameter = "filter") {
   if (filter === undefined || filter === null) return undefined;
   if (filter instanceof Filter) return filter;
   if (typeof filter === "string") return filter;
-  if (isPlainRecord(filter)) {
-    try {
-      return Filter.fromJSON(filter);
-    } catch (error) {
-      if (parameter !== "filter" && error instanceof ListQueryError) {
-        throw new ListQueryError(parameter, `having: ${error.reason}`);
-      }
-      throw error;
-    }
-  }
+  if (isPlainRecord(filter)) return decodeFilterMember(filter, parameter);
   throw new ListQueryError(
     parameter,
     "a filter must be a Filter, a text filter string or the JSON form {\"op\": ..., \"args\": [...]}",
@@ -146,22 +122,13 @@ function normalizeSortInput(sort) {
   );
 }
 
-function normalizeSelectInput(select) {
-  if (select === undefined || select === null) return undefined;
-  if (!Array.isArray(select)) {
+function checkMetricFunction(metric) {
+  if (!AGGREGATE_FUNCTIONS.includes(metric.fn)) {
     throw new ListQueryError(
-      "select",
-      "`select` must be an array of field names such as [\"id\", \"quantity\"]",
+      "aggregate",
+      `unknown aggregate function \`${String(metric.fn)}\`; expected one of: ${AGGREGATE_FUNCTIONS.join(", ")}`,
     );
   }
-  return Object.freeze(
-    select.map((path) => {
-      if (typeof path !== "string") {
-        throw new ListQueryError("select", "`select` must be an array of field names");
-      }
-      return path;
-    }),
-  );
 }
 
 function normalizeMetricInput(metric, index) {
@@ -172,12 +139,7 @@ function normalizeMetricInput(metric, index) {
   if (typeof metric.alias !== "string" || metric.alias.length === 0) {
     throw new ListQueryError("aggregate", `metrics[${index}].alias must be a non-empty string`);
   }
-  if (!AGGREGATE_FUNCTIONS.includes(metric.fn)) {
-    throw new ListQueryError(
-      "aggregate",
-      `unknown aggregate function \`${String(metric.fn)}\`; expected one of: ${AGGREGATE_FUNCTIONS.join(", ")}`,
-    );
-  }
+  checkMetricFunction(metric);
   if (metric.field !== undefined && metric.field !== null) {
     if (typeof metric.field !== "string") {
       throw new ListQueryError("aggregate", `metrics[${index}].field must be a field name`);
@@ -226,7 +188,7 @@ function normalizeLimitInput(limit) {
   let value = limit;
   if (typeof value === "bigint") {
     if (value < 0n || value > BigInt(LIMIT_MAX)) {
-      throw new ListQueryError("limit", value === 0n ? "`limit` must be at least 1" : "`limit` is too large");
+      throw new ListQueryError("limit", "`limit` is too large");
     }
     value = Number(value);
   }
@@ -301,10 +263,12 @@ function validateQuery(query) {
   if (query.sort.length > SORT_MAX_KEYS) {
     throw new ListQueryError("sort", `at most ${SORT_MAX_KEYS} sort keys are allowed`);
   }
-  query.sort.forEach((key, index) => {
-    if (query.sort.slice(0, index).some((earlier) => earlier.field === key.field)) {
+  const sorted = new Set();
+  query.sort.forEach((key) => {
+    if (sorted.has(key.field)) {
       throw new ListQueryError("sort", `sort key \`${renderFieldPath(key.field)}\` appears more than once`);
     }
+    sorted.add(key.field);
   });
   if (query.select !== undefined) {
     if (query.select.length === 0) {
@@ -313,12 +277,14 @@ function validateQuery(query) {
     if (query.select.length > SELECT_MAX_FIELDS) {
       throw new ListQueryError("select", `at most ${SELECT_MAX_FIELDS} fields can be selected`);
     }
-    query.select.forEach((path, index) => {
+    const selected = new Set();
+    query.select.forEach((path) => {
       const error = fieldError("select", path);
       if (error) throw error;
-      if (query.select.slice(0, index).includes(path)) {
+      if (selected.has(path)) {
         throw new ListQueryError("select", `field \`${renderFieldPath(path)}\` is selected more than once`);
       }
+      selected.add(path);
     });
   }
   if (query.select !== undefined && query.aggregate !== undefined) {
@@ -401,6 +367,7 @@ export class ListQuery {
     this.limit = fields.limit;
     this.cursor = fields.cursor;
     this.includeTotal = fields.includeTotal;
+    validateQuery(this);
     Object.freeze(this);
   }
 
@@ -417,17 +384,15 @@ export class ListQuery {
       throw new ListQueryError("query", "a collection query must be an object such as {filter, sort, limit}");
     }
     rejectUnknownMembers(input, INPUT_MEMBERS, "query", "member");
-    const query = new ListQuery(QUERY_TOKEN, {
+    return new ListQuery(QUERY_TOKEN, {
       filter: normalizeFilterInput(input.filter),
       sort: normalizeSortInput(input.sort),
-      select: normalizeSelectInput(input.select),
+      select: decodeSelectMember(input.select ?? null),
       aggregate: normalizeAggregateInput(input.aggregate),
       limit: normalizeLimitInput(input.limit),
       cursor: normalizeCursorInput(input.cursor),
       includeTotal: normalizeIncludeTotalInput(input.includeTotal),
     });
-    validateQuery(query);
-    return query;
   }
 
   /**
@@ -442,15 +407,7 @@ export class ListQuery {
         "the request body must be a JSON object such as {\"filter\": \"...\", \"limit\": 50}",
       );
     }
-    const fields = {
-      filter: undefined,
-      sort: Object.freeze([]),
-      select: undefined,
-      aggregate: undefined,
-      limit: undefined,
-      cursor: undefined,
-      includeTotal: false,
-    };
+    const fields = emptyQueryFields();
     for (const key of Object.keys(body).sort(compareCodePoints)) {
       const value = body[key];
       switch (key) {
@@ -488,9 +445,7 @@ export class ListQuery {
           );
       }
     }
-    const query = new ListQuery(QUERY_TOKEN, fields);
-    validateQuery(query);
-    return query;
+    return new ListQuery(QUERY_TOKEN, fields);
   }
 
   /**
@@ -500,15 +455,7 @@ export class ListQuery {
    * @throws {ListQueryError} naming the offending parameter
    */
   static fromQueryPairs(pairs) {
-    const fields = {
-      filter: undefined,
-      sort: Object.freeze([]),
-      select: undefined,
-      aggregate: undefined,
-      limit: undefined,
-      cursor: undefined,
-      includeTotal: false,
-    };
+    const fields = emptyQueryFields();
     const seen = new Set();
     for (const pair of pairs) {
       const [key, value] = pair;
@@ -553,16 +500,12 @@ export class ListQuery {
           fields.includeTotal = value === "true";
       }
     }
-    const query = new ListQuery(QUERY_TOKEN, fields);
-    validateQuery(query);
-    return query;
+    return new ListQuery(QUERY_TOKEN, fields);
   }
 
   /** The same query continued after a page's `nextCursor`. */
   withCursor(cursor) {
-    const next = new ListQuery(QUERY_TOKEN, { ...this, cursor: normalizeCursorInput(cursor) });
-    validateQuery(next);
-    return next;
+    return new ListQuery(QUERY_TOKEN, { ...this, cursor: normalizeCursorInput(cursor) });
   }
 
   /**
@@ -606,15 +549,19 @@ export class ListQuery {
   }
 }
 
-const EMPTY_QUERY = new ListQuery(QUERY_TOKEN, {
-  filter: undefined,
-  sort: Object.freeze([]),
-  select: undefined,
-  aggregate: undefined,
-  limit: undefined,
-  cursor: undefined,
-  includeTotal: false,
-});
+function emptyQueryFields() {
+  return {
+    filter: undefined,
+    sort: Object.freeze([]),
+    select: undefined,
+    aggregate: undefined,
+    limit: undefined,
+    cursor: undefined,
+    includeTotal: false,
+  };
+}
+
+const EMPTY_QUERY = new ListQuery(QUERY_TOKEN, emptyQueryFields());
 
 function aggregateToJson(aggregate) {
   const out = {};
@@ -719,12 +666,7 @@ function decodeAggregateMember(value) {
     if (typeof metric.alias !== "string") {
       throw new ListQueryError("aggregate", `metrics[${index}].alias must be a string`);
     }
-    if (!AGGREGATE_FUNCTIONS.includes(metric.fn)) {
-      throw new ListQueryError(
-        "aggregate",
-        `unknown aggregate function \`${String(metric.fn)}\`; expected one of: ${AGGREGATE_FUNCTIONS.join(", ")}`,
-      );
-    }
+    checkMetricFunction(metric);
     if (metric.field !== undefined && metric.field !== null && typeof metric.field !== "string") {
       throw new ListQueryError("aggregate", `metrics[${index}].field must be a field name`);
     }
