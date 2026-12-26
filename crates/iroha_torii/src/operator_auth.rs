@@ -24,11 +24,14 @@ use p256::ecdsa::{Signature as P256Signature, VerifyingKey as P256Key, signature
 use parking_lot::Mutex;
 use rand::rand_core::{TryCryptoRng, TryRng as _};
 use sha2::{Digest as _, Sha256};
+#[cfg(any(not(windows), test))]
+use std::fs;
+#[cfg(any(target_vendor = "apple", target_os = "linux"))]
+use std::io::{Read as _, Write as _};
 use std::{
     cmp::Reverse,
     collections::{BinaryHeap, HashMap, HashSet},
-    fs,
-    io::{Cursor, Read as _, Write as _},
+    io::Cursor,
     net::IpAddr,
     num::NonZeroUsize,
     path::{Path, PathBuf},
@@ -43,7 +46,7 @@ const HEADER_OPERATOR_SESSION: &str = "x-iroha-operator-session";
 const HEADER_OPERATOR_TOKEN: &str = "x-iroha-operator-token";
 const HEADER_MTLS_FORWARD: &str = "x-forwarded-client-cert";
 const CREDENTIALS_FILENAME: &str = "operator_webauthn.json";
-#[cfg(any(target_vendor = "apple", target_os = "linux"))]
+#[cfg(any(target_vendor = "apple", target_os = "linux", windows))]
 const CREDENTIAL_LOCK_FILENAME: &str = ".operator_webauthn.lock";
 /// Maximum accepted JSON body size for one operator `WebAuthn` exchange request.
 pub const CREDENTIAL_EXCHANGE_BODY_LIMIT: usize = 64 * 1024;
@@ -644,6 +647,14 @@ impl LockoutTracker {
         self.entries.lock().remove(key, Instant::now());
     }
 }
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+use windows::{
+    CredentialStoreLock, acquire_credential_store_lock, persist_credentials_file,
+    read_credentials_file,
+};
+
 pub struct OperatorAuth {
     enabled: bool,
     require_mtls: bool,
@@ -705,6 +716,14 @@ impl OperatorAuth {
         } else {
             None
         };
+        // Keep relative data directories bound to the retained Windows owner
+        // even if the process working directory changes after startup.
+        #[cfg(windows)]
+        let credentials_path = credential_store_lock
+            .as_ref()
+            .map_or(credentials_path, |owner| {
+                owner.directory.path().join(CREDENTIALS_FILENAME)
+            });
         let credentials = if config.enabled {
             let policy = webauthn
                 .as_ref()
@@ -2604,11 +2623,13 @@ fn validate_credential_store_parent(
     Ok(())
 }
 /// Keep the exclusive credential-store lock until this owner is dropped.
+#[cfg(not(windows))]
 struct CredentialStoreLock {
     file: fs::File,
     owner_pid: u32,
 }
 
+#[cfg(not(windows))]
 impl Drop for CredentialStoreLock {
     fn drop(&mut self) {
         // A duplicate inherited by an unrelated child survives until exec.
@@ -2717,7 +2738,7 @@ fn acquire_credential_store_lock(path: &Path) -> Result<Option<CredentialStoreLo
     validate_credential_store_parent(&parent, path)?;
     Ok(Some(lock))
 }
-#[cfg(not(any(target_vendor = "apple", target_os = "linux")))]
+#[cfg(not(any(target_vendor = "apple", target_os = "linux", windows)))]
 fn acquire_credential_store_lock(_path: &Path) -> Result<Option<CredentialStoreLock>, String> {
     Err(
         "persistent operator authentication is unsupported on this platform because Torii cannot enforce a descriptor-bound private credential store and exclusive owner lock"
@@ -2850,7 +2871,7 @@ fn read_credentials_file(path: &Path, maximum_bytes: u64) -> Result<Option<Vec<u
     validate_credential_store_parent(&parent, path)?;
     Ok(Some(bytes))
 }
-#[cfg(not(any(target_vendor = "apple", target_os = "linux")))]
+#[cfg(not(any(target_vendor = "apple", target_os = "linux", windows)))]
 fn read_credentials_file(_path: &Path, _maximum_bytes: u64) -> Result<Option<Vec<u8>>, String> {
     Err(
         "persistent operator authentication is unsupported on this platform because Torii cannot enforce a descriptor-bound private credential store"
@@ -3206,7 +3227,7 @@ fn persist_credentials_file(
         Ok(CredentialPersistence::Durable)
     }
 }
-#[cfg(not(any(target_vendor = "apple", target_os = "linux")))]
+#[cfg(not(any(target_vendor = "apple", target_os = "linux", windows)))]
 fn persist_credentials_file(
     _path: &Path,
     _body: &[u8],

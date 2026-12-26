@@ -766,7 +766,13 @@ fn read_runtime_file_bounded_with_custody(
     max_bytes: u64,
     custody: RuntimeFileCustody,
 ) -> color_eyre::Result<Vec<u8>> {
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    if custody == RuntimeFileCustody::OwnerOnly {
+        let mut raw = iroha_fs::read_private(path, usize::try_from(max_bytes)?)
+            .wrap_err_with(|| format!("read owner-only prepared {label} {}", path.display()))?;
+        return Ok(std::mem::take(&mut *raw));
+    }
+    #[cfg(not(any(unix, windows)))]
     ensure!(
         custody == RuntimeFileCustody::Public,
         "prepared {label} {} requires owner-only file custody, which Kagami cannot verify on this platform",
@@ -1574,6 +1580,22 @@ fn materialize_container_readable_file(
     ensure_container_projection_directory(&projection_dir)?;
     materialize_read_only_file_at(&projection_dir, name, content)
 }
+#[cfg(windows)]
+fn publish_and_retain_private_projection(
+    parent: &iroha_fs::PrivateDirectory,
+    name: &str,
+    content: &[u8],
+) -> color_eyre::Result<iroha_fs::RetainedFile> {
+    // A collision must pass the same private custody and byte checks as a new file.
+    if let Err(error) = parent.write_atomic(name, content, iroha_fs::PublishMode::CreateNew)
+        && error.kind() != std::io::ErrorKind::AlreadyExists
+    {
+        return Err(error).wrap_err("publish private prepared projection");
+    }
+    parent
+        .open_retained_private(name)
+        .wrap_err("retain private prepared projection")
+}
 fn materialize_private_projection(
     projection_root: &Path,
     namespace: &str,
@@ -1600,8 +1622,16 @@ fn materialize_private_projection(
         "{namespace}-{}",
         hex::encode(Hash::new(content).as_ref())
     ));
+    #[cfg(not(windows))]
     ensure_container_projection_directory(&directory)?;
+    #[cfg(windows)]
+    let parent = iroha_fs::PrivateDirectory::open_or_create(&directory)?;
+    #[cfg(windows)]
+    let directory = parent.path();
+    #[cfg(windows)]
+    let retained = publish_and_retain_private_projection(&parent, name, content)?;
     let path = directory.join(name);
+    #[cfg(not(windows))]
     match fs::symlink_metadata(&path) {
         Ok(_) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -1650,9 +1680,12 @@ fn materialize_private_projection(
         captured.as_slice() == content,
         "private prepared projection bytes changed"
     );
-    Ok(fs::canonicalize(&directory)
+    let published = fs::canonicalize(directory)
         .wrap_err("canonicalize private prepared projection directory")?
-        .join(name))
+        .join(name);
+    #[cfg(windows)]
+    retained.revalidate()?;
+    Ok(published)
 }
 fn materialize_runtime_projection(
     projection_root: &Path,
@@ -3374,7 +3407,53 @@ mod tests {
             b"secret"
         );
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    #[test]
+    fn prepared_private_projection_reopens_only_exact_bounded_single_link_inputs() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("projection");
+        let make =
+            || super::materialize_private_projection(&root, "validator", "config.toml", b"secret");
+        let path = make().unwrap();
+        assert_eq!(path, make().unwrap());
+        assert_eq!(
+            read_owner_only_runtime_file_bounded(&path, "config", 6).unwrap(),
+            b"secret"
+        );
+        assert!(read_owner_only_runtime_file_bounded(&path, "config", 5).is_err());
+        // The retained file also pins its original directory while the bounded
+        // reader checks the payload and Compose resolves the published path.
+        {
+            let directory = path.parent().unwrap();
+            let parent = iroha_fs::PrivateDirectory::open(directory).unwrap();
+            let held =
+                super::publish_and_retain_private_projection(&parent, "config.toml", b"secret")
+                    .unwrap();
+            drop(parent);
+            for source in [path.as_path(), directory] {
+                let error = fs::rename(source, root.join("moved")).unwrap_err();
+                assert!(matches!(error.raw_os_error(), Some(5 | 32)));
+            }
+            assert!(fs::write(&path, b"forged").is_err());
+            assert_eq!(
+                read_owner_only_runtime_file_bounded(&path, "config", 6).unwrap(),
+                b"secret"
+            );
+            assert_eq!(
+                fs::canonicalize(directory).unwrap().join("config.toml"),
+                path
+            );
+            held.revalidate().unwrap();
+        }
+        let alias = root.join("alias");
+        fs::hard_link(&path, &alias).unwrap();
+        assert!(make().is_err());
+        fs::remove_file(alias).unwrap();
+        fs::write(&path, b"forged").unwrap();
+        assert!(make().is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"forged");
+    }
+    #[cfg(not(any(unix, windows)))]
     #[test]
     fn prepared_secret_inputs_fail_closed_without_owner_only_custody_checks() {
         let directory = tempfile::tempdir().expect("temporary directory");
@@ -4855,16 +4934,28 @@ mod tests {
             fs::canonicalize(&signed_path).expect("canonicalize signed genesis fixture");
         let canonical_alternate_signed_path = fs::canonicalize(&alternate_signed_path)
             .expect("canonicalize alternate signed genesis fixture");
-        let alternate_peer0 = original_peer0.replacen(
-            &canonical_signed_path.display().to_string(),
-            &canonical_alternate_signed_path.display().to_string(),
-            1,
+        assert_ne!(canonical_signed_path, canonical_alternate_signed_path);
+        // Mutate the selected TOML field. A canonical Windows path has a verbatim
+        // drive prefix that need not appear in the generated string literal.
+        let mut alternate_peer0 = parsed.table;
+        let selected = toml_str(&alternate_peer0, &["genesis", "file"])
+            .expect("peer config must select the prepared signed genesis");
+        assert_eq!(
+            fs::canonicalize(selected).expect("resolve the original peer selection"),
+            canonical_signed_path
         );
-        assert_ne!(
-            alternate_peer0, original_peer0,
-            "peer config must contain the prepared signed-genesis path"
-        );
-        fs::write(&peer0_path, alternate_peer0).expect("select alternate signed body");
+        super::set_toml_string(
+            &mut alternate_peer0,
+            &["genesis"],
+            "file",
+            alternate_signed_path.to_str().expect("UTF-8 fixture path"),
+        )
+        .expect("select the alternate signed genesis");
+        fs::write(
+            &peer0_path,
+            toml::to_string_pretty(&*alternate_peer0).expect("serialize changed peer selection"),
+        )
+        .expect("select alternate signed body");
         let selected_body_error = load_test_prepared_bundle(&config_dir, &projection_root, count)
             .expect_err("prepared config selecting another signed body must fail");
         assert!(

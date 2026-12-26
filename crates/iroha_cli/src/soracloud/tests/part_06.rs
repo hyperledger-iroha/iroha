@@ -651,9 +651,11 @@ fn static_asset_bytes_order_and_reconstruction_are_stable() {
         digest.update(Sha256::digest(asset.as_bytes()));
         digest.update([u8::from(asset.ends_with('\n'))]);
     }
+    // The shared-session harness expires challenges at the issuing replica's
+    // timestamp so Windows clock skew cannot change the expected rejection.
     assert_eq!(
         hex::encode(digest.finalize()),
-        "11a9b4172dbb89f1ff78a9cd55212a69b3d93c4b29fa4621a5833310b450d043"
+        "c1ba47d4944ca5d1b7e101c003a06ec7c97360e0e8de18f28b76743eb533fe10"
     );
     assert_eq!(
         webapp_api_server_mjs().strip_prefix(soracloud_auth_core_mjs()),

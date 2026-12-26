@@ -1732,6 +1732,9 @@ fn sorafs_materialization_preserves_unrelated_existing_files() -> Result<()> {
     let target_root = temp_dir.path().join("dataset");
     fs::create_dir(&target_root)?;
     fs::write(target_root.join("keep.txt"), b"unrelated")?;
+    let nested = target_root.join("nested");
+    fs::create_dir(&nested)?;
+    fs::write(nested.join("keep.bin"), [0, 1, 255])?;
     let payload = b"fresh payload";
     let files = vec![hydrated_file(
         &["nested", "artifact.bin"],
@@ -1740,6 +1743,7 @@ fn sorafs_materialization_preserves_unrelated_existing_files() -> Result<()> {
     )];
     materialize_sorafs_payload_files(payload, &files, &target_root, 8, 1_024, 1_024)?;
     assert_eq!(fs::read(target_root.join("keep.txt"))?, b"unrelated");
+    assert_eq!(fs::read(nested.join("keep.bin"))?, [0, 1, 255]);
     assert_eq!(
         fs::read(target_root.join("nested").join("artifact.bin"))?,
         payload
@@ -2889,6 +2893,18 @@ fn test_runtime_manager_config(state_dir: PathBuf) -> SoracloudRuntimeManagerCon
             policy_digest: [0xA7; 32],
         },
     );
+    config
+}
+fn test_reconciling_runtime_config(state_dir: PathBuf) -> SoracloudRuntimeManagerConfig {
+    let mut config = test_runtime_manager_config(state_dir);
+    // A Windows node can reconcile deterministic services and apartments
+    // only without an Inrou host identity or guest.
+    if cfg!(windows) {
+        config.inrou.enabled = false;
+        config.inrou.portable_vm_uid = None;
+        config.inrou.portable_vm_gid = None;
+        config.inrou.trusted_guest_artifact = None;
+    }
     config
 }
 fn test_runtime_manager_config_with_trusted_guest(

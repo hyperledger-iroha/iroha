@@ -207,7 +207,7 @@ fn native_amx_begin_delivery_final_namespace_refusal_preserves_original_instruct
     let _state_retirement = crossbeam_epoch::pin();
     let (_, restored, tx) = restarted_paid_begin();
     let tip = restored.height();
-    let replacement = IntentNamespaceReplacement::new(&restored);
+    let replacement = NamespaceChange::new(&restored);
     let state = Arc::clone(restored.state());
     // Join the same replay owner before the exact refund checks below.
     drop(restored);
@@ -215,7 +215,7 @@ fn native_amx_begin_delivery_final_namespace_refusal_preserves_original_instruct
     budget.with_deferred_refund_notifications(|_| {
         let view = state.view();
         let baseline = budget.reserved_bytes();
-        let replacement = std::rc::Rc::new(std::cell::RefCell::new(replacement));
+        let replacement = std::rc::Rc::new(replacement);
         let pointers = std::rc::Rc::new(std::cell::Cell::new(None));
         let mut read = begin_amx_relay(&view, tip, tx, FIRST).unwrap();
         read.probe_instruction_prepared_once({
@@ -227,11 +227,11 @@ fn native_amx_begin_delivery_final_namespace_refusal_preserves_original_instruct
                     proof_pointers(&prepare.begin),
                     prepare.transaction.legs.as_ptr(),
                 )));
-                replacement.borrow_mut().replace();
+                replacement.replace();
             }
         });
         let refused = read.complete();
-        replacement.borrow_mut().restore();
+        replacement.restore();
         assert!(
             refused.is_err(),
             "source namespace must be rechecked after instruction admission"

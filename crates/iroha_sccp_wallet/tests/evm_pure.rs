@@ -908,13 +908,15 @@ fn finalize_calldata_ships_in_a_signed_transaction_from_a_key_file() {
     )
     .expect("verifies");
     let dir = tempfile::tempdir().expect("tempdir");
-    let path = dir.path().join("relayer.key");
-    std::fs::write(&path, format!("0x{}\n", hex::encode(s.secrets[3]))).expect("write key");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("mode");
-    }
+    let keys = iroha_fs::PrivateDirectory::open_or_create(dir.path().join("keys"))
+        .expect("private fixture directory");
+    keys.write_atomic(
+        "relayer.key",
+        format!("0x{}\n", hex::encode(s.secrets[3])).as_bytes(),
+        iroha_fs::PublishMode::CreateNew,
+    )
+    .expect("publish owner-only key");
+    let path = keys.path().join("relayer.key");
     let key = EvmSigningKey::load(&path).expect("owner-only key file");
     let transaction = Eip1559TransactionV1::contract_call(
         s.destination.network,

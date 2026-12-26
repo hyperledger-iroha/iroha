@@ -1020,6 +1020,12 @@ fn sse_events(
 fn load_tls_configs(config: &DotTlsConfig) -> Result<ResolverTls> {
     let certs = load_certs(&config.cert_path)?;
     let key = load_key(&config.key_path)?;
+    build_dot_tls(certs, key)
+}
+fn build_dot_tls(
+    certs: Vec<CertificateDer<'static>>,
+    key: PrivateKeyDer<'static>,
+) -> Result<ResolverTls> {
     // The resolver's Reqwest TLS dependency selects AWS-LC. Keep that choice
     // explicit when a workspace consumer also enables Ring.
     let mut dot_config = ServerConfig::builder_with_provider(Arc::new(
@@ -1027,7 +1033,7 @@ fn load_tls_configs(config: &DotTlsConfig) -> Result<ResolverTls> {
     ))
     .with_safe_default_protocol_versions()?
     .with_no_client_auth()
-    .with_single_cert(certs.clone(), key.clone_key())?;
+    .with_single_cert(certs, key)?;
     dot_config.alpn_protocols = vec![b"dot".to_vec()];
     let rustls = Arc::new(dot_config);
     Ok(ResolverTls { rustls })
@@ -1177,6 +1183,16 @@ mod tests {
     }
     #[test]
     fn dot_tls_rejects_invalid_key_without_implicit_provider_selection() {
+        let cert = include_bytes!("../../../certs/google_attestation_root_ecdsa.der");
+        let key = PrivatePkcs8KeyDer::from(b"invalid PKCS8 key".to_vec());
+        let error = match build_dot_tls(vec![CertificateDer::from(cert.to_vec())], key.into()) {
+            Ok(_) => panic!("invalid private key must not create a DoT listener"),
+            Err(error) => error,
+        };
+        assert!(error.downcast_ref::<rustls::Error>().is_some(), "{error}");
+    }
+    #[test]
+    fn dot_tls_rejects_invalid_key_file_before_starting_listener() {
         let directory = tempfile::tempdir_in(std::env::current_dir().expect("current directory"))
             .expect("TLS fixture directory");
         let cert_path = directory.path().join("dot.der");
@@ -1200,7 +1216,16 @@ mod tests {
             Ok(_) => panic!("invalid private key must not create a DoT listener"),
             Err(error) => error,
         };
+        #[cfg(unix)]
         assert!(error.downcast_ref::<rustls::Error>().is_some(), "{error}");
+        #[cfg(not(unix))]
+        assert_eq!(
+            error
+                .downcast_ref::<std::io::Error>()
+                .map(std::io::Error::kind),
+            Some(std::io::ErrorKind::Unsupported),
+            "{error}"
+        );
     }
     #[cfg(unix)]
     #[test]

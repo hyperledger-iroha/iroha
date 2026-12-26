@@ -1101,6 +1101,17 @@ fn inrou_validator_preflight_fences_uncertain_custody_and_rejects_invalid_config
     assert!(manager.preflight_startup(&storage).is_err());
     Ok(())
 }
+#[cfg(windows)]
+fn assert_windows_inrou_refusal(error: &eyre::Report) {
+    assert_eq!(
+        error.downcast_ref::<io::Error>().map(io::Error::kind),
+        Some(io::ErrorKind::Unsupported)
+    );
+    assert_report_contains(
+        error,
+        "Windows cannot host Inrou or recover local Inrou egress accounting",
+    );
+}
 #[tokio::test(flavor = "multi_thread")]
 async fn inrou_failed_preflight_fences_still_assigned_host_and_submits_withdrawal() -> Result<()> {
     let mut state = test_state();
@@ -1123,7 +1134,19 @@ async fn inrou_failed_preflight_fences_still_assigned_host_and_submits_withdrawa
         .data_dir(temp.path().join("missing-receipts"))
         .build();
     let manager = SoracloudRuntimeManager::new(config, state);
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    let manager = {
+        let mut fenced =
+            SoracloudRuntimeManager::new(manager.config.clone(), Arc::clone(&manager.state));
+        let error = manager
+            .preflight_startup(&storage)
+            .err()
+            .expect("Windows must refuse local Inrou hosting");
+        assert_windows_inrou_refusal(&error);
+        fenced.fence_failed_inrou_startup(error, |_| Ok(()));
+        fenced
+    };
+    #[cfg(not(any(target_os = "linux", windows)))]
     let manager = manager.preflight_startup(&storage)?;
     #[cfg(target_os = "linux")]
     let manager = {
@@ -1133,27 +1156,59 @@ async fn inrou_failed_preflight_fences_still_assigned_host_and_submits_withdrawa
         manager
     };
     // An ordinary repeated check must never re-enable a fenced process.
+    #[cfg(not(windows))]
     let manager = manager.preflight_startup(&storage)?;
     assert!(manager.inrou_startup_capability.is_none());
     assert!(manager.operator_preseed_store.is_none());
     assert_eq!(manager.hosted_http_concurrency_limit(), 0);
     let sink = Arc::new(StartupQualifiedSmokeRuntimeMutationSink::default());
-    let mut supervisor = Supervisor::new();
+    let manager = manager.with_mutation_sink(sink.clone());
+    let supervisor = Supervisor::new();
     let shutdown = supervisor.shutdown_signal();
-    let (handle, child) = manager
-        .with_mutation_sink(sink.clone())
-        .start(shutdown.clone())?;
-    supervisor.monitor(child);
+    #[cfg(windows)]
+    {
+        // Startup cannot accept this assignment, even after proving vacancy.
+        // The pass records failed maintenance, withdraws the advert and hosts nothing.
+        manager.reconcile_once()?;
+        assert_eq!(
+            manager.snapshot.read().hosting,
+            SoracloudRuntimeHostingStateV1::Fenced
+        );
+        assert!(manager.failures.lock().maintenance.is_some());
+        assert!(manager.snapshot.read().services.is_empty());
+        assert!(manager.hosted_http_workers.lock().is_empty());
+        let mut retry =
+            SoracloudRuntimeManager::new(manager.config.clone(), Arc::clone(&manager.state))
+                .with_mutation_sink(sink.clone());
+        let error = manager
+            .preflight_startup(&storage)
+            .err()
+            .expect("the fenced host remains unsupported");
+        assert_windows_inrou_refusal(&error);
+        retry.fence_failed_inrou_startup(error, |_| Ok(()));
+        let error = retry
+            .start(shutdown.clone())
+            .err()
+            .expect("Windows must not return a runtime handle");
+        assert_windows_inrou_refusal(&error);
+    }
+    #[cfg(not(windows))]
+    let supervisor = {
+        let mut supervisor = supervisor;
+        let (handle, child) = manager.start(shutdown.clone())?;
+        supervisor.monitor(child);
+        assert!(
+            !handle
+                .snapshot
+                .read()
+                .services
+                .contains_key(bundle.service.service_name.as_ref())
+        );
+        supervisor
+    };
     assert!(sink.inner.submitted_inrou_host_capabilities().is_empty());
     assert_eq!(sink.inner.submitted_inrou_host_withdrawals(), 1);
     assert_eq!(sink.inner.submitted_inrou_placement_reconciles(), 1);
-    assert!(
-        !handle
-            .snapshot
-            .read()
-            .services
-            .contains_key(bundle.service.service_name.as_ref())
-    );
     shutdown.send();
     supervisor
         .start()
@@ -1203,6 +1258,8 @@ fn inrou_stale_application_preseed_fails_only_its_service_and_a_host_error_fence
     insert_local_inrou_service_placement_fixture(&mut state, &bundle, peer, isa);
     insert_local_inrou_host_capability_fixture(&mut state, &bundle, peer, isa);
     push_committed_test_block_hash(&mut state, 1)?;
+    #[cfg(windows)]
+    prepare_inrou_projection_directory(&state_dir, &bundle)?;
     let config = test_runtime_manager_config_with_trusted_guest(state_dir, guest)
         .with_local_host_identity(ALICE_ID.clone(), peer);
     let sink = Arc::new(RecordingRuntimeMutationSink::default());
@@ -1249,9 +1306,20 @@ fn inrou_stale_application_preseed_fails_only_its_service_and_a_host_error_fence
 
     let host_error = || eyre::eyre!("this host cannot run any guest");
     // Consensus does not wait for the end of an earlier guest. Only hosting does.
-    SoracloudRuntimeManager::retry_startup_without_inrou(&mut manager, host_error(), |_| {
-        eyre::bail!("unproven worker custody")
-    })?;
+    let retry =
+        SoracloudRuntimeManager::retry_startup_without_inrou(&mut manager, host_error(), |_| {
+            eyre::bail!("unproven worker custody")
+        });
+    #[cfg(not(windows))]
+    retry?;
+    #[cfg(windows)]
+    {
+        // Windows refuses startup before reconciling. Exercise the fenced pass
+        // independently to verify the unrelated deterministic deployment.
+        assert_windows_inrou_refusal(&retry.unwrap_err());
+        assert!(manager.snapshot.read().services.is_empty());
+        Arc::clone(&manager).run_startup_reconcile()?;
+    }
     assert!(manager.startup_custody_is_unproven());
     {
         let snapshot = manager.snapshot.read();
@@ -1264,8 +1332,15 @@ fn inrou_stale_application_preseed_fails_only_its_service_and_a_host_error_fence
     Arc::get_mut(&mut manager)
         .expect("the startup pass has ended")
         .fence_failed_inrou_startup(host_error(), |_| Ok(()));
+    #[cfg(not(windows))]
     manager.initialize_for_startup()?;
+    #[cfg(windows)]
+    {
+        assert_windows_inrou_refusal(&manager.initialize_for_startup().unwrap_err());
+        Arc::clone(&manager).run_startup_reconcile()?;
+    }
     assert_eq!(manager.hosted_http_concurrency_limit(), 0);
+    assert!(manager.inrou_startup_capability.is_none());
     assert!(manager.operator_preseed_store.is_none());
     assert_eq!(sink.submitted_inrou_host_withdrawals(), 1);
     assert!(sink.submitted_inrou_host_capabilities().is_empty());
@@ -1291,6 +1366,17 @@ fn startup_retry_without_hosting_keeps_independent_startup_errors() -> Result<()
         test_state(),
     ));
     fs::write(manager.journals_root(), b"not a directory")?;
+    let check_failure = |_manager: &Arc<SoracloudRuntimeManager>, error: &eyre::Report| {
+        #[cfg(not(windows))]
+        assert_report_contains(error, "journals");
+        #[cfg(windows)]
+        {
+            // Host eligibility is checked before the journal directory on Windows.
+            assert_windows_inrou_refusal(error);
+            let journal_error = Arc::clone(_manager).run_startup_reconcile().unwrap_err();
+            assert_report_contains(&journal_error, "journals");
+        }
+    };
     let error = manager
         .initialize_for_startup()
         .expect_err("the runtime cannot keep journals");
@@ -1301,13 +1387,13 @@ fn startup_retry_without_hosting_keeps_independent_startup_errors() -> Result<()
     })
     .expect_err("the fenced retry meets the same error");
     assert!(fenced.get());
-    assert_report_contains(&error, "journals");
+    check_failure(&manager, &error);
     // A fenced process has nothing left to fence.
     let error = SoracloudRuntimeManager::retry_startup_without_inrou(&mut manager, error, |_| {
         panic!("a process without hosting must not retry")
     })
     .expect_err("the error stays fatal");
-    assert_report_contains(&error, "journals");
+    check_failure(&manager, &error);
     // Unproven custody excuses no damaged local state either.
     let mut manager = Arc::new(inrou_capability_unit_test_manager(
         manager.config.clone(),
@@ -1318,7 +1404,7 @@ fn startup_retry_without_hosting_keeps_independent_startup_errors() -> Result<()
     })
     .expect_err("the fenced retry meets the same error");
     assert!(manager.startup_custody_is_unproven());
-    assert_report_contains(&error, "journals");
+    check_failure(&manager, &error);
     Ok(())
 }
 #[tokio::test(flavor = "multi_thread")]
@@ -1330,14 +1416,25 @@ async fn a_validator_starts_while_an_earlier_guest_may_still_run() -> Result<()>
     manager.fence_failed_inrou_startup(eyre::eyre!("no guest can be started"), |_| {
         eyre::bail!("a process still uses the slot")
     });
-    let mut supervisor = Supervisor::new();
+    let supervisor = Supervisor::new();
     let shutdown = supervisor.shutdown_signal();
-    let (handle, child) = manager
-        .with_mutation_sink(Arc::new(StartupQualifiedSmokeRuntimeMutationSink::default()))
-        .start(shutdown.clone())?;
-    supervisor.monitor(child);
+    let manager =
+        manager.with_mutation_sink(Arc::new(StartupQualifiedSmokeRuntimeMutationSink::default()));
+    let snapshot = Arc::clone(&manager.snapshot);
+    #[cfg(windows)]
+    manager.reconcile_once()?;
+    let started = manager.start(shutdown.clone());
+    #[cfg(windows)]
+    assert_windows_inrou_refusal(&started.err().expect("Windows refuses local Inrou hosting"));
+    #[cfg(not(windows))]
+    let supervisor = {
+        let mut supervisor = supervisor;
+        let (_handle, child) = started?;
+        supervisor.monitor(child);
+        supervisor
+    };
     {
-        let snapshot = handle.snapshot.read();
+        let snapshot = snapshot.read();
         assert_eq!(snapshot.hosting, SoracloudRuntimeHostingStateV1::Fenced);
         let reason = snapshot.last_error.as_deref().expect("reason");
         assert!(reason.contains("a process still uses the slot"), "{reason}");
@@ -1485,7 +1582,7 @@ fn a_deployment_without_its_revision_does_not_stop_startup() -> Result<()> {
     }
     let temp = canonical_runtime_fixture_tempdir()?;
     let manager = Arc::new(SoracloudRuntimeManager::new(
-        test_runtime_manager_config(temp.path().to_path_buf()),
+        test_reconciling_runtime_config(temp.path().to_path_buf()),
         state,
     ));
     manager.initialize_for_startup()?;
@@ -2078,7 +2175,8 @@ fn reconcile_once_persists_active_service_and_apartment_materializations() -> Re
     assert_eq!(
         fs::read_to_string(
             PathBuf::from(&plan.config_exports_materialization_dir)
-                .join("runtime/ui_settings.json"),
+                .join("runtime")
+                .join("ui_settings.json"),
         )?,
         config_value.get().clone(),
     );
@@ -2197,7 +2295,7 @@ fn reconcile_once_prunes_stale_authoritative_service_materializations() -> Resul
         deployments.insert(bundle.service.service_name.clone(), deployment);
     }
     let manager = SoracloudRuntimeManager::new(
-        test_runtime_manager_config(runtime_path),
+        test_reconciling_runtime_config(runtime_path),
         Arc::clone(&state),
     );
     manager.reconcile_once()?;
@@ -2230,11 +2328,12 @@ fn reconcile_once_prunes_stale_materializations_and_reports_missing_bundle_cache
         insert_service_runtime_fixture(world, &bundle, sample_runtime_state(&bundle));
     }
     let temp_dir = canonical_runtime_fixture_tempdir()?;
-    let stale_dir = temp_dir.path().join("services/stale_service/stale_version");
+    let stale_service = temp_dir.path().join("services").join("stale_service");
+    let stale_dir = stale_service.join("stale_version");
     fs::create_dir_all(&stale_dir)?;
     fs::write(stale_dir.join("runtime_plan.json"), "{}")?;
     let manager = SoracloudRuntimeManager::new(
-        test_runtime_manager_config(temp_dir.path().to_path_buf()),
+        test_reconciling_runtime_config(temp_dir.path().to_path_buf()),
         Arc::clone(&state),
     );
     manager.reconcile_once()?;
@@ -2256,7 +2355,7 @@ fn reconcile_once_prunes_stale_materializations_and_reports_missing_bundle_cache
             .any(|artifact| artifact.kind == SoraArtifactKindV1::Bundle
                 && !artifact.available_locally)
     );
-    assert!(!temp_dir.path().join("services/stale_service").exists());
+    assert!(!stale_service.exists());
     Ok(())
 }
 #[test]
@@ -2280,7 +2379,7 @@ fn reconcile_once_marks_hydrated_ivm_service_healthy_without_runtime_state() -> 
         &bundle_bytes,
     )?;
     let manager = SoracloudRuntimeManager::new(
-        test_runtime_manager_config(temp_dir.path().to_path_buf()),
+        test_reconciling_runtime_config(temp_dir.path().to_path_buf()),
         Arc::clone(&state),
     );
     manager.reconcile_once()?;
@@ -2330,6 +2429,8 @@ fn build_runtime_snapshot_projects_authoritative_inrou_placement() -> Result<()>
     push_committed_test_block_hash(&mut state, 1)?;
     let temp_dir = canonical_runtime_fixture_tempdir()?;
     let state_dir = canonical_test_runtime_state_dir(&temp_dir)?;
+    #[cfg(windows)]
+    prepare_inrou_projection_directory(&state_dir, &bundle)?;
     let config = test_runtime_manager_config(state_dir)
         .with_local_host_identity(ALICE_ID.clone(), local_peer_id);
     let view = state.view();
@@ -2565,7 +2666,7 @@ fn reconcile_once_stamps_snapshot_with_local_peer_identity() -> Result<()> {
     let temp_dir = canonical_runtime_fixture_tempdir()?;
     let state_dir = canonical_test_runtime_state_dir(&temp_dir)?;
     let manager = SoracloudRuntimeManager::new(
-        test_runtime_manager_config(state_dir)
+        test_reconciling_runtime_config(state_dir)
             .with_local_host_identity(ALICE_ID.clone(), local_peer_id),
         Arc::clone(&state),
     );
@@ -3275,6 +3376,8 @@ fn synthetic_inrou_snapshots_require_current_exact_revision() -> Result<()> {
     push_committed_test_block_hash(&mut state, 1)?;
     let temp_dir = canonical_runtime_fixture_tempdir()?;
     let state_dir = canonical_test_runtime_state_dir(&temp_dir)?;
+    #[cfg(windows)]
+    prepare_inrou_projection_directory(&state_dir, &bundle)?;
     let config = test_runtime_manager_config(state_dir)
         .with_local_host_identity(ALICE_ID.clone(), local_peer_id);
     let view = state.view();
@@ -3420,7 +3523,7 @@ fn startup_rebuilds_snapshot_after_atomic_inrou_revision_switch() -> Result<()> 
     let temp_dir = canonical_runtime_fixture_tempdir()?;
     let state_dir = canonical_test_runtime_state_dir(&temp_dir)?;
     let local_peer_id = canonical_inrou_test_peer_id();
-    let config = test_runtime_manager_config(state_dir)
+    let config = test_reconciling_runtime_config(state_dir)
         .with_local_host_identity(ALICE_ID.clone(), local_peer_id);
     let retired_snapshot = {
         let view = state.view();
@@ -3614,6 +3717,8 @@ fn submit_http_service_runtime_state_retries_until_authoritative_state_catches_u
     push_committed_test_block_hash(&mut state, 1)?;
     let temp_dir = canonical_runtime_fixture_tempdir()?;
     let state_dir = canonical_test_runtime_state_dir(&temp_dir)?;
+    #[cfg(windows)]
+    prepare_inrou_projection_directory(&state_dir, &bundle)?;
     let config = test_runtime_manager_config(state_dir)
         .with_local_host_identity(ALICE_ID.clone(), local_peer_id);
     let mutation_sink = Arc::new(RecordingRuntimeMutationSink::default());
@@ -3890,6 +3995,8 @@ fn submit_http_service_runtime_state_retries_stale_row_after_cooldown() -> Resul
 
     let temp_dir = canonical_runtime_fixture_tempdir()?;
     let state_dir = canonical_test_runtime_state_dir(&temp_dir)?;
+    #[cfg(windows)]
+    prepare_inrou_projection_directory(&state_dir, &bundle)?;
     let config = test_runtime_manager_config(state_dir)
         .with_local_host_identity(ALICE_ID.clone(), local_peer_id);
     let mutation_sink = Arc::new(RecordingRuntimeMutationSink::default());

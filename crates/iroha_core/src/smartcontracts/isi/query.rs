@@ -3183,8 +3183,8 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
         );
         let mut file = NamedTempFile::new().expect("temp config file");
         file.write_all(config.as_bytes()).expect("write config");
-        let source =
-            iroha_config::base::toml::TomlSource::from_file(file.path()).expect("read config");
+        let path = file.into_temp_path();
+        let source = iroha_config::base::toml::TomlSource::from_file(&path).expect("read config");
         ConfigRoot::from_toml_source(source).expect("load minimal config")
     }
     /// A State whose World commits `pipeline_validity_policy_v1` with the given

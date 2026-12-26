@@ -11,7 +11,7 @@ struct IsoPaymentOutcomeFixture {
     amount: u32,
     chain: iroha_core::sumeragi::test_chain::CertifiedTestChain,
     _store: tempfile::TempDir,
-    _reference: tempfile::NamedTempFile,
+    _reference: tempfile::TempPath,
 }
 
 impl IsoPaymentOutcomeFixture {
@@ -64,9 +64,11 @@ impl IsoPaymentOutcomeFixture {
         let recipient = AccountId::new(recipient_key.public_key().clone());
         let definition = SumeragiNposParameters::default().xor_asset_definition_id;
         let store = tempfile::tempdir().expect("durable ISO store");
-        let reference = tempfile::NamedTempFile::new().expect("BIC reference snapshot");
+        let reference = tempfile::NamedTempFile::new()
+            .expect("BIC reference snapshot")
+            .into_temp_path();
         std::fs::write(
-            reference.path(),
+            &reference,
             br#"{"version":"2026-01-01","source":"ISO outcome test","entries":[{"bic":"DEUTDEFF","lei":"5493001KJTIIGC8Y1R12"},{"bic":"MARKDEFF","lei":"5493001KJTIIGC8Y1R12"}]}"#,
         )
         .expect("write BIC reference snapshot");
@@ -113,7 +115,7 @@ impl IsoPaymentOutcomeFixture {
                 max_amount: Quantity::from(amount.max(1_000)),
             }],
             reference_data: actual::IsoReferenceData {
-                bic_lei_path: Some(reference.path().to_owned()),
+                bic_lei_path: Some(reference.to_path_buf()),
                 ..actual::IsoReferenceData::default()
             },
         };

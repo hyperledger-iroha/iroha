@@ -36,7 +36,7 @@ fn execute_apartment_returns_authoritative_status_and_commitment() -> Result<()>
     push_committed_test_block_hash(&mut state, 1)?;
     let temp_dir = tempfile::tempdir()?;
     let manager = SoracloudRuntimeManager::new(
-        test_runtime_manager_config(canonical_test_runtime_state_dir(&temp_dir)?),
+        test_reconciling_runtime_config(canonical_test_runtime_state_dir(&temp_dir)?),
         Arc::clone(&state),
     );
     manager.reconcile_once()?;
@@ -74,7 +74,7 @@ fn apartment_execution_fails_closed_at_committed_lease_expiry_height() -> Result
     push_committed_test_block_hash(&mut state, 1)?;
     let temp_dir = tempfile::tempdir()?;
     let manager = SoracloudRuntimeManager::new(
-        test_runtime_manager_config(canonical_test_runtime_state_dir(&temp_dir)?),
+        test_reconciling_runtime_config(canonical_test_runtime_state_dir(&temp_dir)?),
         Arc::clone(&state),
     );
     manager.reconcile_once()?;
@@ -111,7 +111,7 @@ fn apartment_execution_fails_closed_at_committed_lease_expiry_height() -> Result
         "authoritative row status must be derived at the committed height boundary"
     );
     let manager = SoracloudRuntimeManager::new(
-        test_runtime_manager_config(canonical_test_runtime_state_dir(&temp_dir)?),
+        test_reconciling_runtime_config(canonical_test_runtime_state_dir(&temp_dir)?),
         Arc::clone(&state),
     );
     manager.reconcile_once()?;

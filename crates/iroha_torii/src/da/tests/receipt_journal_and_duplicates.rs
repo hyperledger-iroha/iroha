@@ -674,11 +674,7 @@ fn da_receipt_log_recovers_after_cursor_failure_post_file_write() {
     let signer = checked_fixture_ed25519_keypair(0x65);
     let log = open_receipt_log(receipt_dir.path(), &cursor_store, &signer).unwrap();
     let replay_cache = Arc::new(ReplayCache::new(iroha_core::da::ReplayCacheConfig::new()));
-    let journal_path = cursor_dir.path().join("replay_cursors.journal");
-    let displaced_journal_path = cursor_dir.path().join("replay_cursors.journal.displaced");
-    fs::rename(&journal_path, &displaced_journal_path).expect("displace open cursor journal");
-    fs::write(&journal_path, b"replacement journal inode")
-        .expect("replace cursor journal pathname");
+    cursor_store.displace_journal_for_test();
     let receipt = test_receipt(&signer, lane_epoch.lane_id, lane_epoch.epoch, 0, 0xF1);
     let fingerprint = test_fingerprint(0xF1);
     let (initial_outcome, initial_reservation) =
@@ -706,8 +702,7 @@ fn da_receipt_log_recovers_after_cursor_failure_post_file_write() {
     );
     assert_replay_cursor_sequences(&cursor_store, &[]);
     drop(initial_reservation);
-    fs::remove_file(&journal_path).expect("remove replacement cursor journal");
-    fs::rename(&displaced_journal_path, &journal_path).expect("restore open cursor journal");
+    cursor_store.restore_journal_for_test();
     assert!(
         log.duplicate_receipt_path(lane_epoch, 0, fingerprint)
             .unwrap()

@@ -32,8 +32,7 @@ fn relative_out_dir_paths_are_absolute_in_configs() {
     let handoff = String::from_utf8(handoff.into_inner().expect("flush localnet handoff"))
         .expect("localnet handoff is UTF-8");
 
-    let out_dir = fs::canonicalize(base.path().join("localnet"))
-        .expect("canonical generated localnet output directory");
+    let out_dir = generated_root(&base.path().join("localnet"));
     assert!(handoff.contains(&out_dir.display().to_string()));
     let shell_out_dir = crate::shell::absolute_quote_path(&out_dir)
         .expect("quote canonical localnet output directory");
@@ -119,6 +118,10 @@ fn relative_out_dir_paths_are_absolute_in_configs() {
     );
     assert_eq!(
         Path::new(rans_tables_path),
+        out_dir.join(LOCALNET_RANS_TABLE_RELATIVE_PATH)
+    );
+    assert_eq!(
+        fs::canonicalize(rans_tables_path).expect("resolve configured rANS table"),
         expected_rans_tables_path,
         "streaming codec must bind the rANS table emitted into its output directory"
     );

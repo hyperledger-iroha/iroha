@@ -16,9 +16,11 @@ use soranet_relay::{
     },
     guard::verify_guard_pinning_proof,
 };
+#[cfg(not(windows))]
+use std::io::Write as _;
 use std::{
     fs,
-    io::{Error as IoError, ErrorKind, Write as _},
+    io::{Error as IoError, ErrorKind},
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -220,12 +222,10 @@ fn run() -> Result<(), String> {
                 ceremony_time(at_unix)?,
             )
             .map_err(|error| error.to_string())?;
-            let stage = |path: &Path, bytes: &[u8]| {
-                stage_output(path, bytes, overwrite)
-                    .map_err(|error| format!("failed to write `{}`: {error}", path.display()))
-            };
-            let staged_head = stage(&out, &proposed.head)?;
-            let staged_proposal = stage(&proposal, proposed.parameter.as_bytes())?;
+            let staged_head = stage_output(&out, &proposed.head, overwrite)
+                .map_err(|error| format!("failed to write `{}`: {error}", out.display()))?;
+            let staged_proposal = stage_output(&proposal, proposed.parameter.as_bytes(), overwrite)
+                .map_err(|error| format!("failed to write `{}`: {error}", proposal.display()))?;
             staged_head
                 .publish()
                 .and_then(|()| staged_proposal.publish())
@@ -257,11 +257,40 @@ fn command_relay_identity(manifest_out: &Path, public_out: &Path) -> Result<(), 
         move |error| format!("failed to write `{path}`: {error}")
     };
     let staged = stage_output(public_out, &record, false).map_err(failed(public_out))?;
-    write_private_file(manifest_out, identity.manifest.as_bytes()).map_err(failed(manifest_out))?;
-    if let Err(error) = staged.publish() {
-        // Nothing certifies this identity yet, so no secret is lost.
-        let _ = fs::remove_file(manifest_out);
-        return Err(failed(public_out)(error));
+    #[cfg(windows)]
+    {
+        use std::io::Write as _;
+        let manifest = stage_output(manifest_out, identity.manifest.as_bytes(), false)
+            .map_err(failed(manifest_out))?;
+        staged
+            .publish_with_private(
+                || {
+                    let mut file = manifest
+                        .parent
+                        .create_retained_private(manifest.name, manifest.bytes.len())?;
+                    file.write_all(manifest.bytes)?;
+                    file.finish_private()
+                },
+                |file| {
+                    let snapshot = file.snapshot()?;
+                    drop(file);
+                    manifest
+                        .parent
+                        .remove_private_if_snapshot(manifest.name, &snapshot)?;
+                    Ok(())
+                },
+            )
+            .map_err(failed(public_out))?;
+    }
+    #[cfg(not(windows))]
+    {
+        write_private_file(manifest_out, identity.manifest.as_bytes())
+            .map_err(failed(manifest_out))?;
+        if let Err(error) = staged.publish() {
+            // Nothing certifies this identity yet, so no secret is lost.
+            let _ = fs::remove_file(manifest_out);
+            return Err(failed(public_out)(error));
+        }
     }
     println!(
         "Private descriptor manifest written to {}",
@@ -279,7 +308,10 @@ fn command_issuer_keys(keys_out: &Path) -> Result<(), String> {
     let keys = IssuerKeys::generate(&mut rand::rng()).map_err(|error| error.to_string())?;
     let stored = store_issuer_keys(keys_out, &keys)
         .map_err(|error| format!("failed to write `{}`: {error}", keys_out.display()))?;
-    println!("Issuer key material written to {}", stored.display());
+    println!(
+        "Issuer key material written to {}",
+        stored.as_path().display()
+    );
     println!(" fingerprint: {}", hex::encode(keys.fingerprint));
     Ok(())
 }
@@ -596,16 +628,203 @@ fn rotate_error(path: &Path, err: DirectoryRotateError) -> String {
         other => other.to_string(),
     }
 }
+#[cfg(windows)]
+struct StagedOutput<'a> {
+    parent: iroha_fs::OwnerDirectory,
+    name: &'a std::ffi::OsStr,
+    bytes: &'a [u8],
+    mode: iroha_fs::PublishMode,
+}
+
+#[cfg(windows)]
+fn stage_output<'a>(
+    path: &'a Path,
+    bytes: &'a [u8],
+    overwrite: bool,
+) -> Result<StagedOutput<'a>, IoError> {
+    let name = path.file_name().ok_or_else(|| {
+        IoError::new(
+            ErrorKind::InvalidInput,
+            "directory output path must name a file",
+        )
+    })?;
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let parent = iroha_fs::OwnerDirectory::open_or_create(parent)?;
+    let mode = if overwrite {
+        iroha_fs::PublishMode::Replace
+    } else {
+        if parent.open_regular_optional(name)?.is_some() {
+            return Err(IoError::new(
+                ErrorKind::AlreadyExists,
+                "directory output already exists",
+            ));
+        }
+        iroha_fs::PublishMode::CreateNew
+    };
+    Ok(StagedOutput {
+        parent,
+        name,
+        bytes,
+        mode,
+    })
+}
+
+#[cfg(windows)]
+impl StagedOutput<'_> {
+    fn publish(self) -> Result<(), IoError> {
+        self.parent.write_atomic(self.name, self.bytes, self.mode)
+    }
+
+    fn publish_with_private<T>(
+        self,
+        create: impl Fn() -> Result<T, IoError>,
+        rollback: impl FnOnce(T) -> Result<(), IoError>,
+    ) -> Result<(), IoError> {
+        use iroha_fs::AtomicWriteStep;
+
+        // Install the private material only after the staged public output is flushed.
+        // A later sync failure must leave it available for a visible publication.
+        let mut bundle = None;
+        let mut visible = false;
+        let result =
+            self.parent
+                .write_atomic_observed(self.name, self.bytes, self.mode, 32, |step, _| {
+                    match step {
+                        AtomicWriteStep::Publish => bundle = Some(create()?),
+                        AtomicWriteStep::Published => visible = true,
+                        _ => {}
+                    }
+                    Ok(())
+                });
+        match (result, bundle) {
+            (Err(error), Some(bundle)) if !visible => match rollback(bundle) {
+                Ok(()) => Err(error),
+                Err(rollback) => Err(IoError::new(
+                    error.kind(),
+                    format!(
+                        "publication failed: {error}; private material rollback failed: {rollback}"
+                    ),
+                )),
+            },
+            (result, _) => result,
+        }
+    }
+}
+
+#[cfg(windows)]
+fn publish_rotation_artifacts(
+    output: StagedOutput<'_>,
+    keys_out: &Path,
+    keys: &IssuerKeys,
+) -> Result<(), IoError> {
+    output.publish_with_private(
+        || store_issuer_keys(keys_out, keys),
+        PublishedIssuerKeys::rollback,
+    )
+}
+
+#[cfg(windows)]
+#[derive(Debug)]
+struct PublishedIssuerKeys {
+    directory: iroha_fs::PrivateDirectory,
+    originals: Vec<(&'static str, iroha_fs::RetainedFile)>,
+}
+
+#[cfg(windows)]
+impl PublishedIssuerKeys {
+    fn as_path(&self) -> &Path {
+        self.directory.path()
+    }
+
+    fn publish(
+        parent: &iroha_fs::OwnerDirectory,
+        name: &std::ffi::OsStr,
+        files: &[(&'static str, &[u8]); 6],
+    ) -> Result<Self, IoError> {
+        use std::io::Read as _;
+
+        let directory = parent.publish_private_child(name, files)?;
+        let mut originals = Vec::with_capacity(files.len());
+        for &(name, expected) in files {
+            // Read at most the generated extent and keep each single-link private
+            // original pinned until snapshot publication or validated rollback.
+            let mut original = directory.open_retained_private(name)?;
+            if usize::try_from(original.file().metadata()?.len()) != Ok(expected.len()) {
+                return Err(IoError::new(
+                    ErrorKind::InvalidData,
+                    "rotation key length changed",
+                ));
+            }
+            let mut bytes = SecretBytes(vec![0; expected.len()]);
+            original.file_mut().read_exact(&mut bytes.0)?;
+            original.revalidate()?;
+            if bytes.expose() != expected {
+                return Err(IoError::new(
+                    ErrorKind::InvalidData,
+                    "rotation key bytes changed",
+                ));
+            }
+            originals.push((name, original));
+        }
+        if directory.entries(files.len())?.len() != files.len() {
+            return Err(IoError::new(
+                ErrorKind::InvalidData,
+                "rotation bundle is incomplete",
+            ));
+        }
+        directory.revalidate()?;
+        Ok(Self {
+            directory,
+            originals,
+        })
+    }
+
+    fn rollback(self) -> Result<(), IoError> {
+        let Self {
+            directory,
+            originals,
+        } = self;
+        // Conditional file removal lives on OwnerDirectory. Bind it to the
+        // still-retained private directory before transferring DELETE authority.
+        let owner = iroha_fs::OwnerDirectory::open(directory.path())?;
+        if owner.identity()? != directory.identity()? {
+            return Err(IoError::new(
+                ErrorKind::InvalidData,
+                "rotation directory changed",
+            ));
+        }
+        for (name, original) in originals {
+            let snapshot = original.snapshot()?;
+            drop(original);
+            if !owner.remove_private_if_snapshot(name, &snapshot)? {
+                return Err(IoError::new(
+                    ErrorKind::InvalidData,
+                    "rotation key disappeared",
+                ));
+            }
+        }
+        drop(owner);
+        // Refuse unexpected entries. Only this exact empty directory is removed.
+        directory.remove_empty()
+    }
+}
+
+#[cfg(not(windows))]
 struct StagedOutput {
     file: tempfile::NamedTempFile,
     destination: PathBuf,
     parent: PathBuf,
     overwrite: bool,
 }
+#[cfg(not(windows))]
 struct PublishedOutput {
     file: fs::File,
     parent: PathBuf,
 }
+#[cfg(not(windows))]
 impl PublishedOutput {
     fn sync(self) -> Result<(), IoError> {
         self.file.sync_all()?;
@@ -614,6 +833,7 @@ impl PublishedOutput {
         Ok(())
     }
 }
+#[cfg(not(windows))]
 impl StagedOutput {
     fn persist(self) -> Result<PublishedOutput, IoError> {
         let Self {
@@ -638,6 +858,7 @@ impl StagedOutput {
         self.persist()?.sync()
     }
 }
+#[cfg(not(windows))]
 fn stage_output(path: &Path, bytes: &[u8], overwrite: bool) -> Result<StagedOutput, IoError> {
     let file_name = path.file_name().ok_or_else(|| {
         IoError::new(
@@ -691,6 +912,7 @@ fn stage_output(path: &Path, bytes: &[u8], overwrite: bool) -> Result<StagedOutp
 fn write_output(path: &Path, bytes: &[u8], overwrite: bool) -> Result<(), IoError> {
     stage_output(path, bytes, overwrite)?.publish()
 }
+#[cfg(not(windows))]
 fn publish_rotation_artifacts(
     staged_snapshot: StagedOutput,
     keys_out: &Path,
@@ -719,6 +941,7 @@ fn publish_rotation_artifacts(
     // could leave a visible snapshot whose issuer secrets were destroyed.
     published_snapshot.sync()
 }
+#[cfg(not(windows))]
 fn remove_published_issuer_keys(dir: &Path) -> Result<(), IoError> {
     validate_issuer_key_directory(dir)?;
     let parent = dir.parent().ok_or_else(|| {
@@ -732,7 +955,10 @@ fn remove_published_issuer_keys(dir: &Path) -> Result<(), IoError> {
     fs::File::open(parent)?.sync_all()?;
     Ok(())
 }
-fn store_issuer_keys(dir: &Path, keys: &IssuerKeys) -> Result<PathBuf, IoError> {
+#[cfg(not(windows))]
+type PublishedIssuerKeys = PathBuf;
+
+fn store_issuer_keys(dir: &Path, keys: &IssuerKeys) -> Result<PublishedIssuerKeys, IoError> {
     let absolute = if dir.is_absolute() {
         dir.to_path_buf()
     } else {
@@ -755,12 +981,16 @@ fn store_issuer_keys(dir: &Path, keys: &IssuerKeys) -> Result<PathBuf, IoError> 
             "issuer key output path must name a directory",
         )
     })?;
-    let parent_path = fs::canonicalize(absolute.parent().ok_or_else(|| {
+    let parent_path = absolute.parent().ok_or_else(|| {
         IoError::new(
             ErrorKind::InvalidInput,
             "issuer key output path must have an existing parent directory",
         )
-    })?)?;
+    })?;
+    #[cfg(not(windows))]
+    let parent_path = fs::canonicalize(parent_path)?;
+    #[cfg(windows)]
+    let parent = iroha_fs::OwnerDirectory::open(parent_path)?;
     let destination = parent_path.join(file_name);
     match fs::symlink_metadata(&destination) {
         Ok(_) => {
@@ -778,6 +1008,35 @@ fn store_issuer_keys(dir: &Path, keys: &IssuerKeys) -> Result<PathBuf, IoError> 
     #[cfg(unix)]
     validate_issuer_key_parent(&parent_path)?;
 
+    let ed25519_secret_hex = encode_secret_hex_line(&keys.ed25519_secret)?;
+    let ed25519_public_hex = format!("{}\n", hex::encode(keys.ed25519_public));
+    let mldsa_public_hex = format!("{}\n", hex::encode(&keys.mldsa_public));
+    let mldsa_secret_hex = encode_secret_hex_line(&keys.mldsa_secret)?;
+    let fingerprint_hex = format!("{}\n", hex::encode(keys.fingerprint));
+    let files: [(&'static str, &[u8]); 6] = [
+        ("issuer_ed25519_secret.hex", ed25519_secret_hex.expose()),
+        ("issuer_ed25519_public.hex", ed25519_public_hex.as_bytes()),
+        ("issuer_mldsa_public.hex", mldsa_public_hex.as_bytes()),
+        ("issuer_mldsa_secret.hex", mldsa_secret_hex.expose()),
+        ("issuer_mldsa_secret.bin", &keys.mldsa_secret),
+        ("issuer_fingerprint.hex", fingerprint_hex.as_bytes()),
+    ];
+    #[cfg(windows)]
+    {
+        PublishedIssuerKeys::publish(&parent, file_name, &files)
+    }
+    #[cfg(not(windows))]
+    {
+        publish_key_directory(parent_path, destination, &files)
+    }
+}
+
+#[cfg(not(windows))]
+fn publish_key_directory(
+    parent_path: PathBuf,
+    destination: PathBuf,
+    files: &[(&str, &[u8])],
+) -> Result<PathBuf, IoError> {
     let staging = tempfile::Builder::new()
         .prefix(".soranet-directory-keys-")
         .tempdir_in(&parent_path)?;
@@ -788,35 +1047,9 @@ fn store_issuer_keys(dir: &Path, keys: &IssuerKeys) -> Result<PathBuf, IoError> 
     }
     validate_issuer_key_directory(staging.path())?;
 
-    let ed25519_secret_hex = encode_secret_hex_line(&keys.ed25519_secret)?;
-    let ed25519_public_hex = hex::encode(keys.ed25519_public);
-    let mldsa_public_hex = hex::encode(&keys.mldsa_public);
-    let mldsa_secret_hex = encode_secret_hex_line(&keys.mldsa_secret)?;
-    let fingerprint_hex = hex::encode(keys.fingerprint);
-    write_private_file(
-        &staging.path().join("issuer_ed25519_secret.hex"),
-        ed25519_secret_hex.expose(),
-    )?;
-    write_private_text(
-        &staging.path().join("issuer_ed25519_public.hex"),
-        &ed25519_public_hex,
-    )?;
-    write_private_text(
-        &staging.path().join("issuer_mldsa_public.hex"),
-        &mldsa_public_hex,
-    )?;
-    write_private_file(
-        &staging.path().join("issuer_mldsa_secret.hex"),
-        mldsa_secret_hex.expose(),
-    )?;
-    write_private_file(
-        &staging.path().join("issuer_mldsa_secret.bin"),
-        &keys.mldsa_secret,
-    )?;
-    write_private_text(
-        &staging.path().join("issuer_fingerprint.hex"),
-        &fingerprint_hex,
-    )?;
+    for (name, bytes) in files {
+        write_private_file(&staging.path().join(name), bytes)?;
+    }
     fs::File::open(staging.path())?.sync_all()?;
 
     // The parent chain is not replaceable by another principal, so a final
@@ -882,13 +1115,7 @@ fn encode_secret_hex_line(secret: &[u8]) -> Result<SecretBytes, IoError> {
     Ok(encoded)
 }
 
-fn write_private_text(path: &Path, contents: &str) -> Result<(), IoError> {
-    let mut bytes = Vec::with_capacity(contents.len().saturating_add(1));
-    bytes.extend_from_slice(contents.as_bytes());
-    bytes.push(b'\n');
-    write_private_file(path, &bytes)
-}
-
+#[cfg(not(windows))]
 fn write_private_file(path: &Path, contents: &[u8]) -> Result<(), IoError> {
     let mut options = fs::OpenOptions::new();
     options.write(true).create_new(true);
@@ -904,6 +1131,7 @@ fn write_private_file(path: &Path, contents: &[u8]) -> Result<(), IoError> {
     Ok(())
 }
 
+#[cfg(not(windows))]
 fn validate_issuer_key_directory(path: &Path) -> Result<(), IoError> {
     let named = fs::symlink_metadata(path)?;
     let opened = fs::File::open(path)?;
@@ -931,6 +1159,7 @@ fn validate_issuer_key_directory(path: &Path) -> Result<(), IoError> {
     Ok(())
 }
 
+#[cfg(not(windows))]
 fn validate_issuer_key_file(path: &Path, file: &fs::File) -> Result<(), IoError> {
     let named = fs::symlink_metadata(path)?;
     let opened = file.metadata()?;
@@ -1149,6 +1378,14 @@ mod tests {
     }
 
     #[test]
+    fn relay_identity_rolls_back_the_manifest_on_a_publication_collision() {
+        let temporary = tempfile::tempdir().expect("temporary directory");
+        let output = temporary.path().join("conflict.json");
+        assert!(command_relay_identity(&output, &output).is_err());
+        assert!(!output.exists());
+    }
+
+    #[test]
     fn issuer_keys_load_as_they_were_stored() {
         let here = std::env::current_dir().expect("working directory");
         let temporary = tempfile::tempdir_in(&here).expect("temporary directory");
@@ -1161,7 +1398,7 @@ mod tests {
         assert!(output.is_relative());
         let keys = IssuerKeys::generate(&mut rand::rng()).expect("generate issuer");
         let stored = store_issuer_keys(&output, &keys).expect("store issuer");
-        for directory in [&output, &stored] {
+        for directory in [output.as_path(), stored.as_path()] {
             let loaded = IssuerKeys::load(directory).expect("load issuer");
             assert_eq!(loaded.fingerprint, keys.fingerprint);
             assert_eq!(loaded.ed25519_secret, keys.ed25519_secret);
@@ -1334,19 +1571,68 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
+    #[cfg(windows)]
+    #[test]
+    fn windows_rotation_rollback_preserves_an_unexpected_file() {
+        let temporary = tempfile::tempdir().expect("temporary directory");
+        let output = temporary.path().join("issuer-keys");
+        let bundle = store_issuer_keys(&output, &test_issuer_keys()).expect("publish keys");
+        let original = output.join("issuer_fingerprint.hex");
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&original)
+            .expect_err("publication retains each private original against writers");
+        bundle
+            .directory
+            .write_atomic(
+                "other",
+                b"competing writer",
+                iroha_fs::PublishMode::CreateNew,
+            )
+            .expect("create unrelated private file");
+        bundle
+            .rollback()
+            .expect_err("refuse nonempty bundle removal");
+        let directory = iroha_fs::PrivateDirectory::open(&output).expect("unrelated file's parent");
+        assert_eq!(
+            directory.entries(1).unwrap(),
+            [std::ffi::OsString::from("other")]
+        );
+        assert_eq!(
+            directory.read("other", 16).unwrap().as_slice(),
+            b"competing writer"
+        );
+    }
+
+    #[cfg(any(unix, windows))]
     #[test]
     fn issuer_key_bundle_is_complete_and_owner_private() {
+        #[cfg(unix)]
         use std::os::unix::fs::MetadataExt as _;
 
         let temporary = tempfile::tempdir().expect("temporary directory");
         let output = temporary.path().join("issuer-keys");
         let keys = test_issuer_keys();
-        store_issuer_keys(&output, &keys).expect("store protected key bundle");
-
-        let directory_metadata = fs::symlink_metadata(&output).expect("key directory metadata");
-        assert!(directory_metadata.is_dir());
-        assert_eq!(directory_metadata.mode() & 0o777, 0o700);
+        #[cfg(unix)]
+        {
+            store_issuer_keys(&output, &keys).expect("store protected key bundle");
+            let directory_metadata = fs::symlink_metadata(&output).expect("key directory metadata");
+            assert!(directory_metadata.is_dir());
+            assert_eq!(directory_metadata.mode() & 0o777, 0o700);
+        }
+        #[cfg(windows)]
+        let directory = {
+            let snapshot = temporary.path().join("rotated.norito");
+            let staged = stage_output(&snapshot, b"snapshot", false).expect("stage snapshot");
+            publish_rotation_artifacts(staged, &output, &keys).expect("publish snapshot and keys");
+            assert_eq!(
+                iroha_fs::read_private(&snapshot, 8).unwrap().as_slice(),
+                b"snapshot"
+            );
+            let directory = iroha_fs::PrivateDirectory::open(&output).expect("private bundle");
+            assert_eq!(directory.entries(6).unwrap().len(), 6);
+            directory
+        };
 
         let expected = [
             (
@@ -1372,12 +1658,25 @@ mod tests {
             ),
         ];
         for (name, contents) in expected {
-            let path = output.join(name);
-            assert_eq!(fs::read(&path).expect("read key artifact"), contents);
-            let metadata = fs::symlink_metadata(path).expect("key artifact metadata");
-            assert!(metadata.is_file());
-            assert_eq!(metadata.mode() & 0o777, 0o600);
-            assert_eq!(metadata.nlink(), 1);
+            #[cfg(unix)]
+            {
+                let path = output.join(name);
+                assert_eq!(fs::read(&path).expect("read key artifact"), contents);
+                let metadata = fs::symlink_metadata(path).expect("key artifact metadata");
+                assert!(metadata.is_file());
+                assert_eq!(metadata.mode() & 0o777, 0o600);
+                assert_eq!(metadata.nlink(), 1);
+            }
+            #[cfg(windows)]
+            {
+                let actual = directory
+                    .read(name, contents.len())
+                    .expect("private single-link key");
+                assert!(
+                    actual.as_slice() == contents,
+                    "incorrect key artifact {name}"
+                );
+            }
         }
     }
 }

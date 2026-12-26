@@ -1305,7 +1305,7 @@ impl IVM {
         gas_limit: u64,
         budget: &AllocationBudget,
     ) -> Result<Self, VMError> {
-        Self::try_new_from_config_with_memory_budget(IvmConfig::adaptive(gas_limit), Some(budget))
+        Self::try_new_funded(gas_limit, budget, true)
     }
     /// Construct a funded VM for an explicitly borrowed execution host.
     ///
@@ -1325,7 +1325,7 @@ impl IVM {
         gas_limit: u64,
         budget: &AllocationBudget,
     ) -> Result<Self, VMError> {
-        Self::try_new_from_config_with_host(IvmConfig::adaptive(gas_limit), Some(budget), false)
+        Self::try_new_funded(gas_limit, budget, false)
     }
 
     /// Observe subsequent guest-memory reads and writes for tests or diagnostics.
@@ -1352,10 +1352,10 @@ impl IVM {
     /// # Errors
     /// Returns the original local allocation refusal before publishing the new VM.
     pub fn try_new_in_same_memory_pool(&self, gas_limit: u64) -> Result<Self, VMError> {
-        Self::try_new_from_config_with_memory_budget(
-            IvmConfig::adaptive(gas_limit),
-            self.memory.allocation_budget(),
-        )
+        match self.memory.allocation_budget() {
+            Some(budget) => Self::try_new_with_memory_budget(gas_limit, budget),
+            None => Self::try_new(gas_limit),
+        }
     }
 
     /// Create a new VM using the provided configuration.
@@ -1436,29 +1436,29 @@ impl IVM {
     }
     /// Construct a VM with a fallible, allocation-charged memory image.
     fn try_new_from_config(config: IvmConfig) -> Result<Self, VMError> {
-        Self::try_new_from_config_with_memory_budget(config, None)
+        let memory = Memory::new_with_stack_limit(config.stack_limit_for_gas())?;
+        Self::try_new_from_memory(config, memory, true)
     }
 
-    fn try_new_from_config_with_memory_budget(
-        config: IvmConfig,
-        memory_budget: Option<&AllocationBudget>,
-    ) -> Result<Self, VMError> {
-        Self::try_new_from_config_with_host(config, memory_budget, true)
-    }
-
-    fn try_new_from_config_with_host(
-        config: IvmConfig,
-        memory_budget: Option<&AllocationBudget>,
+    fn try_new_funded(
+        gas_limit: u64,
+        budget: &AllocationBudget,
         install_default_host: bool,
     ) -> Result<Self, VMError> {
-        // Initially allocate memory for a reasonable code size (can be adjusted upon loading).
+        // Derive the ABI stack without consulting developer accelerator settings.
+        // Even looking up an absent environment key allocates UTF-16 on Windows.
+        let stack_limit = IvmStackPolicy::V1.stack_limit_for_gas(gas_limit);
+        let memory = Memory::new_with_stack_limit_funded(stack_limit, budget)?;
+        Self::try_new_from_memory(IvmConfig::adaptive(gas_limit), memory, install_default_host)
+    }
+
+    fn try_new_from_memory(
+        config: IvmConfig,
+        memory: Memory,
+        install_default_host: bool,
+    ) -> Result<Self, VMError> {
         let gas_limit = config.gas_limit();
-        let mem = match memory_budget {
-            Some(budget) => {
-                Memory::new_with_stack_limit_funded(config.stack_limit_for_gas(), budget)?
-            }
-            None => Memory::new_with_stack_limit(config.stack_limit_for_gas())?,
-        };
+        let memory_budget = memory.allocation_budget();
         let registers = match memory_budget {
             Some(budget) => Registers::try_new_with_memory_budget(budget)?,
             None => Registers::try_new()?,
@@ -1492,7 +1492,6 @@ impl IVM {
         Ok(IVM {
             cache_reservation: crate::cache_memory::MemoryReservation::active_unmeasured(0),
             registers,
-            memory: mem,
             private_memory_bytes: memory_budget.map_or_else(
                 PrivateMemoryRanges::default,
                 PrivateMemoryRanges::with_memory_budget,
@@ -1564,6 +1563,7 @@ impl IVM {
             input_bump_next: 0,
             acceleration_policy: config.acceleration(),
             hardware_capabilities: config.capabilities,
+            memory,
         })
     }
     /// Enable or disable zero-knowledge features.
@@ -6870,6 +6870,26 @@ seiyaku Demo {
         assert_eq!(adaptive.gas_limit(), 400);
         assert_eq!(adaptive.acceleration(), AccelerationPolicy::adaptive());
         assert_eq!(adaptive.capabilities(), HardwareCapabilities::none());
+    }
+    #[test]
+    fn funded_construction_keeps_adaptive_policy_and_original_pool() {
+        let budget = iroha_allocation::AllocationBudget::new(512 * 1024 * 1024);
+        let original = IVM::try_new_for_external_host_with_memory_budget(100, &budget).unwrap();
+        let sibling = original.try_new_in_same_memory_pool(100_000).unwrap();
+        for (vm, gas) in [(&original, 100), (&sibling, 100_000)] {
+            let expected = IvmConfig::adaptive(gas);
+            assert_eq!(vm.remaining_gas(), gas);
+            assert_eq!(vm.memory.stack_limit(), expected.stack_limit_for_gas());
+            assert_eq!(vm.acceleration_policy(), expected.acceleration());
+            assert!(vm.allocation_budget().unwrap().same_pool(&budget));
+        }
+        drop((original, sibling));
+        assert_eq!(budget.reserved_bytes(), 0);
+
+        let standalone = IVM::try_new(100).unwrap();
+        let sibling = standalone.try_new_in_same_memory_pool(100_000).unwrap();
+        assert!(sibling.allocation_budget().is_none());
+        assert_eq!(sibling.memory.stack_limit(), 400_000);
     }
     #[test]
     fn stack_limit_for_gas_uses_immutable_v1_policy() {

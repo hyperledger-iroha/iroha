@@ -238,12 +238,10 @@ fn executed_registration_capture_is_exact_private_and_refuses_pin_substitution_o
     let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/qualification");
     fs::create_dir_all(&scratch).unwrap();
     let temp = tempfile::tempdir_in(scratch).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
-    }
-    let output = temp.path().canonicalize().unwrap().join("registration");
+    let parent =
+        PrivateDirectory::open_or_create(temp.path().canonicalize().unwrap().join("private"))
+            .unwrap();
+    let output = parent.path().join("registration");
     export(&executed, &following, &output);
     let original_manifest =
         iroha_fs::read_private(output.join("capture.json"), MANIFEST_MAX).unwrap();

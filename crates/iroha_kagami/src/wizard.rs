@@ -174,7 +174,15 @@ impl<T: Write> RunArgs<T> for Args {
             .wrap_err("failed to serialise genesis after wizard updates")?;
         validate_genesis_manifest_json(genesis_payload.as_bytes())
             .wrap_err("generated wizard genesis exceeds fixed resource bounds")?;
-        let output_dir = crate::secure_fs::prepare_empty_private_directory(&answers.output_dir)
+        let requested = answers.output_dir.as_path();
+        // Keep the original Windows directory pinned from the empty check through
+        // the handoff, including each bounded CreateNew publication.
+        #[cfg(windows)]
+        let root = iroha_fs::PrivateDirectory::open_or_create(requested)
+            .wrap_err("retain wizard private output directory")?;
+        #[cfg(windows)]
+        let requested = root.path();
+        let output_dir = crate::secure_fs::prepare_empty_private_directory(requested)
             .wrap_err("prepare fresh wizard private output directory")?;
         let shell_output_dir = crate::shell::absolute_quote_path(&output_dir)
             .wrap_err("validate wizard output path for shell handoff command")?;
@@ -182,14 +190,19 @@ impl<T: Write> RunArgs<T> for Args {
         let genesis_path = output_dir.join("genesis.template.json");
         crate::secure_fs::write_private_file_atomic(&config_path, config_payload.as_bytes())
             .wrap_err_with(|| format!("failed to write config to {}", config_path.display()))?;
+        #[cfg(windows)]
+        let config_file = retain_wizard_output(&root, "config.toml", config_payload.as_bytes())?;
         crate::secure_fs::write_private_file_atomic(&genesis_path, genesis_payload.as_bytes())
             .wrap_err_with(|| format!("failed to write genesis to {}", genesis_path.display()))?;
+        #[cfg(windows)]
+        let genesis_file =
+            retain_wizard_output(&root, "genesis.template.json", genesis_payload.as_bytes())?;
         let guide_path = output_dir.join("README.md");
         let start_command = format!(
             "cd {} && iroha3d --sora --config config.toml",
             shell_output_dir
         );
-        write_wizard_readme(
+        let guide_payload = write_wizard_readme(
             &guide_path,
             ProfileDefaults::nexus().chain,
             keypair.public_key(),
@@ -197,6 +210,19 @@ impl<T: Write> RunArgs<T> for Args {
             &genesis_path,
             &start_command,
         )?;
+        #[cfg(windows)]
+        let guide_file = retain_wizard_output(&root, "README.md", guide_payload.as_bytes())?;
+        #[cfg(windows)]
+        {
+            if root.entries(3)?.len() != 3 {
+                return Err(eyre!("wizard private output inventory changed"));
+            }
+            for file in [&config_file, &genesis_file, &guide_file] {
+                file.revalidate()?;
+            }
+        }
+        drop(guide_payload);
+        #[cfg(not(windows))]
         crate::secure_fs::harden_private_tree_with_owner_executables(&output_dir, &[])
             .wrap_err("harden wizard private artifact tree")?;
         tui::success(format!(
@@ -217,6 +243,22 @@ impl<T: Write> RunArgs<T> for Args {
         )?;
         Ok(())
     }
+}
+#[cfg(windows)]
+fn retain_wizard_output(
+    root: &iroha_fs::PrivateDirectory,
+    name: &str,
+    expected: &[u8],
+) -> Result<iroha_fs::RetainedFile> {
+    // Deny writes and replacement before comparing the private bytes. This
+    // also detects a different private file installed just after publication.
+    let retained = root.open_retained_private(name)?;
+    ensure!(
+        root.read(name, expected.len())?.as_slice() == expected,
+        "wizard private output changed: {name}"
+    );
+    retained.revalidate()?;
+    Ok(retained)
 }
 fn gather_answers(args: &Args) -> Result<Answers> {
     let defaults = ProfileDefaults::nexus();
@@ -541,7 +583,7 @@ fn write_wizard_readme(
     config_path: &Path,
     genesis_path: &Path,
     start_command: &str,
-) -> Result<()> {
+) -> Result<String> {
     let rendered = format!(
         concat!(
             "# Kagami Wizard Output\n\n",
@@ -570,7 +612,8 @@ fn write_wizard_readme(
         start_command = start_command,
     );
     crate::secure_fs::write_private_file_atomic(path, rendered.as_bytes())
-        .wrap_err_with(|| format!("failed to write wizard guide to {}", path.display()))
+        .wrap_err_with(|| format!("failed to write wizard guide to {}", path.display()))?;
+    Ok(rendered)
 }
 fn load_config_template(
     answers: &Answers,
@@ -1249,6 +1292,32 @@ mod tests {
         assert!(rendered.contains(&published.display().to_string()));
         assert!(guide.contains(&format!("cd {quoted} &&")));
         assert!(!guide.contains(&requested.display().to_string()));
+    }
+    #[cfg(windows)]
+    #[test]
+    fn wizard_refuses_substituted_private_bytes_and_pins_verified_output() {
+        use iroha_fs::{PrivateDirectory, PublishMode};
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = PrivateDirectory::open_or_create(temp.path().join("wizard")).unwrap();
+        let name = "config.toml";
+        let path = root.path().join(name);
+        crate::secure_fs::write_private_file_atomic(&path, b"original").unwrap();
+        // A same-length private replacement passes size, DACL and inventory checks.
+        root.write_atomic(name, b"switched", PublishMode::Replace)
+            .unwrap();
+        let error = retain_wizard_output(&root, name, b"original").unwrap_err();
+        assert!(error.to_string().contains("wizard private output changed"));
+        root.write_atomic(name, b"original", PublishMode::Replace)
+            .unwrap();
+        let retained = retain_wizard_output(&root, name, b"original").unwrap();
+        for source in [path.as_path(), root.path()] {
+            let error = fs::rename(source, temp.path().join("moved")).unwrap_err();
+            assert!(matches!(error.raw_os_error(), Some(5 | 32)));
+        }
+        assert!(fs::write(&path, b"switched").is_err());
+        retained.revalidate().unwrap();
+        assert_eq!(root.read(name, 8).unwrap().as_slice(), b"original");
     }
     #[test]
     fn invalid_wizard_request_does_not_create_output_directory() {

@@ -9137,6 +9137,34 @@ fn source_scan_classifies_every_domain_literal_and_construction_use() {
         )])
     );
 
+    let consent = r"iroha.taira.subject-consent.v1\0";
+    assert_eq!(owners.get(consent), Some(&DomainOwner::Other(Use::Record)));
+    assert_eq!(
+        scan.literal_uses[consent],
+        BTreeMap::from([(
+            "crates/iroha_core/src/snapshot/taira_genesis.rs".to_owned(),
+            1
+        )])
+    );
+
+    // The nested fixture stays visible so an additional tree requires its own review.
+    let path = "crates/iroha_data_model/src/sumeragi_finality/test_fixtures/chain.rs";
+    assert!(!is_test_source(path));
+    let fixture = CONSTRUCTION_USES
+        .iter()
+        .find(|listed| listed.path == path)
+        .unwrap();
+    assert_eq!(fixture.uses, &[("MerkleTree", 1)]);
+    assert!(matches!(fixture.owner, UseOwner::Other(Use::Test, _)));
+    let changed = format!(
+        "{}\nfn extra() -> MerkleTree<u8> {{ todo!() }}\n",
+        source(path)
+    );
+    assert_eq!(
+        scan_sources([(path, changed.as_str())]).unlisted_uses.len(),
+        1
+    );
+
     // Negative controls. Each probe is a source text at a path outside the State owner.
     let unlisted = |path: &str, text: &str| -> Vec<String> {
         scan_sources([(path, text)])

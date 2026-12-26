@@ -83,6 +83,142 @@ fn units(value: &OsStr) -> String {
 }
 
 #[test]
+fn app_container_refuses_ambient_authority_and_removes_its_private_profile() {
+    use crate::{ProcessCommand, ProcessStdio as Stream};
+    use windows_sys::Win32::{
+        Security::{GetTokenInformation, TOKEN_QUERY, TokenCapabilities, TokenIsAppContainer},
+        System::Threading::OpenProcessToken,
+    };
+    let mut ambient = ProcessCommand::new(probe()).unwrap();
+    assert_eq!(
+        ambient
+            .spawn_in_app_container(5, 64 << 20)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::InvalidInput
+    );
+    ambient = ProcessCommand::new(probe()).unwrap();
+    ambient.env_clear();
+    assert_eq!(
+        ambient
+            .spawn_in_app_container(5, 64 << 20)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::InvalidInput
+    );
+    let root = tempfile::tempdir().unwrap();
+    let dir = crate::PrivateDirectory::open_or_create(root.path().join("private")).unwrap();
+    dir.write_atomic("marker", b"parent", crate::PublishMode::CreateNew)
+        .unwrap();
+    let marker = dir.path().join("marker");
+    let mut program = ProcessCommand::new(probe()).unwrap();
+    program
+        .arg("sandbox")
+        .arg(&marker)
+        .env_clear()
+        .stdin(Stream::Piped)
+        .stdout(Stream::Piped)
+        .stderr(Stream::Piped);
+    let mut child = program.spawn_in_app_container(5, 64 << 20).unwrap();
+    let mut token = ptr::null_mut();
+    // SAFETY: use the retained process handle and receive one owned token handle.
+    assert_ne!(
+        unsafe { OpenProcessToken(child.as_raw_handle(), TOKEN_QUERY, &raw mut token) },
+        0
+    );
+    let token = unsafe { OwnedHandle::from_raw_handle(token) };
+    for (class, expected) in [(TokenIsAppContainer, 1), (TokenCapabilities, 0)] {
+        let mut data = [0usize; 32];
+        let mut length = 0;
+        // SAFETY: aligned output covers the flag or TOKEN_GROUPS header. Both
+        // structures start with a DWORD, and no SID pointers are dereferenced.
+        assert_ne!(
+            unsafe {
+                GetTokenInformation(
+                    token.as_raw_handle(),
+                    class,
+                    data.as_mut_ptr().cast(),
+                    u32::try_from(size_of_val(&data)).unwrap(),
+                    &raw mut length,
+                )
+            },
+            0
+        );
+        assert!(length >= 4);
+        assert_eq!(data[0] & 0xffff_ffff, expected);
+    }
+    drop(token);
+    let mut reader = io::BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    if line.is_empty() {
+        let output = child.wait_with_output().unwrap();
+        panic!("AppContainer probe failed: {output:?}");
+    }
+    let profile = PathBuf::from(line.trim_end());
+    assert!(profile.is_dir());
+    assert!(
+        profile
+            .to_string_lossy()
+            .to_lowercase()
+            .contains("iroha.worker.")
+    );
+    child.stdin.take().unwrap().write_all(b"hello").unwrap();
+    let mut bytes = Vec::new();
+    reader.read_to_end(&mut bytes).unwrap();
+    assert!(child.wait().unwrap().success());
+    assert_eq!(bytes, b"hello");
+    assert!(!profile.try_exists().unwrap());
+    assert_eq!(fs::read(marker).unwrap(), b"parent");
+}
+
+#[test]
+fn app_container_rejects_invalid_limits_and_reaps_a_live_worker() {
+    use crate::{ProcessCommand, ProcessStdio};
+
+    for (cpu, memory) in [(0, 4096), (1, 0), (u64::MAX, 4096)] {
+        assert!(job::Limits::new(cpu, memory).is_err());
+    }
+    let mut program = ProcessCommand::new(probe()).unwrap();
+    program
+        .arg("inspect")
+        .env_clear()
+        .current_dir(probe().parent().unwrap())
+        .stdin(ProcessStdio::Piped)
+        .stdout(ProcessStdio::Piped)
+        .stderr(ProcessStdio::Null);
+    assert_eq!(
+        program
+            .spawn_in_app_container(5, 64 << 20)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::InvalidInput
+    );
+
+    let mut program = ProcessCommand::new(probe()).unwrap();
+    program
+        .arg("sandbox-wait")
+        .env_clear()
+        .stdin(ProcessStdio::Piped)
+        .stdout(ProcessStdio::Piped)
+        .stderr(ProcessStdio::Null);
+    let mut child = program.spawn_in_app_container(5, 64 << 20).unwrap();
+    let mut reader = io::BufReader::new(child.stdout.take().unwrap());
+    let mut path = String::new();
+    assert!(reader.read_line(&mut path).unwrap() > 0);
+    let profile = PathBuf::from(path.trim_end());
+    assert!(profile.is_dir());
+    let _held = child.stdin.take().unwrap();
+    assert!(child.try_wait().unwrap().is_none());
+    drop(child);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while profile.try_exists().unwrap() {
+        assert!(Instant::now() < deadline, "cancelled profile still present");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
 fn creation_installs_job_before_root_and_descendant_can_run() {
     let mut child = command("tree-wait").spawn().unwrap();
     let mut reader = std::io::BufReader::new(child.stdout.take().unwrap());
@@ -394,7 +530,7 @@ fn invalid_settings_refuse_before_a_process_is_created() {
 
 #[test]
 fn job_and_process_originals_cannot_be_inherited_as_streams() {
-    let job = Job::new().unwrap();
+    let job = Job::new(None).unwrap();
     let mut selected = command("exit");
     selected.stdout(Stream::Owned(job.handle().try_clone_to_owned().unwrap()));
     assert!(matches!(selected.spawn(), Err(error) if error.kind() == io::ErrorKind::InvalidInput));

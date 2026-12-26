@@ -23,11 +23,13 @@ impl Drop for DirectoryV1 {
         let _ = fs::remove_dir_all(&self.0);
     }
 }
+#[cfg(unix)]
 type Source = Phase23RadixWitnessMaterializedV2<core::convert::Infallible, (), ()>;
 const FILE_BYTES: u64 = 66 * 16_400;
 
 // This deliberately lacks replay Evidence and uses a short compact snapshot.
 // It tests original-owner storage custody without fabricating native40 authority.
+#[cfg(unix)]
 fn unqualified_source_v1(directory: &DirectoryV1) -> Source {
     let layout = ConfidentialSpoolLayoutV1::new_v1(3, 16_384, [1; 32]).unwrap();
     let mut writer = ConfidentialSpoolWriterV1::create_in_v1(&directory.0, layout).unwrap();
@@ -88,6 +90,7 @@ fn unqualified_source_v1(directory: &DirectoryV1) -> Source {
         ordered_writer: None,
     }
 }
+#[cfg(unix)]
 fn chunk_v1(slot: u64) -> ConfidentialSpoolChunkV1 {
     let mut chunk = ConfidentialSpoolChunkV1::new_zeroed_v1(16_384).unwrap();
     if slot % 33 == 32 {
@@ -101,6 +104,7 @@ fn chunk_v1(slot: u64) -> ConfidentialSpoolChunkV1 {
     }
     chunk
 }
+#[cfg(unix)]
 fn snapshot_v1(
     directory: &DirectoryV1,
     budget: &mut OrderedStorageSessionBudgetV1,
@@ -112,6 +116,7 @@ fn snapshot_v1(
     }
     writer.seal_v1().unwrap()
 }
+#[cfg(unix)]
 fn replay_v1(
     directory: &DirectoryV1,
     snapshot: OrderedPlaneSpoolSnapshotV1,
@@ -335,6 +340,21 @@ fn materialized_storage_context_view_keeps_existing_encoder_order_and_kat() {
 }
 
 #[test]
+#[cfg(not(unix))]
+fn unavailable_confidential_spool_returns_the_pair_reservation_before_io() {
+    let directory = DirectoryV1::new_v1();
+    let mut budget = OrderedStorageSessionBudgetV1::new_v1();
+    // The confidential spool requires Unix lifetime custody. Admission still
+    // reserves the whole pair, and refusal must release all outstanding credits.
+    let result =
+        OrderedPlaneSpoolWriterV1::create_tiny_for_test_v1(&directory.0, [7; 32], &mut budget);
+    assert!(matches!(result, Err(OrderedSnapshotErrorV1::Storage)));
+    assert_eq!(budget.test_usage_words_v1(), [0, FILE_BYTES, 0, 0]);
+    assert_eq!(fs::read_dir(&directory.0).unwrap().count(), 0);
+}
+
+#[test]
+#[cfg(unix)]
 fn full_cursor_without_authenticated_source_cannot_finish_stored_pair() {
     use crate::generalized_bulletproof::secret_u15_msm_v1::test_controls_v1 as controls;
     let directory = DirectoryV1::new_v1();

@@ -869,7 +869,8 @@ fn seed_asset_home_fi_rows_for_test(
         asset::{
             fi_context::AssetFiContextSnapshotV1,
             fi_link::{
-                AssetFiLinkAttestationV1, AssetFiLinkV1, AssetFiTransferReceiptV1, AssetFiV1,
+                AssetFiLinkAttestationV1, AssetFiLinkV1, AssetFiTransferControllerV1,
+                AssetFiTransferReceiptV1, AssetFiV1,
             },
             uid::{AssetUidBindingV1, AssetUidDailyWindowV1, AssetUidPolicyV1},
         },
@@ -923,7 +924,9 @@ fn seed_asset_home_fi_rows_for_test(
         asset_definition_id: asset_definition_id.clone(),
         uid: [7; 32],
         revision: 1,
-        accounts: std::collections::BTreeSet::from([wallet.clone()]),
+        accounts: std::iter::once(wallet.clone())
+            .chain((1..=8).map(|index| checked_torii_test_account_id(index, "FI policy member")))
+            .collect(),
         holding_limit: Some(Quantity::from(10_u32)),
         daily_window: AssetUidDailyWindowV1::UtcDay,
         daily_spend_limit: Some(Quantity::from(5_u32)),
@@ -955,13 +958,11 @@ fn seed_asset_home_fi_rows_for_test(
         ),
         instruction,
         authority: address.subject_id(),
-        controller: Some(
-            iroha_data_model::asset::fi_link::AssetFiTransferControllerV1 {
-                subject: address.subject_id(),
-                address,
-                entrypoint: "settle".into(),
-            },
-        ),
+        controller: Some(AssetFiTransferControllerV1 {
+            subject: address.subject_id(),
+            address,
+            entrypoint: format!("settle_{definition}"),
+        }),
         fi: fi_row.clone(),
         attestation: attestation.clone(),
         link: original_link,

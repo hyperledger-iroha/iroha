@@ -22961,9 +22961,7 @@ fn materialize_sorafs_directory_transaction(
             }
             write_bytes_atomic(&staged_target, &payload[file.start..file.end])
                 .wrap_err_with(|| format!("stage {}", staged_target.display()))?;
-            fs::File::open(&staged_target)
-                .and_then(|file| file.sync_all())
-                .wrap_err_with(|| format!("sync {}", staged_target.display()))?;
+            sync_sorafs_materialized_file(&staged_target)?;
         }
         sync_directory_if_supported(&staging_root)?;
         if target_root.exists() {
@@ -23110,6 +23108,17 @@ fn soracloud_file_matches_bytes(path: &Path, expected: &[u8]) -> io::Result<bool
         && same_soracloud_regular_file(&opened_after, &named_after))
 }
 #[cfg(test)]
+fn sync_sorafs_materialized_file(path: &Path) -> eyre::Result<()> {
+    // Windows requires write access to flush an installed file, including
+    // unchanged files copied from the previous materialization.
+    fs::OpenOptions::new()
+        .read(true)
+        .write(cfg!(windows))
+        .open(path)
+        .and_then(|file| file.sync_all())
+        .wrap_err_with(|| format!("sync {}", path.display()))
+}
+#[cfg(test)]
 fn copy_sorafs_materialization_tree(
     source: &Path,
     destination: &Path,
@@ -23167,9 +23176,7 @@ fn copy_sorafs_materialization_tree(
                     destination_path.display()
                 )
             })?;
-            fs::File::open(&destination_path)
-                .and_then(|file| file.sync_all())
-                .wrap_err_with(|| format!("sync {}", destination_path.display()))?;
+            sync_sorafs_materialized_file(&destination_path)?;
         } else {
             eyre::bail!(
                 "existing SoraFS materialization contains unsupported filesystem entry {}",

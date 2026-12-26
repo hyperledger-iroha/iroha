@@ -1905,7 +1905,8 @@ async fn global_asset_definition_and_own_balance_ignore_unrelated_restricted_rou
         "the configured sink is independent from the original payer"
     );
     nexus.fees.fee_sink_account_id = fee_sink.clone();
-    // One instruction at 0.001 plus 293 metered gas at 0.00005 each.
+    // Alice's first signature also records her controller. The default schedule
+    // charges 0.001 for one instruction plus (150 + 143) * 0.00005 for both writes.
     // Check both the signed quote and the execution receipt below.
     let original_fee: Quantity = "0.01565".parse().expect("exact original Mint fee");
     assert!(!original_fee.is_zero());

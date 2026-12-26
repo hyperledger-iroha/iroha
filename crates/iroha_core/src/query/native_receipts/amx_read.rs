@@ -595,6 +595,11 @@ impl<'v, V: StateReadOnly> NativeAmxRecordProofReadV1<'v, V> {
         self.source.as_ref()?.acquired_frame()
     }
 
+    #[cfg(test)]
+    pub(crate) fn namespace_check_allocations(&self) -> usize {
+        self.source.as_ref().unwrap().namespace_check_allocations()
+    }
+
     /// Resume the same source, retaining acquired bytes through every failed decode.
     ///
     /// # Errors
@@ -627,6 +632,20 @@ impl<'v, V: StateReadOnly> NativeAmxRecordProofReadV1<'v, V> {
 }
 
 impl OriginalAmxSource {
+    /// Measure just one native identity check on the same pinned reader.
+    /// NTFS reopens and checks every ancestor and security descriptor. These
+    /// allocations are independent of the retained frame and proof graph.
+    #[cfg(test)]
+    fn namespace_check_allocations(&self) -> usize {
+        #[cfg(windows)]
+        {
+            let read = self.read.as_ref().expect("retained original");
+            crate::test_allocations::allocations_during(|| read.recheck_namespace().unwrap())
+        }
+        #[cfg(not(windows))]
+        0
+    }
+
     #[cfg(test)]
     fn acquired_frame(&self) -> Option<&[u8]> {
         self.bytes

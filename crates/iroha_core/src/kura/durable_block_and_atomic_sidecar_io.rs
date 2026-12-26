@@ -142,9 +142,23 @@ impl Kura {
         };
         let Some(expected) = Self::regular_sidecar_metadata_for(&self.store_root, path, parent)?
         else {
-            if !Self::progress_mutation_namespace_unchanged(&namespace)
-                || !self.write_atomic_synced_noclobber(path, bytes)?
-            {
+            #[cfg(windows)]
+            let published = {
+                // Every subsequent append admits a protected owner-only original.
+                // A generic tempfile inherits the store DACL and cannot be admitted.
+                self.durable_mutation_authorized()?;
+                let owner = Self::native_evidence_parent(&namespace, path)?;
+                let name = path.file_name().expect("native parent validated the leaf");
+                match owner.write_private_atomic(name, bytes, iroha_fs::PublishMode::CreateNew) {
+                    Ok(()) => true,
+                    Err(error) if error.kind() == ErrorKind::AlreadyExists => false,
+                    Err(error) => return Err(Error::IO(error, path.to_path_buf())),
+                }
+            };
+            #[cfg(not(windows))]
+            let published = Self::progress_mutation_namespace_unchanged(&namespace)
+                && self.write_atomic_synced_noclobber(path, bytes)?;
+            if !published {
                 return Err(Error::IO(
                     std::io::Error::new(
                         ErrorKind::AlreadyExists,
@@ -553,6 +567,7 @@ impl Kura {
             Err(err) => Err(Error::IO(err, path.to_path_buf())),
         }
     }
+    #[cfg(any(not(windows), test))]
     fn write_atomic_synced_noclobber(&self, path: &Path, bytes: &[u8]) -> Result<bool> {
         self.write_atomic_synced_impl(path, bytes, false)
     }

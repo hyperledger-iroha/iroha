@@ -684,15 +684,15 @@ impl BootleLanternFileIssuanceStoreV1 {
     pub fn root(&self) -> &Path {
         &self.root
     }
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn inject_next_write_before_rename_failure_v1(&self) {
         self.inject_write_failure_after_successes_v1(0, 1);
     }
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn inject_next_write_after_rename_failure_v1(&self) {
         self.inject_write_failure_after_successes_v1(0, 2);
     }
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn inject_write_failure_after_successes_v1(&self, successful_writes: usize, stage: u8) {
         debug_assert!(matches!(stage, 1 | 2));
         let countdown = successful_writes
@@ -2540,6 +2540,22 @@ mod tests {
         assert_eq!(store.recover_processing_v1(EXPIRES_AT + 15), Ok(0));
     }
     #[test]
+    fn record_names_bind_the_exact_lowercase_identifier() {
+        let id = [0xab; 32];
+        let name = record_file_name_v1(id);
+        assert_eq!(parse_record_file_name_v1(&name), Ok(id));
+        for invalid in [
+            name.replacen('a', "A", 1),
+            name[1..].to_owned(),
+            format!("{name}{STORE_TEMP_EXTENSION_V1}"),
+        ] {
+            assert_eq!(
+                parse_record_file_name_v1(&invalid),
+                Err(BootleLanternIssuanceStoreErrorV1::Corrupt)
+            );
+        }
+    }
+    #[test]
     fn canonical_record_codec_rejects_every_non_exact_shape() {
         let record = StoredAuthorizationV1 {
             authorization_id: AUTHORIZATION_ID,
@@ -2607,6 +2623,56 @@ mod tests {
             Err(BootleLanternIssuanceStoreErrorV1::Corrupt)
         );
     }
+    // Reopen, recovery and publication require the profile's lifetime Unix flock.
+    #[cfg(not(unix))]
+    #[test]
+    fn unsupported_file_store_open_preserves_namespace_and_processing_record() {
+        let parent = tempfile::tempdir().unwrap();
+        let root = parent.path().join("issuance");
+        let assert_refused = || {
+            assert_eq!(
+                BootleLanternFileIssuanceStoreV1::open(
+                    &root,
+                    BootleLanternIssuanceStoreConfigV1::default(),
+                )
+                .unwrap_err(),
+                BootleLanternIssuanceStoreErrorV1::UnsupportedPlatform
+            );
+        };
+        assert_refused();
+        assert_eq!(fs::read_dir(parent.path()).unwrap().count(), 0);
+
+        let temp = root.join(STORE_TEMP_DIRECTORY_V1);
+        let lock = root.join(STORE_WRITER_LOCK_FILE_V1);
+        fs::create_dir_all(&temp).unwrap();
+        fs::write(&lock, []).unwrap();
+        let name = record_file_name_v1(AUTHORIZATION_ID);
+        let record = root.join(&name);
+        let pending = temp.join(format!("{name}{STORE_TEMP_EXTENSION_V1}"));
+        let bytes = encode_record_v1(&StoredAuthorizationV1 {
+            authorization_id: AUTHORIZATION_ID,
+            authorization_digest: AUTHORIZATION_DIGEST,
+            issued_at_height: ISSUED_AT,
+            expires_at_height: EXPIRES_AT,
+            state: StoredIssuanceStateV1::Processing {
+                request_digest: REQUEST_DIGEST,
+                claimed_at_height: ISSUED_AT,
+            },
+            processing_at_file_open: false,
+        })
+        .unwrap();
+        fs::write(&record, &bytes).unwrap();
+        fs::write(&pending, b"uncommitted").unwrap();
+        assert_refused();
+        assert_eq!(fs::read_dir(parent.path()).unwrap().count(), 1);
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 3);
+        assert_eq!(fs::read_dir(&temp).unwrap().count(), 1);
+        assert_eq!(fs::read(&record).unwrap(), bytes);
+        assert_eq!(fs::read(&pending).unwrap(), b"uncommitted");
+        assert!(fs::read(&lock).unwrap().is_empty());
+        let _lease = acquire_file_store_lease_v1(fs::canonicalize(&root).unwrap()).unwrap();
+    }
+    #[cfg(unix)]
     #[test]
     fn file_store_reopens_completed_response_exactly_after_expiry() {
         let parent = tempfile::tempdir().unwrap();
@@ -2668,6 +2734,7 @@ mod tests {
             Err(BootleLanternIssuanceStoreErrorV1::AuthorizationConsumed)
         );
     }
+    #[cfg(unix)]
     #[test]
     fn file_store_reopens_processing_as_busy_and_never_fresh() {
         let parent = tempfile::tempdir().unwrap();
@@ -2708,6 +2775,7 @@ mod tests {
         );
         assert_eq!(reopened.prune_v1(u64::MAX), Ok(0));
     }
+    #[cfg(unix)]
     #[test]
     fn file_store_recovery_is_durable_idempotent_and_mixed_state_safe() {
         let parent = tempfile::tempdir().unwrap();
@@ -2805,6 +2873,7 @@ mod tests {
             ))
         );
     }
+    #[cfg(unix)]
     #[test]
     fn file_store_recovery_only_fails_processing_present_at_open() {
         let parent = tempfile::tempdir().unwrap();
@@ -2868,6 +2937,7 @@ mod tests {
             Err(BootleLanternIssuanceStoreErrorV1::AuthorizationConsumed)
         );
     }
+    #[cfg(unix)]
     #[test]
     fn file_store_recovery_rejects_height_regression_without_partial_mutation() {
         let parent = tempfile::tempdir().unwrap();
@@ -2932,6 +3002,7 @@ mod tests {
         assert_eq!(recovered.recover_processing_v1(future_fresh.2), Ok(2));
         assert_eq!(fs::read(&future_path).unwrap(), future_before);
     }
+    #[cfg(unix)]
     #[test]
     fn file_store_recovery_write_failure_poisons_and_resumes_after_reopen() {
         let parent = tempfile::tempdir().unwrap();
@@ -2997,6 +3068,7 @@ mod tests {
             Err(BootleLanternIssuanceStoreErrorV1::AuthorizationConsumed)
         );
     }
+    #[cfg(unix)]
     #[test]
     fn file_store_recovery_post_rename_failure_is_poisoned_and_committed_on_reopen() {
         let parent = tempfile::tempdir().unwrap();
@@ -3054,6 +3126,7 @@ mod tests {
             Err(BootleLanternIssuanceStoreErrorV1::AuthorizationConsumed)
         );
     }
+    #[cfg(unix)]
     #[test]
     fn file_store_recovered_processing_prunes_from_recovery_height_after_reopen() {
         let parent = tempfile::tempdir().unwrap();
@@ -3081,6 +3154,7 @@ mod tests {
         assert_eq!(reopened.prune_v1(EXPIRES_AT + 15), Ok(1));
         register_record_v1(&reopened, [4; 32], [14; 32], ISSUED_AT, EXPIRES_AT);
     }
+    #[cfg(unix)]
     #[test]
     fn file_store_rejects_second_same_process_opener() {
         let parent = tempfile::tempdir().unwrap();
@@ -3107,12 +3181,22 @@ mod tests {
             .is_ok()
         );
     }
+    #[cfg(unix)]
     #[test]
     fn file_store_capacity_fails_before_mutation_until_authoritative_prune() {
         let parent = tempfile::tempdir().unwrap();
         let root = parent.path().join("issuance");
         let store = BootleLanternFileIssuanceStoreV1::open(&root, one_record_config(5)).unwrap();
-        register_default(&store);
+        check_capacity_until_prune(&store);
+    }
+    #[test]
+    fn in_memory_capacity_fails_before_mutation_until_authoritative_prune() {
+        check_capacity_until_prune(&BootleLanternInMemoryIssuanceStoreV1::with_config(
+            one_record_config(5),
+        ));
+    }
+    fn check_capacity_until_prune(store: &dyn BootleLanternIssuanceStoreV1) {
+        register_default(store);
         assert_eq!(
             store.register_fresh_v1([4; 32], [5; 32], ISSUED_AT, EXPIRES_AT),
             Err(BootleLanternIssuanceStoreErrorV1::CapacityExceeded)
@@ -3141,12 +3225,22 @@ mod tests {
             .register_fresh_v1([4; 32], [5; 32], ISSUED_AT, EXPIRES_AT)
             .unwrap();
     }
+    #[cfg(unix)]
     #[test]
     fn completed_retention_horizon_uses_later_of_expiry_and_completion() {
         let parent = tempfile::tempdir().unwrap();
         let root = parent.path().join("issuance");
         let store = BootleLanternFileIssuanceStoreV1::open(&root, one_record_config(5)).unwrap();
-        register_default(&store);
+        check_completed_retention(&store);
+    }
+    #[test]
+    fn in_memory_completed_retention_uses_later_of_expiry_and_completion() {
+        check_completed_retention(&BootleLanternInMemoryIssuanceStoreV1::with_config(
+            one_record_config(5),
+        ));
+    }
+    fn check_completed_retention(store: &dyn BootleLanternIssuanceStoreV1) {
+        register_default(store);
         store
             .claim_v1(
                 AUTHORIZATION_ID,
@@ -3167,6 +3261,7 @@ mod tests {
         assert_eq!(store.prune_v1(EXPIRES_AT + 14), Ok(0));
         assert_eq!(store.prune_v1(EXPIRES_AT + 15), Ok(1));
     }
+    #[cfg(unix)]
     #[test]
     fn failed_retention_horizon_is_explicit_and_persists_across_reopen() {
         let parent = tempfile::tempdir().unwrap();
@@ -3174,27 +3269,39 @@ mod tests {
         {
             let store =
                 BootleLanternFileIssuanceStoreV1::open(&root, one_record_config(5)).unwrap();
-            register_default(&store);
-            store
-                .claim_v1(
-                    AUTHORIZATION_ID,
-                    AUTHORIZATION_DIGEST,
-                    REQUEST_DIGEST,
-                    ISSUED_AT,
-                )
-                .unwrap();
-            store
-                .fail_v1(
-                    AUTHORIZATION_ID,
-                    AUTHORIZATION_DIGEST,
-                    REQUEST_DIGEST,
-                    EXPIRES_AT + 10,
-                )
-                .unwrap();
+            fail_after_expiry(&store);
         }
         let reopened = BootleLanternFileIssuanceStoreV1::open(&root, one_record_config(5)).unwrap();
+        check_failed_retention(&reopened);
+    }
+    #[test]
+    fn in_memory_failed_retention_uses_later_of_expiry_and_failure() {
+        let store = BootleLanternInMemoryIssuanceStoreV1::with_config(one_record_config(5));
+        fail_after_expiry(&store);
+        check_failed_retention(&store);
+    }
+    fn fail_after_expiry(store: &dyn BootleLanternIssuanceStoreV1) {
+        register_default(store);
+        store
+            .claim_v1(
+                AUTHORIZATION_ID,
+                AUTHORIZATION_DIGEST,
+                REQUEST_DIGEST,
+                ISSUED_AT,
+            )
+            .unwrap();
+        store
+            .fail_v1(
+                AUTHORIZATION_ID,
+                AUTHORIZATION_DIGEST,
+                REQUEST_DIGEST,
+                EXPIRES_AT + 10,
+            )
+            .unwrap();
+    }
+    fn check_failed_retention(store: &dyn BootleLanternIssuanceStoreV1) {
         assert_eq!(
-            reopened.preflight_v1(
+            store.preflight_v1(
                 AUTHORIZATION_ID,
                 AUTHORIZATION_DIGEST,
                 REQUEST_DIGEST,
@@ -3202,9 +3309,10 @@ mod tests {
             ),
             Err(BootleLanternIssuanceStoreErrorV1::AuthorizationConsumed)
         );
-        assert_eq!(reopened.prune_v1(EXPIRES_AT + 14), Ok(0));
-        assert_eq!(reopened.prune_v1(EXPIRES_AT + 15), Ok(1));
+        assert_eq!(store.prune_v1(EXPIRES_AT + 14), Ok(0));
+        assert_eq!(store.prune_v1(EXPIRES_AT + 15), Ok(1));
     }
+    #[cfg(unix)]
     #[test]
     fn write_failure_before_rename_leaves_prior_durable_state() {
         let parent = tempfile::tempdir().unwrap();
@@ -3251,6 +3359,7 @@ mod tests {
             Ok(BootleLanternIssuancePreflightV1::Fresh)
         );
     }
+    #[cfg(unix)]
     #[test]
     fn post_rename_sync_failure_poisons_live_handle_and_reopens_committed_state() {
         let parent = tempfile::tempdir().unwrap();
@@ -3297,6 +3406,7 @@ mod tests {
             Err(BootleLanternIssuanceStoreErrorV1::Busy)
         );
     }
+    #[cfg(unix)]
     #[test]
     fn file_store_concurrent_claim_has_one_durable_winner() {
         let parent = tempfile::tempdir().unwrap();
@@ -3344,6 +3454,7 @@ mod tests {
             1
         );
     }
+    #[cfg(unix)]
     fn make_registered_store_bytes_v1(root: &Path) -> (PathBuf, Vec<u8>) {
         {
             let store = BootleLanternFileIssuanceStoreV1::open(
@@ -3357,6 +3468,7 @@ mod tests {
         let bytes = fs::read(&record_path).unwrap();
         (record_path, bytes)
     }
+    #[cfg(unix)]
     #[test]
     fn open_rejects_truncated_trailing_corrupt_and_oversized_records() {
         for mutation in 0..5 {
@@ -3389,6 +3501,7 @@ mod tests {
             );
         }
     }
+    #[cfg(unix)]
     #[test]
     fn open_rejects_filename_record_id_substitution_and_unknown_entries() {
         let parent = tempfile::tempdir().unwrap();
@@ -3516,6 +3629,7 @@ mod tests {
             BootleLanternIssuanceStoreErrorV1::Corrupt
         );
     }
+    #[cfg(unix)]
     #[test]
     fn open_cleans_only_strict_bounded_stale_temp_files() {
         let parent = tempfile::tempdir().unwrap();

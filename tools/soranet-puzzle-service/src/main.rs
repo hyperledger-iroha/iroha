@@ -1615,6 +1615,24 @@ mod tests {
 
     /// Longer than any test should take, so only a hang reaches it.
     const HANG: Duration = Duration::from_secs(60);
+
+    fn private_fixture(bytes: impl AsRef<[u8]>) -> tempfile::TempPath {
+        use std::io::Write as _;
+
+        // Apply the owner-only policy at creation. Close the writer before
+        // the relay takes its immutable snapshot, even on Windows.
+        let mut file = tempfile::Builder::new()
+            .prefix("soranet-puzzle-")
+            .make_in(std::env::current_dir().expect("fixture root"), |path| {
+                iroha_fs::RetainedFile::create_new_private(path)
+            })
+            .expect("create private fixture");
+        file.as_file_mut()
+            .file_mut()
+            .write_all(bytes.as_ref())
+            .expect("write private fixture");
+        file.into_temp_path()
+    }
     fn temporary_file_path(label: &str) -> PathBuf {
         std::env::current_dir()
             .expect("current directory")
@@ -1685,15 +1703,7 @@ mod tests {
     }
     #[test]
     fn mint_authorization_requires_exact_bearer_and_bounds_concurrency() {
-        let path = temporary_file_path("mint_auth");
-        fs::write(&path, b"soranet-puzzle-mint-token-00000001\n")
-            .expect("write mint authorization fixture");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
-                .expect("protect mint authorization fixture");
-        }
+        let path = private_fixture(b"soranet-puzzle-mint-token-00000001\n");
         let mut authorization = MintAuthorization::load(&path).expect("load mint authorization");
         assert!(authorization.matches("soranet-puzzle-mint-token-00000001"));
         assert!(!authorization.matches("soranet-puzzle-mint-token-00000002"));
@@ -1777,7 +1787,6 @@ mod tests {
         drop(permits);
         authorization.clear_token_hash();
         assert_eq!(authorization.token_hash, [0; 32]);
-        let _ = fs::remove_file(path);
     }
     #[tokio::test]
     async fn canceled_request_retains_mint_permit_until_blocking_work_finishes() {
@@ -1822,8 +1831,9 @@ mod tests {
             canonical_issued_at(subsecond).expect("canonical time"),
             UNIX_EPOCH + Duration::from_secs(123)
         );
+        // A single nanosecond rounds to zero in Windows SystemTime.
         let before_epoch = UNIX_EPOCH
-            .checked_sub(Duration::from_nanos(1))
+            .checked_sub(Duration::from_micros(1))
             .expect("representable pre-epoch time");
         assert!(canonical_issued_at(before_epoch).is_err());
     }
@@ -1867,16 +1877,9 @@ mod tests {
     #[test]
     fn signed_ticket_secret_file_uses_source_derived_limit() {
         let expected = MlDsaSuite::MlDsa44.secret_key_len();
-        let path = temporary_file_path("signed_ticket_secret");
-        fs::write(&path, "ab".repeat(expected)).expect("write exact secret fixture");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
-                .expect("protect secret fixture");
-        }
+        let path = private_fixture("ab".repeat(expected));
         let options = SignedTicketSecretOptions {
-            secret_path: Some(path.clone()),
+            secret_path: Some(path.to_path_buf()),
         };
         assert_eq!(
             load_signed_ticket_secret(&options)
@@ -1891,7 +1894,6 @@ mod tests {
         )
         .expect("write oversized secret fixture");
         assert!(load_signed_ticket_secret(&options).is_err());
-        let _ = fs::remove_file(path);
     }
     fn test_puzzle_parameters(
         difficulty: u8,
@@ -2121,15 +2123,7 @@ mod tests {
         let configured =
             generate_mldsa_keypair(MlDsaSuite::MlDsa44).expect("configured token keypair");
         let signing = generate_mldsa_keypair(MlDsaSuite::MlDsa44).expect("signing token keypair");
-        let secret_path = temporary_file_path("token_mismatched_secret");
-        fs::write(&secret_path, hex::encode(signing.secret_key()))
-            .expect("write mismatched token secret");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            fs::set_permissions(&secret_path, fs::Permissions::from_mode(0o600))
-                .expect("protect token secret fixture");
-        }
+        let secret_path = private_fixture(hex::encode(signing.secret_key()));
         let pow = PowConfig {
             token: Some(soranet_relay::config::TokenConfig {
                 enabled: true,
@@ -2139,7 +2133,7 @@ mod tests {
             ..PowConfig::default()
         };
         let options = TokenCliOptions {
-            secret_path: Some(secret_path.clone()),
+            secret_path: Some(secret_path.to_path_buf()),
             revocation_file: None,
             revocation_refresh_secs: 30,
         };
@@ -2155,7 +2149,6 @@ mod tests {
             Ok(_) => panic!("mismatched token issuer keypair must fail closed"),
         };
         assert!(matches!(error, TokenInitError::KeyPairMismatch));
-        let _ = fs::remove_file(secret_path);
     }
     fn signed_ticket_service() -> (PuzzleService, Vec<u8>, Vec<u8>) {
         let min_ticket_ttl = Duration::from_secs(60);

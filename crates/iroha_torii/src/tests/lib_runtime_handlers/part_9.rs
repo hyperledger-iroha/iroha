@@ -2316,6 +2316,14 @@ async fn appeal_finance_publication_routes_authenticate_before_decoding() {
                     snapshot.push((
                         relative,
                         Some(fs::read(&path).unwrap_or_else(|error| {
+                            // Windows denies even a read past EOF on the live
+                            // lock. Its zero length determines its exact bytes.
+                            #[cfg(windows)]
+                            if error.raw_os_error() == Some(33)
+                                && entry.metadata().is_ok_and(|m| m.is_file() && m.len() == 0)
+                            {
+                                return Vec::new();
+                            }
                             panic!("read snapshot file {}: {error}", path.display())
                         })),
                     ));

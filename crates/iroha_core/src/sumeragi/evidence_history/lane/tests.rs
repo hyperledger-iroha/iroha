@@ -605,13 +605,15 @@ fn retained_lane_evidence_read_preserves_original_capture_across_open_failure_an
     let expected_tip = chain.state().view().native_execution_tip().unwrap();
     let mut reader = LaneEvidenceRead::new(capture, scope, 3);
     let path = chain.kura().store_root().join("native-contexts");
-    let held = path.with_extension("original-held");
-    std::fs::rename(&path, &held).unwrap();
+    let unavailable = crate::unit_test_support::archive::UnavailableArchive::new(&path);
     let error = reader.poll(&proof).unwrap_err();
-    assert!(
-        matches!(error, NativeEvidenceError::Source(ref error) if error.io_kind() == io::ErrorKind::NotFound)
-    );
-    std::fs::rename(&held, &path).unwrap();
+    let expected = if cfg!(windows) {
+        io::ErrorKind::PermissionDenied
+    } else {
+        io::ErrorKind::NotFound
+    };
+    assert!(matches!(error, NativeEvidenceError::Source(ref error) if error.io_kind() == expected));
+    unavailable.restore();
     budget.set_limit_bytes(baseline);
     let error = reader.poll(&proof).unwrap_err();
     assert!(
