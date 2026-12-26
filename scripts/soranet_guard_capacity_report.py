@@ -10,7 +10,10 @@ from typing import Dict
 METRIC_KEYS = {
     'success': 'soranet_handshake_success_total',
     'failure': 'soranet_handshake_failure_total',
-    'throttled': 'soranet_handshake_throttled_total',
+    # The other reasons of `soranet_handshake_throttled_total` do not depend on the cooldown.
+    'cooldown': 'soranet_handshake_throttled_cooldown_total',
+    'remote_quota': 'soranet_handshake_throttled_remote_quota_total',
+    'emergency': 'soranet_handshake_throttled_emergency_total',
     'capacity': 'soranet_handshake_capacity_reject_total',
 }
 VALID_MODES = ('entry', 'middle', 'exit')
@@ -21,7 +24,9 @@ PATTERN = re.compile(r'^(?P<name>[a-zA-Z0-9_]+)\{[^}]*mode="(?P<mode>[^"]+)"[^}]
 class Metrics:
     success: float = 0.0
     failure: float = 0.0
-    throttled: float = 0.0
+    cooldown: float = 0.0
+    remote_quota: float = 0.0
+    emergency: float = 0.0
     capacity: float = 0.0
 
     @property
@@ -32,7 +37,9 @@ class Metrics:
         return {
             'success': self.success,
             'failure': self.failure,
-            'throttled': self.throttled,
+            'cooldown': self.cooldown,
+            'remote_quota': self.remote_quota,
+            'emergency': self.emergency,
             'capacity_reject': self.capacity,
         }
 
@@ -66,13 +73,22 @@ def recommendation(metrics: Metrics, current_limit: int, current_cooldown: int) 
         raise ValueError('current max_circuits_per_client must be greater than zero')
     if current_cooldown <= 0:
         raise ValueError('current handshake_cooldown_millis must be greater than zero')
+    penalties = metrics.remote_quota + metrics.emergency
+    if penalties > 0:
+        # Only networks that fail too often meet a quota. Looser limits would help them.
+        return (
+            f"{penalties:.0f} handshakes met a quota or the emergency list, so this may be an "
+            "attack; do not loosen any limit, and look at the audit log"
+        )
     hints = []
     if metrics.capacity > 0:
         increment = max(1, int(current_limit * 0.25))
         hints.append(
-            f"increase max_circuits_per_client by ~{increment} (current {current_limit})"
+            "clients found no room; if many share one address, increase "
+            f"max_circuits_per_client by ~{increment} (current {current_limit}), but not if the "
+            "relay reached max_active_circuits or held too many unfinished handshakes"
         )
-    if metrics.throttled > metrics.success * 0.05:
+    if metrics.cooldown > metrics.success * 0.05:
         if current_cooldown == 1:
             hints.append(
                 "handshake_cooldown_millis is already at the minimum 1; "

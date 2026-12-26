@@ -1,6 +1,6 @@
 //! Authenticated provisional restricted-DA availability shares.
 //!
-//! A node retains its BLS private key behind
+//! A node retains its committee key (BLS-normal or ML-DSA-65) behind
 //! [`PrivateSettlementAvailabilitySignerV1`]. The only signing operation takes
 //! a verified upload that admission minted after native proof verification,
 //! first commits its exact encrypted leg material through the owner-only
@@ -15,18 +15,20 @@ use super::{
         PrivateSettlementVerifiedProvisionalUploadV1,
     },
 };
-use iroha_crypto::{Algorithm, KeyPair, Signature};
+use iroha_crypto::KeyPair;
 use iroha_data_model::nexus::{
-    ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1, PRIVATE_SETTLEMENT_BLS_BYTES_V1,
+    ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1,
     PrivateSettlementAuditApprovalAcknowledgementAttestationBodyV1,
     PrivateSettlementAuditApprovalAcknowledgementAttestationV1,
     PrivateSettlementAuditorViewAttestationBodyV1, PrivateSettlementAuditorViewAttestationV1,
     PrivateSettlementAvailabilityShareV1, PrivateSettlementCommitteeAuthorityV1,
+    PrivateSettlementCommitteeSuiteV1, PrivateSettlementMemberSignatureV1,
     PrivateSettlementProvisionalLegMaterialV1, PrivateSettlementSidecarAvailabilityBodyV1,
 };
 #[cfg(test)]
 use iroha_data_model::nexus::{
-    PRIVATE_SETTLEMENT_COMMITTEE_QUORUM_V1, PrivateSettlementSidecarAvailabilityV1,
+    PRIVATE_SETTLEMENT_COMMITTEE_QUORUM_V1, PrivateSettlementQuorumSignatureV1,
+    PrivateSettlementSidecarAvailabilityV1,
 };
 use iroha_model_base::peer::PeerId;
 #[cfg(test)]
@@ -37,7 +39,7 @@ use thiserror::Error;
 /// Redacted failure from provisional availability signing or aggregation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
 pub enum PrivateSettlementAvailabilityErrorV1 {
-    /// The configured runtime key is not a BLS-normal validator key.
+    /// The configured runtime key is not a BLS-normal or ML-DSA-65 committee key.
     #[error("private-settlement availability signer is invalid")]
     InvalidSigner,
     /// The signer, authority, body, or signature differs from the exact request.
@@ -98,13 +100,15 @@ impl fmt::Debug for PrivateSettlementAvailabilitySignerV1 {
 }
 
 impl PrivateSettlementAvailabilitySignerV1 {
-    /// Retain one node-owned BLS-normal key behind the bounded capability.
+    /// Retain one node-owned committee key behind the bounded capability.
+    ///
+    /// The key signs in its own suite: BLS-normal, or deterministic ML-DSA-65.
     ///
     /// # Errors
     ///
-    /// Rejects any non-BLS-normal key.
+    /// Rejects a key outside the committee suites.
     pub fn new(key_pair: KeyPair) -> Result<Self, PrivateSettlementAvailabilityErrorV1> {
-        if key_pair.public_key().try_algorithm().ok() != Some(Algorithm::BlsNormal) {
+        if PrivateSettlementCommitteeSuiteV1::of_key(key_pair.public_key()).is_none() {
             return Err(PrivateSettlementAvailabilityErrorV1::InvalidSigner);
         }
         let peer_id = PeerId::from(key_pair.public_key().clone());
@@ -115,6 +119,21 @@ impl PrivateSettlementAvailabilitySignerV1 {
     #[must_use]
     pub fn peer_id(&self) -> &PeerId {
         &self.peer_id
+    }
+
+    /// Signature suite of the retained key.
+    #[must_use]
+    pub fn suite(&self) -> PrivateSettlementCommitteeSuiteV1 {
+        PrivateSettlementCommitteeSuiteV1::of_key(self.key_pair.public_key())
+            .expect("the constructor admits committee suites only")
+    }
+
+    fn sign(
+        &self,
+        preimage: &[u8],
+    ) -> Result<PrivateSettlementMemberSignatureV1, PrivateSettlementAvailabilityErrorV1> {
+        PrivateSettlementMemberSignatureV1::sign(&self.key_pair, preimage)
+            .map_err(|_| PrivateSettlementAvailabilityErrorV1::InvalidShare)
     }
 
     /// Persist one verified upload and only then issue its exact availability share.
@@ -173,18 +192,16 @@ impl PrivateSettlementAvailabilitySignerV1 {
         recheck(material).map_err(PrivateSettlementAvailabilityErrorV1::AdmissionRefused)?;
         let outcome = upload.publish()?;
         // This line is deliberately after the fsync-backed store boundary.
-        let signature = Signature::try_new(
-            self.key_pair.private_key(),
+        let signature = self.sign(
             &body
                 .signature_preimage()
                 .map_err(|_| PrivateSettlementAvailabilityErrorV1::InvalidShare)?,
-        )
-        .map_err(|_| PrivateSettlementAvailabilityErrorV1::InvalidShare)?;
+        )?;
         let share = PrivateSettlementAvailabilityShareV1 {
             version: ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1,
             body,
             signer: self.peer_id.clone(),
-            signature: signature.payload().to_vec(),
+            signature,
         };
         verify_private_settlement_availability_share_v1(&share, &share.body, &authority)?;
         Ok((outcome, share))
@@ -222,17 +239,12 @@ impl PrivateSettlementAvailabilitySignerV1 {
         {
             return Err(PrivateSettlementAvailabilityErrorV1::InvalidSigner);
         }
-        let signature = Signature::try_new(
-            self.key_pair.private_key(),
+        let signature = self.sign(
             &body
                 .signature_preimage()
                 .map_err(|_| PrivateSettlementAvailabilityErrorV1::InvalidShare)?,
-        )
-        .map_err(|_| PrivateSettlementAvailabilityErrorV1::InvalidShare)?;
-        let attestation = PrivateSettlementAuditorViewAttestationV1 {
-            body,
-            signature: signature.payload().to_vec(),
-        };
+        )?;
+        let attestation = PrivateSettlementAuditorViewAttestationV1 { body, signature };
         verify_private_settlement_auditor_view_attestation_v1(
             &attestation,
             &attestation.body,
@@ -271,17 +283,13 @@ impl PrivateSettlementAvailabilitySignerV1 {
         {
             return Err(PrivateSettlementAvailabilityErrorV1::InvalidSigner);
         }
-        let signature = Signature::try_new(
-            self.key_pair.private_key(),
+        let signature = self.sign(
             &body
                 .signature_preimage()
                 .map_err(|_| PrivateSettlementAvailabilityErrorV1::InvalidShare)?,
-        )
-        .map_err(|_| PrivateSettlementAvailabilityErrorV1::InvalidShare)?;
-        let attestation = PrivateSettlementAuditApprovalAcknowledgementAttestationV1 {
-            body,
-            signature: signature.payload().to_vec(),
-        };
+        )?;
+        let attestation =
+            PrivateSettlementAuditApprovalAcknowledgementAttestationV1 { body, signature };
         verify_private_settlement_audit_approval_acknowledgement_attestation_v1(
             &attestation,
             &attestation.body,
@@ -296,7 +304,7 @@ impl PrivateSettlementAvailabilitySignerV1 {
 /// # Errors
 ///
 /// Rejects body substitution, a responder outside the exact authority, an
-/// invalid proof of possession, or a malformed BLS-normal signature.
+/// invalid roster, or a signature that is not the responder's in its suite.
 pub fn verify_private_settlement_audit_approval_acknowledgement_attestation_v1(
     attestation: &PrivateSettlementAuditApprovalAcknowledgementAttestationV1,
     expected_body: &PrivateSettlementAuditApprovalAcknowledgementAttestationBodyV1,
@@ -319,16 +327,16 @@ pub fn verify_private_settlement_audit_approval_acknowledgement_attestation_v1(
     {
         return Err(PrivateSettlementAvailabilityErrorV1::InvalidShare);
     }
-    let signature = Signature::try_from_bytes(&attestation.signature)
-        .map_err(|_| PrivateSettlementAvailabilityErrorV1::InvalidShare)?;
-    signature
-        .verify(
-            attestation.body.responder.public_key(),
+    authority
+        .verify_member_signature(
+            &attestation.body.responder,
+            &attestation.signature,
             &attestation
                 .body
                 .signature_preimage()
                 .map_err(|_| PrivateSettlementAvailabilityErrorV1::InvalidShare)?,
         )
+        .map(|_| ())
         .map_err(|_| PrivateSettlementAvailabilityErrorV1::InvalidShare)
 }
 
@@ -337,7 +345,7 @@ pub fn verify_private_settlement_audit_approval_acknowledgement_attestation_v1(
 /// # Errors
 ///
 /// Rejects body substitution, a responder outside the exact authority, an
-/// invalid proof of possession, or a malformed BLS-normal signature.
+/// invalid roster, or a signature that is not the responder's in its suite.
 pub fn verify_private_settlement_auditor_view_attestation_v1(
     attestation: &PrivateSettlementAuditorViewAttestationV1,
     expected_body: &PrivateSettlementAuditorViewAttestationBodyV1,
@@ -360,16 +368,16 @@ pub fn verify_private_settlement_auditor_view_attestation_v1(
     {
         return Err(PrivateSettlementAvailabilityErrorV1::InvalidShare);
     }
-    let signature = Signature::try_from_bytes(&attestation.signature)
-        .map_err(|_| PrivateSettlementAvailabilityErrorV1::InvalidShare)?;
-    signature
-        .verify(
-            attestation.body.responder.public_key(),
+    authority
+        .verify_member_signature(
+            &attestation.body.responder,
+            &attestation.signature,
             &attestation
                 .body
                 .signature_preimage()
                 .map_err(|_| PrivateSettlementAvailabilityErrorV1::InvalidShare)?,
         )
+        .map(|_| ())
         .map_err(|_| PrivateSettlementAvailabilityErrorV1::InvalidShare)
 }
 
@@ -377,8 +385,8 @@ pub fn verify_private_settlement_auditor_view_attestation_v1(
 ///
 /// # Errors
 ///
-/// Rejects a signer outside the roster, body substitution, malformed `PoP`, or
-/// invalid BLS signature.
+/// Rejects a signer outside the roster, body substitution, an invalid roster,
+/// or a signature that is not the signer's in its suite.
 pub fn verify_private_settlement_availability_share_v1(
     share: &PrivateSettlementAvailabilityShareV1,
     expected_body: &PrivateSettlementSidecarAvailabilityBodyV1,
@@ -395,7 +403,6 @@ pub fn verify_private_settlement_availability_share_v1(
     if &share.body != expected_body
         || share.body.route != authority.route
         || share.body.authority_digest != authority_digest
-        || share.signature.len() != PRIVATE_SETTLEMENT_BLS_BYTES_V1
         || !authority
             .validators
             .iter()
@@ -403,16 +410,16 @@ pub fn verify_private_settlement_availability_share_v1(
     {
         return Err(PrivateSettlementAvailabilityErrorV1::InvalidShare);
     }
-    let signature = Signature::try_from_bytes(&share.signature)
-        .map_err(|_| PrivateSettlementAvailabilityErrorV1::InvalidShare)?;
-    signature
-        .verify(
-            share.signer.public_key(),
+    authority
+        .verify_member_signature(
+            &share.signer,
+            &share.signature,
             &share
                 .body
                 .signature_preimage()
                 .map_err(|_| PrivateSettlementAvailabilityErrorV1::InvalidShare)?,
         )
+        .map(|_| ())
         .map_err(|_| PrivateSettlementAvailabilityErrorV1::InvalidShare)
 }
 
@@ -435,7 +442,7 @@ pub fn aggregate_private_settlement_availability_shares_v1(
     }
     validate_authority_cryptography_v1(authority)
         .map_err(|_| PrivateSettlementAvailabilityErrorV1::InvalidShare)?;
-    let mut indexed = BTreeMap::<usize, Vec<u8>>::new();
+    let mut indexed = BTreeMap::<usize, PrivateSettlementMemberSignatureV1>::new();
     for share in shares {
         verify_private_settlement_availability_share_v1(share, &body, authority)?;
         let index = authority
@@ -447,21 +454,13 @@ pub fn aggregate_private_settlement_availability_shares_v1(
             return Err(PrivateSettlementAvailabilityErrorV1::InvalidShare);
         }
     }
-    let mut signers_bitmap = 0_u8;
-    let signatures = indexed
-        .into_iter()
-        .map(|(index, signature)| {
-            signers_bitmap |= 1_u8 << index;
-            signature
-        })
-        .collect::<Vec<_>>();
-    let signature_refs = signatures.iter().map(Vec::as_slice).collect::<Vec<_>>();
-    let aggregate_signature = iroha_crypto::bls_normal_aggregate_signatures(&signature_refs)
-        .map_err(|_| PrivateSettlementAvailabilityErrorV1::InvalidShare)?;
+    let (signers_bitmap, quorum_signature) =
+        PrivateSettlementQuorumSignatureV1::from_indexed_members(&indexed)
+            .map_err(|_| PrivateSettlementAvailabilityErrorV1::InvalidShare)?;
     let certificate = PrivateSettlementSidecarAvailabilityV1 {
         body,
         signers_bitmap,
-        aggregate_signature,
+        quorum_signature,
     };
     verify_private_settlement_availability_certificate_v1(&certificate, authority)
         .map_err(|_| PrivateSettlementAvailabilityErrorV1::InvalidShare)?;
@@ -476,6 +475,7 @@ mod tests {
         PrivateSettlementRestrictedSidecarV1, PrivateSettlementSidecarStoreConfigV1,
         tests::{provisional_material_fixture, provisional_record_len, sidecar_fixture},
     };
+    use iroha_crypto::Algorithm;
     use iroha_data_model::nexus::PRIVATE_SETTLEMENT_LIFECYCLE_COLLECTING_V1;
     use std::{fs, sync::Arc};
 
@@ -911,8 +911,7 @@ mod tests {
             .find(|entry| entry.file_name().to_string_lossy().ends_with(".apv1"))
             .expect("provisional record")
             .path();
-        let provisional_backup = temp.path().join("provisional-backup");
-        fs::copy(&provisional_path, &provisional_backup).expect("backup provisional record");
+        let provisional_backup = fs::read(&provisional_path).expect("backup provisional record");
 
         let mut substituted = material.clone();
         substituted.availability_body.retention_until_height += 1;
@@ -945,7 +944,15 @@ mod tests {
             PrivateSettlementSidecarStoreOutcomeV1::AlreadyStored
         );
         drop(reopened);
-        fs::copy(&provisional_backup, &provisional_path)
+        // Recreate a genuine owner-private provisional record. A filesystem
+        // copy can inherit its parent's DACL and invalidate the crash fixture.
+        iroha_fs::OwnerDirectory::open(&root)
+            .unwrap()
+            .write_private_atomic(
+                provisional_path.file_name().unwrap(),
+                &provisional_backup,
+                iroha_fs::PublishMode::CreateNew,
+            )
             .expect("simulate crash after final rename before provisional removal");
         let reconciled = PrivateSettlementFileSidecarStoreV1::open(&root, config)
             .expect("matching provisional/final crash pair reconciles");
@@ -980,7 +987,10 @@ mod tests {
             &shares,
         )
         .expect("certificate");
-        malformed.aggregate_signature[0] ^= 1;
+        crate::private_settlement::protocol::corrupt_quorum_signature_for_tests_v1(
+            &mut malformed.quorum_signature,
+            0,
+        );
         assert!(
             verify_private_settlement_availability_certificate_v1(
                 &malformed,

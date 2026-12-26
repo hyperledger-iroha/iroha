@@ -128,12 +128,13 @@ impl Board {
             .map_err(|_| eyre!("receipt board poisoned"))?;
         ensure!(
             receipt.finalized_height == height
+                && !settled.contains_key(&(height, index))
                 && !settled
                     .values()
-                    .any(|other| other.manifest.bundle_id == receipt.manifest.bundle_id)
-                && settled.insert((height, index), receipt).is_none(),
+                    .any(|other| other.manifest.bundle_id == receipt.manifest.bundle_id),
             "a settlement completed twice"
         );
+        settled.insert((height, index), receipt);
         self.changed.notify_all();
         Ok(())
     }
@@ -1372,6 +1373,11 @@ fn the_receipt_board_returns_exact_ordered_prefixes() -> Result<()> {
     assert!(ids(9, 2).is_err(), "a receipt beyond the certified epoch");
     assert!(ids(9, 4).is_err(), "a missing receipt is not skipped");
     assert!(board.publish(9, 1, receipt(9, 4)).is_err());
+    assert_eq!(
+        ids(9, 3)?,
+        [hash(1), hash(2), hash(3)],
+        "a refused receipt replaces nothing"
+    );
     assert!(board.publish(11, 0, receipt(11, 3)).is_err());
     assert!(board.publish(11, 0, receipt(12, 5)).is_err());
     assert_eq!(board.len()?, 3);

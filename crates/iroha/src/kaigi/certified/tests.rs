@@ -94,29 +94,45 @@ pub(crate) fn private_room_since(chain: &NativeFinalityFixture, created_at_ms: u
     room
 }
 
+#[derive(Clone)]
 pub(crate) struct Evidence {
     pub(crate) tip: Box<VerifiedSumeragiBlock>,
-    call: KeyedStateRowsV1,
-    /// Absent for a room without members, which needs no second request.
-    pages: Option<KeyedStateRowsV1>,
-    extra: Vec<KeyedStateRowsV1>,
+    /// The call's header, every page it could have, and the extra rows. Absent rows are proven too.
+    state: KeyedStateRowsV1,
 }
 
 impl Evidence {
-    fn pages(&self) -> &KeyedStateRowsV1 {
-        self.pages.as_ref().expect("the room has members")
+    /// Let the node answer one more request from this State, whichever rows that request names.
+    pub(crate) fn deliver(&self, gateway: &Gateway) {
+        gateway.reply(Reply::State(self.state.clone()));
     }
 
-    pub(crate) fn deliver(&self, gateway: &Gateway) {
-        gateway.push(&self.call);
-        if let Some(pages) = &self.pages {
-            gateway.push(pages);
-        }
+    /// Change one row but not its proof.
+    fn forge(&mut self, key: &StateKeyV1, forge: impl FnOnce(&mut Option<Vec<u8>>)) {
+        let row = self.state.rows.iter_mut().find(|row| row.position == *key);
+        forge(&mut row.expect("a row of this State").value);
     }
 }
 
-/// Certify the actual tree root. Only the HTTP delivery of the witnesses is mocked. Each of the
-/// `extra` rows gets a proof of its own, of absence if it has no value.
+fn page_key(call: &KaigiId, page: u16) -> StateKeyV1 {
+    let call = call.clone();
+    state_key(PAGES, &KaigiRosterPageKeyV1 { call, page })
+}
+
+/// The rows that a request names, as the node proves them.
+fn select(state: &KeyedStateRowsV1, keys: &[StateKeyV1]) -> KeyedStateRowsV1 {
+    let row = |key: &StateKeyV1| {
+        let row = state.rows.iter().find(|row| row.position == *key);
+        row.expect("a request for a row of this State").clone()
+    };
+    KeyedStateRowsV1 {
+        rows: keys.iter().map(row).collect(),
+        ..state.clone()
+    }
+}
+
+/// Certify the actual tree root. Only the HTTP delivery of the witnesses is mocked. An `extra` row
+/// without a value gets a proof of absence.
 #[inline(never)]
 pub(crate) fn evidence_with(
     chain: &mut NativeFinalityFixture,
@@ -130,55 +146,37 @@ pub(crate) fn evidence_with(
     );
     let call = state_key(CALLS, &room.call.id);
     tree.replace(&call, Some(&room.call.encode())).unwrap();
-    // The reader asks for every page the header counts, whether or not the ledger has it.
-    let mut pages = Vec::new();
-    for (page, seats) in (0_u16..).zip(&room.call.pages) {
-        if *seats == 0 {
-            continue;
-        }
-        let key = state_key(
-            PAGES,
-            &KaigiRosterPageKeyV1 {
-                call: room.call.id.clone(),
-                page,
-            },
-        );
+    let mut keys = BTreeSet::from([call]);
+    for (page, _) in (0_u16..).zip(0..KAIGI_ROSTER_MAX_PAGES_V1) {
+        let key = page_key(&room.call.id, page);
         if let Some(row) = room.pages.get(&page) {
             tree.replace(&key, Some(&row.encode())).unwrap();
         }
-        pages.push(key);
+        keys.insert(key);
     }
-    pages.sort_unstable();
     for (key, value) in extra {
         if let Some(value) = value {
             tree.replace(key, Some(value)).unwrap();
         }
+        keys.insert(key.clone());
     }
     let block = chain.block_with_submitted_work(chain.next_header());
     let cert = chain.certify_with_world_root(block, tree.root());
     let tip = Box::new(chain.verifier().verify_retained_decision(&cert).unwrap());
-    let proof = |keys: &[StateKeyV1]| KeyedStateRowsV1 {
+    let state = KeyedStateRowsV1 {
         height: tip.height(),
         block_hash: tip.header().hash(),
         schema_hash: schema.digest(),
         rows: keys
-            .iter()
-            .map(|k| KeyedStateRowV1 {
-                position: k.clone(),
-                value: tree.get(k).map(<[u8]>::to_vec),
-                witness: tree.prove(k).unwrap(),
+            .into_iter()
+            .map(|key| KeyedStateRowV1 {
+                value: tree.get(&key).map(<[u8]>::to_vec),
+                witness: tree.prove(&key).unwrap(),
+                position: key,
             })
             .collect(),
     };
-    Evidence {
-        call: proof(&[call]),
-        pages: (!pages.is_empty()).then(|| proof(&pages)),
-        extra: extra
-            .iter()
-            .map(|(key, _)| proof(std::slice::from_ref(key)))
-            .collect(),
-        tip,
-    }
+    Evidence { tip, state }
 }
 
 pub(crate) fn evidence(
@@ -192,23 +190,44 @@ pub(crate) fn evidence(
 /// What the node answers next.
 #[derive(Debug)]
 pub(crate) enum Reply {
-    Rows(Vec<u8>),
+    /// The rows that the request names, out of this State.
+    State(KeyedStateRowsV1),
+    /// These rows, whatever the request names.
+    Rows(KeyedStateRowsV1),
     /// The answer never arrives.
     Silence,
     Refusal(u16),
 }
 
+/// The node's next answers, one for each request, and how many rows each request so far named.
 #[derive(Debug, Default)]
-pub(crate) struct Gateway(pub(crate) Mutex<VecDeque<Reply>>);
+pub(crate) struct Gateway(pub(crate) Mutex<VecDeque<Reply>>, Mutex<Vec<usize>>);
 
 impl Gateway {
-    fn push(&self, rows: &KeyedStateRowsV1) {
-        self.reply(Reply::Rows(norito::encode_canonical(rows).unwrap()));
-    }
-
     pub(crate) fn reply(&self, reply: Reply) {
         self.0.lock().unwrap().push_back(reply);
     }
+
+    /// The number of rows in each request since the last call. A header alone is one row.
+    pub(crate) fn requests(&self) -> Vec<usize> {
+        std::mem::take(&mut self.1.lock().unwrap())
+    }
+}
+
+/// The height and the exact rows that a request names.
+fn selection(request: &TransportRequest) -> (u64, Vec<StateKeyV1>) {
+    let height = request.url.path_segments().unwrap().next_back().unwrap();
+    let body: norito::json::Value = norito::json::from_slice(&request.body).unwrap();
+    let text = |row: &norito::json::Value, field: &str| row[field].as_str().unwrap().to_owned();
+    let rows = body["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| StateKeyV1 {
+            table: text(row, "table"),
+            key: hex::decode(text(row, "key_hex")).unwrap(),
+        });
+    (height.parse().unwrap(), rows.collect())
 }
 
 impl HttpTransport for Gateway {
@@ -223,9 +242,16 @@ impl HttpTransport for Gateway {
                     .iter()
                     .any(|(k, _)| k.as_str() == "x-iroha-signature")
             );
+            let (height, keys) = selection(&request);
+            self.1.lock().unwrap().push(keys.len());
             let reply = self.0.lock().unwrap().pop_front();
+            let encode = |rows: &KeyedStateRowsV1| norito::encode_canonical(rows).unwrap();
             let (status, payload) = match reply.expect("unexpected proof request") {
-                Reply::Rows(payload) => (200, payload),
+                Reply::State(state) => {
+                    assert_eq!(height, state.height, "a read of another block");
+                    (200, encode(&select(&state, &keys)))
+                }
+                Reply::Rows(rows) => (200, encode(&rows)),
                 Reply::Refusal(status) => (status, Vec::new()),
                 Reply::Silence => return std::future::pending().await,
             };
@@ -239,11 +265,20 @@ impl HttpTransport for Gateway {
 }
 
 pub(crate) fn client(chain: &str, network_id: NetworkId, gateway: Arc<Gateway>) -> AccountClient {
+    client_of(&key(1), chain, network_id, gateway)
+}
+
+fn client_of(
+    reader: &iroha_crypto::KeyPair,
+    chain: &str,
+    network_id: NetworkId,
+    gateway: Arc<Gateway>,
+) -> AccountClient {
     Client::builder(Config {
         chain: chain.parse().unwrap(),
         network_id,
-        account: account(&key(1)),
-        key_pair: key(1),
+        account: account(reader),
+        key_pair: reader.clone(),
         account_chain_discriminant: iroha_torii_shared::MINAMOTO_CHAIN_DISCRIMINANT,
         basic_auth: None,
         api_token: None,
@@ -283,9 +318,11 @@ async fn certified_seats_allow_media_and_any_failed_refresh_revokes_the_view() {
         wrong_network.refresh(&first.tip, &schema).await,
         Err(CertifiedRosterError::Scope)
     ));
-    let mut forged_call = first.call.clone();
-    forged_call.rows[0].value.as_mut().unwrap().push(0);
-    gateway.push(&forged_call);
+    let mut forged_call = first.clone();
+    forged_call.forge(&state_key(CALLS, &room.call.id), |value| {
+        value.as_mut().unwrap().push(0);
+    });
+    forged_call.deliver(&gateway);
     assert!(matches!(
         reader.refresh(&first.tip, &schema).await,
         Err(CertifiedRosterError::Proof(_))
@@ -308,22 +345,26 @@ async fn certified_seats_allow_media_and_any_failed_refresh_revokes_the_view() {
     );
     assert_eq!(reader.call().unwrap(), &room.call);
 
-    let mut forged = first.pages().clone();
-    forged.rows[0].value = None;
-    gateway.push(&first.call);
-    gateway.push(&forged);
-    assert!(matches!(
-        reader.refresh(&first.tip, &schema).await,
-        Err(CertifiedRosterError::Proof(_))
-    ));
-    assert!(matches!(
-        reader.view(),
-        Err(CertifiedRosterError::Unavailable)
-    ));
-    assert!(matches!(
-        reader.call(),
-        Err(CertifiedRosterError::Unavailable)
-    ));
+    // A forged header ends the view. Without one the pages are read again, and proven again.
+    let mut forged_page = first.clone();
+    forged_page.forge(&page_key(&room.call.id, 0), |value| *value = None);
+    for (forged, rows) in [(&forged_call, 1), (&forged_page, 2)] {
+        gateway.requests();
+        forged.deliver(&gateway);
+        assert!(matches!(
+            reader.refresh(&first.tip, &schema).await,
+            Err(CertifiedRosterError::Proof(_))
+        ));
+        assert_eq!(gateway.requests(), [rows]);
+        assert!(matches!(
+            reader.view(),
+            Err(CertifiedRosterError::Unavailable)
+        ));
+        assert!(matches!(
+            reader.call(),
+            Err(CertifiedRosterError::Unavailable)
+        ));
+    }
 
     first.deliver(&gateway);
     let recovered = reader.refresh(&first.tip, &schema).await.unwrap();
@@ -333,9 +374,11 @@ async fn certified_seats_allow_media_and_any_failed_refresh_revokes_the_view() {
         pending.finish(recovered, &answer),
         Err(KaigiMediaError::Rekey)
     ));
-    // The certified header still counts the member, but its page is certainly absent.
+    // The certified header of a new epoch counts the member, but its page is certainly absent.
+    room.set_key(&account(&member), Some(member.public_key()));
     room.pages.clear();
     let second = evidence(&mut chain, &schema, &room);
+    second.deliver(&gateway);
     second.deliver(&gateway);
     assert!(matches!(
         reader.refresh(&second.tip, &schema).await,
@@ -352,12 +395,10 @@ async fn certified_seats_allow_media_and_any_failed_refresh_revokes_the_view() {
     assert!(gateway.0.lock().unwrap().is_empty());
 }
 
-#[tokio::test(flavor = "current_thread")]
-async fn roster_pages_must_match_the_same_decision_as_the_header() {
-    let mut chain = Box::new(NativeFinalityFixture::start_at("kaigi-pages", 10));
-    let schema = schema();
-    let mut room = private_room(&chain);
-    // One seat more than a page holds. The seats need no key of their own here.
+/// Add members until there is one seat more than a page holds, and return the last one. The seats
+/// need no key of their own.
+fn fill(room: &mut Room) -> AccountId {
+    let mut last = None;
     for seed in 0..256_u16 {
         let mut bytes = [77; 32];
         bytes[..2].copy_from_slice(&seed.to_le_bytes());
@@ -365,34 +406,48 @@ async fn roster_pages_must_match_the_same_decision_as_the_header() {
             iroha_crypto::KeyPair::try_from_seed(bytes.to_vec(), iroha_crypto::Algorithm::Ed25519)
                 .unwrap();
         room.join(account(&owner), None);
+        last = Some(account(&owner));
     }
     assert_eq!(room.call.pages, [256, 1]);
+    last.unwrap()
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn roster_pages_must_match_the_same_decision_as_the_header() {
+    let mut chain = Box::new(NativeFinalityFixture::start_at("kaigi-pages", 10));
+    let schema = schema();
+    let mut room = private_room(&chain);
+    fill(&mut room);
     let gateway = Arc::new(Gateway::default());
     let bound = client(chain.chain_id(), chain.network_id(), gateway.clone());
     let mut reader = CertifiedKaigiMediaRoster::new(&bound, room.call.id.clone());
     let first = evidence(&mut chain, &schema, &room);
+    // The reader cannot know before the first header that there is a second page.
+    first.deliver(&gateway);
     first.deliver(&gateway);
     let view = reader.refresh(&first.tip, &schema).await.unwrap();
+    assert_eq!(gateway.requests(), [2, 3]);
     assert_eq!(view.members().len(), 258);
     assert_eq!(view.parties().count(), 2);
     let (mut tx, _) = connect(view, &key(1), &key(2));
 
     let next = evidence(&mut chain, &schema, &room);
-    // Even when both roots match, relabelling the old pages' height cannot
-    // make their old certified block hash belong to the new decision.
-    let mut old = first.pages().clone();
-    old.height = next.tip.height();
-    gateway.push(&next.call);
-    gateway.push(&old);
-    assert!(matches!(
-        reader.refresh(&next.tip, &schema).await,
-        Err(CertifiedRosterError::Proof(_))
-    ));
+    // Even when both roots match, relabelling the old rows' height cannot make their old certified
+    // block hash belong to the new decision. That holds for the header alone, which would keep the
+    // roster in force, and for the header with its pages.
+    let mut old = first.clone();
+    old.state.height = next.tip.height();
+    for rows in [1, 3] {
+        old.deliver(&gateway);
+        assert!(matches!(
+            reader.refresh(&next.tip, &schema).await,
+            Err(CertifiedRosterError::Proof(_))
+        ));
+        assert_eq!(gateway.requests(), [rows]);
+    }
     // A reply that leaves a page out does not even parse as an answer to the request.
-    let mut short = next.pages().clone();
-    short.rows.pop();
-    gateway.push(&next.call);
-    gateway.push(&short);
+    let present = [state_key(CALLS, &room.call.id), page_key(&room.call.id, 0)];
+    gateway.reply(Reply::Rows(select(&next.state, &present)));
     assert!(matches!(
         reader.refresh(&next.tip, &schema).await,
         Err(CertifiedRosterError::Read(_))
@@ -408,7 +463,7 @@ async fn roster_pages_must_match_the_same_decision_as_the_header() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn cancelled_page_read_breaks_group_continuity_even_at_the_same_tip() {
+async fn a_cancelled_read_breaks_group_continuity_even_at_the_same_tip() {
     let mut chain = Box::new(NativeFinalityFixture::start_at("kaigi-cancel", 10));
     let schema = schema();
     let room = private_room(&chain);
@@ -433,8 +488,7 @@ async fn cancelled_page_read_breaks_group_continuity_even_at_the_same_tip() {
     assert_eq!(listener.open(view, &frame).unwrap(), b"continuous");
     let delayed = speaker.seal(view, b"queued").unwrap();
 
-    gateway.push(&next.call);
-    gateway.0.lock().unwrap().push_back(Reply::Silence);
+    gateway.reply(Reply::Silence);
     tokio::select! {
         biased;
         _ = reader.refresh(&next.tip, &schema) => panic!("missing roster proof returned"),
@@ -484,6 +538,7 @@ async fn an_unbroken_series_of_reads_carries_links_across_a_changed_roster() {
 
     room.join(account(&newcomer), Some(newcomer.public_key()));
     let next = evidence(&mut chain, &schema, &room);
+    next.deliver(&gateway);
     next.deliver(&gateway);
     let view = reader.refresh(&next.tip, &schema).await.unwrap();
     assert_eq!(speaker.seal(view, b"old key"), Err(KaigiMediaError::Rekey));
@@ -555,6 +610,7 @@ async fn a_view_serves_during_the_next_read_for_a_limited_time() {
     room.join(account(&key(3)), Some(key(3).public_key()));
     let second = evidence(&mut chain, &schema, &room);
     second.deliver(&gateway);
+    second.deliver(&gateway);
     let guard = reader.begin(Instant::now());
     reader.advance(&second.tip).unwrap();
     let view = reader.view().unwrap();
@@ -563,7 +619,7 @@ async fn a_view_serves_during_the_next_read_for_a_limited_time() {
     let packet = tx.seal(view, b"meanwhile").unwrap();
     assert_eq!(rx.open(view, &packet).unwrap(), b"meanwhile");
     assert_eq!(members(&membership).unwrap(), 2);
-    let read = reader.rows().snapshot(&second.tip, &schema).await;
+    let read = reader.next_read().snapshot(&second.tip, &schema).await;
     let series = reader.view().unwrap().roster.continuity.clone().unwrap();
     let view = reader.finish(&guard, read).unwrap();
     assert_eq!(view.members().len(), 3);
@@ -580,6 +636,7 @@ async fn a_view_serves_during_the_next_read_for_a_limited_time() {
     assert_eq!(reader.standing.reading.as_ref().unwrap().until, until);
     drop(first_guard);
     assert!(reader.view().is_ok());
+    let late_read = reader.next_read();
     reader.standing.reading.as_mut().unwrap().until = Instant::now();
     reader.publish();
     assert!(matches!(
@@ -588,10 +645,14 @@ async fn a_view_serves_during_the_next_read_for_a_limited_time() {
     ));
     assert!(members(&membership).is_err());
 
-    // A late answer still counts, because nobody gave the read up. The keys ended with the view.
+    // A late answer still counts, because nobody gave the read up. The keys ended with the view,
+    // although the answer keeps the roster that the read began with.
+    gateway.requests();
     second.deliver(&gateway);
-    let read = reader.rows().snapshot(&second.tip, &schema).await;
+    let read = late_read.snapshot(&second.tip, &schema).await;
+    assert_eq!(gateway.requests(), [1]);
     let view = reader.finish(&guard, read).unwrap();
+    assert_eq!(view.members().len(), 3);
     let late = view.roster.continuity.clone().unwrap();
     assert!(!Arc::ptr_eq(&series, &late));
     assert!(tx.seal(view, b"too late").is_err());
@@ -610,7 +671,7 @@ async fn a_view_serves_during_the_next_read_for_a_limited_time() {
     let old = reader.begin(Instant::now());
     let _guard = reader.begin(Instant::now());
     second.deliver(&gateway);
-    let read = reader.rows().snapshot(&second.tip, &schema).await;
+    let read = reader.next_read().snapshot(&second.tip, &schema).await;
     assert!(matches!(
         reader.finish(&old, read),
         Err(CertifiedRosterError::Unavailable)
@@ -645,7 +706,7 @@ async fn a_header_must_name_the_call_and_be_whole() {
         miscounted,
     ] {
         let rows = evidence(&mut chain, &schema, &broken);
-        gateway.push(&rows.call);
+        rows.deliver(&gateway);
         assert!(matches!(
             reader.refresh(&rows.tip, &schema).await,
             Err(CertifiedRosterError::Record)
@@ -655,16 +716,17 @@ async fn a_header_must_name_the_call_and_be_whole() {
     let key = state_key(CALLS, &room.call.id);
     let misplaced = [(key, Some(elsewhere.call.encode()))];
     let rows = evidence_with(&mut chain, &schema, &room, &misplaced);
-    gateway.push(&rows.call);
+    rows.deliver(&gateway);
     assert!(matches!(
         reader.refresh(&rows.tip, &schema).await,
         Err(CertifiedRosterError::Record)
     ));
     // Without a row there is no call. The proof of absence says so.
     let mut absent = CertifiedKaigiMediaRoster::new(&bound, call_id("nowhere"));
-    let missing = [(state_key(CALLS, &call_id("nowhere")), None)];
+    let nowhere = call_id("nowhere");
+    let missing = [state_key(CALLS, &nowhere), page_key(&nowhere, 0)].map(|key| (key, None));
     let rows = evidence_with(&mut chain, &schema, &room, &missing);
-    gateway.push(&rows.extra[0]);
+    rows.deliver(&gateway);
     assert!(matches!(
         absent.refresh(&rows.tip, &schema).await,
         Err(CertifiedRosterError::Record)
@@ -690,7 +752,7 @@ async fn a_call_is_read_only_while_it_is_open_at_ledger_time() {
         let rows = evidence(&mut chain, &schema, &room);
         let now = rows.tip.header().creation_time_ms;
         assert!(end || !(CREATED..expiry).contains(&now), "block time {now}");
-        gateway.push(&rows.call);
+        rows.deliver(&gateway);
         assert!(matches!(
             reader.refresh(&rows.tip, &schema).await,
             Err(CertifiedRosterError::Media(KaigiMediaError::Inactive))
@@ -708,12 +770,13 @@ async fn a_room_without_members_needs_one_request_and_a_transparent_room_works()
     let bound = client(chain.chain_id(), chain.network_id(), gateway.clone());
     let mut reader = CertifiedKaigiMediaRoster::new(&bound, room.call.id.clone());
     let alone = evidence(&mut chain, &schema, &room);
-    assert!(alone.pages.is_none());
     alone.deliver(&gateway);
     let view = reader.refresh(&alone.tip, &schema).await.unwrap();
     assert_eq!(view.members().len(), 1);
+    assert_eq!(gateway.requests(), [2]);
     room.join(account(&key(2)), Some(key(2).public_key()));
     let joined = evidence(&mut chain, &schema, &room);
+    joined.deliver(&gateway);
     joined.deliver(&gateway);
     let view = reader.refresh(&joined.tip, &schema).await.unwrap();
     let (mut tx, mut rx) = connect(view, &key(1), &key(2));
@@ -760,8 +823,8 @@ async fn a_member_reads_its_own_deposit_and_seat_without_touching_the_view() {
     let first = evidence_with(&mut chain, &schema, &room, &rows);
     first.deliver(&gateway);
     reader.refresh(&first.tip, &schema).await.unwrap();
-    for row in &first.extra {
-        gateway.push(row);
+    for _ in &rows {
+        first.deliver(&gateway);
     }
     assert_eq!(
         reader.deposit(&first.tip, &schema, &payer).await.unwrap(),
@@ -779,13 +842,249 @@ async fn a_member_reads_its_own_deposit_and_seat_without_touching_the_view() {
         None
     );
     // The answer for one account is no answer for another.
-    gateway.push(&first.extra[2]);
+    gateway.reply(Reply::Rows(select(&first.state, &[rows[2].0.clone()])));
     assert!(matches!(
         reader.deposit(&first.tip, &schema, &payer).await,
         Err(CertifiedRosterError::Read(_) | CertifiedRosterError::Proof(_))
     ));
     assert!(reader.view().is_ok());
     assert!(gateway.0.lock().unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_member_reads_the_header_alone_until_somebody_comes_or_goes() {
+    let mut chain = Box::new(NativeFinalityFixture::start_at("kaigi-header-only", 10));
+    let schema = schema();
+    let mut room = private_room(&chain);
+    // The host and a member. The member's account signs its own requests.
+    for reader in [key(1), key(2)] {
+        let gateway = Arc::new(Gateway::default());
+        let bound = client_of(
+            &reader,
+            chain.chain_id(),
+            chain.network_id(),
+            gateway.clone(),
+        );
+        let mut reader = CertifiedKaigiMediaRoster::new(&bound, room.call.id.clone());
+        let first = evidence(&mut chain, &schema, &room);
+        first.deliver(&gateway);
+        reader.refresh(&first.tip, &schema).await.unwrap();
+        assert_eq!(gateway.requests(), [2]);
+        let roster = Arc::clone(&reader.standing.current.as_ref().unwrap().roster);
+
+        // The rest of the header can change meanwhile, and the reader shows the new one.
+        for segment in 1..=3 {
+            room.call.segments_recorded += 1;
+            let next = evidence(&mut chain, &schema, &room);
+            next.deliver(&gateway);
+            let view = reader.refresh(&next.tip, &schema).await.unwrap();
+            assert_eq!(view.ledger_ms(), next.tip.header().creation_time_ms);
+            assert_eq!(gateway.requests(), [1], "block {segment}");
+            assert_eq!(reader.call().unwrap(), &room.call);
+            let current = &reader.standing.current.as_ref().unwrap().roster;
+            assert!(Arc::ptr_eq(&roster, current));
+        }
+
+        // Every kind of change names another epoch, and then the pages are read.
+        let newcomer = account(&key(3));
+        let changes: [&dyn Fn(&mut Room); 4] = [
+            &|room| room.join(newcomer.clone(), None),
+            &|room| room.set_key(&newcomer, Some(key(3).public_key())),
+            &|room| room.set_key(&account(&key(1)), Some(key(1).public_key())),
+            &|room| room.leave(&newcomer),
+        ];
+        for change in changes {
+            change(&mut room);
+            let next = evidence(&mut chain, &schema, &room);
+            next.deliver(&gateway);
+            next.deliver(&gateway);
+            let view = reader.refresh(&next.tip, &schema).await.unwrap();
+            let expected: Vec<_> = room.roster().at(0).members().cloned().collect();
+            assert_eq!(view.members().cloned().collect::<Vec<_>>(), expected);
+            assert_eq!(view.roster.digest, room.roster().digest);
+            assert_eq!(gateway.requests(), [1, 2]);
+        }
+        assert!(gateway.0.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_reader_without_a_seat_asks_for_the_pages_every_time() {
+    let mut chain = Box::new(NativeFinalityFixture::start_at("kaigi-auditor", 10));
+    let schema = schema();
+    let room = private_room(&chain);
+    let gateway = Arc::new(Gateway::default());
+    let auditor = client_of(
+        &key(7),
+        chain.chain_id(),
+        chain.network_id(),
+        gateway.clone(),
+    );
+    let mut reader = CertifiedKaigiMediaRoster::new(&auditor, room.call.id.clone());
+    for _ in 0..3 {
+        let next = evidence(&mut chain, &schema, &room);
+        next.deliver(&gateway);
+        let view = reader.refresh(&next.tip, &schema).await.unwrap();
+        assert_eq!(view.members().len(), 2);
+        assert_eq!(gateway.requests(), [2]);
+    }
+    // Its grant for the pages ends while the roster stays as it is. The header alone is no view.
+    let next = evidence(&mut chain, &schema, &room);
+    gateway.reply(Reply::Refusal(403));
+    next.deliver(&gateway);
+    assert!(matches!(
+        reader.refresh(&next.tip, &schema).await,
+        Err(CertifiedRosterError::Read(error)) if error.http_status() == Some(403)
+    ));
+    assert_eq!(gateway.requests(), [2, 1]);
+    assert!(reader.view().is_err());
+    assert!(gateway.0.lock().unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_grant_for_the_present_pages_is_enough() {
+    let mut chain = Box::new(NativeFinalityFixture::start_at("kaigi-grant", 10));
+    let schema = schema();
+    let mut room = private_room(&chain);
+    let last = fill(&mut room);
+    let gateway = Arc::new(Gateway::default());
+    let auditor = client_of(
+        &key(7),
+        chain.chain_id(),
+        chain.network_id(),
+        gateway.clone(),
+    );
+    let mut reader = CertifiedKaigiMediaRoster::new(&auditor, room.call.id.clone());
+    let first = evidence(&mut chain, &schema, &room);
+    first.deliver(&gateway);
+    first.deliver(&gateway);
+    reader.refresh(&first.tip, &schema).await.unwrap();
+    assert_eq!(gateway.requests(), [2, 3]);
+
+    // The second page goes, and the grant for it as well. The first page is full and still open.
+    room.leave(&last);
+    assert_eq!(room.call.pages, [256]);
+    let second = evidence(&mut chain, &schema, &room);
+    gateway.reply(Reply::Refusal(403));
+    second.deliver(&gateway);
+    second.deliver(&gateway);
+    let view = reader.refresh(&second.tip, &schema).await.unwrap();
+    assert_eq!(view.members().len(), 257);
+    assert_eq!(gateway.requests(), [3, 1, 2]);
+    // A full page is no reason to ask for the next one, which this reader may not read.
+    let third = evidence(&mut chain, &schema, &room);
+    third.deliver(&gateway);
+    reader.refresh(&third.tip, &schema).await.unwrap();
+    assert_eq!(gateway.requests(), [2]);
+    assert!(gateway.0.lock().unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_refusal_of_the_pages_does_not_hide_that_the_call_is_over() {
+    let mut chain = Box::new(NativeFinalityFixture::start_at("kaigi-refused", CREATED));
+    let schema = schema();
+    let mut room = private_room(&chain);
+    let gateway = Arc::new(Gateway::default());
+    let member = client_of(
+        &key(2),
+        chain.chain_id(),
+        chain.network_id(),
+        gateway.clone(),
+    );
+    let mut reader = CertifiedKaigiMediaRoster::new(&member, room.call.id.clone());
+    let refused = |read: Result<KaigiMediaView<'_>>| matches!(read, Err(CertifiedRosterError::Read(error)) if error.http_status() == Some(403));
+    let first = evidence(&mut chain, &schema, &room);
+    first.deliver(&gateway);
+    reader.refresh(&first.tip, &schema).await.unwrap();
+
+    // The host evicts the member, who may still read the header of a public room.
+    room.leave(&account(&key(2)));
+    room.join(account(&key(3)), None);
+    let second = evidence(&mut chain, &schema, &room);
+    gateway.requests();
+    second.deliver(&gateway);
+    gateway.reply(Reply::Refusal(403));
+    assert!(refused(reader.refresh(&second.tip, &schema).await));
+    assert_eq!(gateway.requests(), [1, 2]);
+
+    // Nobody else is left. Such a room has no pages, and its header is enough, whether the call
+    // is over or still open.
+    room.leave(&account(&key(3)));
+    let mut closed = room.clone();
+    closed.call.status = KaigiStatus::Ended;
+    closed.call.ended_at_ms = Some(CREATED);
+    let third = evidence(&mut chain, &schema, &closed);
+    gateway.reply(Reply::Refusal(403));
+    third.deliver(&gateway);
+    assert!(matches!(
+        reader.refresh(&third.tip, &schema).await,
+        Err(CertifiedRosterError::Media(KaigiMediaError::Inactive))
+    ));
+    assert_eq!(gateway.requests(), [2, 1]);
+    let last = evidence(&mut chain, &schema, &room);
+    gateway.reply(Reply::Refusal(403));
+    last.deliver(&gateway);
+    let view = reader.refresh(&last.tip, &schema).await.unwrap();
+    assert_eq!(view.members().len(), 1);
+    assert_eq!(gateway.requests(), [2, 1]);
+    // The header itself can be refused as well.
+    gateway.reply(Reply::Refusal(403));
+    assert!(refused(reader.refresh(&last.tip, &schema).await));
+    assert_eq!(gateway.requests(), [1]);
+    assert!(gateway.0.lock().unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_node_that_never_waits_for_a_second_request_still_shows_a_changed_roster() {
+    let mut chain = Box::new(NativeFinalityFixture::start_at("kaigi-fast", 10));
+    let schema = schema();
+    let mut room = private_room(&chain);
+    let gateway = Arc::new(Gateway::default());
+    let bound = client(chain.chain_id(), chain.network_id(), gateway.clone());
+    let mut reader = CertifiedKaigiMediaRoster::new(&bound, room.call.id.clone());
+    let first = evidence(&mut chain, &schema, &room);
+    first.deliver(&gateway);
+    reader.refresh(&first.tip, &schema).await.unwrap();
+    gateway.requests();
+    for seed in 3..6 {
+        // The node makes the next block between any two requests.
+        room.join(account(&key(seed)), Some(key(seed).public_key()));
+        let missed = evidence(&mut chain, &schema, &room);
+        missed.deliver(&gateway);
+        gateway.reply(Reply::Refusal(503));
+        let guard = reader.begin(Instant::now());
+        reader.advance(&missed.tip).unwrap();
+        let read = reader.next_read().snapshot(&missed.tip, &schema).await;
+        assert!(matches!(
+            read,
+            Err(CertifiedRosterError::Read(error)) if error.http_status() == Some(503)
+        ));
+        // The reader knows from the header that the roster changed, and asks for all of it at once.
+        let next = evidence(&mut chain, &schema, &room);
+        next.deliver(&gateway);
+        reader.advance(&next.tip).unwrap();
+        let read = reader.next_read().snapshot(&next.tip, &schema).await;
+        let view = reader.finish(&guard, read).unwrap();
+        assert_eq!(view.members().len(), usize::from(seed));
+        assert_eq!(gateway.requests(), [1, 2, 2]);
+    }
+    assert!(gateway.0.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_header_counts_the_pages_that_have_seats() {
+    let counted = |pages: &[u16]| {
+        let outline = Outline {
+            instance: Hash::prehashed([1; 32]),
+            epoch: 1,
+            pages: pages.to_vec(),
+        };
+        outline.counted().into_iter().collect::<Vec<_>>()
+    };
+    assert_eq!(counted(&[]), [0_u16; 0]);
+    assert_eq!(counted(&[256]), [0]);
+    assert_eq!(counted(&[256, 0, 3]), [0, 2]);
+    assert_eq!(counted(&[256; 16]), (0..16).collect::<Vec<_>>());
 }
 
 #[test]

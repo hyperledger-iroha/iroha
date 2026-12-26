@@ -148,6 +148,7 @@ mod tests {
     use std::{os::unix::net::UnixDatagram, path::Path, time::Duration};
 
     use super::*;
+    use crate::controller::command::COMMAND_TESTS;
 
     #[tokio::test]
     async fn packets_pass_one_by_one() {
@@ -183,6 +184,8 @@ mod tests {
     #[ignore = "needs root and creates an interface"]
     async fn an_interface_has_one_owner_and_ends_with_it() {
         const NAME: &str = "srvpntest0";
+        // A command has a copy of every open descriptor until it runs, so no other test may start one.
+        let _alone = COMMAND_TESTS.lock();
         let path = Path::new("/sys/class/net").join(NAME);
         let interface = create(NAME).expect("interface");
         enable_ipv6(NAME).expect("setting");

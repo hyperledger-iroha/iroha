@@ -9,7 +9,7 @@
 //! The fold is done in one pass over the leaves. Four neighbouring leaves are
 //! expanded together and leave their first two levels in one pass over the four
 //! strings; the sum of a group then climbs a stack of partial sums, one per level
-//! above. The working memory ([`Workspace`]) is `(d + 2) * ceil(bits / 8)` bytes
+//! above. The working memory (`Workspace`) is `(d + 2) * ceil(bits / 8)` bytes
 //! for `d >= 2` whatever `N` is, and no leaf string is kept.
 //!
 //! The verifier knows every seed but `sd_Delta`. It runs the same fold on the
@@ -294,6 +294,8 @@ pub(super) fn convert_hidden_in(
 
 #[cfg(test)]
 mod tests {
+    use zeroize::ZeroizeOnDrop;
+
     use super::*;
     use crate::{
         params::{FAEST_128F, FAEST_EM_192S, SecurityLevel},
@@ -369,6 +371,15 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn every_fold_buffer_erases_itself() {
+        fn erases_on_drop<T: ZeroizeOnDrop>(_: &T) {}
+        let Workspace { strings, stack } = Workspace::new(5, 173).expect("small");
+        assert_eq!((strings.len(), stack.len()), (4 * 22, 3 * 22));
+        erases_on_drop(&strings);
+        erases_on_drop(&stack);
     }
 
     /// Instances of every depth from one to seven, in buffers that still hold what an

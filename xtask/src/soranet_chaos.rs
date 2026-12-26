@@ -14,6 +14,8 @@ const DEFAULT_PREFIX: &str = "203.0.113.0/24";
 const DEFAULT_TRUSTLESS_SERVICE: &str = "soranet-trustless-verifier.service";
 const DEFAULT_RESOLVER_SERVICE: &str = "soradns-resolver.service";
 const DEFAULT_HOLD_SECONDS: u64 = 120;
+/// A resolver is missed sooner than the other services.
+const RESOLVER_HOLD_SECONDS: u64 = 90;
 struct Scenario {
     id: &'static str,
     title: &'static str,
@@ -169,7 +171,7 @@ pub fn write_chaos_kit(options: ChaosKitOptions) -> Result<ChaosKitOutcome> {
     let plan_markdown = options.output_dir.join("plan.md");
     let plan_text = build_plan_markdown(&quarter_label, &options, &scenarios);
     fs::write(&plan_markdown, plan_text).context("write chaos plan markdown")?;
-    let scripts = write_scripts(&options, &log_path)?;
+    let scripts = write_scripts(&options)?;
     Ok(ChaosKitOutcome {
         plan_json,
         plan_markdown,
@@ -291,7 +293,8 @@ without hand-editing files.\n\
    - `APPLY=1 CHAOS_HOLD_SECONDS=120 ./scripts/prefix_withdrawal.sh`\n\
    - `APPLY=1 ./scripts/trustless_verifier_failure.sh`\n\
    - `APPLY=1 CHAOS_HOLD_SECONDS=90 ./scripts/resolver_brownout.sh`\n\
-   Scripts default to safe no-op mode when `APPLY` is unset so dry-runs remain deterministic.\n\
+   Without `APPLY=1` a script only shows its commands. It ends the fault itself, also when it is\n\
+   interrupted, and says so if that fails.\n\
 3. Capture detection/recovery timestamps with `./scripts/log_event.sh <scenario> detect|recover \"note\"`.\n\
 4. Generate a summary: `cargo xtask soranet-chaos-report --log chaos_events.ndjson --out chaos_summary.json`.\n\
 \n\
@@ -342,207 +345,165 @@ without hand-editing files.\n\
     }
     text
 }
-fn write_scripts(options: &ChaosKitOptions, log_path: &Path) -> Result<Vec<PathBuf>> {
+fn write_scripts(options: &ChaosKitOptions) -> Result<Vec<PathBuf>> {
     let scripts_dir = options.output_dir.join("scripts");
     fs::create_dir_all(&scripts_dir).context("create chaos scripts directory")?;
     let mut scripts = Vec::new();
-    let prefix_script = scripts_dir.join(script_name("prefix-withdrawal"));
-    write_script(
-        &prefix_script,
-        &prefix_withdrawal_script(&scripts_dir, log_path, options),
-    )?;
-    scripts.push(prefix_script);
-    let verifier_script = scripts_dir.join(script_name("trustless-verifier-failure"));
-    write_script(
-        &verifier_script,
-        &trustless_verifier_script(&scripts_dir, log_path, options),
-    )?;
-    scripts.push(verifier_script);
-    let resolver_script = scripts_dir.join(script_name("resolver-brownout"));
-    write_script(
-        &resolver_script,
-        &resolver_brownout_script(&scripts_dir, log_path, options),
-    )?;
-    scripts.push(resolver_script);
+    for drill in drills(options) {
+        let path = scripts_dir.join(script_name(drill.scenario));
+        write_script(&path, &drill.script())?;
+        scripts.push(path);
+    }
     let logger_script = scripts_dir.join("log_event.sh");
-    write_script(&logger_script, &log_event_script(&scripts_dir, log_path))?;
+    write_script(&logger_script, LOG_EVENT_SCRIPT)?;
     scripts.push(logger_script);
     Ok(scripts)
 }
-fn prefix_withdrawal_script(
-    scripts_dir: &Path,
-    log_path: &Path,
-    options: &ChaosKitOptions,
-) -> String {
-    format!(
-        "#!/usr/bin/env bash
-set -euo pipefail
-
-SCENARIO=\"prefix-withdrawal\"
-LOG_PATH=\"${{CHAOS_LOG:-{}}}\"
-POP_LABEL=\"${{POP_LABEL:-{}}}\"
-PREFIX=\"${{CHAOS_PREFIX:-{DEFAULT_PREFIX}}}\"
-BGP_AS=\"${{CHAOS_BGP_AS:-64512}}\"
-SSH_BIN=\"${{CHAOS_SSH:-ssh}}\"
-HOLD_SECONDS=\"${{CHAOS_HOLD_SECONDS:-{DEFAULT_HOLD_SECONDS}}}\"
-
-mkdir -p \"$(dirname \"$LOG_PATH\")\"
-touch \"$LOG_PATH\"
-
-log_event() {{
-  local action=\"$1\"
-  local note=\"$2\"
-  local ts_ms=$(( $(date +%s) * 1000 ))
-  printf '{{\"ts_ms\":%s,\"scenario\":\"%s\",\"action\":\"%s\",\"note\":\"%s\"}}\\n' \"$ts_ms\" \"$SCENARIO\" \"$action\" \"$note\" >> \"$LOG_PATH\"
-}}
-
-log_event \"inject\" \"withdrawing $PREFIX from $POP_LABEL\"
-echo \"[soranet-chaos] Withdrawing $PREFIX from $POP_LABEL (APPLY=${{APPLY:-0}}, hold=$HOLD_SECONDS seconds)\"
-if [[ \"${{APPLY:-0}}\" == \"1\" ]]; then
-  $SSH_BIN \"$POP_LABEL\" \"sudo vtysh -c 'configure terminal' -c 'router bgp $BGP_AS' -c 'no network $PREFIX'\"
-fi
-
-sleep \"$HOLD_SECONDS\"
-
-echo \"[soranet-chaos] Restoring $PREFIX on $POP_LABEL\"
-if [[ \"${{APPLY:-0}}\" == \"1\" ]]; then
-  $SSH_BIN \"$POP_LABEL\" \"sudo vtysh -c 'configure terminal' -c 'router bgp $BGP_AS' -c 'network $PREFIX'\"
-fi
-log_event \"recover\" \"restored $PREFIX on $POP_LABEL\"
-
-./{}/log_event.sh \"$SCENARIO\" detect \"record detection time\" || true
-./{}/log_event.sh \"$SCENARIO\" recover \"record recovery confirmation\" || true
-",
-        log_path.display(),
-        options.pop_label,
-        scripts_dir.file_name().unwrap_or_default().to_string_lossy(),
-        scripts_dir.file_name().unwrap_or_default().to_string_lossy(),
-    )
+/// A fault on one host, and the command that ends it.
+struct Drill {
+    scenario: &'static str,
+    /// Shell assignments with the names that the operator can override.
+    settings: String,
+    /// Shell variable with the host of the fault.
+    host: &'static str,
+    hold_seconds: u64,
+    inject: &'static str,
+    restore: &'static str,
 }
-fn trustless_verifier_script(
-    scripts_dir: &Path,
-    log_path: &Path,
-    options: &ChaosKitOptions,
-) -> String {
-    format!(
-        "#!/usr/bin/env bash
+impl Drill {
+    /// The script ends the fault however it ends itself, unless it is killed. It does not record a
+    /// detection, because only a person knows whether an alert has fired.
+    fn script(&self) -> String {
+        let Self {
+            scenario,
+            settings,
+            host,
+            hold_seconds,
+            inject,
+            restore,
+        } = self;
+        format!(
+            r#"#!/usr/bin/env bash
 set -euo pipefail
 
-SCENARIO=\"trustless-verifier-failure\"
-LOG_PATH=\"${{CHAOS_LOG:-{}}}\"
-GATEWAY_HOST=\"${{CHAOS_GATEWAY_HOST:-{}}}\"
-SERVICE=\"${{CHAOS_VERIFIER_SERVICE:-{DEFAULT_TRUSTLESS_SERVICE}}}\"
-SSH_BIN=\"${{CHAOS_SSH:-ssh}}\"
-HOLD_SECONDS=\"${{CHAOS_HOLD_SECONDS:-{DEFAULT_HOLD_SECONDS}}}\"
+SCENARIO="{scenario}"
+{settings}
+TARGET="${host}"
+SSH_BIN="${{CHAOS_SSH:-ssh}}"
+HOLD_SECONDS="${{CHAOS_HOLD_SECONDS:-{hold_seconds}}}"
+INJECT="{inject}"
+RESTORE="{restore}"
+LOG_EVENT="$(cd "$(dirname "$0")" && pwd)/log_event.sh"
 
-mkdir -p \"$(dirname \"$LOG_PATH\")\"
-touch \"$LOG_PATH\"
+if [[ "${{APPLY:-0}}" != "1" ]]; then
+  echo "[soranet-chaos] Dry run: nothing changes and nothing is recorded. APPLY=1 runs this on $TARGET:"
+  echo "  $INJECT"
+  echo "and after $HOLD_SECONDS seconds:"
+  echo "  $RESTORE"
+  exit 0
+fi
 
-log_event() {{
-  local action=\"$1\"
-  local note=\"$2\"
-  local ts_ms=$(( $(date +%s) * 1000 ))
-  printf '{{\"ts_ms\":%s,\"scenario\":\"%s\",\"action\":\"%s\",\"note\":\"%s\"}}\\n' \"$ts_ms\" \"$SCENARIO\" \"$action\" \"$note\" >> \"$LOG_PATH\"
+pause=""
+restore() {{
+  trap - EXIT
+  trap '' INT TERM HUP PIPE
+  # Without its terminal the script cannot write any more, but it has to end the fault.
+  set +e
+  if [[ -n "$pause" ]]; then kill "$pause" 2>/dev/null; fi
+  for _ in 1 2 3; do
+    echo "[soranet-chaos] Ending the fault on $TARGET"
+    if $SSH_BIN "$TARGET" "$RESTORE"; then
+      "$LOG_EVENT" "$SCENARIO" restore "$RESTORE"
+      echo "[soranet-chaos] When the service is healthy again, run: $LOG_EVENT $SCENARIO recover"
+      return
+    fi
+    sleep "${{CHAOS_RETRY_SECONDS:-5}}"
+  done
+  echo "[soranet-chaos] THE FAULT IS STILL THERE. Run this on $TARGET: $RESTORE" >&2
+  exit 1
 }}
+trap restore EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
-log_event \"inject\" \"stopping $SERVICE on $GATEWAY_HOST\"
-echo \"[soranet-chaos] Stopping $SERVICE on $GATEWAY_HOST (APPLY=${{APPLY:-0}}, hold=$HOLD_SECONDS seconds)\"
-if [[ \"${{APPLY:-0}}\" == \"1\" ]]; then
-  $SSH_BIN \"$GATEWAY_HOST\" \"sudo systemctl stop $SERVICE\"
-fi
-
-sleep \"$HOLD_SECONDS\"
-
-echo \"[soranet-chaos] Starting $SERVICE on $GATEWAY_HOST\"
-if [[ \"${{APPLY:-0}}\" == \"1\" ]]; then
-  $SSH_BIN \"$GATEWAY_HOST\" \"sudo systemctl start $SERVICE\"
-fi
-log_event \"recover\" \"started $SERVICE on $GATEWAY_HOST\"
-
-./{}/log_event.sh \"$SCENARIO\" detect \"capture proof/alert fire\" || true
-./{}/log_event.sh \"$SCENARIO\" recover \"capture backlog drain\" || true
-",
-        log_path.display(),
-        options.gateway_host,
-        scripts_dir.file_name().unwrap_or_default().to_string_lossy(),
-        scripts_dir.file_name().unwrap_or_default().to_string_lossy(),
-    )
+"$LOG_EVENT" "$SCENARIO" inject "$INJECT"
+$SSH_BIN "$TARGET" "$INJECT"
+echo "[soranet-chaos] The fault lasts $HOLD_SECONDS seconds. When an alert fires, run: $LOG_EVENT $SCENARIO detect"
+# A signal ends `wait` at once, but not a command in the foreground.
+sleep "$HOLD_SECONDS" &
+pause=$!
+wait "$pause"
+pause=""
+"#
+        )
+    }
 }
-fn resolver_brownout_script(
-    scripts_dir: &Path,
-    log_path: &Path,
-    options: &ChaosKitOptions,
-) -> String {
-    format!(
-        "#!/usr/bin/env bash
+/// The drills by the name of their scenario.
+fn drills(options: &ChaosKitOptions) -> [Drill; 3] {
+    let ChaosKitOptions {
+        pop_label,
+        gateway_host,
+        resolver_host,
+        ..
+    } = options;
+    [
+        Drill {
+            scenario: "prefix-withdrawal",
+            settings: format!(
+                r#"POP_LABEL="${{POP_LABEL:-{pop_label}}}"
+PREFIX="${{CHAOS_PREFIX:-{DEFAULT_PREFIX}}}"
+BGP_AS="${{CHAOS_BGP_AS:-64512}}""#
+            ),
+            host: "POP_LABEL",
+            hold_seconds: DEFAULT_HOLD_SECONDS,
+            inject: "sudo vtysh -c 'configure terminal' -c 'router bgp $BGP_AS' -c 'no network $PREFIX'",
+            restore: "sudo vtysh -c 'configure terminal' -c 'router bgp $BGP_AS' -c 'network $PREFIX'",
+        },
+        Drill {
+            scenario: "trustless-verifier-failure",
+            settings: format!(
+                r#"GATEWAY_HOST="${{CHAOS_GATEWAY_HOST:-{gateway_host}}}"
+SERVICE="${{CHAOS_VERIFIER_SERVICE:-{DEFAULT_TRUSTLESS_SERVICE}}}""#
+            ),
+            host: "GATEWAY_HOST",
+            hold_seconds: DEFAULT_HOLD_SECONDS,
+            inject: "sudo systemctl stop $SERVICE",
+            restore: "sudo systemctl start $SERVICE",
+        },
+        Drill {
+            scenario: "resolver-brownout",
+            settings: format!(
+                r#"RESOLVER_HOST="${{CHAOS_RESOLVER_HOST:-{resolver_host}}}"
+SERVICE="${{CHAOS_RESOLVER_SERVICE:-{DEFAULT_RESOLVER_SERVICE}}}""#
+            ),
+            host: "RESOLVER_HOST",
+            hold_seconds: RESOLVER_HOLD_SECONDS,
+            inject: "sudo systemctl stop $SERVICE",
+            restore: "sudo systemctl start $SERVICE",
+        },
+    ]
+}
+/// The log is beside the folder of the scripts, wherever they are called from.
+const LOG_EVENT_SCRIPT: &str = r#"#!/usr/bin/env bash
 set -euo pipefail
 
-SCENARIO=\"resolver-brownout\"
-LOG_PATH=\"${{CHAOS_LOG:-{}}}\"
-RESOLVER_HOST=\"${{CHAOS_RESOLVER_HOST:-{}}}\"
-SERVICE=\"${{CHAOS_RESOLVER_SERVICE:-{DEFAULT_RESOLVER_SERVICE}}}\"
-SSH_BIN=\"${{CHAOS_SSH:-ssh}}\"
-HOLD_SECONDS=\"${{CHAOS_HOLD_SECONDS:-90}}\"  # shorter brownout by default
-
-mkdir -p \"$(dirname \"$LOG_PATH\")\"
-touch \"$LOG_PATH\"
-
-log_event() {{
-  local action=\"$1\"
-  local note=\"$2\"
-  local ts_ms=$(( $(date +%s) * 1000 ))
-  printf '{{\"ts_ms\":%s,\"scenario\":\"%s\",\"action\":\"%s\",\"note\":\"%s\"}}\\n' \"$ts_ms\" \"$SCENARIO\" \"$action\" \"$note\" >> \"$LOG_PATH\"
-}}
-
-log_event \"inject\" \"throttling resolver $SERVICE on $RESOLVER_HOST\"
-echo \"[soranet-chaos] Pausing $SERVICE on $RESOLVER_HOST (APPLY=${{APPLY:-0}}, hold=$HOLD_SECONDS seconds)\"
-if [[ \"${{APPLY:-0}}\" == \"1\" ]]; then
-  $SSH_BIN \"$RESOLVER_HOST\" \"sudo systemctl stop $SERVICE\"
-fi
-
-sleep \"$HOLD_SECONDS\"
-
-echo \"[soranet-chaos] Restoring $SERVICE on $RESOLVER_HOST\"
-if [[ \"${{APPLY:-0}}\" == \"1\" ]]; then
-  $SSH_BIN \"$RESOLVER_HOST\" \"sudo systemctl start $SERVICE\"
-fi
-log_event \"recover\" \"restored resolver $SERVICE on $RESOLVER_HOST\"
-
-./{}/log_event.sh \"$SCENARIO\" detect \"capture DNS alert\" || true
-./{}/log_event.sh \"$SCENARIO\" recover \"capture latency recovery\" || true
-",
-        log_path.display(),
-        options.resolver_host,
-        scripts_dir.file_name().unwrap_or_default().to_string_lossy(),
-        scripts_dir.file_name().unwrap_or_default().to_string_lossy(),
-    )
-}
-fn log_event_script(_scripts_dir: &Path, log_path: &Path) -> String {
-    format!(
-        "#!/usr/bin/env bash
-set -euo pipefail
-
-if [[ \"$#\" -lt 2 ]]; then
-  echo \"usage: $0 <scenario> <action> [note]\" 1>&2
+if [[ $# -lt 2 ]]; then
+  echo "usage: $0 <scenario> <action> [note]" 1>&2
   exit 1
 fi
 
-SCENARIO=\"$1\"
-ACTION=\"$2\"
+SCENARIO="$1"
+ACTION="$2"
 shift 2
-NOTE=\"${{*:-}}\"  # optional note
+# The log is JSON, and these characters would need an escape.
+NOTE="$(printf '%s' "$*" | tr '"\\\n\t' "'/  ")"
 
-LOG_PATH=\"${{CHAOS_LOG:-{}}}\"
-mkdir -p \"$(dirname \"$LOG_PATH\")\"
-touch \"$LOG_PATH\"
-
+LOG_PATH="${CHAOS_LOG:-$(cd "$(dirname "$0")/.." && pwd)/chaos_events.ndjson}"
 ts_ms=$(( $(date +%s) * 1000 ))
-printf '{{\"ts_ms\":%s,\"scenario\":\"%s\",\"action\":\"%s\",\"note\":\"%s\"}}\\n' \"$ts_ms\" \"$SCENARIO\" \"$ACTION\" \"$NOTE\" >> \"$LOG_PATH\"
-echo \"[soranet-chaos] recorded $ACTION for $SCENARIO -> $LOG_PATH\"
-",
-        log_path.display()
-    )
-}
+printf '{"ts_ms":%s,"scenario":"%s","action":"%s","note":"%s"}\n' "$ts_ms" "$SCENARIO" "$ACTION" "$NOTE" >> "$LOG_PATH"
+echo "[soranet-chaos] recorded $ACTION for $SCENARIO -> $LOG_PATH"
+"#;
 fn write_script(path: &Path, contents: &str) -> Result<()> {
     let mut file =
         File::create(path).with_context(|| format!("create script {}", path.display()))?;
@@ -605,7 +566,8 @@ fn read_events(log_path: &Path) -> Result<Vec<ChaosEvent>> {
     Ok(events)
 }
 fn first_latency(events: &[ChaosEvent], start: &str, end: &str) -> Option<u64> {
-    let start_ts = events.iter().find(|event| event.action == start)?.ts_ms;
+    // A repeated drill replaces the earlier one.
+    let start_ts = events.iter().rfind(|event| event.action == start)?.ts_ms;
     let end_ts = events
         .iter()
         .find(|event| event.action == end && event.ts_ms >= start_ts)?

@@ -2,10 +2,34 @@
 
 use super::super::test_fixture;
 use super::*;
-use iroha_data_model::{nexus::PrivateSettlementPoolStateV1, privacy::PrivacyRootV1};
+use iroha_data_model::{
+    nexus::{
+        PrivateSettlementBlsSignatureV1, PrivateSettlementMlDsa65SignatureV1,
+        PrivateSettlementPoolStateV1, PrivateSettlementQuorumSignatureV1,
+    },
+    privacy::PrivacyRootV1,
+};
+
+/// Flip one bit of a quorum signature in whichever suite it is.
+fn corrupt_quorum(signature: &mut PrivateSettlementQuorumSignatureV1) {
+    match signature {
+        PrivateSettlementQuorumSignatureV1::BlsNormal(signature) => {
+            let mut bytes = signature.as_bytes().to_vec();
+            bytes[0] ^= 1;
+            *signature =
+                PrivateSettlementBlsSignatureV1::try_from_slice(&bytes).expect("same width");
+        }
+        PrivateSettlementQuorumSignatureV1::MlDsa65(quorum) => {
+            let mut bytes = quorum.signatures[0].as_bytes().to_vec();
+            bytes[0] ^= 1;
+            quorum.signatures[0] =
+                PrivateSettlementMlDsa65SignatureV1::try_from_slice(&bytes).expect("same width");
+        }
+    }
+}
 
 const RECIPIENT: PrivateSettlementReceiveKey<'static> = PrivateSettlementReceiveKey {
-    view: &[0xA1; 32],
+    view: &[0xA1; 64],
     spending: &[0x91; 32],
 };
 
@@ -127,7 +151,7 @@ fn stale_skipped_duplicate_and_reordered_receipts_preserve_the_last_good_scan() 
     let latest = cut::certify(&mut chain, governance, frontier, &history);
     let head = latest.verified();
     let mut forged = first.clone();
-    forged.legs[1].commit.aggregate_signature[0] ^= 1;
+    corrupt_quorum(&mut forged.legs[1].commit.quorum_signature);
     forged.validate_shape().unwrap();
     for updates in [
         vec![],
@@ -280,7 +304,7 @@ fn wrong_receive_keys_and_interrupted_publication_cannot_advance_the_cursor() {
     assert_unchanged(&root, &activated, &before);
     for wrong in [
         PrivateSettlementReceiveKey {
-            view: &[0xB1; 32],
+            view: &[0xB1; 64],
             ..RECIPIENT
         },
         PrivateSettlementReceiveKey {
@@ -356,11 +380,11 @@ fn positive_sponsor_reimbursement_survives_reopen_and_zero_change_stays_unspenda
     );
     let cut = signed.verified();
     let cover = PrivateSettlementReceiveKey {
-        view: &[0xA2; 32],
+        view: &[0xA2; 64],
         spending: &[0x92; 32],
     };
     let sponsor = PrivateSettlementReceiveKey {
-        view: &[0xA3; 32],
+        view: &[0xA3; 64],
         spending: &[0x93; 32],
     };
     let keys = [cover, sponsor];
@@ -442,7 +466,7 @@ fn watched_outputs_require_their_original_reconciliation_before_later_scans() {
     assert_eq!((cursor.height, cursor.spendable), (2, 0));
     // A different receipt for the same intent must not consume a watched key.
     let mut substituted = receipt.clone();
-    substituted.legs[1].commit.aggregate_signature[0] ^= 1;
+    corrupt_quorum(&mut substituted.legs[1].commit.quorum_signature);
     let changed = cut::certify(
         &mut chain,
         governance,

@@ -886,9 +886,11 @@ async fn anchor_admission_funds_a_complete_scan_without_replacing_inherited_limi
     let (mut app, mut chain) = genesis_finality_app();
     chain.commit(Vec::new());
     let view = app.state.view();
+    // Use the same single deadline as the HTTP route for the entire scan.
+    let path = sccp::EVIDENCE_ANCHOR.path().replace("{height}", "1");
     let scan = |owner: &HistoryProducerOwner| {
         let mut completed = 0;
-        let deadline = Instant::now() + Duration::from_secs(30);
+        let deadline = Instant::now() + crate::route_timeout_for_path(&path);
         let result = owner.scope(|| -> Result<(), Box<dyn std::error::Error>> {
             for _ in 0..iroha_data_model::sccp::generation::SCCP_ANCHOR_CHUNK_SIZE_V1 {
                 let original = read_commit_certificate(

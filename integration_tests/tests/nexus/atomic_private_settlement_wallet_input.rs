@@ -18,10 +18,10 @@ pub(super) fn authorize_wallet_leg(
 }
 
 /// Public one-time destination. Neither private key is needed for output construction.
-#[derive(Clone, Copy, norito::Encode, norito::Decode, norito::NoritoSchema)]
+#[derive(Clone, norito::Encode, norito::Decode, norito::NoritoSchema)]
 #[norito_schema(name = "integration_tests::private_onecall::NoteAddress")]
 pub(super) struct NoteAddress {
-    pub(super) view: [u8; 32],
+    pub(super) view: PrivateSettlementRecipientViewKeyV1,
     pub(super) authority: [u8; 32],
 }
 
@@ -326,10 +326,13 @@ pub(super) fn sign_wallet_leg(
     .enumerate()
     {
         let address = match addresses {
-            Some(keys) => keys[index],
+            Some(keys) => keys[index].clone(),
             None => NoteAddress {
                 authority: derive_note_authority_v1(&material(index, b"output-spending-secret"))?,
-                view: ivm_private_recipient_public_key_v1(&material(index, b"output-view-secret"))?,
+                view: ivm_private_hybrid_recipient_public_key_v1(&hybrid_view_secret(
+                    material(index, b"output-view-secret"),
+                    material(index, b"output-view-kem-seed"),
+                ))?,
             },
         };
         let mut opening = note(
@@ -346,7 +349,7 @@ pub(super) fn sign_wallet_leg(
             opening.blinding = leg.redeem_blinding;
             opening.spending_authority = leg.retirement_authority(intent.network_id)?;
         }
-        let view = address.view;
+        let view = address.view.clone();
         let body = PrivateSettlementAuditViewKeyAuthorizationBodyV1::from_output(
             intent.network_id,
             intent.bundle_id,
@@ -357,7 +360,7 @@ pub(super) fn sign_wallet_leg(
             &payer,
             intent.sponsor(),
             index,
-            view,
+            view.clone(),
             &opening,
         )?;
         outputs.push(PrivateSettlementAuditOutputV1 {
@@ -373,6 +376,7 @@ pub(super) fn sign_wallet_leg(
             ),
             encryption_opening: PrivateSettlementAuditEncryptionOpeningV1 {
                 ephemeral_secret: material(index, b"output-ephemeral-secret"),
+                ml_kem_seed: material(index, b"output-ml-kem-seed"),
             },
             note: opening,
         });

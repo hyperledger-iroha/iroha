@@ -151,6 +151,10 @@ pub use self::signature::bls::{
 /// (`specs/sumeragi_pq_finality.md` §4.2): deterministic FIPS 204 signing over the same
 /// allowlisted preimages as [`bls::consensus`], under the context `"sumeragi/consensus"`.
 pub use self::signature::mldsa_consensus;
+#[cfg(feature = "pqc")]
+/// ML-DSA-65 signatures of private-settlement committee members: deterministic FIPS 204
+/// signing over settlement purpose domains, under the context `"iroha/private-settlement"`.
+pub use self::signature::mldsa_settlement;
 pub use blake2;
 mod prepared_decode;
 pub use prepared_decode::{
@@ -201,7 +205,7 @@ pub use hash::*;
 pub use hybrid::{
     DerivedSecret as HybridDerivedSecret, HybridError, HybridKemCiphertext, HybridKeyPair,
     HybridPublicKey, HybridSecretKey, HybridSuite, decapsulate as hybrid_decapsulate,
-    encapsulate as hybrid_encapsulate,
+    encapsulate as hybrid_encapsulate, encapsulate_from_opening as hybrid_encapsulate_from_opening,
 };
 use iroha_primitives::const_vec::ConstVec;
 use iroha_schema::{Declaration, IntoSchema, MetaMap, Metadata, NamedFieldsMeta, TypeId};

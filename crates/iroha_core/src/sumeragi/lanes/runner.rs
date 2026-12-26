@@ -1,7 +1,7 @@
 //! The node's lane instances (`specs/sumeragi_lanes.md` §4.1): one driver per lane incarnation,
-//! as a member when the node's key is in the pinned committee and as an observer otherwise. An
-//! instance starts once the global chain has applied its `active_from` height and stops after
-//! the global chain retires it.
+//! as a member when the node enables signing and its key is in the pinned committee, and as an
+//! observer otherwise. An instance starts once the global chain has applied its `active_from`
+//! height and stops after the global chain retires it.
 //!
 //! Every instance shares the node's transport, ingress (frames carry their instance id), safety
 //! record store, key and driver limits with the global instance; its blocks go to the lane
@@ -23,7 +23,7 @@ use std::{
     time::Duration,
 };
 
-use iroha_config::parameters::actual::SumeragiLocalOverrides;
+use iroha_config::parameters::actual::{NodeRole, SumeragiLocalOverrides};
 use iroha_crypto::KeyPair;
 use iroha_data_model::{
     NetworkId,
@@ -82,6 +82,8 @@ impl Net for SharedNet {
 
 /// What lane instances share with the node's global instance.
 pub struct LaneRunnerInputs {
+    /// The node's local signing policy, applying to every lane incarnation.
+    pub role: NodeRole,
     /// The node's state.
     pub state: Arc<State>,
     /// The transaction queue.

@@ -294,6 +294,9 @@ def test_trace_measurement_p95_uses_every_measurement_request_and_no_warmup():
     [
         (lambda t: t.update(schema="iroha.sumeragi.other"), "not a scaling"),
         (lambda t: t.update(variant="four_lane"), "another pair"),
+        (lambda t: t.update(pair_index=True), "trace pair"),
+        (lambda t: t["transactions"][0].update(sequence=True), "trace sequence"),
+        (lambda t: t["transactions"][0].update(submission_lag_ns=0.0), "submission lag"),
         (lambda t: t.update(seed="cd" * 32), "another pair"),
         (lambda t: t["transactions"].pop(), "rows"),
         (lambda t: t["transactions"].reverse(), "order"),
@@ -1122,7 +1125,24 @@ def write_finished_run(out: Path, plan_options, one_latency, four_latency, four_
         journal.append({"event": "resource_request", "kind": "finish", **finish})
         journal.append({"event": "resource_collection_finished", **finish, "end_offset_ns": end + timeout - 1,
                         "sampling": sampling})
-        journal.append({"event": "collection_finished", "passed": True})
+        selector = hashlib.sha256(f"scaling-account-offset-v1:{trace['seed']}".encode()).digest()
+        first = int.from_bytes(selector[:8], "little") % plan_options.accounts
+        for row in trace["transactions"]:
+            journal.append({
+                "event": "request_final",
+                "plan": {
+                    "cohort": row["cohort"], "sequence": row["sequence"], "logical_id": row["logical_id"],
+                    "scheduled_offset_ns": row["scheduled_offset_ns"],
+                    "account_index": (first + row["sequence"] - 1) % plan_options.accounts,
+                },
+                "hash": row["hash"], "offer_offset_ns": row["offer_offset_ns"],
+                "acknowledgment_offset_ns": row["acknowledgment"]["offset_ns"],
+                "applied_offset_ns": row["applied"]["offset_ns"], "block_height": row["applied"]["block_height"],
+                "local_applied_offset_ns": row["offer_offset_ns"] + 1,
+                "local_block_height": row["applied"]["block_height"],
+                "status_attempts": 2, "local_status_attempts": 1, "submission_finished": True, "failure": None,
+            })
+        journal.append({"event": "collection_finished", "passed": True, "failure": None})
         (directory / "journal.jsonl").write_text("".join(json.dumps(event) + "\n" for event in journal))
         invocation = hashlib.sha256(f"{pair}:{variant}".encode()).hexdigest()
         receipt = {"invocation_id": invocation, "pair_index": pair, "variant": variant, "seed": trace["seed"]}
@@ -1192,6 +1212,71 @@ def rewrite_journal_receipt(directory, events):
     (directory / "run.json").write_text(json.dumps(record))
 
 
+@pytest.mark.parametrize("change", [
+    "missing", "duplicate", "reordered", "other_account", "no_plan", "boolean_sequence", "other_hash",
+    "wrong_offer", "wrong_ack", "wrong_applied", "wrong_height", "wrong_local_height", "before_offer",
+    "warmup_deadline", "late_local", "no_local", "no_global_poll", "no_local_poll", "failed", "unfinished",
+    "after_close", "early_result", "missing_close", "failed_collection",
+])
+def test_analyze_binds_each_final_request_to_the_matched_trace(tmp_path, change):
+    plan = options()
+    write_finished_run(tmp_path, plan, 20 * NS, 20 * NS)
+    directory = gate.run_directory(tmp_path, 1, "four_lane")
+    events = [json.loads(line) for line in (directory / "journal.jsonl").read_bytes().splitlines()]
+    first = next(i for i, event in enumerate(events) if event["event"] == "request_final")
+    warmup = events[first]
+    if change == "missing":
+        del events[-2]
+    elif change == "missing_close":
+        events.pop()
+    elif change == "after_close":
+        events.append(events[-1])
+    elif change == "early_result":
+        events.insert(1, events.pop(first))
+    elif change == "failed_collection":
+        events[-1]["failure"] = "observation failed"
+    elif change == "duplicate":
+        events.insert(-1, events[-2])
+    elif change == "reordered":
+        events[-2], events[-3] = events[-3], events[-2]
+    elif change == "other_account":
+        warmup["plan"]["account_index"] = (warmup["plan"]["account_index"] + 1) % plan.accounts
+    elif change == "boolean_sequence":
+        warmup["plan"]["sequence"] = True
+    elif change == "late_local":
+        events[-2]["local_applied_offset_ns"] = plan.measurement_ns + plan.drain_ns + 1
+    else:
+        field, value = {
+            "no_plan": ("plan", None), "other_hash": ("hash", events[-2]["hash"]),
+            "wrong_offer": ("offer_offset_ns", warmup["offer_offset_ns"] + 1),
+            "wrong_ack": ("acknowledgment_offset_ns", warmup["acknowledgment_offset_ns"] + 1),
+            "wrong_applied": ("applied_offset_ns", warmup["applied_offset_ns"] + 1),
+            "wrong_height": ("block_height", 99), "wrong_local_height": ("local_block_height", 99),
+            "before_offer": ("local_applied_offset_ns", warmup["offer_offset_ns"]),
+            "warmup_deadline": ("local_applied_offset_ns", 0), "no_local": ("local_applied_offset_ns", None),
+            "no_global_poll": ("status_attempts", 0), "no_local_poll": ("local_status_attempts", True),
+            "failed": ("failure", "observation failed"), "unfinished": ("submission_finished", 1),
+        }[change]
+        warmup[field] = value
+    rewrite_journal_receipt(directory, events)
+    assert gate.main(["--analyze", str(tmp_path)]) == gate.EXIT_FAIL
+    verdict = json.loads((tmp_path / "verdict.json").read_text())
+    assert not verdict["criteria"]["runs_complete"]
+    assert verdict["p95_latency_ratio"] is None
+
+
+def test_analyze_accepts_local_settlement_at_each_last_allowed_offset(tmp_path):
+    plan = options()
+    write_finished_run(tmp_path, plan, 20 * NS, 20 * NS)
+    directory = gate.run_directory(tmp_path, 1, "four_lane")
+    events = [json.loads(line) for line in (directory / "journal.jsonl").read_bytes().splitlines()]
+    finals = [event for event in events if event["event"] == "request_final"]
+    finals[0]["local_applied_offset_ns"] = -1
+    finals[-1]["local_applied_offset_ns"] = plan.measurement_ns + plan.drain_ns
+    rewrite_journal_receipt(directory, events)
+    assert gate.main(["--analyze", str(tmp_path)]) == gate.EXIT_OK
+
+
 @pytest.mark.parametrize(("field", "replacement"), [
     ("account_selection", "round_robin"), ("max_effects_per_account", 2048),
     ("submission_lag_bound_ns", 12_500_001), ("preparation_lookahead", 255),
@@ -1225,7 +1310,7 @@ def test_analyze_rejects_receipted_but_unmatched_or_incomplete_journal(tmp_path,
     if change == "account_order":
         events[0]["accounts"].reverse()
     elif change == "early_finish":
-        events[-2]["sequence"] -= 1
+        next(event for event in events if event["event"] == "resource_collection_finished")["sequence"] -= 1
     elif change == "missing_sample":
         del events[3]
     else:
@@ -1246,7 +1331,7 @@ def test_analysis_replays_the_collectors_resource_clock(tmp_path, change):
     directory = gate.run_directory(tmp_path, 1, "four_lane")
     events = [json.loads(line) for line in (directory / "journal.jsonl").read_bytes().splitlines()]
     request, sample = events[4:6]
-    endpoint, finish, finished = events[-4:-1]
+    endpoint, finish, finished = [e for e in events if e["event"].startswith("resource_")][-3:]
     if change == "preflight_plan":
         events[1]["sampling"]["response_deadline_ns"] += 1
     elif change == "finish_plan":

@@ -3,8 +3,9 @@
 
 Requires Python 3.11+ and the repository fixtures, without environment variables
 or third-party packages. This read-only diagnostic keeps conditional source
-bounds separate from a full physical certificate. --require-complete fails
-while any required evidence is missing. Run --help for options.
+bounds separate from a full physical certificate. --workers DIR adds the finished
+canonical workers and the evidence of their runs. --require-complete fails while
+any obligation that they must discharge is open, and always without them.
 """
 
 from __future__ import annotations
@@ -27,9 +28,6 @@ OPEN_TERMS = (
 RUST_REVISION = "58cf8f9c35b355199727627d07ae34a4e2846d67"
 # Updating this pin requires reviewing the symbolic schedules against the new
 # implementation, not merely accepting changed hashes.
-# See docs/validation/parliament_ballot_resource_bindings_20261221. The field
-# multiplier still takes one carry-less product per ordered pair of limbs.
-# clmul64_calls_upper_bound counts those logical products on both paths.
 REVIEWED_RUST_SOURCE_SHA256 = "a1d8cbdbd08dcf952c7c6d7652288127dd88b89b6d517913b6a796ac74a6c4dd"
 SOURCE_DIRECTORIES = ("crates/iroha_zkp_vole/src", "crates/iroha_parliament_ballot_proof/src", "vendor/aes/src")
 SOURCE_MANIFESTS = ("Cargo.toml", "rust-toolchain.toml", "vendor/aes/Cargo.toml",
@@ -38,12 +36,7 @@ SOURCE_MANIFESTS = ("Cargo.toml", "rust-toolchain.toml", "vendor/aes/Cargo.toml"
 # including the vendored aes package, are pinned as resolved. Other workspace
 # members can change Cargo.lock freely.
 LOCKED_ROOTS = ("iroha_parliament_ballot_proof", "iroha_zkp_vole")
-PROVIDER_LAYOUT_RECEIPT = Path(
-    "docs/validation/parliament_ballot_resource_accounting_20261104/provider-layout.json"
-)
-REVIEWED_PROVIDER_LAYOUT_SHA256 = "3483a68bc29109f62a05dd266d10db36e026f63c258bb02ebfca72b55d4ec42c"
-# Rust 1.99.1 runtime allocation review and fresh eight-target/mode provider
-# probes are retained beside PROVIDER_LAYOUT_RECEIPT. Formulas are unchanged.
+# Allocation functions of Rust 1.99.1, reviewed for the growth rule below.
 # Requested Layout sizes do not include malloc rounding or internal storage.
 ALLOC_SOURCE_SHA256 = {
     "raw_vec/mod.rs": "cda0e96514e65a55b8ed559b02b7bc5f2dcb7854695a501ac0b03b0eeab0361c",
@@ -155,27 +148,13 @@ def table_inventory(repo: Path, row: str) -> dict:
             "canonical_words": 5 + sum(map(len, arrays.values())), "matrices": matrices}
 
 
-def relation_operations(role: str, seats: int = 3) -> dict[str, int]:
-    """Bound the actual evaluator schedule, including degree alignment.
-
-    P is the list's bit weight and Z its nonempty bit columns. We use safe
-    P<=1024*S and Z<=1024; these maxima need not be jointly realizable by a
-    valid sorted distinct list. Constraint lifting/hash is counted separately.
-    """
-    if not 3 <= seats <= 1000:
-        raise ValueError("seats must be in 3..=1000")
-    if role == "registration":
-        return {"constraint_system_additions": 340780, "multiplications": 75136,
-                "degree_alignment_multiplications": 192044, "witness_fetches": 35968,
-                "constraints": 36736, "public_list_bit_tests": 0,
-                "public_bit_constructions": 2 * 1216 + 75136 + 2 * 86 + 1536}
-    if role != "vote":
-        raise ValueError("invalid role")
-    return {"constraint_system_additions": 512005 + seats + 1024 * seats,
-            "multiplications": 113024 + seats, "degree_alignment_multiplications": 288840 + 1024,
-            "witness_fetches": 54016 + 2 * seats, "constraints": 55427,
-            "public_list_bit_tests": 1024 * seats,
-            "public_bit_constructions": 3 * 1216 + 112960 + 3 * 86 + 1536 + 3}
+def field_products():
+    """The exact evaluator, imported late because other models execute this file alone."""
+    if __package__ == "scripts":
+        from . import parliament_ballot_field_products as products
+    else:
+        import parliament_ballot_field_products as products
+    return products
 
 
 def backend_schedule(row: str, role: str, seats: int, tables: dict) -> dict:
@@ -188,15 +167,14 @@ def backend_schedule(row: str, role: str, seats: int, tables: dict) -> dict:
     leaves = sum(1 << depth for depth in depths)
     revealed = leaves - tau
     width = (ell + 10 * max(depths) + 7) // 8
-    relation = relation_operations(role, seats)
+    products = field_products()
+    phases = products.verification(row, role, seats)
+    evaluator = products.relation(role, seats)
+    if evaluator.constraints != constraints:
+        raise ValueError("relation emits another number of constraints")
     # Every internal GGM node is an upper bound; hidden paths are skipped.
     internal = leaves - 1
     matrix = tables["matrices"]
-    full = (revealed + 4 * (ell + 6) + 8 + 7 + 2 * ell + constraints + 14
-            + relation["multiplications"] + relation["degree_alignment_multiplications"]
-            + relation["constraints"])
-    additions = (5 * (ell + 6) + 12 + 2 * ell + 2 * constraints + 14
-                 + relation["constraint_system_additions"] + relation["witness_fetches"])
     # Input lengths include the 77-byte prefix and one domain byte. H5 is
     # two permutations here, despite squeezing only two bytes.
     hashes = {
@@ -214,21 +192,14 @@ def backend_schedule(row: str, role: str, seats: int, tables: dict) -> dict:
                      "keccak_f1600": sum(sponge_permutations(x, y) for x, y in parts)}
               for name, parts in hashes.items()}
     return {
-        "arithmetic": {"gf256_full_multiply_upper_bound": full,
-                       "gf256_mul_u64": ell + 6 + constraints,
-                       "gf256_mul_bit": ell + relation["witness_fetches"] + relation["public_bit_constructions"],
-                       "gf256_add_upper_bound": additions,
-                       "gf256_times_gf768": revealed, "gf768_add": revealed,
-                       "affine_check_byte_xors": 16 * revealed,
-                       "clmul64_calls_upper_bound": 16 * full + 4 * (ell + 6 + constraints) + 48 * revealed},
-        "prg": {"aes256_provider_constructions_upper_bound": internal + 2 * revealed,
-                "aes256_box_allocations_upper_bound": internal + 2 * revealed,
+        "arithmetic": {"vector_clmul64_calls_upper_bound": products.word_products(phases),
+                       "scalar_clmul64_calls_upper_bound": products.scalar_word_products(phases)},
+        "prg": {"aes256_keys_upper_bound": internal + 2 * revealed,
                 "aes256_input_blocks_upper_bound": 4 * internal + revealed * (9 + (width + 15) // 16),
-                "encrypt_slice_calls_upper_bound": internal + revealed * (2 + (width + 127) // 128),
-                "expanded_output_bytes_upper_bound": 64 * internal + revealed * (144 + width),
-                "simultaneously_live_provider_boxes": 1},
+                "expanded_output_bytes_upper_bound": 64 * internal + revealed * (144 + width)},
         "sponges": sponge,
-        "relation": relation,
+        "relation": {"additions": evaluator.count["add"], "public_bit_additions": evaluator.count["bit"],
+                     "constraints": evaluator.constraints},
         "bounded_loops": {
             "decode_challenge_bit_tests": 2 * 256,
             "mark_hidden_parent_visits": 2 * (leaves - 1),
@@ -237,8 +208,6 @@ def backend_schedule(row: str, role: str, seats: int, tables: dict) -> dict:
             "leaf_hash_slots": leaves,
             "opening_padding_byte_tests_upper_bound": 2 * opening * 32,
             "conversion_leaf_visits": leaves,
-            "conversion_fold_byte_xors": 2 * revealed * width,
-            "conversion_stack_copy_bytes": revealed * width,
             "correction_byte_xors_upper_bound": (delta - depths[0]) * (ell // 8),
             "fold_mask_read_windows": 10 * delta,
             "fold_mask_read_window_byte_tests": 30 * delta,
@@ -246,14 +215,12 @@ def backend_schedule(row: str, role: str, seats: int, tables: dict) -> dict:
             "fold_mask_or_windows": 10 * tau,
             "gate_spread_bit_updates": 10 * gates,
             "gate_correction_word_and_xors": 10 * ((gates + 63) // 64),
-            "matrix_column_tests": gates * delta + 256 * delta,
-            "matrix_column_byte_xors_fixed_tables": 32 * matrix["G"]["set_bits"] + width * matrix["W_CRT"]["set_bits"],
-            "matrix_column_byte_xors_all_bits_bound": 32 * gates * delta + width * 256 * delta,
+            "matrix_column_tests": gates * delta,
+            "matrix_column_byte_xors_fixed_table": 32 * matrix["G"]["set_bits"],
             "matrix_vector_word_and_xors": 256 * 4 + gates * 4 + 10 * (256 * 4 + 256 * ((gates + 63) // 64)),
             "matrix_vector_word_parities": 256 + gates + 10 * (256 + 256),
             "matrix_vector_output_bit_updates": 256 + gates + 10 * (256 + 256),
             "mask_tag_word_xors": 10 * 4,
-            "transpose_bit_updates": ell * 256,
             "final_challenge_byte_comparisons_upper_bound": 32,
         },
     }
@@ -295,9 +262,8 @@ def statement_schedule(role: str, seats: int, tables: dict, cold: bool) -> dict:
 def allocation_schedule(row: str, role: str, seats: int, tables: dict) -> dict:
     """Conservative live requested allocations for cold standalone decoding.
 
-    Assumes 64-bit usize, Key<Gf256> size 40 and Tree size at most 24. Provider
-    Box storage remains an explicit additive symbol: no repr(Rust)/provider
-    layout, allocator-internal memory, stack or process bound is inferred.
+    Assumes 64-bit usize, Key<Gf256> size 40 and Tree size at most 24. No
+    allocator-internal memory, stack or process bound is inferred.
     """
     tau, grind, _, gates = ROWS[row]
     ell, _ = ROLES[role]
@@ -339,13 +305,11 @@ def allocation_schedule(row: str, role: str, seats: int, tables: dict) -> dict:
         "raw_proof_decode": {"buffers": {"retained_statement_and_public": base, "hidden": hidden, "marks": nodes}},
         "bavc_reconstruct": {"buffers": {"retained_statement_and_public": base, "tree_metadata": tree_metadata,
                                          "hidden": hidden, "marks": nodes, "keys": nodes * 32,
-                                         "seeds": leaves * 32, "commitment": 64, "return_metadata": bavc_return_metadata},
-                             "provider_boxes": 1},
+                                         "seeds": leaves * 32, "commitment": 64, "return_metadata": bavc_return_metadata}},
         "vole_conversion": {"buffers": {"retained_statement_and_public": base, "tree_metadata": tree_metadata,
                                         "hidden": hidden, "bavc_return_metadata": bavc_return_metadata,
                                         "seeds": leaves * 32, "commitment_and_copy": 128, "selector": 32,
-                                        "columns": delta * width, "shares": 320, "fold_scratch": (depth + 1) * width},
-                            "provider_boxes": 1},
+                                        "columns": delta * width, "shares": 320, "fold_scratch": (depth + 2) * width}},
         "gate_labels": {"buffers": {"retained_statement_and_public": base, "tree_metadata": tree_metadata,
                                      "hidden": hidden, "selector": 32, "shares": 320, "commitment": 64,
                                      "delta_words_and_bytes": 64, "columns": delta * width,
@@ -353,64 +317,30 @@ def allocation_schedule(row: str, role: str, seats: int, tables: dict) -> dict:
         "mask_tags": {"buffers": {"retained_statement_and_public": base, "persistent_vole": persistent_vole,
                                    "columns": delta * width, "mask_tags": 320, "two_mask_products": 64}},
         "lift_columns": {"buffers": {"retained_statement_and_public": base, "persistent_vole": persistent_vole,
-                                      "mask_tags": 320, "columns": delta * width, "lifted": 256 * width}},
-        "transpose_rows": {"buffers": {"retained_statement_and_public": base, "persistent_vole": persistent_vole,
-                                       "mask_tags": 320, "lifted": 256 * width, "rows": 32 * ell}},
+                                      "mask_tags": 320, "columns": delta * width, "rows": 32 * ell,
+                                      "partial_sums": 8 * 16 * 64 + 256 * 64}},
         "transcript_and_relation": {"buffers": {"retained_statement_and_public": base, "reconstruction": reconstructed,
                                                 "challenge_1_and_2": 264 + 104, "decoded_masks": 320,
                                                 "relation_scratch": 3840 * 40 + 1600 * 8,
                                                 "selector_products": 40 * seats if role == "vote" else 0,
+                                                "multiplexer": (1024 + 256) * 40 if role == "vote" else 0,
                                                 "serialized_d_tilde": 128, "coefficients_with_realloc": 256}},
     }
     for phase in phases.values():
-        phase["requested_bytes_excluding_provider"] = sum(phase["buffers"].values())
-        phase.setdefault("provider_boxes", 0)
+        phase["requested_bytes"] = sum(phase["buffers"].values())
     # Counting some disjoint small temporaries together makes this an upper
     # bound, not a claim that all buffers in a phase reach their maxima at once.
-    maximum = max(phase["requested_bytes_excluding_provider"] for phase in phases.values())
+    maximum = max(phase["requested_bytes"] for phase in phases.values())
     record_bytes = 8 + sum(proof_layout(row, role).values()) + (
         encoding_inventory(seats)["registration_test_statement_max"] if role == "registration"
         else encoding_inventory(seats)["vote_test_statement"])
     return {"phases": phases, "frame_allocation": frame,
             "profile_disjoint_subphases": {"crt_and_serialization_with_realloc": crt_peak,
                                            "descriptor_parameters_dimensions_and_frame": descriptor_peak},
-            "verifier_requested_bytes_upper_bound_excluding_provider": maximum,
-            "provider_bytes_additive_symbol": "size_of::<selected AES256 provider>() (at most one live Box)",
+            "verifier_requested_bytes_upper_bound": maximum,
             "canonical_exact_capacity_record_bytes_optional": record_bytes,
-            "with_exact_capacity_record_excluding_provider": maximum + record_bytes,
+            "with_exact_capacity_record": maximum + record_bytes,
             "process_or_stack_bound": False}
-
-
-def provider_layout_inventory(repo: Path) -> dict:
-    """Check the separate compile-only provider-size receipt and retained IR."""
-    path = PROVIDER_LAYOUT_RECEIPT
-    encoded = (repo / path).read_bytes()
-    if hashlib.sha256(encoded).hexdigest() != REVIEWED_PROVIDER_LAYOUT_SHA256:
-        raise ValueError("provider layout receipt changed; review fresh compiler evidence")
-    data = json.loads(encoded)
-    for name, digest in data["source_sha256"].items():
-        if hashlib.sha256((repo / name).read_bytes()).hexdigest() != digest:
-            raise ValueError(f"provider layout source changed: {name}")
-    seen = set()
-    for target in data["targets"]:
-        key = (target["target"], target["mode"])
-        if key in seen:
-            raise ValueError("duplicate provider target")
-        seen.add(key)
-        ir = (repo / path.parent / target["llvm_ir_file"]).read_bytes()
-        if hashlib.sha256(ir).hexdigest() != target["llvm_ir_sha256"]:
-            raise ValueError("provider IR changed")
-        expected = {"SOFT_SIZE": 960, "AUTO_SIZE": 960, "SOFT_ALIGN": 8,
-                    "AUTO_ALIGN": 8 if target["mode"] == "portable" else 16}
-        for name, size in expected.items():
-            matches = re.findall(rf"@B6_{name} = [^\n]*constant \[(\d+) x i8\]", ir.decode())
-            if len(matches) != 1 or int(matches[0]) != target["bytes"].get(name) or int(matches[0]) != size:
-                raise ValueError("provider size does not match reviewed layout")
-    expected = {(target, mode) for target in ("aarch64-apple-darwin", "aarch64-apple-ios", "aarch64-linux-android", "x86_64-unknown-linux-musl") for mode in ("portable", "accel")}
-    if seen != expected or data["maximum_simultaneous_verifier_provider_boxes"] != 1:
-        raise ValueError("incomplete provider receipt")
-    return {"receipt": str(path), "sha256": hashlib.sha256((repo / path).read_bytes()).hexdigest(),
-            "bytes_per_box": 960, "targets_and_modes": sorted(seen), "compile_only": True}
 
 
 def standalone_case(repo: Path, row: str, role: str, seats: int, tables: dict) -> dict:
@@ -500,16 +430,9 @@ def standalone_inventory(repo: Path) -> dict:
     sources = reviewed_source_inventory(repo)
     # Publish only what the aggregate binds. Unrelated lock edits keep the report identical.
     del sources["files"]["Cargo.lock"]
-    provider = provider_layout_inventory(repo)
     tables = {row: table_inventory(repo, row) for row in ROWS}
     cases = [standalone_case(repo, row, role, seats, tables[row])
              for row in ROWS for role in ROLES for seats in ((3,) if role == "registration" else (3, 500, 1000))]
-    for case in cases:
-        allocation = case["allocation"]
-        maximum = max(phase["requested_bytes_excluding_provider"] + 960 * phase["provider_boxes"]
-                      for phase in allocation["phases"].values())
-        allocation["provider_specialized_requested_bytes_upper_bound"] = maximum
-        allocation["provider_specialized_with_exact_capacity_record"] = maximum + allocation["canonical_exact_capacity_record_bytes_optional"]
     return {
         "scope": "cold bounded TEST_RECORD decode followed by ordinary standalone verify; ordinary prelude also reported",
         "complete_production_certificate": False,
@@ -521,14 +444,14 @@ def standalone_inventory(repo: Path) -> dict:
             "64-bit usize; Key<Gf256> size 40 and Tree size at most 24 are explicit layout assumptions",
             "Input slices already exist; arbitrary caller spare capacity is excluded",
             "Optional owned record total assumes an allocation with exactly the canonical record length",
-            "Requested allocation sizes only; one AES256 provider Box is an additional symbolic term",
+            "Requested allocation sizes only; cipher state is on the stack",
             "Allocator metadata/rounding/internal temporary storage, stack, compiler spills, globals, code and concurrency excluded",
-            "Abstract source operations remain separate; AES provider internal batching/key schedule costs are not equal to block counts",
+            "Abstract source operations remain separate; key schedule and batching costs of a cipher are not equal to block counts",
             "Primitive arithmetic/hash/loop counts do not include compiler instructions or price allocator/system calls",
         ],
         "rust_alloc": {"revision": RUST_REVISION, "source_sha256": ALLOC_SOURCE_SHA256,
                        "url_prefix": f"https://github.com/rust-lang/rust/blob/{RUST_REVISION}/library/alloc/src/"},
-        "sources": sources, "provider_layout": provider, "tables": tables, "cases": cases,
+        "sources": sources, "tables": tables, "cases": cases,
     }
 
 
@@ -551,8 +474,8 @@ def proof_layout(row: str, role: str) -> dict[str, int]:
         "u_tilde": 128,
         "masked_witness": witness // 8,
         "coefficients": 6 * 32,
-        "challenge": 32,
         "opening": tau * 112 + opening * 32,
+        "challenge": 32,
         "iv_pre": 16,
         "salt": 32,
         "counter": 4,
@@ -584,7 +507,7 @@ def encoding_inventory(seats: int) -> dict[str, int]:
 def work_components(row: str, role: str) -> dict[str, int]:
     """Bound selected source loops; these components are not a total charge."""
     tau, grind, _, multiplications = ROWS[row]
-    witness, constraints = ROLES[role]
+    witness, _ = ROLES[role]
     delta = 256 - grind
     short, long_count = divmod(delta, tau)
     depth = short + 1
@@ -596,18 +519,10 @@ def work_components(row: str, role: str) -> dict[str, int]:
         "ggm_nodes": 2 * leaves - 1,
         "small_vole_max_depth": depth,
         "column_bytes": width,
-        # fold() performs two width-byte XORs for each binary-tree merge,
-        # including the zero hidden slot. Sum_i (N_i - 1) = leaves - tau.
-        "conversion_fold_byte_xors": 2 * (leaves - tau) * width,
-        "conversion_scratch_payload_max": (depth + 1) * width,
+        "conversion_scratch_payload_max": (depth + 2) * width,
         "aes_blocks_conservative": 4 * (leaves - 1) + (leaves - tau) * (9 + (witness + 10 * depth + 127) // 128),
-        # These mix full GF(2^256) products and scalar mul_u64 operations;
-        # neither counter is a count of equally costly full-field products.
-        "volehash_mixed_field_products": 5 * (witness + 6) + 4,
-        "zkhash_mixed_field_products": 2 * constraints + 2,
         "backend_shake_calls_including_mu": multiplications + tau + 7,
         "raw_column_payload": delta * width,
-        "lifted_column_payload": 256 * width,
         "lifted_row_payload": 32 * witness,
     }
 
@@ -655,20 +570,19 @@ def production_inventory(repo: Path) -> dict:
             if typed["norito_enc_bytes"] != [reg["account_frame_bytes"], reg["body_context_frame_bytes"],
                                               *reg["opaque_frames_bytes"].values()]:
                 raise ValueError("registration schedule disagrees with wire inventory")
-    pending = {(row, role, mode) for row, role in expected for mode in (False, True)}
-    for case in storage["cases"]:
-        row, role, mode = case["row"], case["role"], case["accel"]
-        if type(mode) is not bool or (row, role, mode) not in pending:
-            raise ValueError("duplicate or unexpected allocation schedule")
-        pending.remove((row, role, mode))
-        prg = cases[row, role]["backend"]["prg"]
-        if (case["with_frontend"]["provider_constructions_upper_bound"] != prg["aes256_box_allocations_upper_bound"]
-                or storage["simultaneous_provider_boxes"] != prg["simultaneously_live_provider_boxes"]):
-            raise ValueError("provider work disagrees with allocation lifetimes")
-    if pending:
-        raise ValueError("missing allocation schedule")
+    if {(case["row"], case["role"]) for case in storage["cases"]} != expected or len(storage["cases"]) != len(expected):
+        raise ValueError("missing or duplicate allocation schedule")
     return {"wire_and_admission": envelope, "registration_and_seal": seals,
             "verifier_schedule": operations, "workspace": storage}
+
+
+def compiled_obligations(workers: Path | None, repo: Path = ROOT) -> dict:
+    """Decide both open terms from finished executables, imported late like the models above."""
+    if __package__ == "scripts":
+        from . import parliament_ballot_worker_obligations as ledger
+    else:
+        import parliament_ballot_worker_obligations as ledger
+    return ledger.evaluate(workers, repo)
 
 
 def report(repo: Path = ROOT) -> dict:
@@ -711,11 +625,15 @@ def report(repo: Path = ROOT) -> dict:
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Print the diagnostic and optionally require the currently missing certificate."""
+    """Print the diagnostic. Only the ledger over finished workers can complete it."""
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--workers", type=Path, help="evidence directory of parliament_ballot_worker_obligations.py")
     parser.add_argument("--require-complete", action="store_true", help="fail until every full-certificate term is established")
     args = parser.parse_args(argv)
     result = report()
+    ledger = compiled_obligations(args.workers)
+    result.update(compiled_obligations=ledger, production_terms_remaining=ledger["terms_remaining"],
+                  complete_certificate=not ledger["terms_remaining"])
     print(json.dumps(result, indent=2, sort_keys=True))
     return int(args.require_complete and not result["complete_certificate"])
 

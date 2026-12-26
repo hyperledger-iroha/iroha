@@ -564,7 +564,10 @@ async fn tls_global_frame_cap_disconnects() {
     // Listener enforces a small global frame cap, dialer uses a generous cap so outbound succeeds.
     let listener_cfg = asymmetric_config(&tls_listen, &public_host, 128 * 1024);
     let client_addr = super::next_addr();
-    let dialer_cfg = asymmetric_config(&client_addr, &client_addr, 512 * 1024);
+    let mut dialer_cfg = asymmetric_config(&client_addr, &client_addr, 512 * 1024);
+    // Keep localhost as the TLS name, but dial only the fixture's bound IPv4 endpoint.
+    // An unbound ::1 can take longer to refuse a Windows connect than the online deadline.
+    dialer_cfg.outbound_dial_allow_cidrs = vec!["127.0.0.1/32".into()];
     let started_listener = NetworkHandle::<BigMsg>::start(
         super::p2p_identity_keys(kp_listener.clone()),
         listener_cfg,

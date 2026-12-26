@@ -255,9 +255,10 @@ Norito snapshot and rejects handshakes while that replay ledger is unavailable.
   (`_sum` divided by `_count`). The relay exports no handshake latency. The
   [soak test](reports/pow_resilience.md) provides calibration data for guard
   throttles.
-- **Quota pressure:** Use `soranet_guard_capacity_report.py` with relay metrics
-  to tune `pow.quotas` cooldowns (`soranet_abuse_remote_cooldowns`,
-  `soranet_handshake_throttled_remote_quota_total`).
+- **Quota pressure:** `soranet_abuse_remote_cooldowns` and
+  `soranet_handshake_throttled_remote_quota_total` show networks under a penalty of
+  `pow.quotas`. `soranet_guard_capacity_report.py` suggests looser limits for circuits
+  and cooldowns only while there are none.
 - **Puzzle alignment:** `soranet_handshake_pow_difficulty` must match the static
   difficulty returned by `/v1/puzzle/config`. Divergence means the issuer and
   relay loaded different configuration and should fail deployment readiness.

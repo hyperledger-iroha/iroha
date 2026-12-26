@@ -1133,6 +1133,15 @@ fn poll_budgets_bound_liteserver_queries() {
             panic!("unexpected {error:?}");
         };
         assert_eq!(failures.len(), 1);
+        assert!(matches!(
+            failures[0].error,
+            LiteClientError::Adnl {
+                stage: Stage::Query,
+                error: AdnlError::Timeout,
+                ..
+            }
+        ));
+        assert!(!client.is_connected());
         assert!(
             healthy.stats.queries().is_empty(),
             "no attempt past the budget"

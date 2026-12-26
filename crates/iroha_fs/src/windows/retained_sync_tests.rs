@@ -7,12 +7,18 @@ use crate::{OwnerDirectory, PrivateDirectory};
 fn wide_path_extends_only_normal_local_drive_names_once() {
     let short = Path::new(r"C:\store");
     assert_eq!(wide_path(short).unwrap(), wide(short.as_os_str()).unwrap());
+    assert_eq!(
+        native_long_path(short).unwrap().as_os_str(),
+        short.as_os_str()
+    );
     let leaf = "界".repeat(245);
     let long = PathBuf::from(r"C:\").join(&leaf);
     let verbatim = PathBuf::from(r"\\?\C:\").join(&leaf);
     let expected = wide(verbatim.as_os_str()).unwrap();
     assert_eq!(wide_path(&long).unwrap(), expected);
     assert_eq!(wide_path(&verbatim).unwrap(), expected);
+    assert_eq!(native_long_path(&long).unwrap(), verbatim);
+    assert_eq!(native_long_path(&verbatim).unwrap(), verbatim);
     for root in [
         r"C:\..\store",
         r"C:\.\store",
@@ -22,6 +28,10 @@ fn wide_path_extends_only_normal_local_drive_names_once() {
         r"\\host\share",
     ] {
         assert!(wide_path(&Path::new(root).join(&leaf)).is_err(), "{root}");
+        assert!(
+            native_long_path(&Path::new(root).join(&leaf)).is_err(),
+            "{root}"
+        );
     }
 }
 

@@ -517,6 +517,13 @@ impl SoranetHandshakeConfig {
                 TicketRevocationInsertStatus::Duplicate => {
                     return Err(ChallengeVerifyError::Replay);
                 }
+                TicketRevocationInsertStatus::Expired
+                    if store_guard.clock_lead(now) > MAX_REPLAY_CLOCK_LEAD =>
+                {
+                    return Err(Self::map_pow_verification_error(
+                        pow::Error::RevocationStore(REPLAY_CLOCK_LEAD.to_owned()),
+                    ));
+                }
                 TicketRevocationInsertStatus::Expired => {
                     let now_secs = now
                         .duration_since(UNIX_EPOCH)
@@ -695,6 +702,13 @@ pub enum ChallengeVerifyError {
     #[error("store_error")]
     RevocationStore(String),
 }
+/// A replay store that is further ahead of the clock than this has seen a wrong clock. Ordinary
+/// corrections of a synchronised clock are smaller.
+const MAX_REPLAY_CLOCK_LEAD: Duration = Duration::from_secs(30);
+/// Names the cause to the operator, because the refused peer is not at fault. The text is also a
+/// metric label, so it must stay constant.
+const REPLAY_CLOCK_LEAD: &str = "the replay store has seen a much later time than the clock shows, \
+     and refuses every peer until then; see \"After a wrong clock\" in specs/p2p.md";
 /// Admission policy snapshot returned alongside minted or verified tickets.
 #[derive(Debug, Clone, Copy)]
 pub struct ChallengeAdmission {

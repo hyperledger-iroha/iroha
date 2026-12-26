@@ -398,8 +398,9 @@ The Sumeragi key policy permits `bls_normal` and `ml-dsa` across deployments.
 Each running committee selects a single suite. A Stock node uses ML-DSA-65
 for both the node identity and the authenticated roster. Build the node and
 wallet from the same reviewed sources. The external SCCP V1 certificate
-format and the separate atomic private settlement protocol require BLS.
-An ML-DSA node withholds the private sidecar store and both sidecar signers.
+format requires BLS. The separate atomic private settlement protocol signs in
+its committee's suite, so an ML-DSA node certifies settlements with ML-DSA-65
+([committee signature suites](../../specs/private_settlement.md#committee-signature-suites)).
 Neither protocol participates in Stock entry, public replay or payout.
 
 ## Queue admission during keyed publication

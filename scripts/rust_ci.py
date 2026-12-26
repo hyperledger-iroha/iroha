@@ -54,6 +54,8 @@ EXECUTION_JOB_GROUPS = {
     "execution-vm": {"ivm", "ivm_abi", "ivm_artifact_admission", "kotodama_lang",
                      "kotodama_surface", "kotodama_toolchain", "kotodama_verify"},
     "execution-kagemusha": {"iroha_kagemusha_proof"},
+    # Also tested with `accel`, which no package of the lane enables.
+    "execution-ballot": {"iroha_parliament_ballot", "iroha_parliament_ballot_proof", "iroha_zkp_vole"},
 }
 
 

@@ -432,15 +432,63 @@ read-only, owner-private regular files. Onboarding prepare/submit similarly
 accepts `--onboarding-token-fd <FD>` instead of `--onboarding-token-file`.
 Do not pass descriptor pseudo-paths through the ordinary file options.
 
-Public node onboarding is deliberately a single future surface:
-`iroha taira join --data-dir <owner-only-directory>`. It will consume the
-published signed bootstrap bundle, generate local keys, and join as a
-permissionless observer with no operator-issued admission token. Validator
-activation is a separate on-chain transition through the existing staking and
-peer lifecycle after the node has synchronized; it does not use a parallel
-off-chain token format. The command and bundle are not shipped yet. The
-disposable four-validator devnet is qualification tooling, not a way to join
-the public testnet.
+### Join public Taira
+
+On Unix, obtain the signed bundle for the existing network and independently
+verify the publisher's Ed25519 public key and genesis-derived network ID.
+Use a new absolute directory outside Git under an owned, non-writable-by-others
+parent. Supply your own reachable P2P endpoint. No wallet, admission token or
+operator signature for the joining node is required.
+
+```sh
+iroha taira join --bundle "$BUNDLE" --trusted-key "$PUBLISHER_PUBLIC_KEY" \
+  --network-id "$NETWORK_ID" --data-dir "$NODE" --public-address "$P2P_HOST:1337"
+iroha3d --sora --config "$NODE/observer.toml"
+```
+
+The default P2P listener is `0.0.0.0:1337` and Torii listens on
+`127.0.0.1:8080`. Use `--listen` and `--torii-port` to customize them.
+Join checks the signature, expiry, genesis, founder proofs and policy,
+replays genesis locally and publishes both configurations together. It prints
+the local peer ID, public `peer_endpoint` and the **genesis** election ceiling. It does not start a
+process, submit a transaction or guarantee a seat. Existing directories are
+never replaced. Keep the three local keys in `$NODE/secrets` private.
+
+1. Verify the observer has synchronized to a recent certified block. Compare
+   its height and block hash with the network. Check the current committed
+   NPoS ceiling, available registration capacity and self-bond requirement.
+2. To participate, stop the observer. Start
+   `iroha3d --sora --config "$NODE/candidate.toml"` on the same data directory.
+   Preserve the installation log and safety records. Do not assert a fresh
+   signing key on a running network.
+3. Use a separate funded account for the [staking commands](#public-lane-staking-commands)
+   below. Use the returned peer ID, `$NODE/secrets/validator.key` and lane 0
+   for `register-candidate`. Registration and self-bond enter the future election
+   pool. The local validator role alone grants no vote.
+4. If selected for a threshold-beacon committee, complete
+   [beacon rotation and custody](../irohad/BEACON_BOOTSTRAP.md#export-rotation-evidence)
+   with the other seats. Exchange `peer_endpoint` values and check each ID
+   against the certified selection. Independently verify the addresses.
+   To dial one another directly, the newcomers can append those contacts
+   to `trusted_peers` in their own `candidate.toml`. Keep the four founder
+   entries and leave `trusted_peers_pop` unchanged. An address grants no vote.
+   **Never point the ceremony's `--key-fd` at the persistent validator key.**
+   The ceremony consumes and truncates that file. For each invocation the
+   supervisor must supply a separate one-use, single-link, mode-`0600` copy
+   of the newline-terminated record.
+5. Stop the candidate. Before activation, install the local
+   `beacon-prepare-custody` output `iroha-global-beacon-partial-signer-v1.norito`
+   as the owner-only `$NODE/secrets/beacon.cred`. Keep `pending-share.bin`
+   separate. Restart with `candidate.toml` on the same data directory.
+   Check the node is synchronized and submit the public `admit-seat.json`
+   using the seat owner's `committee-submit` command before the deadline below.
+   Confirm the certified committee decision and first successor block.
+   The four founders can expand to seven only if the committed ceiling
+   allows seven and all seven seats are ready.
+
+[Bundle production](../../configs/soranexus/taira/README.md#sign-a-public-bootstrap-bundle)
+is a separate, network-wide operation. Publication and public endpoint
+reachability must be verified for the target deployment.
 
 ### Public-lane staking commands
 

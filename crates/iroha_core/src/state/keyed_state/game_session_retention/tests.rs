@@ -137,16 +137,51 @@ fn filename(chain: &CertifiedTestChain, id: Hash, height: u64) -> String {
 
 async fn wait_for_proof(dir: &PrivateDirectory, file: &str) {
     tokio::time::timeout(Duration::from_secs(30), async {
-        while dir
-            .read_optional(file, MAX_STATE_ROWS_FRAME_BYTES_V1)
-            .unwrap()
-            .is_none()
-        {
+        loop {
+            match dir.read_optional(file, MAX_STATE_ROWS_FRAME_BYTES_V1) {
+                Ok(Some(_)) => break,
+                Ok(None) => {}
+                // NTFS can expose the new name before the publisher closes its writer.
+                #[cfg(windows)]
+                Err(error) if error.raw_os_error() == Some(32) => {}
+                Err(error) => panic!("reading published session proof: {error}"),
+            }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     })
     .await
     .expect("session proof publication deadline");
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn proof_poll_waits_for_the_published_file_to_be_readable() {
+    use std::os::windows::fs::OpenOptionsExt as _;
+
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("proofs");
+    let dir = PrivateDirectory::open_or_create(&path).unwrap();
+    dir.write_atomic("proof", b"original", PublishMode::CreateNew)
+        .unwrap();
+    let writer = std::fs::OpenOptions::new()
+        .write(true)
+        .share_mode(0)
+        .open(path.join("proof"))
+        .unwrap();
+    assert_eq!(
+        dir.read_optional("proof", 8).unwrap_err().raw_os_error(),
+        Some(32)
+    );
+    let pending = wait_for_proof(&dir, "proof");
+    tokio::pin!(pending);
+    tokio::select! {
+        biased;
+        () = &mut pending => panic!("proof accepted while its writer was still open"),
+        () = std::future::ready(()) => {}
+    }
+    drop(writer);
+    pending.await;
+    assert_eq!(dir.read("proof", 8).unwrap().as_slice(), b"original");
 }
 
 #[test]

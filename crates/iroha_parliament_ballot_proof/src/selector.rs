@@ -131,7 +131,10 @@ pub fn multiplex<C: ConstraintSystem>(
 mod tests {
     use iroha_zkp_vole::{
         field::Gf256,
-        quicksilver::{Relation, violated_constraints},
+        quicksilver::{
+            DEGREE, MASKS, ProverInputs, Relation, VerifierInputs, prove, verify,
+            violated_constraints,
+        },
     };
 
     use super::*;
@@ -303,13 +306,13 @@ mod tests {
         sum
     }
 
-    /// Emits the difference of the multiplexer and its definition for every output
-    /// bit, then the value itself: the first 1,024 constraints hold for every
-    /// witness and the rest tell the outputs apart.
+    /// Emits the value of the multiplexer for every output bit.
     struct Multiplexer {
         /// Products formed; the list may have more or fewer entries.
         products: usize,
         outputs: usize,
+        /// Whether the values are those of [`multiplex_bit`].
+        by_definition: bool,
     }
 
     impl Relation<Gf256> for Multiplexer {
@@ -320,7 +323,7 @@ mod tests {
         }
 
         fn constraints(&self) -> usize {
-            2 * self.outputs
+            self.outputs
         }
 
         fn emit<C: ConstraintSystem<Field = Gf256>>(&self, list: &Vec<u8>, cs: &mut C) {
@@ -334,10 +337,12 @@ mod tests {
                 .collect();
             // Whatever the output buffer held is replaced.
             let mut selected = vec![cs.one(); self.outputs];
-            multiplex(cs, list, &products, &mut selected);
-            for (t, value) in selected.iter().enumerate() {
-                let constraint = cs.add(*value, multiplex_bit(cs, list, t, &products));
-                cs.constrain(constraint);
+            if self.by_definition {
+                for (t, value) in selected.iter_mut().enumerate() {
+                    *value = multiplex_bit(cs, list, t, &products);
+                }
+            } else {
+                multiplex(cs, list, &products, &mut selected);
             }
             for value in &selected {
                 cs.constrain(*value);
@@ -345,8 +350,12 @@ mod tests {
         }
     }
 
+    /// Under each of the three evaluators. The prover and the verifier hash every
+    /// coefficient of every value lifted by its degree, so equal results mean equal
+    /// values and degrees.
     #[test]
     fn the_multiplexer_is_its_definition_for_every_output_bit_and_list_length() {
+        const ELEMENT: usize = 32;
         let mut state = 0x9e37_79b9_7f4a_7c15_u64;
         let mut bytes = |count: usize| -> Vec<u8> {
             (0..count)
@@ -368,11 +377,19 @@ mod tests {
             (17, 20, COMMITMENT_BITS),
             (1000, 1000, COMMITMENT_BITS),
         ] {
-            let relation = Multiplexer { products, outputs };
+            let case = format!("{entries} entries, {products} products");
+            let [relation, definition] = [false, true].map(|by_definition| Multiplexer {
+                products,
+                outputs,
+                by_definition,
+            });
             let list = bytes(entries * COMMITMENT_BYTES);
             let witness = bytes(128);
-            let violated = violated_constraints::<Gf256, _>(&relation, &list, &witness)
-                .expect("well-formed relation");
+
+            let violated = |relation: &Multiplexer| {
+                violated_constraints::<Gf256, _>(relation, &list, &witness)
+                    .expect("well-formed relation")
+            };
             let expected: Vec<usize> = (0..outputs)
                 .filter(|t| {
                     (0..entries.min(products)).fold(false, |sum, index| {
@@ -384,9 +401,39 @@ mod tests {
                         sum ^ (product && bit_of(&list[index * COMMITMENT_BYTES..], *t))
                     })
                 })
-                .map(|t| 1024 + outputs + t)
+                .map(|t| 1024 + t)
                 .collect();
-            assert_eq!(violated, expected, "{entries} entries, {products} products");
+            assert_eq!(violated(&relation), expected, "{case}");
+            assert_eq!(violated(&definition), expected, "{case}");
+
+            // Tags, keys, masks and challenges need not belong together: the two
+            // relations are compared, not the two sides.
+            let challenge = bytes(3 * ELEMENT + 8);
+            let elements = bytes(1024 * ELEMENT);
+            let (mask_values, mask_tags) = (bytes(MASKS * ELEMENT), bytes(MASKS * ELEMENT));
+            let prover = |relation: &Multiplexer| {
+                let inputs = ProverInputs {
+                    witness: &witness,
+                    tags: &elements,
+                    mask_values: &mask_values,
+                    mask_tags: &mask_tags,
+                };
+                prove::<Gf256, _>(relation, &list, &inputs, &challenge).expect("well formed")
+            };
+            assert_eq!(prover(&relation), prover(&definition), "{case}");
+
+            let (delta, coefficients) = (bytes(ELEMENT), bytes((DEGREE - 1) * ELEMENT));
+            let verifier = |relation: &Multiplexer| {
+                let inputs = VerifierInputs {
+                    masked_witness: &witness,
+                    keys: &elements,
+                    mask_keys: &mask_tags,
+                    delta: &delta,
+                };
+                verify::<Gf256, _>(relation, &list, &inputs, &challenge, &coefficients)
+                    .expect("well formed")
+            };
+            assert_eq!(verifier(&relation), verifier(&definition), "{case}");
         }
     }
 

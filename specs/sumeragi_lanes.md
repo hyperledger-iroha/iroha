@@ -1125,8 +1125,14 @@ The sole writer formats the Norito JSON row in order. A full or closed queue
 or a missed deadline on either side of enqueue prevents submission.
 Reanalysis checks the receipted collector journal against the planned account
 selection, effect limit, submission lag, preparation bounds, concurrency limits
-and polling interval. It follows the journal from preflight through the last
-scheduled drain sample and finish. The recorded ceiling must match the input
+and polling interval. After the last scheduled drain sample and resource
+finish, each scheduled request must have one final journal row in cohort
+order. Its account, input, offer, acknowledgment and global application must
+match the schedule and trace. The peer-local observation must report the same
+applied height after the offer and within the original deadline (strictly
+before measurement for warmup, through the drain endpoint for measurement).
+Only the global observation contributes to measured latency.
+The recorded ceiling must match the input
 slots observed on every validator at preflight and the recorded chain cadence.
 Each sample must
 meet the collector's timing bounds and retain the same four distinct process

@@ -184,6 +184,17 @@ fn copied_journal_cannot_migrate_or_lose_its_signed_original() {
     let other = PrivateDirectory::open_or_create(temp.path().join("other")).unwrap();
     let copy = other.create_child(name).unwrap();
     for file in original.entries(5).unwrap() {
+        #[cfg(windows)]
+        if file == "lock" {
+            // The journal holds a writable, exclusively locked handle. Verify
+            // the exact empty contents through the same metadata access as
+            // Slot::open_under, without releasing custody to read the copy.
+            let lock = original.open_read(&file).unwrap();
+            assert_eq!(lock.metadata().unwrap().len(), 0);
+            copy.write_atomic(&file, &[], PublishMode::CreateNew)
+                .unwrap();
+            continue;
+        }
         let bytes = original.read(&file, 512 * 1024).unwrap();
         copy.write_atomic(&file, &bytes, PublishMode::CreateNew)
             .unwrap();

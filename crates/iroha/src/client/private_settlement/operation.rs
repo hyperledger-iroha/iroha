@@ -31,8 +31,11 @@ const REGISTER: usize = 2;
 const COMMIT: usize = 3;
 const FINALIZE: usize = 4;
 const ABORT: usize = 5;
-// 255 fixed-shape BLS certificates fit well below this original transcript ceiling.
-// The exact maximum-size fixture is the contract; restricted materials never enter it.
+// The workflow contract's round transcript ceiling. 255 fixed-shape BLS certificates fit well
+// below it; restricted materials never enter it. ML-DSA-65 certificates outgrow it far below
+// 255 legs, as they do the receipt ceiling; the maximum-size fixture pins where. The first
+// (availability) round then fails, before anything is registered on chain.
+// TODO: 255 ML-DSA-65 legs need larger workflow, receipt and transaction limits.
 const CERTIFICATE_TRANSCRIPT_BYTES: u32 = 1_048_576;
 // Torii admits a Register only while two inclusion heights remain (`height + 2 <= expiry`)
 // and a Finalize only while one remains (`height + 1 <= expiry`).

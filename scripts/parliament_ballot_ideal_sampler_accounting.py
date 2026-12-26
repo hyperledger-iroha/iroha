@@ -15,6 +15,7 @@ from pathlib import Path
 import types
 
 MODEL = "scripts/check_parliament_ballot_resource_accounting.py"
+PRODUCTS = "scripts/parliament_ballot_field_products.py"  # Imported by the model.
 # Reviewed current logical source scope. The retained earlier report remains
 # historical; this pin does not import its allocator or compiled-image claims.
 INPUT_DIGEST = "735fd539db239cbf217cd43a0967b68c789d12ad529598c4473bcc2cc2b8b569"
@@ -23,7 +24,7 @@ MAX_TRIALS = 1 << 20
 MAX_REQUESTS = 1 << 64
 ROWS = {"candidate": (33, 8, 229, 704), "comparator": (22, 6, 225, 696)}
 ROLES = {"registration": 35840, "vote": 53504}
-FIXED_INPUTS = (MODEL, "specs/parliament_ballot_b6_ideal_public_sampler.md",
+FIXED_INPUTS = (MODEL, PRODUCTS, "specs/parliament_ballot_b6_ideal_public_sampler.md",
                 "specs/parliament_ballot_b6_hidden_assignment_deletion.md",
                 "specs/parliament_ballot_b6_hybrid_driver.md",
                 "docs/validation/parliament_ballot_ideal_public_sampler/receipt.json")
@@ -66,6 +67,10 @@ def load_model(root: Path) -> types.ModuleType:
     module = types.ModuleType("ideal_sampler_reviewed_resource_model")
     module.__file__ = str(root / MODEL)
     exec(compile(source, module.__file__, "exec"), module.__dict__)
+    # verify_sources binds this second helper. Execute its bytes and not a cached import.
+    products = types.ModuleType("ideal_sampler_reviewed_field_products")
+    exec(compile((root / PRODUCTS).read_bytes(), PRODUCTS, "exec"), products.__dict__)
+    module.field_products = lambda: products
     return module
 
 
@@ -245,11 +250,11 @@ def run_vector(model: types.ModuleType, root: Path, row: str, role: str,
         "BAVC_node_keys": (2 * shape["leaves"] - 1) * 32,
         "revealed_seed_slots": 32 * shape["leaves"],
         "columns": shape["delta"] * width,
-        "fold_scratch": (max(shape["depths"]) + 1) * width,
+        "fold_scratch": (max(shape["depths"]) + 2) * width,
         "gate_heads_and_labels": (shape["delta"] + gates) * 32,
         "selector_shares_delta_gates_scratch": 32 + 320 + 64 + 10 * ((gates + 63) // 64) * 8 + 2 * ((gates + 63) // 64) * 8,
         "q_masks_and_tag_scratch": 320 + 64,
-        "lifted_columns": 256 * width, "Q_rows": ell * 32,
+        "lift_partial_sums": 8 * 16 * 64 + 256 * 64, "Q_rows": ell * 32,
         "returned_proof": proof_bytes if plan["returns_proof"] else 0})
     fields = dict(old["arithmetic"])
     return {"row": row, "role": role, "seats": seats, "selected_opening": selected,

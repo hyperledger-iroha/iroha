@@ -683,7 +683,7 @@ mod tests {
         },
         state::World,
     };
-    use iroha_crypto::{Algorithm, KeyPair, Signature};
+    use iroha_crypto::{Algorithm, KeyPair};
     use iroha_data_model::account::AccountId;
     use iroha_data_model::nexus::{
         ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1, PrivateSettlementAbortReasonV1,
@@ -857,19 +857,12 @@ mod tests {
             .availability
             .signature_preimage()
             .expect("availability preimage");
-        let signatures = restricted.validator_keys[..3]
-            .iter()
-            .map(|key| {
-                Signature::try_new(key.private_key(), &preimage)
-                    .expect("availability signature")
-                    .payload()
-                    .to_vec()
-            })
-            .collect::<Vec<_>>();
-        let signature_refs = signatures.iter().map(Vec::as_slice).collect::<Vec<_>>();
-        restricted.sidecar.payload.availability.aggregate_signature =
-            iroha_crypto::bls_normal_aggregate_signatures(&signature_refs)
-                .expect("availability aggregate");
+        restricted.sidecar.payload.availability.quorum_signature =
+            crate::private_settlement::protocol::quorum_signature_for_tests_v1(
+                restricted.validator_keys[..3].iter().enumerate(),
+                &preimage,
+            )
+            .1;
         restricted.sidecar.manifest.legs[0].availability_certificate_digest = restricted
             .sidecar
             .payload

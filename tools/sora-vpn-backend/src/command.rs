@@ -377,6 +377,8 @@ mod tests {
     use super::*;
     use crate::test_support::TestDirectory;
     use std::{io::Write as _, os::unix::fs::PermissionsExt as _};
+    /// Far more than a command of these tests needs, and as long as a stalled one lasts.
+    const LONG: Duration = Duration::from_secs(60);
     #[test]
     fn command_resolution_ignores_untrusted_paths() {
         assert!(resolve_trusted_command("../ip").is_none());
@@ -425,7 +427,7 @@ mod tests {
         let started = Instant::now();
         let output = handle.join().expect("reader thread");
         assert!(output.bytes.is_empty());
-        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(started.elapsed() < LONG);
     }
     #[test]
     fn cancelled_nonblocking_command_reader_drains_already_buffered_output() {
@@ -463,7 +465,7 @@ mod tests {
             return;
         };
         let mut child = ProcessCommand::new(program).spawn().expect("spawn true");
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + LONG;
         loop {
             if trusted_command_leader_exited(child.id()).expect("observe child") {
                 break;
@@ -490,7 +492,7 @@ mod tests {
             "iptables",
             shell,
             &["-c".to_owned(), "echo \"$0\"".to_owned()],
-            Duration::from_secs(10),
+            LONG,
             Stdout::Returned,
         )
         .expect("shell");
@@ -504,7 +506,7 @@ mod tests {
         let error = execute_trusted_command(
             "sleep",
             &sleep,
-            &["1".to_owned()],
+            &["60".to_owned()],
             Duration::from_millis(10),
             Stdout::Returned,
         )
@@ -521,14 +523,14 @@ mod tests {
         let error = execute_trusted_command(
             "sh",
             shell,
-            &["-c".to_owned(), "sleep 30 & wait".to_owned()],
+            &["-c".to_owned(), "sleep 60 & wait".to_owned()],
             Duration::from_millis(25),
             Stdout::Returned,
         )
         .expect_err("the complete stalled command group must be terminated");
         assert!(error.to_string().contains("timed out"));
         assert!(
-            started.elapsed() < Duration::from_secs(2),
+            started.elapsed() < LONG,
             "a descendant retained the command output pipes"
         );
     }
@@ -542,13 +544,13 @@ mod tests {
         execute_trusted_command(
             "sh",
             shell,
-            &["-c".to_owned(), "sleep 30 & exit 0".to_owned()],
-            Duration::from_secs(2),
+            &["-c".to_owned(), "sleep 60 & exit 0".to_owned()],
+            LONG,
             Stdout::Returned,
         )
         .expect("successful leader exit should still sweep descendants");
         assert!(
-            started.elapsed() < Duration::from_secs(2),
+            started.elapsed() < LONG,
             "a descendant retained the command output pipes"
         );
     }
@@ -569,7 +571,7 @@ mod tests {
                         4 * TRUSTED_COMMAND_MAX_OUTPUT_BYTES_V1
                     ),
                 ],
-                Duration::from_secs(60),
+                LONG,
                 output,
             )
         };

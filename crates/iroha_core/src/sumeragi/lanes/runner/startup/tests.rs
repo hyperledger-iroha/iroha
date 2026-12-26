@@ -189,16 +189,27 @@ fn changed_original_directory_custody_is_terminal_without_native_retry() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path().canonicalize().unwrap();
     let original_path = root.join("original");
-    let moved_path = root.join("moved");
     let original = iroha_fs::OwnerDirectory::open_or_create(&original_path).unwrap();
-    std::fs::rename(&original_path, &moved_path).unwrap();
-    let replacement = iroha_fs::OwnerDirectory::open_or_create(&original_path).unwrap();
+    #[cfg(not(windows))]
+    let replacement = {
+        std::fs::rename(&original_path, root.join("moved")).unwrap();
+        iroha_fs::OwnerDirectory::open_or_create(&original_path).unwrap()
+    };
+    #[cfg(windows)]
+    let unavailable = crate::unit_test_support::archive::UnavailableArchive::new(&original_path);
     let error = original.revalidate().unwrap_err();
-    assert_eq!(error.kind(), io::ErrorKind::Other);
-    assert_eq!(
-        error.to_string(),
-        "retained filesystem identity or custody changed"
+    #[cfg(not(windows))]
+    let expected = (
+        io::ErrorKind::Other,
+        "retained filesystem identity or custody changed",
     );
+    #[cfg(windows)]
+    let expected = (
+        io::ErrorKind::PermissionDenied,
+        "native object grants another principal access",
+    );
+    assert_eq!(error.kind(), expected.0);
+    assert_eq!(error.to_string(), expected.1);
     assert!(error.raw_os_error().is_none());
     let attempts = Arc::new(AtomicUsize::new(0));
     let calls = Arc::clone(&attempts);
@@ -224,19 +235,19 @@ fn changed_original_directory_custody_is_terminal_without_native_retry() {
     let retained = matches!(pending.poll(), StartupPoll::Failed);
     drop(pending);
     assert_eq!(budget.reserved_bytes(), 0);
+    #[cfg(not(windows))]
     replacement.revalidate().unwrap();
+    #[cfg(windows)]
+    unavailable.restore();
     let Some(StartupPoll::PreparationRefused(Attempt::Rejected(StartupPreparationError::Io(
         error,
     )))) = result
     else {
         panic!("actual changed directory custody must remain a typed terminal refusal");
     };
-    assert_eq!(error.kind(), io::ErrorKind::Other);
+    assert_eq!(error.kind(), expected.0);
     assert!(error.raw_os_error().is_none());
-    assert_eq!(
-        error.to_string(),
-        "retained filesystem identity or custody changed"
-    );
+    assert_eq!(error.to_string(), expected.1);
     assert_eq!(
         attempts.load(Ordering::Acquire),
         1,

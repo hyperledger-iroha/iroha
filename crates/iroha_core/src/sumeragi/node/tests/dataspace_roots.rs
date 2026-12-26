@@ -359,6 +359,7 @@ impl DataspaceChain {
                 genesis_account: SAMPLE_GENESIS_ACCOUNT_ID.clone(),
                 consensus_mode: ConsensusMode::Permissioned,
                 config: NodeConfig {
+                    role: iroha_config::parameters::actual::NodeRole::Validator,
                     records_dir: disk.dir.path().join("records"),
                     installation_log: disk.dir.path().join("keys/installation.log"),
                     bodies_dir: disk.dir.path().join("bodies"),

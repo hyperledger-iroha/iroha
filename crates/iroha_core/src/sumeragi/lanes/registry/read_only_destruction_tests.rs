@@ -19,7 +19,10 @@ impl AvailabilitySchedule for ReadDropSchedule {
     fn instance(&self) -> Hash32 {
         self.original.instance()
     }
-    fn height_config(&self, height: u64) -> Result<Option<HeightConfig>, Attempt<io::Error>> {
+    fn height_config(
+        &self,
+        height: u64,
+    ) -> Result<Option<iroha_sumeragi::availability::SourceConfig>, Attempt<io::Error>> {
         self.original.height_config(height)
     }
 }
@@ -208,7 +211,10 @@ impl AvailabilitySchedule for PostOpenMissingSchedule {
     fn instance(&self) -> Hash32 {
         self.original.instance()
     }
-    fn height_config(&self, height: u64) -> Result<Option<HeightConfig>, Attempt<io::Error>> {
+    fn height_config(
+        &self,
+        height: u64,
+    ) -> Result<Option<iroha_sumeragi::availability::SourceConfig>, Attempt<io::Error>> {
         if self.first.swap(false, Ordering::SeqCst) {
             // RestoreFrame reaches this independent authority only after it opened
             // and decoded the actual funded canonical frame. Produce real native

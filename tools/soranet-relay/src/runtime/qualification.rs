@@ -77,8 +77,11 @@ fn scenarios() -> Vec<Scenario> {
                 ..wan
             },
         ),
+        // The receipts for one direction travel in the cells of the other one. A receiver ends
+        // the circuit when a window of 2,048 cells loses more than 20 %, and random loss of
+        // 15 % stays below that in every window of a full run.
         Scenario {
-            to_relay: LinkProfile { loss: 0.2, ..wan },
+            to_relay: LinkProfile { loss: 0.15, ..wan },
             ..both("acknowledgement-loss", wan)
         },
         both(

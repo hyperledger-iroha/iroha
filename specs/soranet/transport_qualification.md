@@ -32,16 +32,21 @@ on one host, and do not replace a regression.
 
 ## Running the measurements
 
-Build the relay's library tests, then pass the binary to the runner:
+The runner compiles the relay's library tests with the release profile and runs them:
 
 ```bash
-python3 scripts/soranet_transport_qualification.py <test-binary> --tier quick --output dist/soranet-transport.json
+python3 scripts/soranet_transport_qualification.py --tier quick --output dist/soranet-transport.json
 ```
 
 The quick tier takes about a minute and only finds defects. `--tier full` takes
 about four hours. Only a full run counts as evidence, and only from an
 unmodified commit on a quiet host. The report records the commit, the hash of
-the binary, the host, the seed and every raw summary.
+the binary, the host, the seed and every raw summary. Its field `gate_evidence`
+says whether the run is evidence for the criteria that it lists, and
+`evidence_problems` why not. The path of a compiled test program can be given as
+the first argument. Such a run is never evidence, because nothing proves which
+commit the program comes from. `not_measured` lists the criteria, or parts of
+them, that no scenario covers. They need evidence from elsewhere.
 
 Both endpoints use the relay's transport configuration, record layer, slot
 clock, repair, receive pacing and lane workers over real QUIC on loopback. A
@@ -65,21 +70,23 @@ for many networks.
 | `relay-shutdown` | The relay stops with 16 open circuits and starts again from the same files. |
 
 The harness does not cover: the network card and its timestamps, a real
-network, a shipping client, or more than one host.
+network, a shipping client, more than one host, slow readers and partial writes
+(Q2), interruptions at any point with their receipts and settlements (Q3), or a VPN
+session (Q4, Q5).
 
 ## Criteria for G3, strict constant rate
 
 A host is *quiet* when its load average is at most half its CPU count and a
 bare 5 ms timer misses no slot, with a 99th percentile interval of at most
 6 ms. On any other host T1 and T2 stay undecided. They are never passed.
-On Linux, `net.core.rmem_max` must have the value of the deployment guide. A relay that
-warns about its receive buffer gives no evidence.
+On Linux, `net.core.rmem_max` must have the value of the deployment guide. A run in
+which the system grants the relay a smaller receive buffer gives no evidence.
 
 | Id | Criterion |
 |----|-----------|
 | T1 schedule | On a clear link, each side sends a cell in 99.9 % to 100.1 % of the slots, and the 99th percentile interval is at most 6 ms. |
-| T2 payload independence | The largest distance between the distributions of packet intervals of an idle and a saturated circuit exceeds the distance between two idle circuits by at most 0.02. The same holds for packet sizes. Each distribution has at least 100,000 samples. |
-| T3 delivery under faults | Every impaired link that can carry the rate keeps its circuit, and each byte arrives once and in order. This covers 5 % loss, bursts, 20 % acknowledgement loss, reordering, duplication, 30 ms of jitter, a 300 ms round trip, a 1,280-byte path and eight circuits at once. |
+| T2 payload independence | The largest distance between the distributions of packet intervals of an idle and a saturated circuit exceeds the distance between two idle circuits by at most 0.02. The same holds for packet sizes, and for the number of packets without a cell, which carry only acknowledgements, for each packet with one. Each distribution has at least 100,000 samples. If two idle circuits differ by more than 0.05, the host decides nothing. |
+| T3 delivery under faults | Every impaired link that can carry the rate keeps its circuit, and each byte arrives once and in order. This covers 5 % loss, bursts, 15 % loss of the cells that carry the acknowledgements, reordering, duplication, 30 ms of jitter, a 300 ms round trip, a 1,280-byte path and eight circuits at once. |
 | T4 overload fails closed | A path that cannot carry the rate ends the circuit with `path_overloaded` within two loss windows. |
 | T5 resource release | After repeated abandoned circuits, no task is left and resident memory has grown by at most 8 MiB plus 4 KiB for each circuit. |
 | T6 shipping client | A released client implements strict mode, and T1 to T5 hold with it as the peer. **No such client exists.** |

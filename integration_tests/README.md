@@ -338,6 +338,15 @@ genesis before the fixture proceeds. No daemon has a fault control.
   only the same-source `iroha3d` daemon. It requires the committed evidence
   record, the exact escrow, stake-reserve, sink and supply movement, continued
   exact-quorum finality and no second penalty.
+- `three_new_stakers_expand_four_to_seven_and_certify_the_successor` runs
+  four founders to height five. Three unlisted observers then start from
+  signed genesis and serve the same height through Torii. They restart
+  with validator capability and register their XOR bonds using signed peer
+  consent. The harness checks the ceremony's `prepare-credentials.json`
+  against the certified session and verifies each `admit-seat.json` proof
+  before its owner submits the command. The test requires
+  all seven readiness records, three votes through the activation boundary
+  and five votes on the paid successor served by a new validator.
 - `complete_real_xor_committee_rotates_four_to_seven_to_four` uses eight
   processes and the DKG/custody executables above. A departing seven-seat voter
   schedules its full bond for release, its operator double-signs, the pending
@@ -345,7 +354,7 @@ genesis before the fixture proceeds. No daemon has a fault control.
   certified replacement and liability expiry, followed by all-seat restarts and
   consumed-plan rejection.
 
-Run all eight staking scenarios on Unix from the workspace root with
+Run all nine staking scenarios on Unix from the workspace root with
 
 ```bash
 python3 scripts/validator_staking_network.py
@@ -356,7 +365,7 @@ and debug test harness in sequence with one Cargo job. It checks the identity
 of all four executables before and after the scenarios and rejects a changed
 binary. Each scenario uses its own network seed. The runner disables tracing
 on the test process and uses libtest output capture so network warnings cannot
-split a test name from its verdict. It runs the two cases above, retention
+split a test name from its verdict. It runs the three cases above, retention
 with five and eleven candidates, missing incumbent custody with eight candidates,
 and missing target custody after successful DKG, separate pipeline gas, and
 Parliament enactment of the payout lifecycle and the retail price. The runner
@@ -369,7 +378,7 @@ For a candidate run, use a dedicated clean checkout and pass
 Use `--target-dir` to select a private Cargo output directory. The runner
 checks HEAD and Git status before the first build, after each build and
 after the scenarios. It checks Cargo's source and output paths and reports
-the four executable SHA-256 digests only after all eight scenarios pass.
+the four executable SHA-256 digests only after all nine scenarios pass.
 Keep the checkout isolated throughout the run. Boundary checks cannot detect
 an edit reverted between checks.
 

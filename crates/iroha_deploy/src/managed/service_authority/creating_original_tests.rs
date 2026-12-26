@@ -86,7 +86,7 @@ fn reserve_creator_reuses_immutable_original_and_holds_the_exact_native_purpose(
     let identity = directory.identity().unwrap();
     let lock_identity = FileIdentity::of(&expected.lock).unwrap();
     let names = directory.entries(2).unwrap();
-    let lock_bytes = directory.read("operation.lock", 4096).unwrap();
+    let lock_bytes = expected.operation_lock_bytes();
     let config = expected.config.clone();
     let genesis = expected.genesis.clone();
     let ids: Vec<_> = expected.peers.iter().map(|(id, _)| id.clone()).collect();
@@ -193,7 +193,7 @@ fn reserve_creator_refuses_fresh_profile_native_substitution_and_closes_parent_e
     let directory = child.directory.retain().unwrap();
     let identity = directory.identity().unwrap();
     let lock_identity = FileIdentity::of(&child.lock).unwrap();
-    let lock_bytes = directory.read("operation.lock", 4096).unwrap();
+    let lock_bytes = child.operation_lock_bytes();
     #[cfg(unix)]
     {
         let saved = temporary.path().join("saved-reserve");

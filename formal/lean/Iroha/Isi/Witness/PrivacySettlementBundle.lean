@@ -33,7 +33,8 @@ def pools : World State :=
 
 def poolOf (k : PoolKey) : Pool := ((pools.fam.pools k).getD default)
 
-def ciphertext (n : UInt8) : List UInt8 := [73, 80, 78, 69] ++ List.replicate 220 n
+/-- An `IPH1` note of the exact hybrid length. -/
+def ciphertext (n : UInt8) : List UInt8 := [73, 80, 72, 49] ++ List.replicate 1308 n
 
 /-- A leg anchored at its pool's activation root (epoch 1); finalization appends its outputs. -/
 def delta (k : PoolKey) (ordinal : Nat) (outs : List Nat) (recipients : List Nat) : Delta :=
@@ -54,7 +55,7 @@ def catalog : Catalog := ⟨[roster], [0, 0]⟩
 def body (i : Nat) (k : PoolKey) (commit : Bool) (prepared : Nat) : Body :=
   ⟨1, 55, 66, i, k.route, 17, 5, prepared, commit, 6, 20⟩
 
-def prepareCert (i : Nat) (k : PoolKey) : Cert := ⟨i, body i k false 1, 7, List.replicate 96 1⟩
+def prepareCert (i : Nat) (k : PoolKey) : Cert := ⟨i, body i k false 1, 7, .bls (List.replicate 96 1)⟩
 
 def barrier : Barrier :=
   ⟨1, bundleManifest, catalog, [delta0, delta1], [prepareCert 0 key1, prepareCert 1 key2], 70⟩
@@ -78,7 +79,7 @@ witness "iroha.private_settlement.register_atomic_prepare.v1" := prepare_succeed
 
 /-! ## Finalize -/
 
-def commitCert (i : Nat) (k : PoolKey) : Cert := ⟨i, body i k true 70, 7, List.replicate 96 1⟩
+def commitCert (i : Nat) (k : PoolKey) : Cert := ⟨i, body i k true 70, 7, .bls (List.replicate 96 1)⟩
 
 def commit : Commit := ⟨barrier, [commitCert 0 key1, commitCert 1 key2]⟩
 
@@ -95,6 +96,57 @@ def prepared : World CarrierState :=
 theorem finalize_succeeds : (finalize finalMaterial gov commit none).succeeds prepared = true := by
   decide +kernel
 witness "iroha.private_settlement.finalize_atomic_bundle.v1" := finalize_succeeds
+
+/-! ## ML-DSA-65 committees
+
+The same bundle on a committee of ML-DSA-65 validators. The roster carries no proofs of possession
+although the lane record does, and every certificate holds the three signers' own signatures. A
+certificate in the other suite is refused. -/
+
+def mldsaRoster : Roster := ⟨0, [1, 2, 3, 4], []⟩
+
+def mldsaQuorum : Quorum := .mldsa (List.replicate 3 (List.replicate 3309 1))
+
+def mldsaMaterial : Material :=
+  { finalMaterial with toWire := { bundleWire with keySuite := fun _ => some .mldsa } }
+
+def mldsaBarrier : Barrier :=
+  { barrier with
+    catalog := ⟨[mldsaRoster], [0, 0]⟩
+    prepares := barrier.prepares.map ({ · with signature := mldsaQuorum }) }
+
+def mldsaCommit : Commit :=
+  ⟨mldsaBarrier, commit.commits.map ({ · with signature := mldsaQuorum })⟩
+
+theorem mldsa_prepare_succeeds :
+    (prepare mldsaMaterial gov mldsaBarrier none).succeeds bundleWorld = true := by
+  decide +kernel
+
+def mldsaPrepared : World CarrierState :=
+  let w := run' (prepare mldsaMaterial gov mldsaBarrier none) bundleWorld
+  { w with fam := { w.fam with binding := some ⟨90, 91, 100, 100, true, false⟩ } }
+
+theorem mldsa_finalize_succeeds :
+    (finalize mldsaMaterial gov mldsaCommit none).succeeds mldsaPrepared = true := by
+  decide +kernel
+
+/-- Aggregate certificates do not stand for an ML-DSA-65 committee, nor do its signatures for a
+BLS-normal one. -/
+theorem other_suite_prepare_refused :
+    (prepare mldsaMaterial gov { mldsaBarrier with prepares := barrier.prepares } none).succeeds
+      bundleWorld = false ∧
+    (prepare bundleMaterial gov { barrier with prepares := mldsaBarrier.prepares } none).succeeds
+      bundleWorld = false := by
+  decide +kernel
+
+/-- An ML-DSA-65 roster that carries proofs of possession, and a BLS-normal one without them, are
+refused. -/
+theorem misshapen_pops_refused :
+    (prepare mldsaMaterial gov { mldsaBarrier with catalog := catalog } none).succeeds
+      bundleWorld = false ∧
+    (prepare bundleMaterial gov { barrier with catalog := ⟨[mldsaRoster], [0, 0]⟩ } none).succeeds
+      bundleWorld = false := by
+  decide +kernel
 
 /-! ## The account path
 

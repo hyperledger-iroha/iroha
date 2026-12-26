@@ -730,6 +730,32 @@ pub struct HealthSummary {
     /// Checks that failed or reported degraded status.
     pub failed_checks: Vec<FailedCheck>,
 }
+impl HealthSummary {
+    /// Why the `PoP` must not be promoted, if there is a reason.
+    ///
+    /// `allow_degraded` accepts a service that reports a degraded state. It does not accept a check
+    /// without a result, because nobody knows whether that one is degraded or down.
+    #[must_use]
+    pub fn refusal(&self, allow_degraded: bool) -> Option<String> {
+        if !self.missing_checks.is_empty() {
+            return Some(format!(
+                "{} expected checks have no result, refusing promotion",
+                self.missing_checks.len()
+            ));
+        }
+        let is_accepted = match self.overall_status {
+            HealthState::Healthy => true,
+            HealthState::Degraded => allow_degraded,
+            HealthState::Unhealthy => false,
+        };
+        (!is_accepted).then(|| {
+            format!(
+                "health status is {}, refusing promotion",
+                self.overall_status.as_str()
+            )
+        })
+    }
+}
 /// Missing health check information.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MissingCheck {
@@ -903,7 +929,7 @@ pub fn evaluate_health(
             let accepted = check_state == HealthState::Healthy
                 || expected_checks
                     .get(&(service.name.as_str(), check.name.as_str()))
-                    .is_some_and(|spec| spec.expect.iter().any(|label| *label == check.status));
+                    .is_some_and(|spec| spec.expect.contains(&check.status));
             if seen.insert(check.name.as_str()) && !accepted {
                 if check_state > overall {
                     overall = check_state;
@@ -1681,6 +1707,16 @@ mod tests {
                 .any(|failed| failed.check == "resolver-dnssec"),
             "failed_checks should include degraded resolver-dnssec"
         );
+        let refusal = summary.refusal(true).expect("a check is missing");
+        assert!(refusal.contains("no result"), "{refusal}");
+        let mut complete = summary;
+        complete.missing_checks.clear();
+        assert_eq!(complete.refusal(true), None, "only degraded");
+        assert!(complete.refusal(false).is_some());
+        complete.overall_status = HealthState::Unhealthy;
+        assert!(complete.refusal(true).is_some());
+        complete.overall_status = HealthState::Healthy;
+        assert_eq!(complete.refusal(false), None);
     }
     #[test]
     fn health_unknown_status_errors() {

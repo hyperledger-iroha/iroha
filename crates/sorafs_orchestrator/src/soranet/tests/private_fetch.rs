@@ -91,6 +91,32 @@ fn limits(streams: usize, entries: usize, ttl_ms: u64) -> ReadRelayLimits {
         ledger: ReplayLedgerLimits::new(entries, ttl_ms).unwrap(),
     }
 }
+/// Stop the paused clock of a test until the result is dropped.
+///
+/// A paused clock jumps to the next time limit as soon as its runtime has nothing to do. That also
+/// happens while a client waits for the permit to solve a puzzle, which all clients of a process
+/// share, so another test can hold it. A relay that already waits for this client would give up.
+fn stop_clock() -> std::sync::mpsc::Sender<()> {
+    let (stopped, running) = std::sync::mpsc::channel();
+    // Tokio stops a paused clock while blocking work runs.
+    tokio::task::spawn_blocking(move || running.recv());
+    stopped
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stopped_clock_waits_for_work_outside_the_runtime() {
+    let _stopped = stop_clock();
+    let (done, work) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        done.send(())
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(10), work)
+        .await
+        .expect("no time has passed")
+        .expect("the work is done");
+}
+
 fn publication(start: i64) -> (DirectoryHead, Vec<u8>, Vec<RelayKeys>) {
     publication_with_endpoints(start, |_, _| {})
 }
@@ -274,8 +300,9 @@ fn plan(chain: &DirectoryChain) -> Result<CircuitManager, CircuitManagerError> {
 }
 #[test]
 fn directory_continuity_rejects_forks_and_unapproved_topology() {
+    let start = now();
     let mut native = native();
-    let (mut head, bytes, _) = publication(now() - 80);
+    let (mut head, bytes, _) = publication(start - 80);
     let approved = Approved::certify(&mut native, &mut head);
     let proof = approved.proof(&native);
     let absent = Parameters::default();
@@ -313,7 +340,8 @@ fn directory_continuity_rejects_forks_and_unapproved_topology() {
     let manager = plan(&chain).unwrap();
     let original = chain.commitment();
     assert!(chain.advance(proof, head, &bytes, now()).is_err());
-    let (mut next, bytes, _) = publication(now() - 10);
+    // The blocks keep the time of `native()`, and a block certifies no snapshot of its future.
+    let (mut next, bytes, _) = publication(start - 10);
     next.epoch = 2;
     next.previous = [42; 32];
     let fork = Approved::certify(&mut native, &mut next);
@@ -418,8 +446,9 @@ fn shared_signed_keys_or_addresses_override_distinct_operator_labels() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn private_read_crosses_three_authenticated_hops() {
+    let _stopped = stop_clock();
     let (head, bytes, keys) = publication(now() - 60);
     let chain = install(head, &bytes);
     let (_root, nodes) = relays(&keys, &chain);
@@ -821,8 +850,9 @@ async fn substituted_relay_and_withdrawn_guard_never_forward() {
 fn durable_directory_resumes_refreshes_and_rejects_certified_rollback() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().canonicalize().unwrap().join("profile");
+    let start = now();
     let mut native = native();
-    let (mut first, bytes, _) = publication(now() - 80);
+    let (mut first, bytes, _) = publication(start - 80);
     let approved = Approved::certify(&mut native, &mut first);
     let proof = approved.proof(&native);
     assert!(DirectoryStore::resume(&root, proof, first.clone(), &bytes, now()).is_err());
@@ -848,12 +878,13 @@ fn durable_directory_resumes_refreshes_and_rejects_certified_rollback() {
     let conflict = Approved::certify(&mut native, &mut fork);
     assert!(DirectoryStore::resume(&root, conflict.proof(&native), fork, &bytes, now()).is_err());
 
-    let (mut next, second, _) = publication(now() - 10);
+    // The blocks keep the time of `native()`, and a block certifies no snapshot of its future.
+    let (mut next, second, _) = publication(start - 10);
     next.epoch = 2;
     next.previous = first.commitment().unwrap();
     let successor = Approved::certify(&mut native, &mut next);
     // A successor can be verified even after the previous snapshot expired.
-    let at = now() + 3550;
+    let at = start + 3550;
     let store =
         DirectoryStore::resume(&root, successor.proof(&native), next.clone(), &second, at).unwrap();
     assert_eq!(store.chain().commitment(), next.commitment().unwrap());

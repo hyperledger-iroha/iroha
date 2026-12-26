@@ -394,9 +394,10 @@ impl<'a> BitMatrix<'a> {
             return Err(shape("lifted elements", expected, out.len()));
         }
 
-        // Sums of the columns. Secret if the columns are.
-        let mut tables = Zeroizing::new(vec![[[0u8; STRIP]; SUBSETS]; TABLES]);
-        let mut sums = Zeroizing::new(vec![[0u8; STRIP]; self.rows]);
+        let LiftBuffers {
+            mut tables,
+            mut sums,
+        } = LiftBuffers::new(self.rows);
         for (strip, out) in out.chunks_mut(STRIP * tile_row).enumerate() {
             let start = strip * STRIP;
             let end = width.min(start + STRIP);
@@ -481,15 +482,30 @@ const SUBSETS: usize = 1 << TABLE_BITS;
 /// Tables added at once: the columns of half a matrix word.
 const TABLES: usize = 32 / TABLE_BITS;
 
+/// The sums of one subset table.
+type Table = [[u8; STRIP]; SUBSETS];
+
+/// The working memory of [`BitMatrix::lift_byte_columns`]: sums of the columns,
+/// **secret** if the columns are. Every buffer is erased on drop.
+struct LiftBuffers {
+    tables: Zeroizing<Vec<Table>>,
+    /// One strip of every row's sum.
+    sums: Zeroizing<Vec<[u8; STRIP]>>,
+}
+
+impl LiftBuffers {
+    fn new(rows: usize) -> Self {
+        Self {
+            tables: Zeroizing::new(vec![[[0; STRIP]; SUBSETS]; TABLES]),
+            sums: Zeroizing::new(vec![[0; STRIP]; rows]),
+        }
+    }
+}
+
 /// The sums of the subsets of up to [`TABLE_BITS`] neighbouring columns, restricted
 /// to the bytes `strip` of each column and extended by zeros: entry `s` is the sum
 /// of the columns whose bit is set in `s`. A column that does not exist is zero.
-fn tabulate(
-    table: &mut [[u8; STRIP]; SUBSETS],
-    columns: &[u8],
-    width: usize,
-    strip: &std::ops::Range<usize>,
-) {
+fn tabulate(table: &mut Table, columns: &[u8], width: usize, strip: &std::ops::Range<usize>) {
     // Entry 0 is the empty sum.
     table[0] = [0; STRIP];
     let mut columns = columns.chunks_exact(width);
@@ -515,7 +531,7 @@ fn tabulate(
 /// Add entry `selection[4 t, 4 t + 4)` of every table `t` to `sum`. The selection
 /// is a part of a public matrix row.
 #[inline]
-fn add_entries(sum: &mut [u8; STRIP], tables: &[[[u8; STRIP]; SUBSETS]; TABLES], selection: u64) {
+fn add_entries(sum: &mut [u8; STRIP], tables: &[Table; TABLES], selection: u64) {
     let entries: [&[u8; STRIP]; TABLES] = std::array::from_fn(|table| {
         let index = selection >> (TABLE_BITS * table);
         &tables[table][usize::from(index.to_le_bytes()[0]) % SUBSETS]
@@ -559,6 +575,8 @@ pub fn transpose_tile(columns: [u8; 8]) -> [u8; 8] {
 
 #[cfg(test)]
 mod tests {
+    use zeroize::ZeroizeOnDrop;
+
     use super::*;
 
     fn next(state: &mut u64) -> u64 {
@@ -810,6 +828,15 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn every_lift_buffer_erases_itself() {
+        fn erases_on_drop<T: ZeroizeOnDrop>(_: &T) {}
+        let LiftBuffers { tables, sums } = LiftBuffers::new(24);
+        assert_eq!((tables.len(), sums.len()), (TABLES, 24));
+        erases_on_drop(&tables);
+        erases_on_drop(&sums);
     }
 
     #[test]

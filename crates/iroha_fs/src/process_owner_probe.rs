@@ -35,6 +35,28 @@ unsafe extern "system" {
 fn main() -> io::Result<()> {
     let mode = std::env::args().nth(1).unwrap();
     match mode.as_str() {
+        "sandbox-wait" => {
+            println!("{}", std::env::current_dir()?.display());
+            io::stdout().flush()?;
+            let mut bytes = Vec::new();
+            io::stdin().read_to_end(&mut bytes)?;
+        }
+        "sandbox" => {
+            let path = std::env::args_os().nth(2).unwrap();
+            assert_eq!(
+                std::fs::read(path).unwrap_err().kind(),
+                io::ErrorKind::PermissionDenied
+            );
+            assert!(std::env::var_os("PATH").is_none());
+            let result = Command::new(std::env::current_exe()?)
+                .arg("echo")
+                .stdin(Stdio::null())
+                .status();
+            assert!(result.is_err(), "AppContainer must prohibit child creation");
+            println!("{}", std::env::current_dir()?.display());
+            io::stdout().flush()?;
+            io::copy(&mut io::stdin(), &mut io::stdout())?;
+        }
         "inspect" => {
             for argument in std::env::args_os().skip(2) {
                 println!("ARG:{}", units(&argument));

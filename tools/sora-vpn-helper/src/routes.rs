@@ -216,6 +216,9 @@ pub struct NextHop {
     device: String,
     /// The router is reachable although no route of the interface covers its address.
     onlink: bool,
+    /// The address that the host prefers for this route, where it names one. A host with several
+    /// addresses may be reachable, or let through by its provider, only with this one.
+    source: Option<String>,
 }
 
 impl NextHop {
@@ -227,6 +230,7 @@ impl NextHop {
             gateway: route.gateway.map(|gateway| gateway.to_string()),
             device: route.device.clone()?,
             onlink: route.onlink,
+            source: route.source.map(|source| source.to_string()),
         })
     }
 }
@@ -299,6 +303,9 @@ impl HostRoute {
             if next_hop.onlink {
                 args.push("onlink");
             }
+            if let Some(source) = &next_hop.source {
+                args.extend(["src", source.as_str()]);
+            }
         }
         let metric = self.metric.to_string();
         args.extend(["proto", PROTOCOL, "metric", metric.as_str()]);
@@ -350,6 +357,7 @@ impl HostRoute {
                     && route.device.as_deref() == Some(next_hop.device.as_str())
                     && route.gateway.map(|gateway| gateway.to_string()) == next_hop.gateway
                     && route.onlink == next_hop.onlink
+                    && route.source.map(|source| source.to_string()) == next_hop.source
             }
         };
         same_path
@@ -394,6 +402,9 @@ struct RouteLine {
     gateway: Option<IpAddr>,
     device: Option<String>,
     onlink: bool,
+    source: Option<IpAddr>,
+    /// Written only for a route outside the main table.
+    table: Option<String>,
     protocol: Option<String>,
     metric: u32,
 }
@@ -422,6 +433,8 @@ impl RouteLine {
             gateway: None,
             device: None,
             onlink: false,
+            source: None,
+            table: None,
             protocol: None,
             metric: 0,
         };
@@ -441,6 +454,8 @@ impl RouteLine {
                 }
                 "onlink" => route.onlink = true,
                 "dev" => route.device = Some(words.next()?.to_owned()),
+                "src" => route.source = Some(words.next()?.parse().ok()?),
+                "table" => route.table = Some(words.next()?.to_owned()),
                 "proto" => route.protocol = Some(words.next()?.to_owned()),
                 "metric" => route.metric = words.next()?.parse().ok()?,
                 // One route with several next hops. The first one is as good as the others.
@@ -574,7 +589,8 @@ impl Exemption {
 /// [`path_args`]. This answer includes policy routing rules, for example those of another tunnel.
 ///
 /// `main` is the result of [`Exemption::route`] for the relay. Only that listing says whether a
-/// router is `onlink`.
+/// router is `onlink`, and whether the route names a source address. The answer for one address
+/// always contains the one that the kernel has selected.
 ///
 /// # Errors
 /// Fails when the host has no path to the relay.
@@ -587,12 +603,25 @@ pub fn relay_route(
         .first()
         .and_then(NextHop::of)
         .ok_or(RouteError::NoPath(relay))?;
+    next_hop.source = None;
     if let Some(listed) = main.and_then(|route| route.next_hop.as_ref())
         && (&listed.gateway, &listed.device) == (&next_hop.gateway, &next_hop.device)
     {
         next_hop.onlink = listed.onlink;
+        next_hop.source.clone_from(&listed.source);
     }
     Ok(HostRoute::exempt(Network::host(relay), next_hop))
+}
+
+/// Whether the output of [`path_args`] comes from another routing table than the main one, so that
+/// a policy routing rule leads there. Other VPNs do this, for example WireGuard with `wg-quick`.
+///
+/// # Errors
+/// Fails for output that is no route listing.
+pub fn uses_another_table(path: &str) -> Result<bool, RouteError> {
+    Ok(parse_listing(path)?
+        .iter()
+        .any(|route| route.table.is_some()))
 }
 
 /// Routes of one session.
@@ -669,6 +698,15 @@ impl RoutePlan {
             blocks,
             tunnel: tunnel.into_iter().map(TunnelRoute).collect(),
             blocked_family,
+        })
+    }
+
+    /// Whether the tunnel takes over the default route of an address family.
+    #[must_use]
+    pub fn takes_default(&self) -> bool {
+        [true, false].into_iter().any(|ipv4| {
+            let carried = |half: &Network| self.tunnel.iter().any(|route| route.0 == *half);
+            halves(ipv4).iter().all(carried)
         })
     }
 
@@ -794,6 +832,7 @@ mod tests {
             gateway: Some("192.168.1.1".to_owned()),
             device: "eth0".to_owned(),
             onlink: false,
+            source: None,
         };
         // Default routes that exist before, and that a router or a DHCP client adds later with any
         // metric. The last ones are what another tunnel or a DHCP server may add as halves.
@@ -1048,6 +1087,61 @@ mod tests {
         );
     }
 
+    /// A provider can drop packets that leave with another address of the host.
+    #[test]
+    fn a_route_keeps_the_source_address_that_the_host_names() {
+        let address = "1.1.1.1".parse().expect("relay");
+        for (listed, named) in [
+            (
+                "default via 192.0.2.1 dev eth0 proto 4 src 203.0.113.5 metric 100",
+                true,
+            ),
+            ("default via 192.0.2.1 dev eth0 proto 4 metric 100", false),
+        ] {
+            let route = Exemption::Relay(address)
+                .route(listed, "srvpn0")
+                .expect("listing");
+            let path = "1.1.1.1 via 192.0.2.1 dev eth0 src 203.0.113.5 uid 0 \\    cache";
+            let found = relay_route(address, path, route.as_ref()).expect("route");
+            assert_eq!(Some(&found), route.as_ref(), "{listed}");
+            let source = if named { " src 203.0.113.5" } else { "" };
+            assert_eq!(
+                words(&found.add_args().expect("route")),
+                format!(
+                    "-4 route add 1.1.1.1/32 via 192.0.2.1 dev eth0{source} proto 222 metric 1"
+                )
+            );
+            for (installed, same) in [(" src 203.0.113.5", named), ("", !named)] {
+                let line = format!("1.1.1.1 via 192.0.2.1 dev eth0 proto 222{installed} metric 1");
+                assert_eq!(found.is_installed(&line), Ok(same), "{line}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_path_of_another_vpn_is_recognized_by_its_table() {
+        for (path, another) in [
+            (
+                "1.1.1.1 dev wg0 table 51820 src 10.8.0.2 uid 0 \\    cache",
+                true,
+            ),
+            (
+                "1.1.1.1 via 192.168.1.1 dev eth0 src 192.168.1.7 uid 0",
+                false,
+            ),
+        ] {
+            assert_eq!(uses_another_table(path), Ok(another), "{path}");
+        }
+        for (pushed, full) in [
+            (&["0.0.0.0/0"][..], true),
+            (&["::/1", "8000::/1"], true),
+            (&["0.0.0.0/1", "10.0.0.0/8"], false),
+        ] {
+            let plan = plan("1.1.1.1", pushed, &[]).expect("plan");
+            assert_eq!(plan.takes_default(), full, "{pushed:?}");
+        }
+    }
+
     #[test]
     fn a_tunnel_route_is_recognized_only_with_its_interface() {
         let route = TunnelRoute("0.0.0.0/1".parse().expect("network"));
@@ -1280,6 +1374,7 @@ mod tests {
                     gateway: Some("fe80::1".to_owned()),
                     device: "eth0".to_owned(),
                     onlink: true,
+                    source: Some("203.0.113.5".to_owned()),
                 },
             ),
         ];

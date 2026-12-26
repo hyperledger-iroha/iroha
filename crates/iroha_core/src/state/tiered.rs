@@ -4325,6 +4325,59 @@ impl TieredSegment {
         tiered_segment_table!(dir_names)
     }
 }
+
+/// Recognize the only two leaf layouts the tiered writer can hard-link between
+/// published snapshots. The replay caller must independently verify the root,
+/// every alias and the native custody of the original.
+#[cfg(windows)]
+pub(crate) fn is_tiered_snapshot_leaf(
+    snapshot: &std::ffi::OsStr,
+    segment: &std::ffi::OsStr,
+    name: &std::ffi::OsStr,
+) -> bool {
+    let Some(index) = TieredStateBackend::parse_snapshot_dir_name(snapshot) else {
+        return false;
+    };
+    let (Some(segment), Some(name)) = (segment.to_str(), name.to_str()) else {
+        return false;
+    };
+    // prepare_snapshot increments the counter before naming the first directory.
+    if index == 0 {
+        return false;
+    }
+    let lower_hex = |value: &str| {
+        value
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    };
+    if segment == MANIFEST_CHUNK_DIR {
+        return name.strip_suffix(".json").is_some_and(|prefix| {
+            (1..=usize::from(MANIFEST_CHUNK_MAX_DIGITS)).contains(&prefix.len())
+                && lower_hex(prefix)
+        });
+    }
+    macro_rules! is_segment {
+        ($($segment:ident, $handle:ident, $dir:literal, $field:ident;)*) => {
+            matches!(segment, $($dir)|*)
+        };
+    }
+    if !tiered_segment_table!(is_segment) {
+        return false;
+    }
+    let Some((origin, hash)) = name
+        .strip_suffix(".bin")
+        .and_then(|stem| stem.split_once('-'))
+    else {
+        return false;
+    };
+    // Reuse retains the unpadded index of the snapshot that first wrote the key.
+    !origin.starts_with('0')
+        && origin.bytes().all(|b| b.is_ascii_digit())
+        && origin.parse::<u64>().is_ok_and(|first| first <= index)
+        && hash.len() == 64
+        && lower_hex(hash)
+}
+
 impl norito::json::JsonSerialize for TieredSegment {
     fn json_serialize(&self, out: &mut String) {
         norito::json::JsonSerialize::json_serialize(&self.dir_name(), out);
@@ -5174,6 +5227,58 @@ include!("tiered_hot_byte_accounting.rs");
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_tiered_snapshot_leaf_matches_only_published_reuse_names() {
+        use std::ffi::OsStr;
+
+        let admits = |snapshot: &str, segment: &str, name: &str| {
+            is_tiered_snapshot_leaf(OsStr::new(snapshot), OsStr::new(segment), OsStr::new(name))
+        };
+        let current = "00000000000000000012";
+        for prefix in ["0", "0a", "00f", "fff"] {
+            assert!(admits(current, "manifest", &format!("{prefix}.json")));
+        }
+        for name in [
+            ".json",
+            "A.json",
+            "abg.json",
+            "1234.json",
+            "0.JSON",
+            "0.json:stream",
+            "manifest.json",
+        ] {
+            assert!(!admits(current, "manifest", name), "{name}");
+        }
+        for snapshot in [
+            "12",
+            "00000000000000000000",
+            "00000000000000000012.bak",
+            "00000000000000000012.staging",
+            "18446744073709551616",
+        ] {
+            assert!(!admits(snapshot, "manifest", "0.json"), "{snapshot}");
+        }
+        let hash = hex::encode([0xab_u8; 32]);
+        let segment = TieredSegment::Accounts.dir_name();
+        let reused = format!("1-{hash}.bin");
+        assert!(admits(current, segment, &reused));
+        assert!(admits(current, segment, &format!("12-{hash}.bin")));
+        for other in ["manifest", "Accounts", "not_a_segment", "accounts/nested"] {
+            assert!(!admits(current, other, &reused), "{other}");
+        }
+        for origin in ["0", "+1", "01", "13", "18446744073709551616"] {
+            assert!(!admits(current, segment, &format!("{origin}-{hash}.bin")));
+        }
+        assert!(!admits(current, segment, &format!("1-{}.bin", &hash[..63])));
+        assert!(!admits(
+            current,
+            segment,
+            &format!("1-{}.bin", hash.to_uppercase())
+        ));
+        assert!(!admits(current, segment, &format!("1-{hash}.bin.extra")));
+    }
 
     /// Order-independent form of a manifest: its summary and sorted row bytes.
     fn canonical_manifest(

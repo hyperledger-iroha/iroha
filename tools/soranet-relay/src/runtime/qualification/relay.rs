@@ -408,9 +408,19 @@ pub(super) async fn churn(duration: Duration) -> Value {
     let stage = Stage::new(CHEAP);
     let serving = stage.serve(no_rate_limits);
     let relay = serving.relay.address();
-    // The first circuits fill lazily created state.
-    for _ in 0..4 {
-        abandon(&stage, relay, 0).await;
+    let batch = || async {
+        let mut batch = JoinSet::new();
+        for worker in 0..8 {
+            let stage = Arc::clone(&stage);
+            batch.spawn(async move { abandon(&stage, relay, worker).await });
+        }
+        let opened = batch.join_all().await;
+        opened.into_iter().map(u64::from).sum::<u64>()
+    };
+    // The allocator keeps the memory of the most puzzles that were ever computed at once.
+    // Reach that level first. Whatever grows afterwards grows with the number of circuits.
+    for _ in 0..8 {
+        batch().await;
     }
     let idle = |limit: usize| {
         let relay = &serving.relay;
@@ -431,17 +441,7 @@ pub(super) async fn churn(duration: Duration) -> Value {
     let start = Instant::now();
     let mut circuits = 0_u64;
     while start.elapsed() < duration {
-        let mut batch = JoinSet::new();
-        for worker in 0..8 {
-            let stage = Arc::clone(&stage);
-            batch.spawn(async move { abandon(&stage, relay, worker).await });
-        }
-        circuits += batch
-            .join_all()
-            .await
-            .into_iter()
-            .map(u64::from)
-            .sum::<u64>();
+        circuits += batch().await;
     }
     let released = settled && idle(tasks).await;
     let tasks_end = serving.relay.alive_tasks();

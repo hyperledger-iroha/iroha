@@ -96,6 +96,7 @@ async fn only_the_members_own_view_denies_a_ticket_for_good() {
     room.leave(&account(&key(2)));
     let second = evidence(&mut chain, &schema, &room);
     second.deliver(&host_gateway);
+    second.deliver(&host_gateway);
     host.refresh(&second.tip, &schema).await.unwrap();
     let after = desk.revocation();
     assert!(after.body.sequence > before.body.sequence);
@@ -106,6 +107,7 @@ async fn only_the_members_own_view_denies_a_ticket_for_good() {
         Err(TicketError::Unavailable)
     );
     // The member's own view settles it.
+    second.deliver(&member_gateway);
     second.deliver(&member_gateway);
     member.refresh(&second.tip, &schema).await.unwrap();
     assert_eq!(tickets.ticket(request(61)).await, Err(TicketError::Denied));

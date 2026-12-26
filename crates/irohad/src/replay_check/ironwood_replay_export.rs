@@ -543,16 +543,33 @@ mod tests {
         let root = std::fs::canonicalize(temporary.path()).unwrap();
         let selected = root.join("private");
         let parent = iroha_fs::PrivateDirectory::open_or_create(&selected).unwrap();
-        std::fs::rename(&selected, root.join("original")).unwrap();
-        let replacement = iroha_fs::PrivateDirectory::open_or_create(&selected).unwrap();
-        assert!(publish(&parent, &cut_name(&request()), &publication_fixture()).is_err());
-        assert!(replacement.entries(1).unwrap().is_empty());
-        assert!(
-            std::fs::read_dir(root.join("original"))
-                .unwrap()
-                .next()
-                .is_none()
-        );
+        let original = root.join("original");
+        let attempt = || publish(&parent, &cut_name(&request()), &publication_fixture());
+        #[cfg(not(windows))]
+        {
+            std::fs::rename(&selected, &original).unwrap();
+            let replacement = iroha_fs::PrivateDirectory::open_or_create(&selected).unwrap();
+            assert!(attempt().is_err());
+            assert!(replacement.entries(1).unwrap().is_empty());
+            assert!(std::fs::read_dir(&original).unwrap().next().is_none());
+        }
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                std::fs::rename(&selected, &original)
+                    .unwrap_err()
+                    .raw_os_error(),
+                Some(32)
+            );
+            assert!(
+                iroha_core::sumeragi::test_chain::with_unavailable_windows_archive(
+                    &selected, attempt
+                )
+                .is_err()
+            );
+            assert!(!original.exists());
+            assert!(parent.entries(1).unwrap().is_empty());
+        }
     }
 
     #[test]

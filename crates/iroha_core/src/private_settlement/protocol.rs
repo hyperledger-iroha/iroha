@@ -1,20 +1,28 @@
 //! Participant-certificate construction and validation for private settlement.
 //!
 //! The transparent Native AMX certificate path deliberately remains separate.
-//! This module gives `AtomicPrivateSettlementV1` its own purpose-separated BLS
-//! transcript and fixed four-validator, exact-three-signer quorum rules.
+//! This module gives `AtomicPrivateSettlementV1` its own purpose-separated
+//! transcript and fixed four-validator, exact-three-signer quorum rules. A
+//! committee signs in its own suite: BLS-normal aggregates or three
+//! deterministic ML-DSA-65 signatures.
 
-use iroha_crypto::{Algorithm, Hash, Signature};
+use iroha_crypto::Hash;
+#[cfg(test)]
+use iroha_data_model::nexus::{
+    PrivateSettlementBlsSignatureV1, PrivateSettlementMlDsa65SignatureV1,
+};
 #[cfg(any(test, feature = "iroha-core-tests"))]
-use iroha_data_model::nexus::PRIVATE_SETTLEMENT_BLS_BYTES_V1;
+use iroha_data_model::nexus::{
+    PrivateSettlementMemberSignatureV1, PrivateSettlementQuorumSignatureV1,
+};
 use iroha_data_model::{
     consensus::ConsensusKeyRole,
     nexus::{
         AtomicPrivateSettlementV1, PRIVATE_SETTLEMENT_COMMITTEE_QUORUM_V1,
-        PRIVATE_SETTLEMENT_COMMITTEE_VALIDATORS_V1, PrivateSettlementAuthorityCatalogV1,
-        PrivateSettlementCommitteeAuthorityV1, PrivateSettlementDeltaV1,
-        PrivateSettlementPhaseBodyV1, PrivateSettlementPhaseCertificateV1,
-        PrivateSettlementPhaseV1, PrivateSettlementPhaseVoteV1, PrivateSettlementPrepareBarrierV1,
+        PrivateSettlementAuthorityCatalogV1, PrivateSettlementCommitteeAuthorityV1,
+        PrivateSettlementCommitteeSuiteV1, PrivateSettlementDeltaV1, PrivateSettlementPhaseBodyV1,
+        PrivateSettlementPhaseCertificateV1, PrivateSettlementPhaseV1,
+        PrivateSettlementPhaseVoteV1, PrivateSettlementPrepareBarrierV1,
         PrivateSettlementReceiptV1, PrivateSettlementRouteV1,
     },
     sumeragi_lanes::{SumeragiLaneRecord, SumeragiLaneState},
@@ -37,7 +45,7 @@ pub fn private_settlement_reserved_prepared_bundle_digest_v1() -> Hash {
 /// path. Callers must validate each authority, delta, and Prepare certificate
 /// before treating the returned digest as certified protocol evidence. The
 /// data-model digest includes every signed Prepare body but normalizes away the
-/// signer bitmap and aggregate signature, so quorum-equivalent exact 3-of-4
+/// signer bitmap and quorum signature, so quorum-equivalent exact 3-of-4
 /// certificates cannot fork the bundle during crash recovery.
 pub fn private_settlement_prepared_bundle_digest_v1(
     manifest: &AtomicPrivateSettlementV1,
@@ -233,10 +241,10 @@ pub(crate) fn private_settlement_registered_incarnations_v1(
 /// Validate one private-settlement authority against the consensus state.
 ///
 /// This is the authorization boundary behind restricted upload, Prepare, and
-/// global receipt application. In addition to validating the supplied BLS
-/// keys and proofs of possession, it requires the exact canonical ordered
-/// validator roster and `PoPs` pinned by the native committed lane record at
-/// `authority_context_height`, the exact active lane incarnation, and the V1
+/// global receipt application. In addition to validating the supplied keys
+/// (one committee suite) and, for BLS, their proofs of possession, it requires
+/// the exact canonical ordered validator roster (and BLS `PoPs`) pinned by the
+/// native committed lane record at `authority_context_height`, the exact active lane incarnation, and the V1
 /// four-validator/`f = 1` geometry. Every member must also hold a live
 /// purpose-specific [`ConsensusKeyRole::Committee`] key at that height.
 /// A self-signed caller-selected or global-validator-only committee can
@@ -270,7 +278,8 @@ pub fn validate_private_settlement_committee_authority_v1(
     Ok(())
 }
 
-/// Produce one purpose-separated BLS vote after caller-side Prepare checks.
+/// Produce one purpose-separated vote in the signer key's committee suite after
+/// caller-side Prepare checks.
 #[expect(
     clippy::large_types_passed_by_value,
     reason = "the complete phase body is transferred into the signed vote"
@@ -279,16 +288,19 @@ pub fn sign_private_settlement_phase_vote_v1(
     body: PrivateSettlementPhaseBodyV1,
     signer: &iroha_crypto::KeyPair,
 ) -> Result<PrivateSettlementPhaseVoteV1, PrivateSettlementProtocolErrorV1> {
-    if signer.public_key().try_algorithm().ok() != Some(Algorithm::BlsNormal) {
+    if PrivateSettlementCommitteeSuiteV1::of_key(signer.public_key()).is_none() {
         return Err(PrivateSettlementProtocolErrorV1::Vote);
     }
-    let signature = Signature::try_new(signer.private_key(), &phase_signature_preimage_v1(&body)?)
-        .map_err(|_| PrivateSettlementProtocolErrorV1::Vote)?;
+    let signature = iroha_data_model::nexus::PrivateSettlementMemberSignatureV1::sign(
+        signer,
+        &phase_signature_preimage_v1(&body)?,
+    )
+    .map_err(|_| PrivateSettlementProtocolErrorV1::Vote)?;
     Ok(PrivateSettlementPhaseVoteV1 {
         version: iroha_data_model::nexus::ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1,
         body,
         signer: PeerId::from(signer.public_key().clone()),
-        signature: signature.payload().to_vec(),
+        signature,
     })
 }
 
@@ -371,49 +383,30 @@ pub fn aggregate_private_settlement_phase_votes_v1(
         return Err(PrivateSettlementProtocolErrorV1::Binding);
     }
     let preimage = phase_signature_preimage_v1(&body)?;
-    let mut indexed = BTreeMap::<usize, Vec<u8>>::new();
+    let mut indexed = BTreeMap::<usize, PrivateSettlementMemberSignatureV1>::new();
     for vote in votes {
-        if vote.validate_shape().is_err()
-            || vote.body != body
-            || vote.signature.len() != PRIVATE_SETTLEMENT_BLS_BYTES_V1
-        {
+        if vote.validate_shape().is_err() || vote.body != body {
             return Err(PrivateSettlementProtocolErrorV1::Vote);
         }
         let index = authority
-            .validators
-            .iter()
-            .position(|validator| validator == &vote.signer)
-            .ok_or(PrivateSettlementProtocolErrorV1::Vote)?;
-        if indexed.contains_key(&index) {
+            .verify_member_signature(&vote.signer, &vote.signature, &preimage)
+            .map_err(|_| PrivateSettlementProtocolErrorV1::Vote)?;
+        if indexed.insert(index, vote.signature.clone()).is_some() {
             return Err(PrivateSettlementProtocolErrorV1::Vote);
         }
-        let signature = Signature::try_from_bytes(&vote.signature)
-            .map_err(|_| PrivateSettlementProtocolErrorV1::Vote)?;
-        signature
-            .verify(vote.signer.public_key(), &preimage)
-            .map_err(|_| PrivateSettlementProtocolErrorV1::Vote)?;
-        indexed.insert(index, vote.signature.clone());
     }
     if indexed.len() != usize::from(PRIVATE_SETTLEMENT_COMMITTEE_QUORUM_V1) {
         return Err(PrivateSettlementProtocolErrorV1::Quorum);
     }
 
-    let mut signers_bitmap = 0_u8;
-    let signatures = indexed
-        .into_iter()
-        .map(|(index, signature)| {
-            signers_bitmap |= 1_u8 << index;
-            signature
-        })
-        .collect::<Vec<_>>();
-    let signature_refs = signatures.iter().map(Vec::as_slice).collect::<Vec<_>>();
-    let aggregate_signature = iroha_crypto::bls_normal_aggregate_signatures(&signature_refs)
-        .map_err(|_| PrivateSettlementProtocolErrorV1::Vote)?;
+    let (signers_bitmap, quorum_signature) =
+        PrivateSettlementQuorumSignatureV1::from_indexed_members(&indexed)
+            .map_err(|_| PrivateSettlementProtocolErrorV1::Vote)?;
     let certificate = PrivateSettlementPhaseCertificateV1 {
         body,
         authority_catalog_index,
         signers_bitmap,
-        aggregate_signature,
+        quorum_signature,
     };
     verify_private_settlement_phase_certificate_v1(
         &certificate,
@@ -421,6 +414,81 @@ pub fn aggregate_private_settlement_phase_votes_v1(
         authority,
     )?;
     Ok(certificate)
+}
+
+#[cfg(test)]
+/// Sign `preimage` with each indexed committee key and combine the signatures.
+pub(crate) fn quorum_signature_for_tests_v1<'a>(
+    signers: impl IntoIterator<Item = (usize, &'a iroha_crypto::KeyPair)>,
+    preimage: &[u8],
+) -> (u8, PrivateSettlementQuorumSignatureV1) {
+    let members = signers
+        .into_iter()
+        .map(|(index, key)| {
+            (
+                index,
+                PrivateSettlementMemberSignatureV1::sign(key, preimage).expect("member signature"),
+            )
+        })
+        .collect::<BTreeMap<_, _>>();
+    PrivateSettlementQuorumSignatureV1::from_indexed_members(&members).expect("quorum signature")
+}
+
+#[cfg(test)]
+fn flipped_for_tests_v1(bytes: &[u8], byte: usize) -> Vec<u8> {
+    let mut bytes = bytes.to_vec();
+    let len = bytes.len();
+    bytes[byte % len] ^= 1;
+    bytes
+}
+
+#[cfg(test)]
+/// Flip one bit of a quorum signature's first member signature.
+pub(crate) fn corrupt_quorum_signature_for_tests_v1(
+    signature: &mut PrivateSettlementQuorumSignatureV1,
+    byte: usize,
+) {
+    match signature {
+        PrivateSettlementQuorumSignatureV1::BlsNormal(aggregate) => {
+            *aggregate = PrivateSettlementBlsSignatureV1::try_from_slice(&flipped_for_tests_v1(
+                aggregate.as_bytes(),
+                byte,
+            ))
+            .expect("same width");
+        }
+        PrivateSettlementQuorumSignatureV1::MlDsa65(quorum) => {
+            let first = &mut quorum.signatures[0];
+            *first = PrivateSettlementMlDsa65SignatureV1::try_from_slice(&flipped_for_tests_v1(
+                first.as_bytes(),
+                byte,
+            ))
+            .expect("same width");
+        }
+    }
+}
+
+#[cfg(test)]
+/// Flip one bit of a member signature.
+pub(crate) fn corrupt_member_signature_for_tests_v1(
+    signature: &mut PrivateSettlementMemberSignatureV1,
+    byte: usize,
+) {
+    match signature {
+        PrivateSettlementMemberSignatureV1::BlsNormal(member) => {
+            *member = PrivateSettlementBlsSignatureV1::try_from_slice(&flipped_for_tests_v1(
+                member.as_bytes(),
+                byte,
+            ))
+            .expect("same width");
+        }
+        PrivateSettlementMemberSignatureV1::MlDsa65(member) => {
+            *member = PrivateSettlementMlDsa65SignatureV1::try_from_slice(&flipped_for_tests_v1(
+                member.as_bytes(),
+                byte,
+            ))
+            .expect("same width");
+        }
+    }
 }
 
 /// Verify one exact-three-of-four participant phase certificate.
@@ -443,37 +511,21 @@ pub fn verify_private_settlement_phase_certificate_v1(
         return Err(PrivateSettlementProtocolErrorV1::Binding);
     }
 
-    let mut signer_keys = Vec::with_capacity(usize::from(PRIVATE_SETTLEMENT_COMMITTEE_QUORUM_V1));
-    let mut signer_pops = Vec::with_capacity(usize::from(PRIVATE_SETTLEMENT_COMMITTEE_QUORUM_V1));
-    for index in 0..PRIVATE_SETTLEMENT_COMMITTEE_VALIDATORS_V1 {
-        if certificate.signers_bitmap & (1_u8 << index) == 0 {
-            continue;
-        }
-        let validator = authority
-            .validators
-            .get(index)
-            .ok_or(PrivateSettlementProtocolErrorV1::Certificate)?;
-        let pop = authority
-            .validator_pops
-            .get(index)
-            .ok_or(PrivateSettlementProtocolErrorV1::Certificate)?;
-        signer_keys.push(validator.public_key());
-        signer_pops.push(pop.as_slice());
-    }
-    if signer_keys.len() != usize::from(PRIVATE_SETTLEMENT_COMMITTEE_QUORUM_V1) {
+    if certificate.signers_bitmap.count_ones() != u32::from(PRIVATE_SETTLEMENT_COMMITTEE_QUORUM_V1)
+    {
         return Err(PrivateSettlementProtocolErrorV1::Quorum);
     }
     let preimage = phase_signature_preimage_v1(&certificate.body)?;
-    iroha_crypto::bls_normal_verify_preaggregated_same_message(
-        &preimage,
-        &certificate.aggregate_signature,
-        &signer_keys,
-        &signer_pops,
-    )
-    .map_err(|_| PrivateSettlementProtocolErrorV1::Certificate)
+    authority
+        .verify_quorum_signature(
+            &certificate.quorum_signature,
+            certificate.signers_bitmap,
+            &preimage,
+        )
+        .map_err(|_| PrivateSettlementProtocolErrorV1::Certificate)
 }
 
-/// Validate every receipt binding, authority `PoP`, and phase aggregate.
+/// Validate every receipt binding, authority, and phase quorum signature.
 pub fn verify_private_settlement_receipt_v1(
     receipt: &PrivateSettlementReceiptV1,
 ) -> Result<(), PrivateSettlementProtocolErrorV1> {
@@ -534,7 +586,7 @@ pub enum PrivateSettlementProtocolErrorV1 {
     /// Canonical Norito encoding failed.
     #[error("private-settlement protocol encoding failed")]
     CanonicalEncoding,
-    /// Committee authority or proofs of possession are invalid.
+    /// Committee authority, its suite, or its proofs of possession are invalid.
     #[error("private-settlement committee authority is invalid")]
     Authority,
     /// Manifest, route, delta, authority, or phase binding differs.
@@ -546,7 +598,7 @@ pub enum PrivateSettlementProtocolErrorV1 {
     /// Fewer than the exact certificate quorum supplied valid votes.
     #[error("private-settlement phase quorum is unavailable")]
     Quorum,
-    /// Aggregate certificate shape or signature is invalid.
+    /// Certificate shape or quorum signature is invalid.
     #[error("private-settlement phase certificate is invalid")]
     Certificate,
     /// Final receipt shape or cryptography is invalid.
@@ -557,11 +609,24 @@ pub enum PrivateSettlementProtocolErrorV1 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use iroha_crypto::{HashOf, KeyPair};
+    use iroha_crypto::{Algorithm, HashOf, KeyPair};
+    use iroha_data_model::nexus::{
+        PRIVATE_SETTLEMENT_BLS_BYTES_V1, PRIVATE_SETTLEMENT_COMMITTEE_VALIDATORS_V1,
+    };
     use iroha_data_model::{NetworkId, block::BlockHeader, nexus::PrivateSettlementRouteV1};
     use iroha_model_base::{topology::DataSpaceId, topology::LaneId};
 
     fn fixture() -> (
+        PrivateSettlementCommitteeAuthorityV1,
+        Vec<KeyPair>,
+        PrivateSettlementPhaseBodyV1,
+    ) {
+        fixture_in(Algorithm::BlsNormal)
+    }
+
+    fn fixture_in(
+        algorithm: Algorithm,
+    ) -> (
         PrivateSettlementCommitteeAuthorityV1,
         Vec<KeyPair>,
         PrivateSettlementPhaseBodyV1,
@@ -572,22 +637,26 @@ mod tests {
             lane_incarnation: Hash::new(b"incarnation"),
         };
         let keys = (0_u8..4)
-            .map(|index| KeyPair::from_seed(vec![0xA0 + index; 32], Algorithm::BlsNormal))
+            .map(|index| KeyPair::from_seed(vec![0xA0 + index; 32], algorithm))
             .collect::<Vec<_>>();
         let validators = keys
             .iter()
             .map(|key| PeerId::from(key.public_key().clone()))
             .collect::<Vec<_>>();
+        let validator_pops = if algorithm == Algorithm::BlsNormal {
+            keys.iter()
+                .map(|key| {
+                    iroha_crypto::bls_normal_pop_prove(key.private_key()).expect("validator PoP")
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         let authority = PrivateSettlementCommitteeAuthorityV1 {
             route,
             validator_set_hash: HashOf::new(&validators),
             validators,
-            validator_pops: keys
-                .iter()
-                .map(|key| {
-                    iroha_crypto::bls_normal_pop_prove(key.private_key()).expect("validator PoP")
-                })
-                .collect(),
+            validator_pops,
         };
         let body = PrivateSettlementPhaseBodyV1 {
             network_id: NetworkId::from_genesis_hash(
@@ -620,10 +689,8 @@ mod tests {
                 version: iroha_data_model::nexus::ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1,
                 body: *body,
                 signer: authority.validators[*index].clone(),
-                signature: Signature::try_new(keys[*index].private_key(), &preimage)
-                    .expect("phase signature")
-                    .payload()
-                    .to_vec(),
+                signature: PrivateSettlementMemberSignatureV1::sign(&keys[*index], &preimage)
+                    .expect("phase signature"),
             })
             .collect()
     }
@@ -641,6 +708,63 @@ mod tests {
         assert_eq!(certificate.signers_bitmap, 0b1011);
         verify_private_settlement_phase_certificate_v1(&certificate, 0, &authority)
             .expect("certificate verifies");
+    }
+
+    #[test]
+    fn an_ml_dsa_committee_certifies_with_three_member_signatures() {
+        let (authority, keys, body) = fixture_in(Algorithm::MlDsa);
+        let certificate = aggregate_private_settlement_phase_votes_v1(
+            body,
+            0,
+            &authority,
+            &votes(&body, &authority, &keys, &[3, 0, 2]),
+        )
+        .expect("ML-DSA phase certificate");
+        assert_eq!(certificate.signers_bitmap, 0b1101);
+        let PrivateSettlementQuorumSignatureV1::MlDsa65(quorum) = &certificate.quorum_signature
+        else {
+            panic!("an ML-DSA committee must produce ML-DSA signatures");
+        };
+        let preimage = phase_signature_preimage_v1(&body).expect("phase preimage");
+        for (signature, signer) in quorum.signatures.iter().zip([0, 2, 3]) {
+            assert_eq!(
+                PrivateSettlementMemberSignatureV1::MlDsa65(signature.clone()),
+                PrivateSettlementMemberSignatureV1::sign(&keys[signer], &preimage)
+                    .expect("deterministic signature"),
+                "signatures are deterministic and in ascending committee order"
+            );
+        }
+        verify_private_settlement_phase_certificate_v1(&certificate, 0, &authority)
+            .expect("ML-DSA certificate verifies");
+
+        let mut tampered = certificate.clone();
+        corrupt_quorum_signature_for_tests_v1(&mut tampered.quorum_signature, 1);
+        assert_eq!(
+            verify_private_settlement_phase_certificate_v1(&tampered, 0, &authority),
+            Err(PrivateSettlementProtocolErrorV1::Certificate)
+        );
+        let mut shifted = certificate.clone();
+        shifted.signers_bitmap = 0b1011;
+        assert_eq!(
+            verify_private_settlement_phase_certificate_v1(&shifted, 0, &authority),
+            Err(PrivateSettlementProtocolErrorV1::Certificate),
+            "a signature checked against another member fails"
+        );
+
+        let (bls_authority, bls_keys, _) = fixture();
+        let foreign = votes(&body, &bls_authority, &bls_keys, &[0, 1, 2])
+            .into_iter()
+            .zip(&authority.validators)
+            .map(|(mut vote, signer)| {
+                vote.signer = signer.clone();
+                vote
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            aggregate_private_settlement_phase_votes_v1(body, 0, &authority, &foreign),
+            Err(PrivateSettlementProtocolErrorV1::Vote),
+            "a BLS vote cannot count toward an ML-DSA committee"
+        );
     }
 
     #[test]
@@ -666,7 +790,7 @@ mod tests {
             Err(PrivateSettlementProtocolErrorV1::Vote)
         );
         let mut malformed = votes(&body, &authority, &keys, &[0, 1, 2]);
-        malformed[1].signature[0] ^= 1;
+        corrupt_member_signature_for_tests_v1(&mut malformed[1].signature, 0);
         assert_eq!(
             aggregate_private_settlement_phase_votes_v1(body, 0, &authority, &malformed),
             Err(PrivateSettlementProtocolErrorV1::Vote)
@@ -1145,6 +1269,16 @@ mod tests {
             })
     }
 
+    /// The BCK26 certificate batch measures BLS-normal committees only.
+    fn bls_aggregate_bytes_v1(signature: &PrivateSettlementQuorumSignatureV1) -> &[u8] {
+        match signature {
+            PrivateSettlementQuorumSignatureV1::BlsNormal(aggregate) => aggregate.as_bytes(),
+            PrivateSettlementQuorumSignatureV1::MlDsa65(_) => {
+                unreachable!("the BCK26 batch certifies BLS-normal committees")
+            }
+        }
+    }
+
     /// Untimed negative controls through the production verifier.
     ///
     /// Returns how many certificates were rejected after (0) zeroing the
@@ -1154,7 +1288,12 @@ mod tests {
         let mut rejected = [0_usize; 3];
         for leg in batch {
             let mut zeroed_aggregate = leg.certificate.clone();
-            zeroed_aggregate.aggregate_signature.fill(0);
+            let PrivateSettlementQuorumSignatureV1::BlsNormal(aggregate) =
+                &mut zeroed_aggregate.quorum_signature
+            else {
+                unreachable!("the BCK26 batch certifies BLS-normal committees");
+            };
+            *aggregate = [0; PRIVATE_SETTLEMENT_BLS_BYTES_V1].into();
             let mut substituted_delta = leg.certificate.clone();
             substituted_delta.body.delta_digest = Hash::new(b"BCK26 substituted delta digest");
             let signer = (0..PRIVATE_SETTLEMENT_COMMITTEE_VALIDATORS_V1)
@@ -1427,7 +1566,7 @@ mod tests {
                         for (leg, (preimage, keys, pops)) in batch.iter().zip(&aggregate_inputs) {
                             if iroha_crypto::bls_normal_verify_preaggregated_same_message(
                                 preimage,
-                                &leg.certificate.aggregate_signature,
+                                bls_aggregate_bytes_v1(&leg.certificate.quorum_signature),
                                 keys,
                                 pops,
                             )

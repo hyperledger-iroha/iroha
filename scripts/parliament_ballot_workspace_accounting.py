@@ -1,4 +1,4 @@
-"""Cold verification storage, buddy placement and provider lifetimes.
+"""Cold verification storage and buddy placement.
 
 The reservation is unconditional after successful mapping. Completion inside
 it is a separate claim. In particular, a live byte peak does not locate the
@@ -93,25 +93,16 @@ def placement(events: list[dict], prefix: int) -> dict:
         raise ValueError("invalid retained prefix")
     ends = {}
     high = prefix
-    providers = 0
     for event in events:
-        repeat = event["op"] == "repeat_restoring"
-        if repeat:
-            body = event["body"]
-            if (len(body) != 2 or body[0]["op"] != "alloc" or body[1]["op"] != "free"
-                    or body[0]["id"] != body[1]["id"] or body[0]["size"] != 960
-                    or body[0]["align"] not in (8, 16)
-                    or not 0 <= event["min"] <= event["max"]):
-                raise ValueError("provider does not have one balanced box")
-            providers += event["max"]
-            event = body[0]
+        if event["op"] not in ("alloc", "free"):
+            raise ValueError("unexpected backend allocation")
         name = event["id"]
         if event["op"] == "free":
             if name not in ends:
                 raise ValueError("unowned release")
             del ends[name]
             continue
-        if event["op"] != "alloc" or name in ends or event["align"] > 16:
+        if name in ends or event["align"] > 16:
             raise ValueError("unexpected backend allocation")
         block = block_bytes(event["size"], event["align"])
         bound = max(prefix, max(ends.values(), default=0))
@@ -119,14 +110,11 @@ def placement(events: list[dict], prefix: int) -> dict:
         if end > HEAP_BYTES:
             raise _InsufficientSuffix("insufficient contiguous suffix for placement proof")
         high = max(high, end)
-        # Each ephemeral box drops before the next iteration. Its allocation
-        # cannot move other owners. Buddy.replay separately checks coalescing.
-        if not repeat:
-            ends[name] = end
+        ends[name] = end
     if ends:
         raise ValueError("backend retained owners")
     return {"retained_prefix_limit": prefix, "max_block_end_upper_bound": high,
-            "provider_constructions_upper_bound": providers, "live_backend_owners_at_exit": 0}
+            "live_backend_owners_at_exit": 0}
 
 
 def largest_sufficient_prefix(events: list[dict]) -> int:
@@ -482,7 +470,7 @@ def scattered_placement(events: list[dict], retained_blocks: list[int]) -> dict:
     """
     placement(events, 0)
     region = max(block_bytes(e["size"], e["align"]) for e in events if e["op"] == "alloc")
-    if region <= block_bytes(960, 16) or any(
+    if any(
         block_bytes(b, 16) != b or b > region for b in retained_blocks
     ):
         raise ValueError("unsupported scattered placement geometry")
@@ -532,54 +520,52 @@ def report(repo: Path) -> dict:
     cases = []
     for row in backend.ROWS:
         for role in backend.WITNESS_BITS:
-            for accel in (False, True):
-                # The sole seat-dependent allocation is the product vector
-                # (40*S). Both rounding and the end recurrence are monotone.
-                trace = backend.backend_trace(row, role, seats=1000, accel=accel)
-                heap = Buddy()
-                heap.replay(trace)
-                replay = heap.report()
-                prefix = (20 if row == "candidate" else 8) << 20
-                cases.append({"row": row, "role": role, "accel": accel,
-                              "isolated_backend": replay, "with_frontend": placement(trace, prefix),
-                              "largest_sufficient_prefix_bytes": largest_sufficient_prefix(trace)})
-                if row == "candidate" and role == "vote":
-                    scattered = scattered_placement(trace, list(retained["buddy_upper_bytes"].values()))
-                    # Frontend blocks stay inside this prefix by the same
-                    # one-vacant-bin induction as the 20 MiB end bound. The
-                    # untouched suffix supplies the required whole regions.
-                    bins = phases["alternative_bin_bound"]
-                    reserved = scattered["initially_free_regions_required"] * scattered["region_bytes"]
-                    prefix_bytes = HEAP_BYTES - reserved
-                    slots = prefix_bytes // bins["bin_bytes"]
-                    simultaneous = max(
-                        p["including_prevalidation"]["simultaneous_owner_count_upper"]
-                        for p in phases["phases"].values()
-                    )
-                    if slots < simultaneous:
-                        raise ValueError("insufficient bins before free regions")
-                    cases[-1]["canonical_backend_phase"] = {
-                        "with_hooks_requested_upper_bytes":
-                            phases["backend_entry_requested_upper_bytes"] + replay["peak_requested_bytes"],
-                        "with_hooks_buddy_upper_bytes":
-                            phases["backend_entry_buddy_upper_bytes"] + replay["peak_block_bytes"],
-                        "typed_plus_backend_requested_upper_bytes":
-                            retained["sum_requested_upper_bytes"] + replay["peak_requested_bytes"],
-                        "typed_plus_backend_buddy_upper_bytes":
-                            retained["sum_buddy_upper_bytes"] + replay["peak_block_bytes"],
-                        "scattered_placement": scattered,
-                        "frontend_bins_before_free_regions": {
-                            "prefix_bytes": prefix_bytes, "bin_bytes": bins["bin_bytes"],
-                            "slots": slots, "named_live_count_upper": simultaneous,
-                            "excluded_live_count_allowed": slots - simultaneous,
-                            "premise": bins["premise"],
-                        },
-                    }
+            # The sole seat-dependent allocation is the product vector
+            # (40*S). Both rounding and the end recurrence are monotone.
+            trace = backend.backend_trace(row, role, seats=1000)
+            heap = Buddy()
+            heap.replay(trace)
+            replay = heap.report()
+            prefix = (20 if row == "candidate" else 8) << 20
+            cases.append({"row": row, "role": role,
+                          "isolated_backend": replay, "with_frontend": placement(trace, prefix),
+                          "largest_sufficient_prefix_bytes": largest_sufficient_prefix(trace)})
+            if row == "candidate" and role == "vote":
+                scattered = scattered_placement(trace, list(retained["buddy_upper_bytes"].values()))
+                # Frontend blocks stay inside this prefix by the same
+                # one-vacant-bin induction as the 20 MiB end bound. The
+                # untouched suffix supplies the required whole regions.
+                bins = phases["alternative_bin_bound"]
+                reserved = scattered["initially_free_regions_required"] * scattered["region_bytes"]
+                prefix_bytes = HEAP_BYTES - reserved
+                slots = prefix_bytes // bins["bin_bytes"]
+                simultaneous = max(
+                    p["including_prevalidation"]["simultaneous_owner_count_upper"]
+                    for p in phases["phases"].values()
+                )
+                if slots < simultaneous:
+                    raise ValueError("insufficient bins before free regions")
+                cases[-1]["canonical_backend_phase"] = {
+                    "with_hooks_requested_upper_bytes":
+                        phases["backend_entry_requested_upper_bytes"] + replay["peak_requested_bytes"],
+                    "with_hooks_buddy_upper_bytes":
+                        phases["backend_entry_buddy_upper_bytes"] + replay["peak_block_bytes"],
+                    "typed_plus_backend_requested_upper_bytes":
+                        retained["sum_requested_upper_bytes"] + replay["peak_requested_bytes"],
+                    "typed_plus_backend_buddy_upper_bytes":
+                        retained["sum_buddy_upper_bytes"] + replay["peak_block_bytes"],
+                    "scattered_placement": scattered,
+                    "frontend_bins_before_free_regions": {
+                        "prefix_bytes": prefix_bytes, "bin_bytes": bins["bin_bytes"],
+                        "slots": slots, "named_live_count_upper": simultaneous,
+                        "excluded_live_count_allowed": slots - simultaneous,
+                        "premise": bins["premise"],
+                    },
+                }
     return {
         "source_sha256": REVIEWED, "backend_source_sha256": sources["aggregate_sha256"],
         "reservation_max": partition(CONTROL), "workspace_limit": LIMIT,
-        "minimum_block_bytes": MIN_BLOCK, "provider_box_bytes": 960,
-        "provider_block_bytes": block_bytes(960, 16), "simultaneous_provider_boxes": 1,
+        "minimum_block_bytes": MIN_BLOCK,
         "cases": cases, "assumptions": backend.trace_assumptions()["rust_allocation_policy"],
         "canonical_vote_retained": retained,
         "canonical_vote_phases": phases,

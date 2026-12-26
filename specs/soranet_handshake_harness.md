@@ -48,7 +48,7 @@ and CLI entry points wired into `cargo xtask soranet-fixtures`.
 - Emergency rotation — validates incident logging and telemetry fields.
 - NK2/NK3 KATs — cross-language handshake vectors consumed by Rust/Go/C++ SDK test suites.
 - Noise XX state machine fuzz target — exercises both client-hello and relay-response parsing against adversarial payloads (`cargo fuzz run handshake_state_machine`).
-- Performance gate — ensures NK2/NK3 simulations stay under the 900 ms P99 ceiling and within 15% mean latency variance in release builds (`tools/soranet-handshake-harness/tests/perf_gate.rs`). Debug builds retain the same P99 ceiling but allow a 35% mean envelope to account for instrumentation overhead; CI release runs continue to enforce the 15% gate.
+- Performance gate — ensures NK2/NK3 simulations stay under the 900 ms P99 ceiling and within 15% mean latency variance in release builds (`tools/soranet-handshake-harness/tests/perf_gate.rs`). Debug builds retain the same P99 ceiling but allow a 35% mean envelope to account for instrumentation overhead; CI release runs continue to enforce the 15% gate. Both limits are wall-clock time, so a failure counts only on a computer with idle processors.
 
 ## Deliverables
 

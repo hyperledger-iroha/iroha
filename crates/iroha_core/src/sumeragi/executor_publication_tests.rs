@@ -3901,8 +3901,7 @@ fn native_context_archive_failure_preserves_original_bytes_until_durable_acknowl
         worker.prepare(&block, &qc).unwrap();
         blocks.append(&block, &qc).unwrap();
         let directory = chain.kura().store_root().join("native-contexts");
-        let hidden = directory.with_extension("temporarily-unavailable");
-        std::fs::rename(&directory, &hidden).unwrap();
+        let unavailable = crate::unit_test_support::archive::UnavailableArchive::new(&directory);
         assert!(
             worker
                 .commit(&block, &qc)
@@ -3940,7 +3939,7 @@ fn native_context_archive_failure_preserves_original_bytes_until_durable_acknowl
             assert_eq!(worker.applied.0, 1);
             assert!(events.try_recv().is_err());
         }
-        std::fs::rename(&hidden, &directory).unwrap();
+        unavailable.restore();
         let next = worker.commit(&block, &qc).unwrap();
         assert!(worker.pending_commit.is_none());
         assert_eq!(worker.applied, (2, qc.block_hash));

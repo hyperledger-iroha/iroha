@@ -22,6 +22,15 @@ pub fn canonical_remote_ip(ip: IpAddr) -> IpAddr {
     }
 }
 
+/// Who a connection counts against. One IPv6 customer owns a whole /64, so its addresses share
+/// one bound. Otherwise a single machine could fill every slot for unauthenticated peers.
+fn source_network(ip: IpAddr) -> IpAddr {
+    match canonical_remote_ip(ip) {
+        IpAddr::V6(ip) => IpAddr::V6((u128::from(ip) & !u128::from(u64::MAX)).into()),
+        ip @ IpAddr::V4(_) => ip,
+    }
+}
+
 /// Shared concurrent source bound spanning every inbound transport listener.
 pub struct PreauthSourceGate {
     max_per_ip: NonZeroUsize,
@@ -39,7 +48,7 @@ impl PreauthSourceGate {
 
     /// Try to reserve one accepted, unauthenticated transport for `remote_ip`.
     pub(crate) fn try_acquire(self: &Arc<Self>, remote_ip: IpAddr) -> Option<PreauthSourcePermit> {
-        let remote_ip = canonical_remote_ip(remote_ip);
+        let remote_ip = source_network(remote_ip);
         let mut counts = self
             .counts
             .lock()
@@ -65,7 +74,7 @@ impl PreauthSourceGate {
         self.counts
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&canonical_remote_ip(remote_ip))
+            .get(&source_network(remote_ip))
             .copied()
             .unwrap_or_default()
     }
@@ -280,6 +289,20 @@ mod tests {
         assert_eq!(gate.active_for(ipv4), 1);
         drop(quic);
         assert_eq!(gate.active_for(ipv4), 0);
+    }
+
+    #[test]
+    fn hosts_of_one_ipv6_network_share_the_source_bound() {
+        let gate = Arc::new(PreauthSourceGate::new(NonZeroUsize::new(2).unwrap()));
+        let host = |ip: &str| ip.parse().unwrap();
+        let first = gate.try_acquire(host("2001:db8::1")).expect("first host");
+        let _second = gate.try_acquire(host("2001:db8::2")).expect("second host");
+        assert!(gate.try_acquire(host("2001:db8::ffff:0:3")).is_none());
+        let _other = gate
+            .try_acquire(host("2001:db8:0:1::1"))
+            .expect("another network");
+        drop(first);
+        assert!(gate.try_acquire(host("2001:db8::3")).is_some());
     }
 
     #[test]

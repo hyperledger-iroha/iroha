@@ -117,7 +117,7 @@ fn retained_sources(fixture: &Fixture) -> Vec<(PathBuf, &'static str, usize)> {
             4 * 1024 * 1024,
         ),
         (
-            renewal.root().path().join("bodies/0001"),
+            renewal.root().path().join("bodies").join("0001"),
             "reserved.nrt",
             journal::MAX_ORIGINAL_BYTES + 128 * 1024,
         ),

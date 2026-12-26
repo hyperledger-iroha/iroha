@@ -305,8 +305,12 @@ The signature preimage is the ASCII domain
 `iroha:nexus:priced-private-settlement:availability-signature:v1` followed by a zero byte,
 the canonical body length as a little-endian u64 and the canonical Norito body. Exactly
 three distinct members of the four-validator roster sign that body. Verification checks
-the roster, proofs of possession, bitmap and aggregate BLS-normal signature. The
-manifest leg commits to the aggregate certificate using the same framing with domain
+the roster, bitmap and quorum signature in the committee's suite: a same-message
+BLS-normal aggregate checked against the roster's proofs of possession, or three
+deterministic ML-DSA-65 signatures in ascending committee order
+([committee signature suites](private_settlement.md#committee-signature-suites)).
+Prepare and Commit certificates use the same suites. The manifest leg commits to the
+certificate using the same framing with domain
 `iroha:nexus:priced-private-settlement:availability-certificate:v1` and the certificate
 as the encoded value.
 
@@ -376,13 +380,31 @@ workers and returns replies in roster order. The caller verifies signer
 identities and certificates. A failed call can leave votes at some members.
 
 `Client::private_swap_committee_quorum_v1` sends the same four POSTs and
-returns the first three responses its caller accepts, in roster order. A
-certificate carries exactly three signatures, so the fourth answer cannot
-change it. One slow, stopped or faulty member therefore neither delays nor
-fails a phase, and the call fails only once two members are unavailable. The
-caller's `accept` must check the member's roster identity, signed body and
-signature, because a response it admits is not replaced later. The request to
-the remaining member is not cancelled, and its upload or vote stands.
+returns the first three responses its caller accepts over one body, in roster
+order. A certificate carries exactly three signatures, so the fourth answer
+cannot change it. One slow, stopped or faulty member therefore neither delays
+nor fails a phase. The call fails once the members still to answer cannot
+complete three responses over one body, for example when two members are
+unavailable. The request to the remaining member is not cancelled, and its
+upload or vote stands.
+
+A faulty member can answer with its own genuine signature over another
+settlement of the same committee. The caller's `accept` therefore checks the
+member's roster identity, its signature and every body field that the caller
+can derive from its own request, and returns the certified body:
+
+- Prepare: the whole body, from the request's manifest and catalog
+  (`priced_phase_body_v1`).
+- Commit: the whole body, from the registered barrier
+  (`PricedPrepareBarrierV1::expected_phase_body`).
+- Availability: every field except `retention_until_height`
+  (`PricedAvailabilityRequestV1::share_terms`). Each member adds the governed
+  retention period in its committed state to the signed expiry, and the request
+  does not carry that period. The terms only require a height past the expiry.
+
+`PrivateSwapTallyV1` groups accepted responses by that body, so a member that
+signs a retention height of its own forms a group of one and does not spoil the
+other three members' quorum.
 
 The quorum call takes a `PrivateSwapQuorumPatienceV1`. Within its window it
 asks one member again after HTTP 429, and after HTTP 503 when the caller sets

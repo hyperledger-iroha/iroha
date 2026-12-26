@@ -14,7 +14,9 @@ fn purpose_path(prepared: &PreparedLocalnet, purpose: &str) -> PathBuf {
         .client_config
         .parent()
         .unwrap()
-        .join("runtime/service-operations/network")
+        .join("runtime")
+        .join("service-operations")
+        .join("network")
         .join(purpose)
 }
 fn cold_captures<T>(action: impl FnOnce() -> T) -> (T, usize) {

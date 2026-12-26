@@ -1432,6 +1432,7 @@ async fn cancelled_attachment_get_retains_admission_in_real_sanitizer_worker() {
         iroha_config::parameters::actual::AttachmentSanitizerMode::InProcess,
         None,
     );
+    crate::zk_attachments::init_persistence().expect("initialize the scoped attachment store");
 
     let payload = br#"{"attachment":"compressed-export-cancellation"}"#;
     let mut encoder = GzEncoder::new(Vec::new(), Compression::default());

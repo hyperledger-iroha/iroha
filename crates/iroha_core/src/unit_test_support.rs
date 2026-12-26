@@ -1,5 +1,7 @@
 //! Crate-wide fixtures shared by unit tests.
 
+pub(crate) mod archive;
+
 use iroha_crypto::{Hash, HashOf};
 use iroha_data_model::{NetworkId, block::BlockHeader};
 

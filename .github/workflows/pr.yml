@@ -649,6 +649,16 @@ jobs:
           python3 scripts/rust_ci.py run
           --packages "${{ matrix.packages }}"
           --checks clippy,build,test,doc
+      - name: Test the ballot proofs on the CPU's AES and carry-less multiplication
+        if: matrix.lane == 'execution-ballot'
+        shell: bash
+        run: |
+          set -euo pipefail
+          for instruction in aes pclmulqdq; do grep -qwm1 "$instruction" /proc/cpuinfo; done
+          docker exec --env CARGO_BUILD_WARNINGS=deny --env CI --env GITHUB_ACTIONS iroha-core-tests \
+            cargo test --locked --no-fail-fast -p iroha_zkp_vole -p iroha_parliament_ballot_proof \
+            -p iroha_parliament_ballot --features \
+            iroha_zkp_vole/accel,iroha_parliament_ballot_proof/accel,iroha_parliament_ballot/accel
 
   rust_privacy:
     if: needs.rust_changes.outputs.has_privacy_rust == 'true'

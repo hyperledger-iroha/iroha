@@ -110,7 +110,7 @@ impl Payment {
 #[derive(norito::Encode, norito::Decode, norito::NoritoSchema)]
 #[norito_schema(name = "integration_tests::private_onecall::ReceiveKeys")]
 pub(in super::super) struct Keys {
-    view: [u8; 32],
+    view: [u8; 64],
     spending: [u8; 32],
 }
 
@@ -124,14 +124,14 @@ impl Drop for Keys {
 impl Keys {
     pub(in super::super) fn generate() -> Self {
         Self {
-            view: rand::random(),
+            view: hybrid_view_secret(rand::random(), rand::random()),
             spending: rand::random(),
         }
     }
 
     pub(in super::super) fn address(&self) -> Result<NoteAddress> {
         Ok(NoteAddress {
-            view: ivm_private_recipient_public_key_v1(&self.view)?,
+            view: ivm_private_hybrid_recipient_public_key_v1(&self.view)?,
             authority: derive_note_authority_v1(&self.spending)?,
         })
     }
@@ -875,8 +875,8 @@ impl Journey<'_> {
         for _ in 0..PARTICIPANT_COUNT {
             let [r, c, s] = [Keys::generate(), Keys::generate(), Keys::generate()];
             let addresses = [r.address()?, c.address()?, s.address()?];
-            for key in addresses {
-                ensure!(distinct.insert(key.view) && distinct.insert(key.authority));
+            for key in addresses.clone() {
+                ensure!(distinct.insert(key.view.x25519) && distinct.insert(key.authority));
             }
             destinations.push(addresses);
             recipient.push(r);

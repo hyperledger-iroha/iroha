@@ -69,7 +69,7 @@ fn custody_creator_keeps_fresh_absence_exact_provider_lock_and_original_projecti
         let identity = directory.identity().unwrap();
         let lock_identity = FileIdentity::of(&expected.lock).unwrap();
         let names = directory.entries(2).unwrap();
-        let lock_bytes = directory.read("operation.lock", 4096).unwrap();
+        let lock_bytes = expected.operation_lock_bytes();
         let config = expected.config.clone();
         let genesis = expected.genesis.clone();
         let ids: Vec<_> = expected.peers.iter().map(|(id, _)| id.clone()).collect();
@@ -187,7 +187,7 @@ fn custody_creator_closes_parent_on_native_errors_and_refuses_replacement_with_r
     let directory = held.directory.retain().unwrap();
     let identity = directory.identity().unwrap();
     let lock_identity = FileIdentity::of(&held.lock).unwrap();
-    let lock_bytes = directory.read("operation.lock", 4096).unwrap();
+    let lock_bytes = held.operation_lock_bytes();
     let ((locked, parses), checks) =
         profile_validation_test_support::count(|| parsed(|| create(&parent, provider)));
     assert!(locked.is_err());

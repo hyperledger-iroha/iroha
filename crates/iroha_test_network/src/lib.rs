@@ -57,6 +57,7 @@ use iroha_config::base::{
     read::ConfigReader,
     toml::{TomlSource, WriteExt as _, Writer as TomlWriter},
 };
+use iroha_config::parameters::actual::NodeRole;
 use iroha_core::sumeragi::{
     consensus::{
         NPOS_TAG, PERMISSIONED_TAG, PROTO_VERSION, compute_consensus_parameters_fingerprint,
@@ -2673,6 +2674,7 @@ pub struct Network {
     // Configured Validator processes that can serve participant-lane
     // committees but are excluded from the signed global roster.
     committee_validators: Vec<NetworkPeer>,
+    unlisted_committee_validators: bool,
     observers: Vec<NetworkPeer>,
     observer_advertised_p2p_addresses: HashMap<PeerId, SocketAddr>,
     observer_slow_reader_relays: Option<ObserverSlowReaderRelays>,
@@ -3587,7 +3589,7 @@ impl Network {
     }
     /// Base configuration of all peers.
     ///
-    /// Includes `trusted_peers` parameter, containing all currently present peers.
+    /// Includes `trusted_peers` for all listed peers, excluding unlisted candidates.
     pub fn config_layers(&self) -> impl Iterator<Item = Cow<'_, Table>> {
         self.config_layers_with_additional_peers([])
     }
@@ -3912,7 +3914,14 @@ impl Network {
         self
     }
     fn trusted_peers(&self) -> UniqueVec<Peer> {
-        self.all_peers()
+        self.peers
+            .iter()
+            .chain(
+                self.committee_validators
+                    .iter()
+                    .filter(|_| !self.unlisted_committee_validators),
+            )
+            .chain(&self.observers)
             .map(|peer| Peer::new(self.advertised_p2p_address(peer), peer.network_peer_id()))
             .collect()
     }
@@ -4654,6 +4663,7 @@ impl ObserverP2pBootstrap {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CommitteeValidatorP2pBootstrap {
     validator_count: NonZero<usize>,
+    unlisted: bool,
 }
 /// Validation error for [`CommitteeValidatorP2pBootstrap`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4742,7 +4752,17 @@ impl CommitteeValidatorP2pBootstrap {
                 },
             );
         }
-        Ok(Self { validator_count })
+        Ok(Self {
+            validator_count,
+            unlisted: false,
+        })
+    }
+    /// Have supplementary candidates dial the original seeds. Their addresses
+    /// are absent from every peer's trusted list, including on restart.
+    #[must_use]
+    pub fn unlisted(mut self) -> Self {
+        self.unlisted = true;
+        self
     }
     /// Number of supplementary validator processes requested by this recipe.
     pub const fn validator_count(self) -> usize {
@@ -5918,10 +5938,15 @@ fn resolve_kura_store_dir(
     };
     Ok((resolved, parameter_origin_to_string(&origin), value))
 }
-// The peer's original fixture launch plus absent safety history authorizes the first-key
+// A validator's original fixture launch plus absent safety history authorizes the first-key
 // assertion. This owner survives restarts; disappearance of either file never renews it.
-fn first_consensus_boot(run: usize, records: &Path, installation_log: &Path) -> Result<bool> {
-    if run != 1 {
+fn first_consensus_boot(
+    role: NodeRole,
+    run: usize,
+    records: &Path,
+    installation_log: &Path,
+) -> Result<bool> {
+    if role != NodeRole::Validator || run != 1 {
         return Ok(false);
     }
     for path in [records, installation_log] {
@@ -7283,6 +7308,13 @@ impl NetworkBuilder {
                 &peer_topology,
             ));
         }
+        let unlisted_committee_validators =
+            committee_validator_p2p_bootstrap.is_some_and(|config| config.unlisted);
+        let listed_committee_validators = if unlisted_committee_validators {
+            &[][..]
+        } else {
+            committee_validators.as_slice()
+        };
         let mut config_layers_for_parse = Vec::with_capacity(config_layers.len() + 3);
         config_layers_for_parse.push(
             Table::new()
@@ -7294,7 +7326,7 @@ impl NetworkBuilder {
         );
         config_layers_for_parse.push(trusted_peers_layer_for_parse_with_observer_addresses(
             &peers,
-            &committee_validators,
+            listed_committee_validators,
             &observers,
             &observer_advertised_p2p_addresses,
             auto_populate_trusted_peer_pops,
@@ -7702,7 +7734,7 @@ impl NetworkBuilder {
         let mut final_config_layers_for_parse = Vec::with_capacity(config_layers.len() + 2);
         final_config_layers_for_parse.push(trusted_peers_layer_for_parse_with_observer_addresses(
             &peers,
-            &committee_validators,
+            listed_committee_validators,
             &observers,
             &observer_advertised_p2p_addresses,
             auto_populate_trusted_peer_pops,
@@ -7986,6 +8018,7 @@ impl NetworkBuilder {
             env,
             peers,
             committee_validators,
+            unlisted_committee_validators,
             observers,
             observer_advertised_p2p_addresses,
             observer_slow_reader_relays,
@@ -8538,6 +8571,7 @@ impl NetworkPeer {
                 }
             };
             first_consensus_boot(
+                configured.sumeragi.role,
                 run_num,
                 &resolve(configured.sumeragi.records_dir),
                 &resolve(configured.sumeragi.installation_log),
@@ -13760,6 +13794,44 @@ mod tests {
         assert!(effective_network_reply_source_capacity(&resolved.network) >= 8);
     }
     #[test]
+    fn unlisted_candidates_bootstrap_from_only_the_signed_founders() {
+        let network = build_with_isolated_permit(
+            NetworkBuilder::new()
+                .with_peers(4)
+                .with_max_validator_capacity(7)
+                .with_npos_consensus()
+                .with_committee_validator_p2p_bootstrap(
+                    CommitteeValidatorP2pBootstrap::new(3).unwrap().unlisted(),
+                )
+                .unwrap(),
+        );
+        let founders = network
+            .validators()
+            .iter()
+            .map(NetworkPeer::network_peer_id)
+            .collect::<BTreeSet<_>>();
+        assert_eq!(founders.len(), 4);
+        assert_eq!(network.all_peers().count(), 7);
+        assert_eq!(
+            network
+                .trusted_peers()
+                .iter()
+                .map(|peer| peer.id().clone())
+                .collect::<BTreeSet<_>>(),
+            founders
+        );
+        for peer in network.committee_validators() {
+            let layers = network
+                .config_layers_for_peer(peer)
+                .map(Cow::into_owned)
+                .collect::<Vec<_>>();
+            let resolved = resolve_actual_config(peer, &layers).unwrap();
+            let trusted = resolved.common.trusted_peers.value();
+            assert_eq!(trusted.validator_roster_len(), 4);
+            assert_eq!(trusted.others.len(), 4);
+        }
+    }
+    #[test]
     fn committee_validator_bootstrap_rejects_an_underbudget_connection_override() {
         let preexecution_count = config::genesis_preexecution_count();
         let panic = std::panic::catch_unwind(|| {
@@ -17595,6 +17667,7 @@ mod tests {
     #[test]
     fn consensus_history_checks_the_same_peer_paths_as_the_daemon() -> Result<()> {
         let root = tempdir()?;
+        let role = NodeRole::Validator;
         let env = Environment {
             dir: root.path().to_path_buf(),
         };
@@ -17610,9 +17683,9 @@ mod tests {
         let (records, log) = history(std::slice::from_ref(&base))?;
         assert_eq!(records, peer.dir.join("storage-sumeragi-records"));
         assert_eq!(log, peer.dir.join("storage-sumeragi-installation.log"));
-        assert!(first_consensus_boot(1, &records, &log)?);
+        assert!(first_consensus_boot(role, 1, &records, &log)?);
         fs::create_dir(peer.dir.join("storage-sumeragi-records"))?;
-        assert!(!first_consensus_boot(1, &records, &log)?);
+        assert!(!first_consensus_boot(role, 1, &records, &log)?);
 
         let absolute_log = root.path().join("external-installation.log");
         let overrides = Table::new()
@@ -17625,7 +17698,7 @@ mod tests {
         assert_eq!(records, peer.dir.join("custom-records"));
         assert_eq!(log, absolute_log);
         fs::write(&absolute_log, b"retained installation")?;
-        assert!(!first_consensus_boot(1, &records, &log)?);
+        assert!(!first_consensus_boot(role, 1, &records, &log)?);
         Ok(())
     }
     #[test]
@@ -17633,16 +17706,18 @@ mod tests {
         let root = tempdir()?;
         let records = root.path().join("custom-records");
         let log = root.path().join("custom-installation.log");
-        assert!(!first_consensus_boot(0, &records, &log)?);
-        assert!(first_consensus_boot(1, &records, &log)?);
+        let first_boot = |role, run| first_consensus_boot(role, run, &records, &log);
+        assert!(!first_boot(NodeRole::Observer, 1)?);
+        assert!(!first_boot(NodeRole::Validator, 0)?);
+        assert!(first_boot(NodeRole::Validator, 1)?);
         fs::create_dir(&records)?;
-        assert!(!first_consensus_boot(1, &records, &log)?);
+        assert!(!first_boot(NodeRole::Validator, 1)?);
         fs::remove_dir(&records)?;
         fs::write(&log, b"retained installation")?;
-        assert!(!first_consensus_boot(1, &records, &log)?);
+        assert!(!first_boot(NodeRole::Validator, 1)?);
         fs::remove_file(&log)?;
-        assert!(!first_consensus_boot(2, &records, &log)?);
-        assert!(!first_consensus_boot(3, &records, &log)?);
+        assert!(!first_boot(NodeRole::Validator, 2)?);
+        assert!(!first_boot(NodeRole::Validator, 3)?);
         Ok(())
     }
     #[test]

@@ -836,6 +836,7 @@ pub fn generate_network_with_chain<T: Write>(
         configured_discriminant,
         FaucetSigner::NetworkDefault,
         None,
+        None,
     )
 }
 
@@ -853,6 +854,8 @@ pub enum FaucetSigner {
 ///
 /// `runtime_foundation` is the genesis parameter of one compiled runtime addition. Without it
 /// the network starts on the baseline alone.
+/// `taira_max_validators` reserves room for future global elections on a fresh Taira network.
+/// The founding committee and all genesis service identities remain the four generated peers.
 ///
 /// # Errors
 /// Rejects a signing override on public chains and non-Nexus profiles before creating
@@ -864,6 +867,7 @@ pub fn generate_network_with_faucet<T: Write>(
     configured_discriminant: Option<u16>,
     faucet_signer: FaucetSigner,
     runtime_foundation: Option<CustomParameter>,
+    taira_max_validators: Option<NonZeroU16>,
 ) -> Result<()> {
     init_instruction_registry();
     let chain_id = resolve_network_chain_id(chain_id)?;
@@ -888,6 +892,17 @@ pub fn generate_network_with_faucet<T: Write>(
             "the canonical Taira chain requires exactly four validators and the Nexus Sora profile"
         ));
     }
+    if let Some(limit) = taira_max_validators {
+        ensure!(
+            taira,
+            "`--taira-max-validators` requires the canonical Taira chain"
+        );
+        ensure!(
+            is_valid_committee_size(usize::from(limit.get())) && limit >= opts.peers,
+            "`--taira-max-validators` must be a 3f+1 committee size in 4..={MAX_VALIDATORS_PER_HEIGHT}"
+        );
+    }
+    let election_ceiling = taira_max_validators.unwrap_or(opts.peers);
     if taira {
         require_taira_private_output_outside_git(&opts.out_dir)?;
     }
@@ -974,7 +989,7 @@ pub fn generate_network_with_faucet<T: Write>(
     )?;
     genesis = apply_parameter_overrides(
         genesis,
-        opts.peers,
+        election_ceiling,
         Some(block_cadence_ms),
         LOCALNET_BLOCK_MAX_TRANSACTIONS,
         SumeragiConsensusMode::Npos,
@@ -1283,6 +1298,9 @@ pub fn generate_network_with_faucet<T: Write>(
     writeln!(writer, "chain_id: {chain_id}")?;
     writeln!(writer, "consensus_mode: npos")?;
     writeln!(writer, "peers: {}", opts.peers.get())?;
+    if taira_max_validators.is_some() {
+        writeln!(writer, "npos_max_validators: {election_ceiling}")?;
+    }
     writeln!(writer, "torii_url: {primary_torii_url}")?;
     writeln!(writer, "genesis_json: {}", genesis_json_path.display())?;
     writeln!(writer, "genesis_signed: {}", genesis_signed_path.display())?;
@@ -2928,7 +2946,7 @@ fn localnet_npos_epoch_seed(chain_id: &ChainId) -> [u8; 32] {
 fn apply_localnet_npos_overrides(
     parameters: &mut Parameters,
     chain_id: &ChainId,
-    peers: NonZeroU16,
+    election_ceiling: NonZeroU16,
 ) -> Result<()> {
     let mut npos = parameters
         .custom()
@@ -2937,9 +2955,9 @@ fn apply_localnet_npos_overrides(
         .transpose()?
         .flatten()
         .unwrap_or_default();
-    // The signed election ceiling must match the roster used to size ingress capacity.
-    // A future larger committee requires an explicit capacity and parameter update.
-    npos.max_validators = u32::from(peers.get());
+    // Generated Taira peers have connection capacity for the largest legal committee.
+    // A larger signed ceiling leaves the initial topology and lane quorums unchanged.
+    npos.max_validators = u32::from(election_ceiling.get());
     // Use an explicit small self bond for disposable localnet allocations.
     npos.min_self_bond = 1_u64.into();
     npos.epoch_seed = localnet_npos_epoch_seed(chain_id);
@@ -3037,7 +3055,7 @@ fn append_private_root_admission_policy(
 
 pub(crate) fn apply_parameter_overrides(
     genesis: RawGenesisTransaction,
-    peers: NonZeroU16,
+    election_ceiling: NonZeroU16,
     block_cadence_ms: Option<u64>,
     block_max_transactions: u64,
     consensus_mode: SumeragiConsensusMode,
@@ -3089,7 +3107,7 @@ pub(crate) fn apply_parameter_overrides(
             NonZeroU64::new(block_cadence_ms).expect("validated non-zero block cadence");
     }
     if include_npos {
-        apply_localnet_npos_overrides(&mut parameters, genesis.chain_id(), peers)?;
+        apply_localnet_npos_overrides(&mut parameters, genesis.chain_id(), election_ceiling)?;
     }
     apply_localnet_ivm_gas_limit_override(&mut parameters);
     if include_npos {

@@ -4,10 +4,9 @@ use norito::{DecodeLimits, json};
 use soranet_relay::{
     config::read_bounded_direct_regular_file,
     popctl::{
-        AttestationError, HealthError, HealthReport, HealthState, PopConfig, PopValidationError,
-        PxeEvent, PxeLogError, SigstoreBundle, TemplateOptions, build_template,
-        check_attestation_claims, check_report_age, evaluate_health, validate_config,
-        verify_pxe_log,
+        AttestationError, HealthError, HealthReport, PopConfig, PopValidationError, PxeEvent,
+        PxeLogError, SigstoreBundle, TemplateOptions, build_template, check_attestation_claims,
+        check_report_age, evaluate_health, validate_config, verify_pxe_log,
     },
 };
 use std::{
@@ -295,19 +294,7 @@ fn command_health(args: &HealthArgs) -> Result<(), String> {
             println!("  - {}::{}", missing.service, missing.check);
         }
     }
-    let should_fail = match summary.overall_status {
-        HealthState::Healthy => false,
-        HealthState::Degraded => !args.allow_degraded,
-        HealthState::Unhealthy => true,
-    };
-    if should_fail {
-        Err(format!(
-            "health status is {}, refusing promotion",
-            summary.overall_status.as_str()
-        ))
-    } else {
-        Ok(())
-    }
+    summary.refusal(args.allow_degraded).map_or(Ok(()), Err)
 }
 fn command_attest(args: &AttestArgs) -> Result<(), String> {
     let config = read_config(&args.config)?;

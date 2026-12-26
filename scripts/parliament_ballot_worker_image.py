@@ -96,9 +96,11 @@ class Image:
             else:
                 self.functions[start] = Function(start, end, names.get(start, f"function_{start:x}"))
         self._landing_pads(data, image)
+        self.references = self._references()
+        self.taken = (self.references | self.pointers) & self.functions.keys()
         for function in self.functions.values():
-            self._blocks(function)
-        self._addresses_taken()
+            self._blocks(function, data)
+        self._check_calls()
 
     @classmethod
     def load(cls, path: Path) -> "Image":
@@ -165,7 +167,65 @@ class Image:
                 if row["landing_pad"] is not None:
                     function.pads.add(row["landing_pad"])
 
-    def _blocks(self, function: Function) -> None:
+    def _jump_table(self, function: Function, branch: int, data: bytes) -> set[int]:
+        """Targets of a compiled `match`, or nothing for an indirect tail call.
+
+        The compiler emits `add xT, xBase, xEntry, lsl #2; br xT` with a table of one
+        or two byte entries. Entries are read up to the next object that the program
+        refers to, or up to the first one that leaves the function. A later entry
+        cannot be valid. Extra targets only split blocks and add edges.
+        """
+        target = split(self.code[branch][1])[0]
+        window = {}
+        for address in range(branch - 4, max(function.start, branch - 64) - 4, -4):
+            op, operands = self.code[address]
+            if op in ("bl", "blr", "br", "b", "ret"):
+                break
+            parts = split(operands)
+            if op in ("add", "adr", "adrp", "ldrb", "ldrh"):
+                window.setdefault((op, parts[0]), (address, parts))
+        scaled = window.get(("add", target), (0, []))[1]
+        if len(scaled) != 4 or scaled[3] != "lsl #2":
+            return set()
+        entry = "w" + scaled[2][1:]
+        load = next((window[op, entry][1] for op in ("ldrb", "ldrh") if (op, entry) in window), None)
+        base = window.get(("adr", scaled[1]), (0, []))[1]
+        require(load is not None and base, f"unknown computed branch at {branch:#x}")
+        width = 2 if ("ldrh", entry) in window else 1
+        # The table address may be computed far away. Take every one that the
+        # function ever puts into that register.
+        register = split(load[1].strip("[]"))[0]
+        pages, tables = set(), set()
+        for address in range(function.start, function.end, 4):
+            op, operands = self.code[address]
+            parts = split(operands)
+            if op == "adrp" and parts[0] == register:
+                pages.add(int(parts[1], 16) & ~0xFFF)
+            elif op == "add" and parts[:2] == [register, register] and parts[2].startswith("#"):
+                tables.add(number(parts[2]))
+        targets = set()
+        for table in (page + low for page in pages for low in tables):
+            targets |= self._table_entries(function, table, int(base[1], 16), width, data)
+        require(targets, f"unknown jump table at {branch:#x}")
+        return targets
+
+    def _table_entries(self, function: Function, table: int, base: int, width: int, data: bytes) -> set[int]:
+        """Read one jump table up to the next object or the first foreign target."""
+        section = next((part for part in self.sections.values() if not part["zerofill"]
+                        and part["address"] <= table < part["address"] + part["size"]), None)
+        if section is None or table not in self.references:
+            return set()
+        limit = min([section["address"] + section["size"], *(other for other in self.objects if other > table)])
+        targets = set()
+        for address in range(table, limit - width + 1, width):
+            offset = section["offset"] + address - section["address"]
+            target = base + 4 * int.from_bytes(data[offset:offset + width], "little")
+            if not function.start <= target < function.end:
+                break
+            targets.add(target)
+        return targets
+
+    def _blocks(self, function: Function, data: bytes) -> None:
         """Split one function into blocks and record calls and stack use."""
         inside = range(function.start, function.end)
         heads, stops = {function.start, *function.pads}, {}
@@ -182,9 +242,11 @@ class Image:
                     continue
                 stops[address] = targets + (() if op == "b" else (address + 4,))
             elif op in ("ret", "br") or op in TRAPS:
-                stops[address] = ()
                 if op == "br":
-                    function.indirect.append(address)
+                    targets = tuple(self._jump_table(function, address, data))
+                    if not targets:
+                        function.indirect.append(address)
+                stops[address] = targets
             elif op.startswith(("ret", "bra", "blra", "eret", "drps")):
                 raise ValueError(f"unsupported branch {op} at {address:#x}")
             else:
@@ -222,22 +284,33 @@ class Image:
         function.frame += size
         function.largest_step = max(function.largest_step, size)
 
-    def _addresses_taken(self) -> None:
-        """Find every function whose address reaches a register or static data."""
-        self.taken = {pointer for pointer in self.pointers if pointer in self.functions}
+    def _references(self) -> set[int]:
+        """Addresses that instructions compute, in the text or in constant data.
+
+        `objects` holds only addresses that certainly start an object, because a wrong
+        one would cut a jump table short. A missing one merely lengthens the reading.
+        """
+        found, certain = set(), set(self.pointers)
         for function in self.functions.values():
             pages: dict[str, int] = {}
             for address in range(function.start, function.end, 4):
                 op, operands = self.code[address]
                 parts = split(operands)
                 if op == "adr":
-                    self.taken.add(int(parts[1], 16) if parts[1].startswith("0x") else address + number(parts[1]))
+                    found.add(int(parts[1], 16))
                 elif op == "adrp":
                     pages[parts[0]] = int(parts[1], 16) & ~0xFFF
                 elif op == "add" and len(parts) == 3 and parts[1] in pages and parts[2].startswith("#"):
-                    # Pages stay valid across blocks. More candidates are harmless.
-                    self.taken.add(pages[parts[1]] + number(parts[2]))
-        self.taken &= self.functions.keys()
+                    # A page stays valid across blocks here. More candidates are harmless.
+                    found.add(pages[parts[1]] + number(parts[2]))
+                    before = self.code[address - 4] if address > function.start else ("", "")
+                    if parts[0] == parts[1] and before[0] == "adrp" and split(before[1])[0] == parts[0]:
+                        certain.add(pages[parts[1]] + number(parts[2]))
+        self.objects = sorted(certain)
+        return found
+
+    def _check_calls(self) -> None:
+        """Refuse a direct call or tail call that leaves the analyzed code."""
         for function in self.functions.values():
             for address, target, _ in function.calls:
                 require(target in self.stubs or target in self.text, f"call outside the text at {address:#x}")
@@ -257,6 +330,22 @@ class Image:
                 if target not in self.stubs:
                     result[self.function_at(target)].append((function.start, address))
         return result
+
+    def materialized(self, target: int) -> list[tuple[Function, int]]:
+        """Return every instruction that completes this address in a register."""
+        found = []
+        for function in self.functions.values():
+            pages: dict[str, int] = {}
+            for address in range(function.start, function.end, 4):
+                op, operands = self.code[address]
+                parts = split(operands)
+                if op == "adrp":
+                    pages[parts[0]] = int(parts[1], 16) & ~0xFFF
+                elif op == "adr" and int(parts[1], 16) == target or (
+                        op == "add" and len(parts) == 3 and parts[1] in pages and parts[2].startswith("#")
+                        and pages[parts[1]] + number(parts[2]) == target):
+                    found.append((function, address))
+        return found
 
     def block_of(self, address: int) -> tuple[Function, int]:
         """Return the function and block head that contain an instruction."""
@@ -297,6 +386,17 @@ def components(graph: dict[int, set[int]]) -> list[list[int]]:
                         member.discard(group[-1])
                     result.append(group)
     return result
+
+
+def reachable(function: Function, heads: set[int]) -> set[int]:
+    """Blocks of one function that control can enter after any of the given blocks."""
+    found, work = set(heads), list(heads)
+    while work:
+        for target in function.edges[work.pop()]:
+            if target not in found:
+                found.add(target)
+                work.append(target)
+    return found
 
 
 def repeated(function: Function) -> dict[int, int]:
