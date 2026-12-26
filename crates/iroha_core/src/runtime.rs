@@ -54,8 +54,8 @@ use iroha_data_model::runtime::{
 use mv::storage::Storage;
 
 pub use catalog::kaigi_sessions::kaigi_sessions_enabled;
-pub(crate) use catalog::npos_election::nomination_weighted_election;
 pub(crate) use catalog::private_settlement_padding::private_settlement_padding_enabled;
+pub(crate) use catalog::single_rebind::{inrou_watermarks_enabled, nomination_weighted_election};
 pub use catalog::{CatalogError, ReleaseCatalog, release_catalog};
 pub use retirement::source_ownership;
 
@@ -123,6 +123,7 @@ pub fn activate_additions_for_testing(
         || through == catalog::additions::SCCP_RISK.module
         || through == catalog::additions::KAIGI_SESSIONS.module
         || through == catalog::additions::NPOS_ELECTION.module
+        || through == catalog::additions::INROU_WATERMARKS.module
         || through == catalog::additions::PRIVATE_SWAP.module
         || through == catalog::additions::KAGEMUSHA_REDEMPTION.module
         || through == catalog::additions::PRIVATE_SETTLEMENT_PADDING.module
@@ -148,6 +149,7 @@ pub fn activate_additions_for_testing(
                 || addition.module == catalog::additions::SCCP_RISK.module
                 || addition.module == catalog::additions::KAIGI_SESSIONS.module
                 || addition.module == catalog::additions::NPOS_ELECTION.module
+                || addition.module == catalog::additions::INROU_WATERMARKS.module
                 || addition.module == catalog::additions::MULTISIG_REGISTRATION.module
                 || addition.module == catalog::additions::SORAFS_RELIABILITY.module)
                 && addition.rebinds.keys().all(|wire| {

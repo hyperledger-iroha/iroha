@@ -22,7 +22,7 @@
 //! storage definition and interface of the baseline and of the additions before it. Additions are
 //! therefore activated in declaration order, except the explicitly independent additions (the
 //! repair, authority, restricted-read, anonymous Parliament, runtime lifecycle, multisig
-//! registration, Kaigi session and NPoS election additions)
+//! registration, Kaigi session, NPoS election and Inrou watermark additions)
 //! whose dependencies are exactly the baseline. Published dependency
 //! descriptors never change after a selection contains them.
 
@@ -118,7 +118,17 @@ pub const ADDITIONS: &[Addition] = &[
     // Independent of every addition before it: its dependencies are exactly the baseline.
     KAIGI_SESSIONS,
     NPOS_ELECTION,
+    INROU_WATERMARKS,
 ];
+
+/// Preserve the latest Inrou advert time beyond expiry so delayed adverts
+/// cannot replace newer ones. The original binding prunes stale capabilities.
+pub const INROU_WATERMARKS: Addition = Addition {
+    module: "iroha.soracloud.inrou_watermarks.v1",
+    instructions: &[],
+    rebinds: &["soracloud::AdvertiseSoracloudInrouHost"],
+    storage: &[],
+};
 
 /// Keep the registered candidate interface and custody checks. Its selected owner
 /// determines the rule for drawing the next committee from eligible candidates.

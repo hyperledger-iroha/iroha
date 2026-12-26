@@ -48,13 +48,13 @@ pub mod migrations;
 mod native_amx_capture;
 mod native_escrow_capture;
 mod native_game_capture;
-pub(crate) mod npos_election;
 pub(crate) mod parameters;
 pub(crate) mod parliament_runtime_enactment;
 pub(crate) mod private_settlement_padding;
 mod retirement;
 pub(crate) mod sccp;
 mod service_addition;
+pub(crate) mod single_rebind;
 mod stock_replay;
 
 use std::{
@@ -199,8 +199,8 @@ pub struct ReleaseCatalog {
     sccp_risk_compositions: BTreeMap<DefinitionId, AdditionDefinitions>,
     /// Typed Kaigi call owners keyed by the predecessor bundle that answers the call instructions.
     kaigi_session_compositions: BTreeMap<DefinitionId, AdditionDefinitions>,
-    /// Election owners composed with each candidate registration bundle.
-    npos_election_compositions: BTreeMap<DefinitionId, AdditionDefinitions>,
+    /// Single-interface successors by native module and predecessor bundle.
+    single_rebinds: BTreeMap<(&'static str, DefinitionId), AdditionDefinitions>,
     /// Pool policy successors keyed by the exact preceding native bundle.
     padding_compositions: BTreeMap<DefinitionId, AdditionDefinitions>,
     /// Reviewed predecessor ledger owner to its unique compiled Spartan composition.
@@ -690,7 +690,7 @@ impl ReleaseCatalog {
             sorafs_reliability_compositions: BTreeMap::new(),
             sccp_risk_compositions: BTreeMap::new(),
             kaigi_session_compositions: BTreeMap::new(),
-            npos_election_compositions: BTreeMap::new(),
+            single_rebinds: BTreeMap::new(),
             padding_compositions: BTreeMap::new(),
             spartan_predecessors: BTreeMap::new(),
             runtime_lifecycle_compositions: BTreeMap::new(),
@@ -908,6 +908,7 @@ impl ReleaseCatalog {
                 || addition.module == additions::SCCP_RISK.module
                 || addition.module == additions::KAIGI_SESSIONS.module
                 || addition.module == additions::NPOS_ELECTION.module
+                || addition.module == additions::INROU_WATERMARKS.module
                 || addition.module == additions::PRIVATE_SWAP.module
                 || addition.module == additions::PRIVATE_SETTLEMENT_PADDING.module
                 || addition.module == additions::SORAFS_RELIABILITY.module
@@ -988,7 +989,8 @@ impl ReleaseCatalog {
         super::sorafs_reliability::compile(&mut catalog)?;
         catalog.compile_sccp_risk()?;
         catalog.compile_kaigi_sessions()?;
-        catalog.compile_npos_election()?;
+        catalog.compile_single_rebind(additions::NPOS_ELECTION)?;
+        catalog.compile_single_rebind(additions::INROU_WATERMARKS)?;
         catalog.compile_private_settlement_padding()?;
         catalog.compile_runtime_lifecycle_compositions()?;
         let mut state_fields = Vec::new();
@@ -1042,7 +1044,8 @@ impl ReleaseCatalog {
         super::sorafs_reliability::compile(&mut catalog)?;
         catalog.compile_sccp_risk()?;
         catalog.compile_kaigi_sessions()?;
-        catalog.compile_npos_election()?;
+        catalog.compile_single_rebind(additions::NPOS_ELECTION)?;
+        catalog.compile_single_rebind(additions::INROU_WATERMARKS)?;
         catalog.compile_private_settlement_padding()?;
         catalog.compile_stock_replay()?;
         catalog.publish_migrations(migrations)?;
@@ -1671,7 +1674,9 @@ impl ReleaseCatalog {
         } else if module == additions::KAIGI_SESSIONS.module {
             self.kaigi_sessions_for(current)?
         } else if module == additions::NPOS_ELECTION.module {
-            self.npos_election_for(current)?
+            self.single_rebind_for(current, additions::NPOS_ELECTION)?
+        } else if module == additions::INROU_WATERMARKS.module {
+            self.single_rebind_for(current, additions::INROU_WATERMARKS)?
         } else if module == additions::PRIVATE_SETTLEMENT_PADDING.module {
             self.padding_for(current)?
         } else if module == additions::SORAFS_RELIABILITY.module {
@@ -1752,6 +1757,8 @@ impl ReleaseCatalog {
             Some(additions::KAIGI_SESSIONS.rebinds[0])
         } else if module == additions::NPOS_ELECTION.module {
             Some(additions::NPOS_ELECTION.rebinds[0])
+        } else if module == additions::INROU_WATERMARKS.module {
+            Some(additions::INROU_WATERMARKS.rebinds[0])
         } else if module == additions::PRIVATE_SETTLEMENT_PADDING.module {
             Some(additions::PRIVATE_SETTLEMENT_PADDING.rebinds[0])
         } else if module == additions::SORAFS_RELIABILITY.module {

@@ -628,7 +628,7 @@ mod addition_tests {
         for composition in catalog.kaigi_session_compositions.values() {
             expected.extend(composition.definitions());
         }
-        for composition in catalog.npos_election_compositions.values() {
+        for composition in catalog.single_rebinds.values() {
             expected.extend(composition.definitions());
         }
         for composition in catalog.padding_compositions.values() {

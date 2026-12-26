@@ -1,14 +1,12 @@
-//! The candidate registration owner determines how the epoch boundary
-//! selects eligible seats. Admission and the custody records stay unchanged.
+//! Native additions that replace one handler and its rules without changing
+//! the selected interface, custody records or access declarations.
 
 use super::*;
-use additions::NPOS_ELECTION;
+use additions::{INROU_WATERMARKS, NPOS_ELECTION};
 
-const CANDIDATE: &str = NPOS_ELECTION.rebinds[0];
-
-fn failure(reason: &'static str) -> CatalogError {
+fn failure(module: &str, reason: &'static str) -> CatalogError {
     CatalogError::Addition {
-        module: NPOS_ELECTION.module.into(),
+        module: module.into(),
         reason: reason.into(),
     }
 }
@@ -16,11 +14,18 @@ fn failure(reason: &'static str) -> CatalogError {
 impl ReleaseCatalog {
     /// Compose the rule before and after the services additions so either
     /// activation order retains the predecessor's exact access and services.
-    pub(super) fn compile_npos_election(&mut self) -> Result<(), CatalogError> {
+    pub(super) fn compile_single_rebind(&mut self, rule: Addition) -> Result<(), CatalogError> {
+        let module = rule.module;
+        let [wire] = rule.rebinds else {
+            return Err(failure(module, "expected one rebound interface"));
+        };
+        if !rule.instructions.is_empty() || !rule.storage.is_empty() {
+            return Err(failure(module, "unexpected new interfaces or storage"));
+        }
         let Some(base) = self
             .additions
             .iter()
-            .find(|addition| addition.module == NPOS_ELECTION.module)
+            .find(|addition| addition.module == module)
             .cloned()
         else {
             return Ok(());
@@ -28,11 +33,11 @@ impl ReleaseCatalog {
         let Some(DefinitionDescriptorV1::Implementation(declared)) =
             self.definitions.get(&base.implementation)
         else {
-            return Err(failure("missing election implementation"));
+            return Err(failure(module, "missing declared implementation"));
         };
         let mut composed = Vec::new();
         for (id, descriptor) in &self.definitions {
-            if self.npos_election_compositions.contains_key(id)
+            if self.single_rebinds.contains_key(&(module, *id))
                 || !matches!(
                     self.native_module(id),
                     Some(BASELINE_MODULE | LIFECYCLE_MODULE | "iroha.ironwood.v1")
@@ -49,7 +54,7 @@ impl ReleaseCatalog {
             let Some(&interface) = interfaces.iter().find(|id| {
                 matches!(
                     self.definitions.get(*id),
-                    Some(DefinitionDescriptorV1::Interface(entry)) if entry.wire_id == CANDIDATE
+                    Some(DefinitionDescriptorV1::Interface(entry)) if entry.wire_id == *wire
                 )
             }) else {
                 continue;
@@ -61,30 +66,32 @@ impl ReleaseCatalog {
         }
         for (predecessor, interface, successor) in composed {
             let mut addition = base.clone();
-            addition.rebinds.insert(CANDIDATE, interface);
+            addition.rebinds.insert(*wire, interface);
             addition.implementation =
                 self.publish(DefinitionDescriptorV1::Implementation(successor))?;
-            self.npos_election_compositions
-                .insert(predecessor, addition);
+            self.single_rebinds.insert((module, predecessor), addition);
         }
         Ok(())
     }
 
-    /// Resolve only the selected candidate binding. Publishing an unbound
+    /// Resolve only the selected binding. Publishing an unbound
     /// implementation or copying a genesis parameter cannot opt a root in.
-    fn candidate_binding<'a>(
+    fn checked_binding<'a>(
         &self,
         current: &'a RootSelectionV1,
+        rule: Addition,
     ) -> Result<&'a BindingV1, CatalogError> {
+        let wire = rule.rebinds[0];
+        let module = rule.module;
         let at = current
             .bindings
-            .binary_search_by(|binding| binding.wire_id.as_str().cmp(CANDIDATE))
-            .map_err(|_| failure("missing candidate registration binding"))?;
+            .binary_search_by(|binding| binding.wire_id.as_str().cmp(wire))
+            .map_err(|_| failure(module, "missing instruction binding"))?;
         let binding = &current.bindings[at];
         let Some(DefinitionDescriptorV1::Implementation(owner)) =
             self.definitions.get(&binding.implementation)
         else {
-            return Err(failure("unknown candidate registration owner"));
+            return Err(failure(module, "unknown instruction owner"));
         };
         if current
             .active
@@ -94,27 +101,43 @@ impl ReleaseCatalog {
             || current.services_profile != owner.services_profile
             || !matches!(
                 self.definitions.get(&binding.interface),
-                Some(DefinitionDescriptorV1::Interface(entry)) if entry.wire_id == CANDIDATE
+                Some(DefinitionDescriptorV1::Interface(entry)) if entry.wire_id == wire
             )
             || !matches!(&owner.entrypoint, EntrypointV1::Instructions(ids)
                 if ids.binary_search(&binding.interface).is_ok())
         {
-            return Err(failure("inconsistent candidate registration binding"));
+            return Err(failure(module, "inconsistent instruction binding"));
         }
         Ok(binding)
     }
 
     /// The successor of the selected bundle. A second activation cannot rebind it again.
-    pub(super) fn npos_election_for(
+    pub(super) fn single_rebind_for(
         &self,
         current: &RootSelectionV1,
+        rule: Addition,
     ) -> Result<&AdditionDefinitions, CatalogError> {
-        let binding = self.candidate_binding(current)?;
-        self.npos_election_compositions
-            .get(&binding.implementation)
-            .filter(|addition| addition.rebinds.get(CANDIDATE) == Some(&binding.interface))
-            .ok_or_else(|| failure("unsupported or already selected election owner"))
+        let binding = self.checked_binding(current, rule)?;
+        self.single_rebinds
+            .get(&(rule.module, binding.implementation))
+            .filter(|addition| addition.rebinds.get(rule.rebinds[0]) == Some(&binding.interface))
+            .ok_or_else(|| failure(rule.module, "unsupported or already selected owner"))
     }
+}
+
+fn selected(selection: &RootSelectionV1, rule: Addition) -> Result<bool, CatalogError> {
+    let catalog = release_catalog()?;
+    let binding = catalog.checked_binding(selection, rule)?;
+    match catalog.native_module(&binding.implementation) {
+        Some(BASELINE_MODULE | LIFECYCLE_MODULE | "iroha.ironwood.v1") => Ok(false),
+        Some(module) if module == rule.module => Ok(true),
+        _ => Err(failure(rule.module, "unsupported instruction owner")),
+    }
+}
+
+/// Whether the selected host advert owner retains timestamps after expiry.
+pub(crate) fn inrou_watermarks_enabled(selection: &RootSelectionV1) -> Result<bool, CatalogError> {
+    selected(selection, INROU_WATERMARKS)
 }
 
 /// Whether the authenticated selection uses nomination-weighted sequential Phragmén.
@@ -122,18 +145,67 @@ impl ReleaseCatalog {
 pub(crate) fn nomination_weighted_election(
     selection: &RootSelectionV1,
 ) -> Result<bool, CatalogError> {
-    let catalog = release_catalog()?;
-    let binding = catalog.candidate_binding(selection)?;
-    match catalog.native_module(&binding.implementation) {
-        Some(BASELINE_MODULE | LIFECYCLE_MODULE | "iroha.ironwood.v1") => Ok(false),
-        Some(module) if module == NPOS_ELECTION.module => Ok(true),
-        _ => Err(failure("unsupported candidate registration owner")),
-    }
+    selected(selection, NPOS_ELECTION)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    const CANDIDATE: &str = NPOS_ELECTION.rebinds[0];
+
+    #[test]
+    fn inrou_watermarks_require_the_selected_advert_owner() {
+        let catalog = release_catalog().unwrap();
+        let before = &catalog.baseline;
+        assert!(!inrou_watermarks_enabled(before).unwrap());
+        let wire = INROU_WATERMARKS.rebinds[0];
+        let (after, published) = catalog
+            .build_foundation(&[INROU_WATERMARKS.module])
+            .unwrap();
+        after.check_closure(&published).unwrap();
+        assert!(inrou_watermarks_enabled(&after).unwrap());
+        assert!(!nomination_weighted_election(&after).unwrap());
+        assert!(catalog.single_rebind_for(&after, INROU_WATERMARKS).is_err());
+        assert_eq!(after.installed_storage, before.installed_storage);
+        assert_eq!(after.bindings.len(), before.bindings.len());
+        let at = after
+            .bindings
+            .iter()
+            .position(|b| b.wire_id == wire)
+            .unwrap();
+        assert_eq!(after.bindings[at].interface, before.bindings[at].interface);
+        let mut unbound = after.clone();
+        unbound.bindings[at] = before.bindings[at].clone();
+        assert_eq!(unbound.bindings, before.bindings);
+        assert!(!inrou_watermarks_enabled(&unbound).unwrap());
+
+        let mut inactive = before.clone();
+        inactive.bindings[at] = after.bindings[at].clone();
+        assert!(inrou_watermarks_enabled(&inactive).is_err());
+        let mut wrong_wire = after;
+        wrong_wire.bindings[at].interface = catalog
+            .checked_binding(before, NPOS_ELECTION)
+            .unwrap()
+            .interface;
+        assert!(inrou_watermarks_enabled(&wrong_wire).is_err());
+    }
+
+    #[test]
+    fn inrou_watermarks_and_elections_compose_independently_across_services() {
+        let catalog = release_catalog().unwrap();
+        let election = NPOS_ELECTION.module;
+        let adverts = INROU_WATERMARKS.module;
+        let service = additions::DEFERRED_CONSENT.module;
+        let (first, _) = catalog
+            .build_foundation(&[adverts, service, election])
+            .unwrap();
+        let (last, _) = catalog
+            .build_foundation(&[election, service, adverts])
+            .unwrap();
+        assert_eq!(first, last);
+        assert!(inrou_watermarks_enabled(&first).unwrap());
+        assert!(nomination_weighted_election(&first).unwrap());
+    }
 
     #[test]
     fn npos_election_preserves_installed_bundles_until_the_governed_binding_changes() {
@@ -161,7 +233,7 @@ mod tests {
                 .unwrap()
                 .selection;
             assert!(nomination_weighted_election(&after).unwrap());
-            assert!(catalog.npos_election_for(&after).is_err());
+            assert!(catalog.single_rebind_for(&after, NPOS_ELECTION).is_err());
             assert_eq!(catalog.unsupported(&after), None);
             assert_eq!(before.installed_storage, after.installed_storage);
             assert_eq!(before.services_profile, after.services_profile);
@@ -190,7 +262,7 @@ mod tests {
             .position(|b| b.wire_id == CANDIDATE)
             .unwrap();
         let successor = catalog
-            .npos_election_for(&selection)
+            .single_rebind_for(&selection, NPOS_ELECTION)
             .unwrap()
             .implementation;
         let mut unbound = selection.clone();
@@ -206,7 +278,11 @@ mod tests {
         selection = catalog.baseline.clone();
         selection.bindings[at].interface = selection.bindings[0].interface;
         assert!(nomination_weighted_election(&selection).is_err());
-        assert!(catalog.npos_election_for(&selection).is_err());
+        assert!(
+            catalog
+                .single_rebind_for(&selection, NPOS_ELECTION)
+                .is_err()
+        );
         selection.bindings.remove(at);
         assert!(nomination_weighted_election(&selection).is_err());
     }

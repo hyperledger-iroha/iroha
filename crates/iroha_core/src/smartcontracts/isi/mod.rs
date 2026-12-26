@@ -1105,6 +1105,9 @@ static ADDITION_HANDLERS: std::sync::LazyLock<
     // implementation changes how the epoch boundary draws from the admitted pool.
     let candidate: InstructionHandler =
         dispatch_instruction::<iroha_data_model::isi::staking::RegisterPublicLaneCandidate>;
+    // The handler resolves the same binding during advert admission and placement reconciliation.
+    let inrou_advert: InstructionHandler =
+        dispatch_instruction::<iroha_data_model::isi::soracloud::AdvertiseSoracloudInrouHost>;
     let unclassified_pool: InstructionHandler = private_settlement::refuse_unclassified_pool;
     let native_game_import: InstructionHandler =
         dispatch_instruction::<iroha_data_model::isi::game_partition::ImportGameUnitV1>;
@@ -1146,6 +1149,13 @@ static ADDITION_HANDLERS: std::sync::LazyLock<
             std::collections::BTreeMap::from([(
                 crate::runtime::catalog::additions::NPOS_ELECTION.rebinds[0],
                 candidate,
+            )]),
+        ),
+        (
+            crate::runtime::catalog::additions::INROU_WATERMARKS.module,
+            std::collections::BTreeMap::from([(
+                crate::runtime::catalog::additions::INROU_WATERMARKS.rebinds[0],
+                inrou_advert,
             )]),
         ),
         (

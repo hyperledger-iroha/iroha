@@ -7460,17 +7460,30 @@ fn reconcile_inrou_service_placements(
     state_transaction: &mut StateTransaction<'_, '_>,
     now_ms: u64,
 ) -> Result<(), InstructionExecutionError> {
-    // An ended advert stays as the watermark that refuses delayed adverts. It can go once every
-    // older advert has expired too. A host whose peer binding lapsed must advertise again.
-    let mut lapsed_watermarks = Vec::new();
+    // Expired rows are part of the certified World. Only a governed selection can
+    // extend their retention beyond the heartbeat, even on an otherwise idle host.
+    let retain_ended =
+        crate::runtime::inrou_watermarks_enabled(state_transaction.world.runtime_selection())
+            .map_err(|error| {
+                InstructionExecutionError::InvariantViolation(
+                    format!("invalid Inrou host selection: {error}").into(),
+                )
+            })?;
+    let mut removals = Vec::new();
     let mut unbound_hosts = Vec::new();
     for (validator_account_id, capability) in state_transaction
         .world
         .soracloud_inrou_host_capabilities
         .iter()
     {
-        if capability.watermark_lapsed_at(now_ms) {
-            lapsed_watermarks.push(validator_account_id.clone());
+        // Explicit withdrawals fence delayed adverts until every older one has expired.
+        let remove = if retain_ended || capability.is_withdrawn() {
+            capability.watermark_lapsed_at(now_ms)
+        } else {
+            !capability.can_host_replicas_at(now_ms)
+        };
+        if remove {
+            removals.push(validator_account_id.clone());
         } else if !capability.is_withdrawn()
             && require_inrou_host_peer_binding(
                 validator_account_id,
@@ -7479,11 +7492,15 @@ fn reconcile_inrou_service_placements(
             )
             .is_err()
         {
-            unbound_hosts.push(validator_account_id.clone());
+            if retain_ended {
+                unbound_hosts.push(validator_account_id.clone());
+            } else {
+                removals.push(validator_account_id.clone());
+            }
         }
     }
     let adverts = &mut state_transaction.world.soracloud_inrou_host_capabilities;
-    for validator_account_id in lapsed_watermarks {
+    for validator_account_id in removals {
         adverts.remove(validator_account_id);
     }
     for validator_account_id in unbound_hosts {
