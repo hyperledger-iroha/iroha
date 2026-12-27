@@ -304,7 +304,10 @@ async fn run(command: Command, deadline: Instant) -> Result<Vec<u8>> {
     );
     Ok(output.stdout)
 }
-fn config(path: &Path) -> Result<iroha_config::parameters::actual::Root> {
+// Keep each large decoded configuration out of the caller's poll frame.
+// Only one parser frame needs to be live at a time on the test thread.
+#[inline(never)]
+fn config(path: &Path) -> Result<Box<iroha_config::parameters::actual::Root>> {
     let _profile = iroha_data_model::account::address::ChainDiscriminantGuard::enter(369);
     let parsed: iroha_config::parameters::actual::Root = ConfigReader::new()
         .without_env()
@@ -327,7 +330,7 @@ fn config(path: &Path) -> Result<iroha_config::parameters::actual::Root> {
         ),
         "native restricted lanes must retain admin-managed validator admission"
     );
-    Ok(parsed)
+    Ok(Box::new(parsed))
 }
 fn client(path: &Path, port: u16) -> Result<iroha::client::Client> {
     let _profile = iroha_data_model::account::address::ChainDiscriminantGuard::enter(369);
@@ -2184,7 +2187,9 @@ async fn both_public_sequences(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn four_peer_fresh_custody_bootstrap_reaches_mandatory_pulse() -> Result<()> {
-    run_fresh_custody_bootstrap().await
+    // Tokio polls this future on the ordinary test thread. Keep the nested
+    // setup and recovery futures off the stack across suspension points.
+    Box::pin(run_fresh_custody_bootstrap()).await
 }
 
 async fn run_fresh_custody_bootstrap() -> Result<()> {
@@ -2213,14 +2218,14 @@ async fn run_fresh_custody_bootstrap() -> Result<()> {
         "beacon fixture preparing fresh genesis: budget={:.3}s",
         PHASE_BUDGET.as_secs_f64()
     );
-    let prepared = match prepare::prepare(
+    let prepared = match Box::pin(prepare::prepare(
         workspace.path(),
         &kagami,
         &cli,
         api,
         p2p,
         preparation_deadline,
-    )
+    ))
     .await
     {
         Ok(prepared) => prepared,
@@ -2244,33 +2249,33 @@ async fn run_fresh_custody_bootstrap() -> Result<()> {
     // core-testnet config before any peer starts: its deployment profile guard
     // must accept the same four-node inputs the reset will materialize.
     let launcher_check_deadline = Instant::now() + PHASE_BUDGET;
-    let launcher_check = async {
-        for peer in 0..4 {
-            let mut check = command(&launcher, directory)?;
-            check
-                .args(["--sora", "--config"])
-                .arg(directory.join(format!("peer{peer}.toml")))
-                .args(["--genesis-manifest-json"])
-                .arg(prepared.genesis_directory.join("genesis.json"))
-                .arg("--check-config");
-            let output = run(check, launcher_check_deadline)
-                .await
-                .wrap_err_with(|| {
-                    format!("shipping Taira launcher rejected generated peer{peer} config")
-                })?;
-            if output != b"Ready: configuration and available genesis are valid\n" {
-                let diagnostic = workspace
-                    .path()
-                    .join(format!("launcher-check-peer{peer}.stdout"));
-                private_file(&diagnostic, &output)?;
-                return Err(eyre!(
-                    "shipping Taira launcher did not complete offline genesis validation for peer{peer}; private stdout: {}",
-                    diagnostic.display()
-                ));
-            }
+    // The four offline checks read independent configurations and the same
+    // signed genesis. All must finish within one budget before peers start.
+    let launcher_check = try_join_all((0..4).map(async |peer| -> Result<()> {
+        let mut check = command(&launcher, directory)?;
+        check
+            .args(["--sora", "--config"])
+            .arg(directory.join(format!("peer{peer}.toml")))
+            .args(["--genesis-manifest-json"])
+            .arg(prepared.genesis_directory.join("genesis.json"))
+            .arg("--check-config");
+        let output = run(check, launcher_check_deadline)
+            .await
+            .wrap_err_with(|| {
+                format!("shipping Taira launcher rejected generated peer{peer} config")
+            })?;
+        if output != b"Ready: configuration and available genesis are valid\n" {
+            let diagnostic = workspace
+                .path()
+                .join(format!("launcher-check-peer{peer}.stdout"));
+            private_file(&diagnostic, &output)?;
+            return Err(eyre!(
+                "shipping Taira launcher did not complete offline genesis validation for peer{peer}; private stdout: {}",
+                diagnostic.display()
+            ));
         }
-        Ok::<(), color_eyre::Report>(())
-    }
+        Ok(())
+    }))
     .await;
     if let Err(error) = launcher_check {
         eprintln!(
@@ -2330,7 +2335,7 @@ async fn run_fresh_custody_bootstrap() -> Result<()> {
     );
     let mut brokers = stage_initial_provider_brokers(directory, &broker_binary).await?;
     let mut peers = spawn_peers(directory, &daemon, &prepared.roster, 1, 0..4)?;
-    let mut outcome: Result<()> = async {
+    let mut outcome: Result<()> = Box::pin(async {
         listeners_started(&mut peers, api, startup).await?;
         wait_for_exact_height(&clients, 1, startup).await?;
         // All four validators owe a pulse in this epoch. Before the ceremony
@@ -2521,7 +2526,7 @@ async fn run_fresh_custody_bootstrap() -> Result<()> {
         verify_pulse(&peer_configs, &bundle, catalog_entrypoint_hash)?;
         eprintln!("four fresh production-custody validators completed native onboarding/faucet/canary/install and paid deployment across a verified mandatory pulse");
         Ok(())
-    }.await;
+    }).await;
     if !peers.children.is_empty() {
         let stopped = peers.stop(Instant::now() + Duration::from_secs(30)).await;
         if outcome.is_ok() {

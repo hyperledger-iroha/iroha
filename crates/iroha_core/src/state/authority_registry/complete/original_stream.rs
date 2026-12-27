@@ -21,7 +21,7 @@ mod registry;
 use registry::{FIELD_COUNT, registry};
 mod keyed;
 pub(in crate::state) use keyed::{
-    KeyedCaptureError, capture_committed_keyed_image, capture_keyed_image,
+    KeyedCaptureError, capture_committed_keyed_image, capture_execution_image, capture_keyed_image,
     verify_keyed_execution_policy,
 };
 mod membership;

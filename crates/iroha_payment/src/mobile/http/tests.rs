@@ -112,15 +112,18 @@ fn android_trust_bundle_builds_a_rustls_client_without_a_jvm() {
 
 #[test]
 fn endpoint_and_token_are_validated_without_exposing_runtime_inputs() {
+    // A captured backtrace can contain `eyre::private::format_err` on its own.
+    let marker = "private-payment-endpoint";
     for url in [
-        "file:///peer",
-        "https://name@host/",
-        "https://name:private@host/",
-        "https://host/?api=private",
-        "https://host/#private",
+        format!("file:///{marker}"),
+        format!("https://{marker}@host/"),
+        format!("https://name:{marker}@host/"),
+        format!("https://host/?api={marker}"),
+        format!("https://host/#{marker}"),
     ] {
         let error = PaymentHttp::new(url.parse().unwrap(), None).unwrap_err();
-        assert!(!format!("{error:?}").contains("private"));
+        assert_eq!(error.to_string(), "invalid Torii endpoint");
+        assert!(!format!("{error:?}").contains(marker));
     }
     let url: Url = "https://host/private".parse().unwrap();
     for invalid in ["", " bad", "bad ", "secret\r\nx: injected"] {

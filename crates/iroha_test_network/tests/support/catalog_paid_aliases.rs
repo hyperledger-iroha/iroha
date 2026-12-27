@@ -1,12 +1,14 @@
 //! Paid SNS ownership and exact charges across the four-validator catalog replays.
 
 use super::*;
-use iroha::sns::SnsNamespacePath;
+use iroha::{query::QueryError, sns::SnsNamespacePath};
 use iroha_data_model::{
+    ValidationFail,
     account::address::ChainDiscriminantGuard,
     alias_setup::{ALIAS_LEASE_YEAR_MS, AliasDataspaceBootstrapGrantV1},
-    asset::{AssetDefinitionId, AssetId},
-    prelude::{FindAssetById, FindAssetsByAccountId, QueryBuilderExt},
+    asset::{Asset, AssetDefinitionId, AssetId},
+    prelude::FindAssetById,
+    query::error::{FindError, QueryExecutionFail},
     sns::{NameRecordV1, NameStatus, SuffixPolicyV1},
 };
 use iroha_primitives::numeric::Quantity;
@@ -28,6 +30,52 @@ pub(crate) struct Deployment {
     leases: Vec<NameRecordV1>,
 }
 
+fn collector_opening_balance(
+    id: &AssetId,
+    response: Result<Asset, QueryError>,
+) -> Result<Quantity> {
+    match response {
+        Ok(asset) if &asset.id == id => Ok(asset.value),
+        Ok(_) => Err(eyre!(
+            "opening balance returned a different collector holding"
+        )),
+        Err(QueryError::Validation(ValidationFail::QueryFailed(QueryExecutionFail::Find(
+            FindError::Asset(missing),
+        )))) if missing.as_ref() == id => Ok(Quantity::zero()),
+        Err(error) => Err(eyre!(error)),
+    }
+}
+
+#[test]
+fn collector_opening_balance_accepts_only_the_exact_holding_or_its_typed_absence() -> Result<()> {
+    use iroha_model_base::domain::DomainId;
+    use iroha_test_samples::{ALICE_ID, BOB_ID};
+
+    let definition = AssetDefinitionId::derive_from_components(
+        DomainId::try_new("collector", "universal")?,
+        "xor".parse()?,
+    );
+    let id = AssetId::new(definition.clone(), ALICE_ID.clone());
+    let other = AssetId::new(definition, BOB_ID.clone());
+    let missing = |asset| {
+        Err(QueryError::Validation(ValidationFail::QueryFailed(
+            QueryExecutionFail::Find(FindError::Asset(Box::new(asset))),
+        )))
+    };
+    assert_eq!(
+        collector_opening_balance(&id, Ok(Asset::new(id.clone(), 7_u32)))?,
+        Quantity::from(7_u32)
+    );
+    assert_eq!(
+        collector_opening_balance(&id, missing(id.clone()))?,
+        Quantity::zero()
+    );
+    assert!(collector_opening_balance(&id, missing(other.clone())).is_err());
+    assert!(collector_opening_balance(&id, Ok(Asset::new(other, 7_u32))).is_err());
+    assert!(collector_opening_balance(&id, Err(QueryError::Other(eyre!("unavailable")))).is_err());
+    Ok(())
+}
+
 impl Rent {
     pub(crate) async fn before(client: &Client, alias: &str, owner: AccountId) -> Result<Self> {
         let grant = AliasDataspaceBootstrapGrantV1::try_new(alias, owner)?;
@@ -47,15 +95,12 @@ impl Rent {
             );
             let asset = AssetDefinitionId::parse_address_literal(&policies[0].payment_asset_id)?;
             let id = AssetId::new(asset.clone(), collector.clone());
-            // The first lease can create the holding. Only an exhausted query
-            // establishes a zero balance when the holding does not exist.
-            let balances = client
-                .query(FindAssetsByAccountId::new(collector.clone()))
-                .execute_all()?;
-            let collector_before = balances
-                .iter()
-                .find(|entry| entry.id == id)
-                .map_or_else(Quantity::zero, |entry| entry.value().clone());
+            // The collector may not own a holding until the first lease.
+            // Iterable account queries cannot span multiple data spaces.
+            let collector_before = collector_opening_balance(
+                &id,
+                client.query_single(FindAssetById::new(id.clone())),
+            )?;
             Ok(Self {
                 grant,
                 policies,
