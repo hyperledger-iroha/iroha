@@ -69,6 +69,7 @@ TASKS=(
   :core-jvm:publishReleasePublicationToMobileSdkRepository
   :client-android:publishReleasePublicationToMobileSdkRepository
   :kagemusha-wallet-android:publishReleasePublicationToMobileSdkRepository
+  :core-jvm:verifyKotodamaJar
 )
 ARGS=(-p "$ROOT_DIR/kotlin" --no-daemon --no-configuration-cache
   --project-cache-dir "$ARTIFACT_DIR/publish-project-cache"

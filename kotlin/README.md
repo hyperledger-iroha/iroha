@@ -1763,6 +1763,22 @@ tests. Both `:core-jvm:build` and `:core-jvm:test` need the host inputs above.
 ./gradlew :core-jvm:build --quiet
 ```
 
+For the Kotodama installed JAR check, keep the matching host bridge configured
+as above. Use a fresh local Maven directory for the current build. From
+`kotlin/`, run
+
+```sh
+repo="$(mktemp -d)"
+./gradlew -PirohaSdkRepoDir="$repo" :core-jvm:publishReleasePublicationToMobileSdkRepository
+./gradlew -PirohaSdkRepoDir="$repo" :core-jvm:verifyKotodamaJar
+```
+
+The test compares the installed JAR with this build and runs Kotlin and Java
+manifest, call-table, argument-record and signed attachment tests with only
+the installed JAR providing the SDK. It also checks ordinary test input
+tracking for the shared JSON fixtures and Rust instruction registry. This
+JVM check does not qualify an Android package or a device.
+
 ### Step 2: Build native libraries (for `client-android`)
 
 `client-android` builds `libconnect_norito_bridge.so` from

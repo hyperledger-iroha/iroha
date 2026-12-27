@@ -58,9 +58,12 @@ This crate hosts cross-component tests for Iroha.
 - Release acceptance must require its network fixtures instead of accepting sandbox-related skips.
   Run the dynamic-access serialization gate with
   `IROHA_TEST_REQUIRE_NETWORK=1 cargo test -p integration_tests --test core_api contracts::dynamic_and_helper_hidden_contract_writes_serialize_on_four_peers -- --exact --nocapture`.
-  Two callers prepare at different peers, sign their own drafts, and submit
-  both writes in one batch. The test checks both applied heights match and
-  every peer reports the sum at the same contract address and map key.
+  Two callers prepare at different peers and sign their own drafts with a shared
+  creation time 7.5 seconds ahead, within this fixture's signed 10-second clock
+  drift bound. Every validator must acknowledge the same ordered pair before
+  that time. The test requires both hashes in one certified block and checks
+  that every peer reports the sum at the same contract address and map key.
+  A transport batch alone cannot guarantee inclusion in one block.
   The Kotodama/IVM V1 release gate is
   `IROHA_TEST_REQUIRE_NETWORK=1 IROHA_TEST_SERIALIZE_NETWORKS=1 cargo test --locked -p integration_tests --test core_api contracts::contract_v1_executes_and_survives_four_peer_native_finality_restart -- --exact --nocapture --test-threads=1`.
   It authenticates the signed NPoS/mandatory-DA genesis contract, requires

@@ -5,6 +5,8 @@ import io
 import json
 import os
 import platform
+import re
+import runpy
 import shutil
 import subprocess
 import sys
@@ -181,6 +183,7 @@ def _fixture(tmp_path: Path) -> tuple[Path, Path, str]:
         "sorafs_governance_dag",
         "iroha",
         "kagami",
+        "koto",
         "attachment_sanitizer",
         "sorafs_external_software_signer",
     ):
@@ -212,6 +215,7 @@ def _authenticated_prebuilt(
         "sorafs_governance_dag": "irohad",
         "iroha": "iroha_cli",
         "kagami": "iroha_kagami",
+        "koto": "kotodama_toolchain",
         "attachment_sanitizer": "iroha_torii",
         "sorafs_external_software_signer": "irohad",
     }
@@ -221,6 +225,7 @@ def _authenticated_prebuilt(
         "sorafs_governance_dag",
         "iroha",
         "kagami",
+        "koto",
         "attachment_sanitizer",
     ]
     if "-windows-" in target:
@@ -418,6 +423,33 @@ def _target_fixture(target: str, native: bool) -> bytes:
     return bytes(header)
 
 
+def _koto_version_lines() -> list[str]:
+    identity = (REPO_ROOT / "crates/iroha_core/src/release_identity.rs").read_text()
+    abi = re.search(r'const ABI: &str = "([0-9a-f]{64})";', identity)
+    assert abi
+    return [
+        f"koto {VERSION}",
+        f"compiler: kotodama_lang/{VERSION}",
+        "target: IVM 1.1 bytecode (.to), ABI v1",
+        f"abi_hash: {abi[1]}",
+    ]
+
+
+def test_native_koto_probe_checks_the_full_compiler_identity() -> None:
+    check = runpy.run_path(str(REPO_ROOT / "ci/release_bundle.py"))["check_koto_probe"]
+    lines = _koto_version_lines()
+    check(lines, VERSION)
+    for malformed in [
+        ["Python 3.12"], lines[:-1], lines + ["extra"], ["koto 1", *lines[1:]],
+        [lines[0], "compiler: kotodama_lang/1", *lines[2:]],
+        [*lines[:2], "target: other", lines[3]], [*lines[:3], "abi_hash: " + "00" * 32],
+    ]:
+        with pytest.raises(ValueError, match="koto --version"):
+            check(malformed, VERSION)
+    with pytest.raises(ValueError, match="koto --version"):
+        check(lines, "1.0.0")
+
+
 @pytest.mark.parametrize(
     "target,os_tag,arch",
     [
@@ -439,6 +471,16 @@ def test_bundle_ci_consumes_real_archive_across_targets(
     body = _target_fixture(target, native)
     for path in binaries.iterdir():
         path.write_bytes(body)
+    if native:
+        # Use a real native executable with the same four-line output contract.
+        version = json.dumps("\n".join(_koto_version_lines()))
+        compiler = binaries / ("koto.exe" if os_tag == "win" else "koto")
+        subprocess.run(
+            ["rustc", "--crate-name", "koto_probe", "-o", compiler, "-"],
+            input=('fn main() { assert_eq!(std::env::args().nth(1).unwrap(), "--version"); '
+                   f'println!("{{}}", {version}); }}'),
+            text=True, check=True, cwd=REPO_ROOT,
+        )
     compressor = shutil.which("zstd")
     assert compressor, "release bundle CI requires zstd"
     zstd = Path(compressor).resolve()
@@ -467,15 +509,20 @@ def test_bundle_ci_consumes_real_archive_across_targets(
     assert entry["required_config_files"] == ["config/client.toml", "config/config.toml"]
     assert entry["bundle_sha256"] == hashlib.sha256(bundle.read_bytes()).hexdigest()
     executables = entry["executables"]
-    assert len(executables) == (5 if os_tag == "win" else 7)
+    assert len(executables) == (6 if os_tag == "win" else 8)
     assert all(row["name"].endswith(".exe") == (os_tag == "win") for row in executables)
-    assert all(row["sha256"] == hashlib.sha256(body).hexdigest() for row in executables)
+    for row in executables:
+        source = binaries / row["name"]
+        payload = source.read_bytes() if source.is_file() else body
+        assert row["sha256"] == hashlib.sha256(payload).hexdigest()
     check = subprocess.run([smoke, bundle], cwd=tmp_path, capture_output=True, text=True)
     if native:
         assert entry["native_probes"] == "passed"
+        koto, = (row for row in executables if Path(row["name"]).stem == "koto")
+        assert koto["command_output"] == _koto_version_lines()
         assert {row["command"] for row in executables if "command" in row} == {
             f"{program}{'.exe' if os_tag == 'win' else ''} {option}"
-            for program, option in (("iroha3d", "--version"), ("iroha", "--help"), ("kagami", "--help"))
+            for program, option in (("iroha3d", "--version"), ("iroha", "--help"), ("kagami", "--help"), ("koto", "--version"))
         }
         assert check.returncode == 0, check.stderr
     else:
@@ -493,6 +540,7 @@ def test_bundle_ci_consumes_real_archive_across_targets(
         ("wrong-arch", "not an executable for"),
         ("missing-execute", "not an executable for"),
         ("wrong-name", "unexpected binary inventory"),
+        ("missing-koto", "unexpected binary inventory"),
         ("bad-config", "expected iroha3 profile"),
         ("wrong-profile", "expected iroha3 profile"),
         ("wrong-target", "profile and archive name must match"),
@@ -521,7 +569,7 @@ def test_bundle_inventory_rejects_invalid_layout_before_probing(
         "config/config.toml": b"[nexus]\n",
         "config/client.toml": b"[account]\n",
     }
-    for name in ("iroha3d", "iroha", "kagami", "sorafs_governance_dag", "attachment_sanitizer"):
+    for name in ("iroha3d", "iroha", "kagami", "koto", "sorafs_governance_dag", "attachment_sanitizer"):
         files[f"bin/{name}.exe"] = _target_fixture(target, native=False)
     if fault == "genesis":
         files["config/genesis.json"] = b"{}"
@@ -529,6 +577,8 @@ def test_bundle_inventory_rejects_invalid_layout_before_probing(
         del files["config/client.toml"]
     if fault == "wrong-arch":
         files["bin/iroha.exe"] = _target_fixture("aarch64-unknown-linux-gnu", native=False)
+    if fault == "missing-koto":
+        del files["bin/koto.exe"]
     if fault == "wrong-name":
         files["bin/kagami"] = files.pop("bin/kagami.exe")
     payload = io.BytesIO()
@@ -587,6 +637,7 @@ def test_bundle_replay_is_byte_identical_and_metadata_normalized(
                 "sorafs_governance_dag",
                 "iroha",
                 "kagami",
+                "koto",
                 "attachment_sanitizer",
                 "sorafs_external_software_signer",
             )
@@ -687,6 +738,7 @@ def test_bundle_windows_excludes_signer_and_never_smokes_it(tmp_path: Path) -> N
     with tarfile.open(outputs["archive"], "r:") as archive:
         names = {member.name for member in archive.getmembers()}
     root = f"iroha3-{VERSION}-win-x86_64"
+    assert f"{root}/bin/koto.exe" in names
     assert f"{root}/WINDOWS-UNSUPPORTED-EXTERNAL-SOFTWARE-SIGNER.md" in names
     assert not any("sorafs_external_software_signer" in name for name in names)
     assert not any("runtime-provider-broker-v1" in name for name in names)

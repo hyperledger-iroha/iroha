@@ -17,8 +17,12 @@ the product profile to `iroha3` and the configuration to `nexus`.
 
 Each tarball contains:
 
-- `bin/` contains `iroha3d`, `iroha`, `kagami`, `sorafs_governance_dag` and
+- `bin/` contains `iroha3d`, `iroha`, `kagami`, `koto`, `sorafs_governance_dag` and
   `attachment_sanitizer` built with the deploy profile. Windows adds `.exe`.
+  The prebuilt provenance binds `koto` to `kotodama_toolchain` without developer
+  features. After inventory validation, native smoke checks require `koto --version`
+  to report the bundle version, the matching compiler, IVM 1.1 and Core's ABI V1
+  hash. Inventory reports retain all four lines for matching hosts.
   Linux and macOS include `sorafs_external_software_signer` and an identical
   `libexec/iroha-runtime-provider-broker-v1`.
 - `config/` contains the Nexus templates `client.toml` and `config.toml`.

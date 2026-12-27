@@ -87,9 +87,9 @@
   "specified": true,
   "subject": {
     "callees": [],
-    "compiler": "8cad0344dbdf2a682823de79bf3a2b9ce4da49dd24599f1e49e3610b3749b3a1",
+    "compiler": "80ab418f69d4d66a787fa631ac32cb2016fe5ba16db46fe2c9d603c8264f5ef3",
     "compiler_policy": "5ce95ee3e65c7f34bef0efe427584b749d5a27b38a9525ffe9133c96deaf354b",
-    "graph_hash": "2d1baa48da0711f2b34e8715c064ddb8016d66060b74306bf4bfafded8186915",
+    "graph_hash": "91de8c29f4cd391f5871e3960f7bbe65bc2c9006860367549d1e867446fc38c9",
     "host_profile": "iroha.ivm.c10.v1",
     "invariant_scope": "fresh_only",
     "kind": "seiyaku",
@@ -97,7 +97,7 @@
     "queued_ledger": false,
     "require_coverage": false,
     "source": "savings.ko",
-    "source_hash": "6544c023453775d726b04416d02d82661f33ca30509dd549a5e59ccfeaa39085"
+    "source_hash": "143cfe8398d86a010a5605fed7576f63d8af2839ba183e6474551f683321303f"
   },
   "totals": {
     "proved": 14,
@@ -274,12 +274,12 @@
           "id": "Savings::move_between/ensures/1",
           "kind": "ensures",
           "location": {
-            "column": 17,
+            "column": 13,
             "file": "savings.ko",
-            "line": 44
+            "line": 45
           },
           "status": "proved",
-          "title": "implies(source != destination, balances.get(source).unwrap_or(0) == old(balances.get(source).unwrap_or(0)) - amount)"
+          "title": "implies( source != destination, balances.get(source).unwrap_or(0) == old(balances.get(source).unwrap_or(0)) - amount, )"
         },
         {
           "certificate": {
@@ -291,12 +291,12 @@
           "id": "Savings::move_between/ensures/2",
           "kind": "ensures",
           "location": {
-            "column": 17,
+            "column": 13,
             "file": "savings.ko",
-            "line": 45
+            "line": 52
           },
           "status": "proved",
-          "title": "implies(source != destination, balances.get(destination).unwrap_or(0) == old(balances.get(destination).unwrap_or(0)) + amount)"
+          "title": "implies( source != destination, balances.get(destination).unwrap_or(0) == old(balances.get(destination).unwrap_or(0)) + amount, )"
         },
         {
           "certificate": {
@@ -308,12 +308,12 @@
           "id": "Savings::move_between/ensures/3",
           "kind": "ensures",
           "location": {
-            "column": 17,
+            "column": 13,
             "file": "savings.ko",
-            "line": 46
+            "line": 59
           },
           "status": "proved",
-          "title": "implies(source == destination, balances.get(source).unwrap_or(0) == old(balances.get(source).unwrap_or(0)))"
+          "title": "implies( source == destination, balances.get(source).unwrap_or(0) == old(balances.get(source).unwrap_or(0)), )"
         },
         {
           "certificate": {
@@ -325,12 +325,12 @@
           "id": "Savings::move_between/ensures/4",
           "kind": "ensures",
           "location": {
-            "column": 17,
+            "column": 13,
             "file": "savings.ko",
-            "line": 47
+            "line": 65
           },
           "status": "proved",
-          "title": "forall(AccountId other: implies(other != source && other != destination, balances.get(other) == old(balances.get(other))))"
+          "title": "forall(AccountId other: implies( other != source && other != destination, balances.get(other) == old(balances.get(other)), ))"
         },
         {
           "certificate": {
@@ -367,7 +367,7 @@
           "location": {
             "column": 17,
             "file": "savings.ko",
-            "line": 55
+            "line": 76
           },
           "status": "proved",
           "title": "result <= total"

@@ -741,13 +741,16 @@ device discovery or private staging. Ordinary builds and startup no longer invok
 the Metal toolchain, compile source or resolve retired library-path aliases. The
 sole explicit offline producer records eight ordered source inputs, six modules
 and sixteen entry points with create-only publication and complete source/tool
-currentness checks. Its metadata cannot authorize its own output. The actual
-approved bundle remains absent; optional execution preserves CPU behavior and
-explicit required-GPU policy preserves operational refusal. Genuine independently
-reviewed compiled bytes, signed provenance, all sixteen real pipeline loads,
-complete parity, calibrated selection and driver allocation/recovery custody
-remain open. Source integrity and mocked producer controls provide no hardware
-qualification or complete prover evidence.
+currentness checks. Its metadata cannot authorize its own output.
+[FASTPQ admission](../crates/fastpq_prover/src/metal_artifact.rs) pins an embedded
+library for `aarch64-apple-darwin` only. On other targets, or if the library
+fails admission, optional execution preserves CPU behavior and required Metal
+execution returns an operational refusal. Release qualification still requires
+signed provenance, all sixteen real pipeline loads on each supported device,
+complete parity, calibrated selection and driver allocation and recovery checks.
+The [physical tests](../crates/fastpq_prover/src/metal_tests.rs) require an
+admitted library and a real device. Loading pipelines alone establishes neither
+numerical parity nor complete prover execution.
 
 BN254 add/subtract/multiply and Poseidon2/Poseidon6 batches share one nonblocking
 public calibration scheduler. Five inline profile cells belong to each original
@@ -879,13 +882,34 @@ acceptance refusals and original-pool funding for existing reply buffers,
 decoder/serializer scratch and native proof owners also remain open. No continuation
 supplies durable recovery or activates the publication runner.
 
-The local physical runner is an Apple M1 Ultra with 128 GiB memory. Exact-candidate
-M1 Ultra calibration remains unrun. Graviton3 calibration, CUDA parity,
-mixed-hardware four-validator execution and publication qualification still need
-their required runners and service custody. Historical component kernel checks
-do not qualify the current release candidate.
+### G8 release evidence still required
 
-TODO: Freeze and record one complete candidate, regenerate all native/SDK artifacts,
-and replace each open gate with its actual evidence. Physical runners, provenance
-signing and deployment credentials are required inputs. Do not infer release
-readiness from local components or represent skipped/missing execution as a pass.
+The [local acceptance runner](../scripts/qualify_kotodama.py) builds the three
+executables with the bundle's Cargo `deploy` profile. A passing report covers
+its selected scenarios on one host. Close the following work against one
+reviewed revision and lockfile. Retain each binary digest with its evidence.
+
+- **Release engineering** — TODO: Review changes to the full release source
+  inventory and renew its seal. Build the five [native bundles](release_artifact_selection.md)
+  with authenticated prebuilt provenance, including `koto`. Run the matching
+  native smoke probes on each architecture. Sign the aggregate manifest with
+  the approved external signer and verify it with the pinned public key and
+  native verifier as specified in the [release procedure](release_runbook.md).
+- **IVM and hardware** — TODO: Record M1 Ultra and Graviton3 calibration,
+  two-device Metal execution and the reviewed Metal toolchain replay.
+  Reproduce the ten PTX families, approve signed provenance and exercise
+  CUDA on physical devices. Compare gas, outputs and state across the CPU and
+  accelerated paths. A single M2 Ultra or a foreign-format archive check
+  supplies only local evidence.
+- **Core and consensus** — TODO: Repeat paid settlement, rollback, replay,
+  leader replacement and restart on a mixed-hardware four-validator network.
+  Bind the evidence to the packaged daemon hashes and signed genesis.
+- **SDK owners** — TODO: Qualify the installed native JavaScript and Python
+  packages, the authenticated ABI-34 Apple XCFramework and its consumers,
+  the published JVM artifact and Android release AARs. Supply the approved
+  wallet runtime authority and trust key through the mobile release workflow.
+  Retain physical iOS and Android runs with the exact artifact digests.
+- **Integration** — TODO: Retain the complete workspace build, tests, strict
+  lint, documentation and fixture checks from the same candidate. Reconcile
+  missing, ignored or interrupted jobs before claiming coverage. Track the
+  language and consumer scope in [KDX10](kotodama_devex_goals.md).

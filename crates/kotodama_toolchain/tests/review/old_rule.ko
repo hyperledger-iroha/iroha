@@ -1,5 +1,10 @@
 seiyaku Settings {
     state bool enabled;
-    hajimari() { enabled = false; }
-    view fn active() authorize(anyone) -> bool { enabled }
+    hajimari() {
+        enabled = false;
+    }
+
+    view fn active() authorize(anyone) -> bool {
+        enabled
+    }
 }

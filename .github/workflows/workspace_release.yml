@@ -240,6 +240,9 @@ jobs:
         with:
           cache-on-failure: "true"
           shared-key: workspace-release-test-1.99.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.11"
       - name: Enforce data-model compile-unit budget
         run: >-
           python3 scripts/check_compile_unit_budget.py
@@ -260,7 +263,41 @@ jobs:
           path: target/ci/iroha-data-model-compile-units.json
           if-no-files-found: error
       - name: Test the full workspace
-        run: cargo test --locked --workspace --no-fail-fast --features iroha_torii/test-fixtures,iroha_release_bundle/dev-tools,iroha_native_source_delivery/dev-tools,iroha_core/dev-tools
+        shell: bash
+        env:
+          IROHA_TEST_REQUIRE_NETWORK: "1"
+          IROHA_TEST_SKIP_BUILD: "1"
+          # A harness owns one network permit. Queueing many concurrent tests
+          # can exhaust their wait budget before they get to start any peers.
+          RUST_TEST_THREADS: "1"
+        run: |
+          set -euo pipefail
+          export VERGEN_GIT_SHA="$GITHUB_SHA"
+          service_home=$(getent passwd "$(id -u)" | cut -d: -f6)
+          test -n "$service_home"
+          network_root=$(mktemp -d "$service_home/iroha-net.XXXXXXXX")
+          trap 'rm -rf -- "$network_root"' EXIT
+          mkdir -m 700 "$network_root/beacon"
+          export TEST_NETWORK_TMP_DIR="$network_root"
+          export TAIRA_TESTNET_BEACON_FIXTURE_DIR="$network_root/beacon"
+          export TMPDIR="$network_root"
+
+          # Cargo tests only look up child programs. Stage the ordinary daemon
+          # separately from the private settlement and disposable broker builds.
+          binaries="$network_root/bin"
+          python3 scripts/rust_ci.py build-binaries \
+            --binaries iroha,iroha3d,iroha3d_private_settlement_routes,iroha3d_taira,iroha_test_runtime_provider_broker,kagami,koto,sorafs_cli \
+            --output-dir "$binaries"
+          export TEST_NETWORK_BIN_IROHAD="$binaries/iroha3d"
+          export TEST_NETWORK_BIN_IROHAD_TAIRA="$binaries/iroha3d_taira"
+          export TEST_NETWORK_BIN_IROHAD_DISPOSABLE_BROKER="$binaries/iroha_test_runtime_provider_broker"
+          export TEST_NETWORK_BIN_IROHAD_PRIVATE_SETTLEMENT_ROUTES="$binaries/iroha3d_private_settlement_routes"
+          export TEST_NETWORK_BIN_IROHA="$binaries/iroha"
+          export KAGAMI_BIN="$binaries/kagami"
+          export TEST_NETWORK_BIN_SORAFS_CLI="$binaries/sorafs_cli"
+          export IROHA_BIN="$binaries/iroha"
+          export KOTO_BIN="$binaries/koto"
+          cargo test --locked --workspace --no-fail-fast --features iroha_torii/test-fixtures,iroha_release_bundle/dev-tools,iroha_native_source_delivery/dev-tools,iroha_core/dev-tools
 
   coverage:
     needs: ci_image

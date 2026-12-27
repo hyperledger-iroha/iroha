@@ -630,7 +630,7 @@ fn structured_register_account_roundtrips_scoped_label() {
                     "id": "{account_literal}",
                     "label": {{
                         "label": "admin1",
-                        "domain": "hbl",
+                        "domain": ["hbl"],
                         "dataspace": 10
                     }},
                     "metadata": {{}},
@@ -654,18 +654,41 @@ fn structured_register_account_roundtrips_scoped_label() {
     assert_eq!(account.object().id(), &account_id);
     assert_eq!(account.object().label(), Some(&expected_label));
     assert_eq!(account.object().controller(), None);
-    let encoded = instruction_value(&instruction);
+    let emitted = instruction_value(&instruction);
     assert_eq!(
-        encoded
+        emitted
             .get("Register")
             .and_then(|register| register.get("Account"))
             .and_then(|account| account.get("label"))
-            .and_then(|label| label.get("domain"))
-            .and_then(Value::as_str),
-        Some("hbl")
+            .and_then(|label| label.get("domain")),
+        Some(&norito::json!(["hbl"]))
     );
-    let decoded = value_to_instruction(encoded).expect("scoped label decodes");
+    let decoded = value_to_instruction(emitted).expect("read the emitted account registration");
     assert_eq!(decoded, instruction);
+}
+#[test]
+fn register_account_rejects_noncanonical_alias_scope() {
+    let label = iroha_data_model::account::AccountAlias::domainless(
+        "admin1".parse().expect("alias label"),
+        DataSpaceId::new(10),
+    );
+    let account = NewAccount::new(ALICE_ID.clone()).with_label(Some(label));
+    let registration = instruction_value(&Register::account(account).into());
+    for invalid in [
+        norito::json!({"label": "admin1", "dataspace": 10}),
+        norito::json!({"label": "admin1", "domain": "hbl", "dataspace": 10}),
+        norito::json!({"label": "admin1", "domain": [], "dataspace": 10}),
+        norito::json!({"label": "admin1", "domain": ["hbl", "extra"], "dataspace": 10}),
+        norito::json!({"label": "admin1", "domain": null, "dataspace": 10, "extra": true}),
+    ] {
+        let mut value = registration.clone();
+        *value
+            .get_mut("Register")
+            .and_then(|register| register.get_mut("Account"))
+            .and_then(|account| account.get_mut("label"))
+            .expect("registered account label") = invalid;
+        assert!(value_to_instruction(value).is_err());
+    }
 }
 #[test]
 fn deserialize_register_account_reads_the_revealed_controller() {

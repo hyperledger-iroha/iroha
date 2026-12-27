@@ -41,6 +41,7 @@ const REQUIRED_OUTPUTS = [
   "kotodamaCompiler/index.js",
   "kotodamaCompiler/embeddedCallSchema.js",
   "kotodamaCompiler/embeddedNorito.js",
+  "kotodamaCompiler/embeddedStateSchema.js",
 ];
 
 function runBuild(root, env = {}) {
@@ -406,6 +407,24 @@ test("a lock-aware reader holds a complete old snapshot until changed source is 
     await changedBuild;
     assertPublishedGeneration(fixtureRoot, "new");
     assert.equal(directoryDigest(join(fixtureRoot, "src")), directoryDigest(join(fixtureRoot, "dist")));
+    assertNoPublicationArtifacts(fixtureRoot);
+  } finally {
+    rmSync(fixtureRoot, { recursive: true, force: true });
+  }
+});
+
+test("a missing Kotodama state schema validator cannot replace a complete distribution", async () => {
+  const fixtureRoot = mkdtempSync(join(tmpdir(), "iroha-js-build-dist-state-"));
+  try {
+    cpSync(join(ROOT, "src"), join(fixtureRoot, "src"), { recursive: true });
+    await runBuild(fixtureRoot);
+    const lastGoodDigest = directoryDigest(join(fixtureRoot, "dist"));
+    rmSync(join(fixtureRoot, "src", "kotodamaCompiler", "embeddedStateSchema.js"));
+    await assert.rejects(
+      runBuild(fixtureRoot),
+      /missing expected output: kotodamaCompiler\/embeddedStateSchema\.js/u,
+    );
+    assert.equal(directoryDigest(join(fixtureRoot, "dist")), lastGoodDigest);
     assertNoPublicationArtifacts(fixtureRoot);
   } finally {
     rmSync(fixtureRoot, { recursive: true, force: true });
