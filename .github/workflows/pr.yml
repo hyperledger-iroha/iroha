@@ -157,13 +157,22 @@ jobs:
       - name: Documentation (all features)
         run: cargo doc --no-deps --quiet --all-features
 
-  test:
+  coverage:
+    outputs:
+      shard_count: ${{ steps.test.outputs.shard_count }}
+    # Partition Cargo targets before linking. A nextest execution partition
+    # alone still builds every executable on every runner.
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
     runs-on: ubuntu-latest
     needs: pre_build
     env:
       # Branch and doctest coverage both need the matching nightly LLVM tools.
       RUSTUP_TOOLCHAIN: nightly-2026-03-02
-      LLVM_PROFILE_FILE_NAME: "iroha-%p-%m.profraw"
+      # Reuse the matching binary's profile across nextest child processes.
+      LLVM_PROFILE_FILE_NAME: "iroha-%m.profraw"
       CARGO_BUILD_JOBS: "2"
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
@@ -202,20 +211,69 @@ jobs:
           cache-targets: "false"
       - uses: taiki-e/install-action@nextest
       - uses: taiki-e/install-action@cargo-llvm-cov
-      - name: Test (full)
+      - name: Test selected Cargo targets
         id: test
-        run: >
-          mold --run cargo llvm-cov nextest
-          --locked
-          --branch --no-report
-      - name: Test (doc)
-        id: test-doc
-        run: >
-          mold --run cargo llvm-cov --doc
-          --locked
-          --branch --no-report
-      - name: Generate lcov report
-        run: cargo llvm-cov report --doctests --ignore-filename-regex 'iroha_cli|iroha_torii' --lcov --output-path lcov.info
+        run: |
+          echo "shard_count=${{ strategy.job-total }}" >> "$GITHUB_OUTPUT"
+          python3 ci/coverage_shard.py "${{ matrix.shard }}" "${{ strategy.job-total }}"
+      - name: Test documentation
+        if: matrix.shard == 0
+        env:
+          # Separately compiled doctests can have identical module signatures.
+          LLVM_PROFILE_FILE_NAME: "iroha-%p-%m.profraw"
+        run: mold --run cargo llvm-cov --doc --locked --branch --no-report
+      - name: Generate shard coverage
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          args=()
+          if [[ "$SHARD" == 0 ]]; then args+=(--doctests); fi
+          cargo llvm-cov report "${args[@]}" --ignore-filename-regex 'iroha_cli|iroha_torii' \
+            --lcov --output-path "coverage-$SHARD.info"
+          test -s "coverage-$SHARD.info"
+      - name: Upload shard coverage
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-${{ matrix.shard }}
+          path: coverage-${{ matrix.shard }}.info
+          if-no-files-found: error
+          retention-days: 1
+      - name: Upload test network artifacts
+        if: failure() && (steps.test.outcome == 'failure')
+        uses: actions/upload-artifact@v4
+        with:
+          name: test_network_runs-${{ matrix.shard }}
+          path: ${{ env.TEST_NETWORK_TMP_DIR }}/irohad_test_network_*
+          retention-days: 3
+
+  test:
+    runs-on: ubuntu-latest
+    needs: coverage
+    if: always()
+    steps:
+      - name: Require every coverage shard
+        run: test "${{ needs.coverage.result }}" = success
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: coverage-*
+          merge-multiple: true
+          path: coverage
+      - name: Merge branch and line counts from all targets
+        env:
+          SHARD_COUNT: ${{ needs.coverage.outputs.shard_count }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends lcov
+          args=()
+          [[ "$SHARD_COUNT" =~ ^[1-9][0-9]*$ ]]
+          for ((i = 0; i < SHARD_COUNT; ++i)); do
+            report="coverage/coverage-$i.info"
+            test -s "$report"
+            args+=(--add-tracefile "$report")
+          done
+          lcov --branch-coverage "${args[@]}" --output-file lcov.info
+          test -s lcov.info
       - name: Upload lcov report
         uses: actions/upload-artifact@v4
         with:
@@ -227,13 +285,6 @@ jobs:
           file: lcov.info
           format: lcov
           github-token: ${{ github.token }}
-      - name: Upload test network artifacts
-        if: failure() && (steps.test.outcome == 'failure')
-        uses: actions/upload-artifact@v4
-        with:
-          name: test_network_runs
-          path: ${{ env.TEST_NETWORK_TMP_DIR }}/irohad_test_network_*
-          retention-days: 3
 
   pytests:
     needs: pre_build
