@@ -230,12 +230,16 @@ impl super::AuthenticatedGenesisTransaction {
         let Some(source) = fields.genesis_runtime_foundation.as_ref() else {
             return false;
         };
-        self.header == fields._curr_block
-            && self.header == source.header
-            && self.header.is_genesis()
-            && fields.block_hashes.is_empty()
-            && source.scope == SumeragiRootScope::Global
-            && fields.network_id == NetworkId::from_genesis_hash(self.header.hash())
+        if fields._curr_block != self.header
+            || !self.header.is_genesis()
+            || !fields.block_hashes.is_empty()
+        {
+            return false;
+        }
+        if source.header != self.header || source.scope != SumeragiRootScope::Global {
+            return false;
+        }
+        fields.network_id == NetworkId::from_genesis_hash(self.header.hash())
             && compiled_foundation(&source.parameter).is_ok_and(|found| {
                 fields.world.runtime_selection.get() == &found.selection
                     && crate::runtime::release_catalog().is_ok_and(|catalog| {
