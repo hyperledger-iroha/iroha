@@ -83,18 +83,32 @@ mod genesis_dataspace;
 pub use genesis_dataspace::*;
 mod npos_capture;
 
-// The SDK vectors have their own signed global network identity. Its byte fee is
+// The SDK and ballot captures share a signed global context. Its byte fee is
 // zero, with 0.001 XOR per instruction and 0.00005 XOR per gas unit. The config
 // test `native_capture_uses_the_signed_global_fee_schedule` projects these inputs
 // independently. Never infer them from the expected output or a moving default.
-#[cfg(test)]
 const CAPTURE_NEXUS_AMX_CONTEXT: [u8; 32] = [
     219, 169, 225, 70, 208, 82, 201, 12, 160, 109, 0, 174, 208, 58, 86, 51, 138, 66, 190, 128, 175,
     60, 249, 158, 107, 35, 63, 89, 76, 57, 209, 51,
 ];
 
-#[cfg(test)]
 impl NativeFinalityFixture {
+    /// Sign the captured global context at the specified genesis time.
+    /// The genesis transaction is authored one millisecond before the block.
+    ///
+    /// # Panics
+    /// Panics for an empty chain label or a timestamp of zero or `u64::MAX`.
+    #[must_use]
+    pub fn start_capture_at(chain_id: &str, genesis_time_ms: u64) -> Self {
+        Self::start_with_genesis_extension_at(
+            chain_id,
+            genesis_time_ms,
+            CAPTURE_NEXUS_AMX_CONTEXT,
+            Vec::new(),
+        )
+    }
+
+    #[cfg(test)]
     /// Author the permissioned SDK captures with their own global context.
     pub(crate) fn start_capture(chain_id: &str, explicit_parameters: bool) -> Self {
         Self::start_with_selected_npos_parameters(

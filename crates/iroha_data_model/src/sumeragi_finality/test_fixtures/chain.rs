@@ -323,6 +323,16 @@ impl NativeFinalityFixture {
         nexus_amx_context_hash: [u8; 32],
         extra: Vec<InstructionBox>,
     ) -> Self {
+        Self::start_with_genesis_extension_at(chain_id, 1, nexus_amx_context_hash, extra)
+    }
+
+    pub(super) fn start_with_genesis_extension_at(
+        chain_id: &str,
+        genesis_time_ms: u64,
+        nexus_amx_context_hash: [u8; 32],
+        extra: Vec<InstructionBox>,
+    ) -> Self {
+        assert!(genesis_time_ms > 0 && genesis_time_ms < u64::MAX);
         Self::start_with_genesis_inputs(
             chain_id,
             SumeragiConsensusMode::Permissioned,
@@ -332,7 +342,7 @@ impl NativeFinalityFixture {
             4,
             Some(nexus_amx_context_hash),
             extra,
-            1,
+            genesis_time_ms,
             Algorithm::BlsNormal,
             Algorithm::Ed25519,
         )
