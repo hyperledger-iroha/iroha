@@ -55,6 +55,22 @@ impl ReleaseCatalog {
             // Only the family's own handlers touch its tables.
             false,
         )?;
+        // Select the same owner as the reverse order (install keys, then Parliament).
+        // Neither ordering adds signing keys to the Parliament bootstrap itself.
+        let baseline = self.baseline.services_profile;
+        if let Some(composition) = self.parliament_anonymous_compositions.get(&baseline)
+            && let Some((mut storage, mut keys)) =
+                self.signing_key_compositions.get(&baseline).cloned()
+        {
+            keys.implementation = *composition
+                .replacements
+                .get(&keys.implementation)
+                .ok_or_else(|| failure("missing Parliament signing-key implementation"))?;
+            storage.extend(composition.addition.storage.values().copied());
+            storage.sort_unstable();
+            self.signing_key_compositions
+                .insert(composition.services, (storage, keys));
+        }
         Ok(())
     }
 
@@ -719,6 +735,89 @@ pub(crate) mod tests {
             results.push(current);
         }
         assert_eq!(results[0], results[1]);
+    }
+
+    #[test]
+    fn signing_keys_on_native_profiles_install_only_their_own_state() {
+        let catalog = release_catalog().unwrap();
+        let baseline = &catalog.baseline;
+        let published = catalog
+            .baseline_definitions
+            .iter()
+            .map(|id| (*id, catalog.definitions[id].clone()))
+            .collect::<BTreeMap<_, _>>();
+        let (parliament, after) = activate_family(catalog, baseline, &published, 300);
+        let keys = additions::ACCOUNT_SIGNING_KEYS;
+        let [wire] = keys.instructions else {
+            panic!("one signing-key instruction expected");
+        };
+        let mut owners = Vec::new();
+        for (before, known) in [(baseline, &published), (&parliament, &after)] {
+            let mut world = World::new();
+            world.runtime_selection = mv::cell::Cell::new(before.clone());
+            for (id, definition) in known {
+                world.runtime_definitions.insert(*id, definition.clone());
+            }
+            assert!(
+                before
+                    .bindings
+                    .iter()
+                    .all(|binding| binding.wire_id != *wire)
+            );
+            let draft = crate::runtime::draft_addition(
+                &world.view(),
+                network(),
+                keys.module,
+                500,
+                [0x42; 32],
+            )
+            .expect("standalone signing keys must pass the node's qualification checks");
+            let applied = draft.apply(before, known).unwrap();
+            assert_eq!(
+                applied.published.len(),
+                4,
+                "two tables, interface and owner"
+            );
+            let next = applied.selection;
+            let mut definitions = known.clone();
+            definitions.extend(applied.published);
+            next.check_closure(&definitions).unwrap();
+            assert_eq!(catalog.unsupported(&next), None);
+            assert_eq!(next.services_profile, before.services_profile);
+            assert_eq!(next.restrictions, before.restrictions);
+            assert_eq!(next.bindings.len(), before.bindings.len() + 1);
+            assert!(before.bindings.iter().all(|b| next.bindings.contains(b)));
+            let mut tables = before.installed_storage.clone();
+            tables.extend(
+                keys.storage
+                    .iter()
+                    .map(|entry| catalog.world_storage[entry.field()]),
+            );
+            tables.sort_unstable();
+            assert_eq!(next.installed_storage, tables);
+            let owner = next
+                .bindings
+                .iter()
+                .find(|b| b.wire_id == *wire)
+                .unwrap()
+                .implementation;
+            assert_eq!(catalog.native_module(&owner), Some(keys.module));
+            owners.push(owner);
+            if before == &parliament {
+                require_production_support(&next).unwrap();
+            }
+            assert!(
+                catalog
+                    .activation(keys.module, &next, &definitions, network(), 600, [0; 32])
+                    .is_err()
+            );
+        }
+        assert_ne!(owners[0], owners[1]);
+        assert_eq!(
+            catalog.parliament_anonymous_compositions[&baseline.services_profile].replacements
+                [&owners[0]],
+            owners[1]
+        );
     }
 
     #[test]

@@ -414,6 +414,294 @@ fn original_network_xor_pin_refusal_defers_quote_and_retries_same_parameter() {
 }
 
 #[test]
+fn transfer_pricing_draft_selects_one_teu_and_bounds_a_decimal_width_cycle() {
+    use iroha_config::parameters::defaults::nexus::fees;
+
+    let (mut world, mut nexus, pipeline, mut payload) = multi_component_fee_quote_fixture();
+    // The reference is a transfer from an existing signer. A first-use
+    // controller write is extra work and should be charged separately.
+    let key = iroha_test_samples::sample_account_key(&payload.authority).expect("fixture key");
+    world.record_account_controllers_for_tests([
+        iroha_data_model::account::AccountController::single(key),
+    ]);
+    payload.time_to_live_ms = Some(nonzero!(120_000_u64));
+    nexus.fees.base_fee = fees::base_fee();
+    nexus.fees.per_instruction_fee = fees::per_instruction_fee();
+    nexus.fees.per_byte_fee = fees::per_byte_fee();
+    nexus.fees.per_gas_unit_fee = fees::per_gas_unit_fee();
+    author_component_fee_policy(&world, &nexus.fees);
+    let mut world = world.block();
+    let payer = AssetId::new(nexus.fees.fee_asset_id.clone(), payload.authority.clone());
+    let transfer = |amount: Quantity| -> Executable {
+        vec![InstructionBox::from(Transfer::asset_quantity(
+            payer.clone(),
+            amount,
+            nexus.fees.fee_sink_account_id.clone(),
+        ))]
+        .into()
+    };
+    let witness = iroha_test_samples::sample_account_witness(&payload.authority);
+    let draft = |world: &crate::state::WorldBlock<'_>, payload: &TransactionPayload| {
+        quote_nexus_fee_admission_draft(
+            world,
+            &nexus,
+            &pipeline,
+            &crate::gas::DEFAULT_ZK_GAS,
+            payload,
+            &witness,
+            0,
+            None,
+            1,
+            Some(DataSpaceId::UNIVERSAL),
+        )
+    };
+    let strict = |world: &crate::state::WorldBlock<'_>, payload: &TransactionPayload| {
+        quote_nexus_fee_admission_payload(
+            world,
+            &nexus,
+            &pipeline,
+            &crate::gas::DEFAULT_ZK_GAS,
+            payload,
+            &witness,
+            0,
+            None,
+            1,
+            Some(DataSpaceId::UNIVERSAL),
+        )
+    };
+    let empty = payload.fee_payment.clone();
+    payload.instructions = transfer(1_000_u32.into());
+    let reference = draft(&world, &payload).unwrap();
+    payload.fee_payment = reference.recommended_intent;
+    assert_eq!(
+        u64::try_from(fee_metered_draft_bytes(&payload, &witness).unwrap()).unwrap(),
+        fees::TRANSFER_EQUIVALENT_BYTES
+    );
+    assert_eq!(
+        reference.quote.charges[0].max_bound,
+        fees::transfer_equivalent_unit_fee()
+    );
+    assert_eq!(strict(&world, &payload).unwrap(), reference.quote);
+    let one_teu = payload.fee_payment.clone();
+
+    // Ordinary transfers at every one- through nine-byte signed width
+    // should reach an exact fixed point with or without a nonce.
+    for nonce in [None, Some(nonzero!(1_u32))] {
+        for shift in [0_u32, 7, 15, 23, 31, 39, 47, 55, 63] {
+            let mut ordinary = payload.clone();
+            ordinary.nonce = nonce;
+            ordinary.instructions = transfer((1_u64 << shift).into());
+            ordinary.fee_payment = empty.clone();
+            let priced = draft(&world, &ordinary).unwrap();
+            ordinary.fee_payment = priced.recommended_intent;
+            assert_eq!(strict(&world, &ordinary).unwrap(), priced.quote);
+        }
+    }
+
+    // Do not reseed a caller's already stable, fully funded intent.
+    payload.fee_payment = FeePaymentIntent::authority(
+        vec![FeeChargeLimit::new(
+            FeeChargeKind::Nexus,
+            nexus.fees.fee_asset_id.clone(),
+            "0.100547395".parse().unwrap(),
+        )],
+        None,
+    );
+    assert_eq!(fee_metered_draft_bytes(&payload, &witness).unwrap(), 551);
+    assert_eq!(
+        draft(&world, &payload).unwrap().recommended_intent,
+        payload.fee_payment
+    );
+
+    // Exercise the fee meter with a 19-byte signed mantissa (10^44),
+    // adding 17 bytes to the reference transfer. At 568 bytes the fee
+    // needs only three bytes. At 567 the smaller fee needs four again.
+    payload.instructions = transfer(format!("1{}", "0".repeat(44)).parse().unwrap());
+    payload.fee_payment = one_teu;
+    assert_eq!(fee_metered_draft_bytes(&payload, &witness).unwrap(), 565);
+    payload.fee_payment = empty.clone();
+    let bounded = draft(&world, &payload).unwrap();
+    let cap: Quantity = "0.1036493".parse().unwrap();
+    assert_eq!(bounded.quote.charges[0].max_bound, cap);
+    assert_eq!(
+        bounded.recommended_intent.charge_limits()[0].max_amount,
+        cap
+    );
+    payload.fee_payment = bounded.recommended_intent.clone();
+    assert_eq!(fee_metered_draft_bytes(&payload, &witness).unwrap(), 567);
+    let actual = strict(&world, &payload).unwrap();
+    assert_eq!(actual.charges[0].max_bound.to_string(), "0.103466835");
+    assert_eq!(
+        draft(&world, &payload).unwrap().recommended_intent,
+        bounded.recommended_intent
+    );
+    payload.fee_payment = fee_intent_with_exact_bounds(&empty, &actual.charges);
+    assert_eq!(fee_metered_draft_bytes(&payload, &witness).unwrap(), 568);
+    let refused =
+        crate::execution_attempt::expect_completed_rejection(strict(&world, &payload).unwrap_err());
+    assert_eq!(refused.code(), FeeRejectionCode::SignedLimitExceeded);
+
+    // Enough for the final debit but not the higher signed limit.
+    world
+        .public_lane_stake_reserves
+        .insert(payer, "999999.8965".parse().unwrap());
+    payload.fee_payment = empty;
+    let refused =
+        crate::execution_attempt::expect_completed_rejection(draft(&world, &payload).unwrap_err());
+    assert_eq!(refused.code(), FeeRejectionCode::AuthorityPayerInsufficient);
+}
+
+#[test]
+fn swap_output_keeps_the_real_zero_balance_and_signed_limits() {
+    let (world, nexus, pipeline, mut payload) = swap_output::fixture();
+    let view = world.view();
+    let witness = iroha_test_samples::sample_account_witness(&payload.authority);
+    let xor = AssetId::new(nexus.fees.fee_asset_id.clone(), payload.authority.clone());
+    let gas = payload.fee_payment.gas_limit();
+    payload.fee_payment = FeePaymentIntent::authority(Vec::new(), gas);
+    let draft = quote_nexus_fee_admission_draft(
+        &view,
+        &nexus,
+        &pipeline,
+        &crate::gas::DEFAULT_ZK_GAS,
+        &payload,
+        &witness,
+        0,
+        None,
+        1,
+        Some(DataSpaceId::UNIVERSAL),
+    )
+    .unwrap();
+    assert_eq!(draft.quote.authority_balances[&xor], Quantity::zero());
+    assert_eq!(draft.quote.charges[0].max_bound, Quantity::from(2_u32));
+    assert_eq!(
+        draft.quote.swap_input.as_ref().unwrap().amount,
+        Quantity::from(5_u32)
+    );
+    let signed_quote = |payment| {
+        let mut request = payload.clone();
+        request.fee_payment = payment;
+        let signed = TransactionBuilder::from_payload(request)
+            .unwrap()
+            .sign(ALICE_KEYPAIR.private_key());
+        quote_nexus_fee_admission(
+            &view,
+            &nexus,
+            &pipeline,
+            &crate::gas::DEFAULT_ZK_GAS,
+            &signed,
+            0,
+            None,
+            1,
+            Some(DataSpaceId::UNIVERSAL),
+        )
+    };
+    assert_eq!(signed_quote(draft.recommended_intent).unwrap(), draft.quote);
+    let under = FeePaymentIntent::authority(
+        vec![FeeChargeLimit::new(
+            FeeChargeKind::Nexus,
+            xor.definition,
+            Quantity::one(),
+        )],
+        gas,
+    );
+    let error =
+        crate::execution_attempt::expect_completed_rejection(signed_quote(under).unwrap_err());
+    assert_eq!(error.code(), FeeRejectionCode::SignedLimitExceeded);
+}
+
+#[test]
+fn swap_output_charges_the_actual_fee_once_or_refuses_the_overlay() {
+    let (world, nexus, pipeline, mut payload) = swap_output::fixture();
+    let payer = AssetId::new(nexus.fees.fee_asset_id.clone(), payload.authority.clone());
+    // The signed ceiling is deliberately higher than the actual two-XOR debit.
+    payload.fee_payment = FeePaymentIntent::authority(
+        vec![FeeChargeLimit::new(
+            FeeChargeKind::Nexus,
+            payer.definition.clone(),
+            Quantity::from(3_u32),
+        )],
+        payload.fee_payment.gas_limit(),
+    );
+    let signed = TransactionBuilder::from_payload(payload)
+        .unwrap()
+        .sign(ALICE_KEYPAIR.private_key());
+    let state = state_for_testing(world);
+    let mut block = state.block(BlockHeader::new(nonzero!(2_u64), None, None, 1000, 0));
+    for (opening, received, expected) in [
+        ("0", "5.123456789", Some("3.123456789")),
+        ("0", "2", Some("0")),
+        ("0", "1.999999999", None),
+        ("1", "1.999999999", None),
+        ("1", "2", Some("1")),
+        // Funding up front keeps normal fee semantics.
+        ("2", "1", Some("1")),
+    ] {
+        let mut tx = block.transaction_for_fastpq_testing(Hash::from(signed.hash_as_entrypoint()));
+        tx.current_entrypoint_index = Some(0);
+        tx.current_network_entrypoint_hash = Some(signed.hash_as_entrypoint());
+        tx.current_tx_hash = Some(signed.hash());
+        tx.current_lane_id = Some(iroha_model_base::topology::LaneId::SINGLE);
+        tx.current_dataspace_id = Some(DataSpaceId::UNIVERSAL);
+        tx.world.current_dataspace_id = Some(DataSpaceId::UNIVERSAL);
+        assert!(test_asset_balance(&tx, &payer).is_zero());
+        if opening != "0" {
+            Mint::asset_quantity(opening.parse::<Quantity>().unwrap(), payer.clone())
+                .execute(&BOB_ID, &mut tx)
+                .unwrap();
+        }
+        let input = ExecutionFeeInput::new(&signed);
+        let admission = evaluate_nexus_fee_admission_payload(
+            &tx.world,
+            &nexus,
+            &nexus.fees,
+            &pipeline,
+            &crate::gas::DEFAULT_ZK_GAS,
+            FeeQuoteSubject::Execution(&input),
+            1000,
+            2,
+            Some(DataSpaceId::UNIVERSAL),
+            true,
+        )
+        .unwrap();
+        let floor = admission.swap_floor(&tx.world);
+        assert_eq!(floor.is_some(), opening != "2");
+        drop(admission);
+        // Stage just the output credit. The production router and pool run separately
+        // in the contract suite. The fee owner and balance reads below are real.
+        Mint::asset_quantity(received.parse::<Quantity>().unwrap(), payer.clone())
+            .execute(&BOB_ID, &mut tx)
+            .unwrap();
+        let result = crate::executor::Executor::settle_live_transaction_fees(
+            &mut tx,
+            signed.authority(),
+            &signed,
+            0,
+            0,
+            fee_metered_bytes(&signed).unwrap(),
+            None,
+            None,
+            false,
+        )
+        .and_then(|()| floor.map_or(Ok(()), |floor| floor.check(&tx.world)));
+        if let Some(net) = expected {
+            result.unwrap();
+            assert_eq!(
+                tx.pending_nexus_fee_receipt.as_ref().unwrap().fee_amount,
+                Quantity::from(2_u32)
+            );
+            assert_eq!(
+                test_asset_balance(&tx, &payer),
+                net.parse::<Quantity>().unwrap()
+            );
+        } else {
+            assert!(result.is_err(), "opening {opening}, received {received}");
+        }
+        // Drop the whole attempt, including any failed fee movement.
+    }
+}
+
+#[test]
 fn fee_quote_discovers_pipeline_gas_and_matches_strict_signed_payload_quote() {
     let (world, nexus, pipeline, mut payload) = multi_component_fee_quote_fixture();
     let world = world.block();

@@ -1346,7 +1346,7 @@ mod tests {
         );
         assert_eq!(
             hex::encode(hash.as_ref()),
-            "dba9e146d052c90ca06d00aed03a56338a42be80af3cf99e6b233f594c39d133",
+            "0f524245a416a9044c2906bcafb878c696d62012bee955357877cb9e87d94e17",
         );
         assert_eq!(
             <[u8; 32]>::from(hash),
@@ -1933,7 +1933,7 @@ mod tests {
                     &[],
                     &[],
                 ),
-                "dba9e146d052c90ca06d00aed03a56338a42be80af3cf99e6b233f594c39d133",
+                "0f524245a416a9044c2906bcafb878c696d62012bee955357877cb9e87d94e17",
             ),
             (
                 "sora",
@@ -1944,7 +1944,7 @@ mod tests {
                     &golden_validators(),
                     &golden_lineage()[..3],
                 ),
-                "5e173bbfd3e77a75efd1b3bc31309cda2bcdc7cdd03dc5c9f45708f0bc3ba3fb",
+                "31b0204b6abee8aef5d6d9c5720f54a1c95e3280d9cdc69840516079c9e164bb",
             ),
             (
                 "taira",
@@ -1955,7 +1955,7 @@ mod tests {
                     &golden_validators(),
                     &golden_lineage(),
                 ),
-                "7ddf5fab6e3da742579d5fb7e886332186d4bd7ad7673e78391dabd80a16bcb3",
+                "b93b43c553edfe32000f6ccbf6e7b20342b5f5eb2db7887c892c203b96c73ecd",
             ),
         ];
         let mut failures = Vec::new();

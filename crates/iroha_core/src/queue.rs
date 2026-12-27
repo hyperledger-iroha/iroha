@@ -834,6 +834,9 @@ pub(crate) enum ProposalGasCostError {
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum FeeReservationAssetSource {
     Authority(AssetId),
+    // A failed sale may have no XOR to pay for rejection. Only allow one
+    // pending sale relying on future proceeds per authority in this queue.
+    SwapOutput(AccountId),
     SponsorProgram {
         program_id: FeeSponsorProgramId,
         asset_definition_id: AssetDefinitionId,
@@ -1065,6 +1068,10 @@ impl FeeAdmissionReservationStore {
                     });
                 }
                 let (code, detail) = match source {
+                    FeeReservationAssetSource::SwapOutput(payer) => (
+                        FeeRejectionCode::AuthorityPayerInsufficient,
+                        format!("pending swap into XOR for `{payer}`"),
+                    ),
                     FeeReservationAssetSource::Authority(asset_id) => (
                         FeeRejectionCode::AuthorityPayerInsufficient,
                         format!(
@@ -3931,6 +3938,7 @@ impl Queue {
             capacities,
             authority_balances,
             authority_charge_assets,
+            swap_input,
         } = quote;
         if let FeeDebitSource::Account(account) = &debit_source {
             if account != beneficiary {
@@ -3939,6 +3947,34 @@ impl Queue {
                     reason: format!(
                         "authority fee quote selected `{account}` for beneficiary `{beneficiary}`"
                     ),
+                });
+            }
+            if let Some(input) = swap_input {
+                // There is no XOR to reserve yet. Hold the input once across both
+                // charges, using the same scoped key as any other authority hold.
+                if input.asset.account() != beneficiary || input.amount.is_zero() {
+                    return Err(Error::NexusFeeAdmissionConfigInvalid {
+                        code: FeeRejectionCode::InvalidFeeIntent,
+                        reason: "invalid authority swap input reservation".to_owned(),
+                    });
+                }
+                let source = FeeReservationAssetSource::Authority(input.asset);
+                let pending = FeeReservationAssetSource::SwapOutput(beneficiary.clone());
+                return Ok(FeeAdmissionReservation {
+                    program_revision: None,
+                    beneficiary: beneficiary.clone(),
+                    asset_charges: BTreeMap::from([
+                        (source.clone(), input.amount),
+                        (pending.clone(), Quantity::one()),
+                    ]),
+                    asset_remaining: BTreeMap::from([
+                        (source, input.available),
+                        (pending, Quantity::one()),
+                    ]),
+                    window_charges: BTreeMap::new(),
+                    window_remaining: BTreeMap::new(),
+                    relay_lease_charges: BTreeMap::new(),
+                    relay_lease_remaining: BTreeMap::new(),
                 });
             }
             let mut asset_charges = BTreeMap::new();
@@ -10953,6 +10989,75 @@ pub mod tests {
     include!("queue/proved_execution_admission_tests.rs");
     include!("queue/keepalive_tests.rs");
     include!("queue/domain_admission_tests.rs");
+
+    #[test]
+    fn swap_output_reserves_the_sold_input_once_and_releases_it() {
+        use crate::executor::SwapInputReservation;
+        use iroha_data_model::transaction::FeeChargeKind;
+
+        let world = world_with_test_domains();
+        let trader = iroha_test_samples::ALICE_ID.clone();
+        let asset = |name: &str| {
+            AssetId::of(
+                AssetDefinitionId::derive_from_components(
+                    iroha_model_base::domain::DomainId::try_new("fees", "universal").unwrap(),
+                    name.parse().unwrap(),
+                ),
+                trader.clone(),
+            )
+        };
+        let xor = asset("xor");
+        let quote = asset("quote");
+        let kinds = [FeeChargeKind::Nexus, FeeChargeKind::PipelineGas];
+        let reservation = Queue::fee_admission_reservation_from_quote(
+            &world.view(),
+            &trader,
+            1,
+            FeeAdmissionQuote {
+                charges: kinds
+                    .map(|kind| FeeChargeBound {
+                        kind,
+                        asset_definition_id: xor.definition.clone(),
+                        max_bound: Quantity::one(),
+                    })
+                    .to_vec(),
+                debit_source: FeeDebitSource::Account(trader.clone()),
+                program_revision: None,
+                relay_leases: BTreeMap::new(),
+                capacities: BTreeMap::new(),
+                authority_balances: BTreeMap::from([(xor.clone(), Quantity::zero())]),
+                authority_charge_assets: kinds.map(|kind| (kind, xor.clone())).into(),
+                swap_input: Some(SwapInputReservation {
+                    asset: quote.clone(),
+                    amount: Quantity::from(5_u32),
+                    available: Quantity::from(9_u32),
+                }),
+            },
+        )
+        .unwrap();
+        let source = FeeReservationAssetSource::Authority(quote);
+        let pending = FeeReservationAssetSource::SwapOutput(trader);
+        assert_eq!(
+            reservation.asset_charges,
+            BTreeMap::from([
+                (source.clone(), Quantity::from(5_u32)),
+                (pending.clone(), Quantity::one()),
+            ])
+        );
+        let mut store = FeeAdmissionReservationStore::default();
+        let first = HashOf::from_untyped_unchecked(Hash::prehashed([7; 32]));
+        store.reserve(first, reservation.clone()).unwrap();
+        let mut concurrent = reservation.clone();
+        concurrent
+            .asset_remaining
+            .insert(source, Quantity::from(10_u32));
+        assert!(store.ensure_capacity(&concurrent).is_err());
+        let mut competing_input = reservation.clone();
+        competing_input.asset_charges.remove(&pending);
+        assert!(store.ensure_capacity(&competing_input).is_err());
+        store.release(&first);
+        store.ensure_capacity(&reservation).unwrap();
+    }
 
     /// Reserve one unit of the same authority asset using an externally observed State balance.
     pub(crate) fn reserve_unit_fee_for_visibility_test(

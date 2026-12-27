@@ -6,7 +6,7 @@ pub(super) struct Composition {
     pub(super) services: DefinitionId,
     pub(super) replacements: BTreeMap<DefinitionId, DefinitionId>,
     active: Vec<DefinitionId>,
-    addition: AdditionDefinitions,
+    pub(super) addition: AdditionDefinitions,
 }
 
 /// Common service-only projection. The bundle identifies the predecessor's native dependencies.
