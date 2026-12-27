@@ -443,28 +443,72 @@ class CanonicalGraphWorkflowOrderTests(unittest.TestCase):
         self.check_workflow(self.workflow, errors)
         self.assertEqual(errors, [])
 
+    def test_swift_bootstrap_only_executes_the_sealed_homebrew_tool(self):
+        name = "      - name: Install host-qualified privacy Swift Rust toolchain\n"
+        step = self.workflow.split(name, 1)[1]
+        commands = step.split("        run: |\n", 1)[1].split("      - name:", 1)[0]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            runner = root / "environment"
+            prefix = root / "brew"
+            opt = prefix / "opt/rustup"
+            opt.parent.mkdir(parents=True)
+            keg = prefix / "Cellar/rustup/1.29.4_1"
+            rustup = keg / "bin/rustup"
+            rustup.parent.mkdir(parents=True)
+            rustup.write_text(
+                '#!/bin/bash\n'
+                '[[ "$*" == "toolchain install 1.99.1-aarch64-apple-darwin --profile minimal --no-self-update" ]] || exit 2\n'
+                '[[ "$RUSTUP_DIST_SERVER" == https://static.rust-lang.org && -z "${RUSTC_BOOTSTRAP+x}" ]] || exit 3\n'
+                'echo invoked >> "$HOME/calls"\n'
+            )
+            rustup.chmod(0o700)
+            opt.symlink_to(keg, target_is_directory=True)
+            # Relocate the runner image under this fixture, including the path allowlist.
+            script = commands.replace("/opt/homebrew", str(prefix))
+            def install():
+                return subprocess.run(
+                    ["/bin/bash", "-euc", script], cwd=ROOT, capture_output=True, text=True,
+                    env={"HOME": str(root), "PATH": os.defpath, "RUSTC_BOOTSTRAP": "1",
+                         "MOBILE_SDK_PYTHON_BINARY": sys.executable, "GITHUB_ENV": str(runner)},
+                )
+            result = install()
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn(f"MOBILE_SDK_RUSTUP_BINARY={rustup}\n", runner.read_text())
+            self.assertIn("PRIVACY_SWIFT_RUSTUP_SEAL=", runner.read_text())
+            runner.unlink()
+            outside = root / "untrusted"
+            keg.rename(outside)
+            opt.unlink()
+            opt.symlink_to(outside, target_is_directory=True)
+            self.assertNotEqual(install().returncode, 0)
+            self.assertFalse(runner.exists())
+            self.assertEqual((root / "calls").read_text(), "invoked\n")
+
     def test_swift_tool_lookup_failure_preserves_runner_environment(self):
         name = "      - name: Bind the external privacy Swift Cargo envelope\n"
         step = self.workflow.split(name, 1)[1]
         commands = step.split("        run: |\n", 1)[1].split("      - name:", 1)[0]
-        probe = """
-        rustup() {
-            if [[ "$4" == "$MISSING_TOOL" ]]; then return 41; fi
-            printf '/tool path/bin/%s\\n' "$4"
-        }
-        """
         with tempfile.TemporaryDirectory(prefix="swift runner ") as tmp:
             runner = Path(tmp) / "runner environment"
+            rustup = Path(tmp) / "rustup"
+            rustup.write_text(
+                '#!/bin/bash\n'
+                'if [[ "$4" == "$MISSING_TOOL" ]]; then exit 41; fi\n'
+                'printf \'/tool path/bin/%s\\n\' "$4"\n'
+            )
+            rustup.chmod(0o700)
             for tool in ("rustc", "rustdoc"):
                 with self.subTest(tool=tool):
                     runner.write_text("KEEP=original\n")
                     result = subprocess.run(
-                        ["/bin/bash", "-euc", probe + commands],
+                        ["/bin/bash", "-euc", commands],
                         env={
                             "PATH": os.defpath,
                             "RUNNER_TEMP": tmp,
                             "GITHUB_ENV": str(runner),
                             "MISSING_TOOL": tool,
+                            "MOBILE_SDK_RUSTUP_BINARY": str(rustup),
                             "MOBILE_SDK_PYTHON_BINARY": sys.executable,
                         },
                         capture_output=True,
@@ -477,7 +521,7 @@ class CanonicalGraphWorkflowOrderTests(unittest.TestCase):
         checks = 0
         for step in re.split(r"(?m)(?=^      - )", self.workflow):
             owner = "          source ci/privacy_sdk_cargo_lockfile.sh\n"
-            if owner not in step:
+            if owner not in step or "${PRIVACY_SDK_CANONICAL_CARGO_LOCK_SHA256}" not in step:
                 continue
             lines = step.splitlines(keepends=True)
             lines.remove(owner)

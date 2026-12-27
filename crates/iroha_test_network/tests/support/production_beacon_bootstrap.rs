@@ -2182,9 +2182,22 @@ async fn both_public_sequences(
     Ok(())
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn four_peer_fresh_custody_bootstrap_reaches_mandatory_pulse() -> Result<()> {
-    run_fresh_custody_bootstrap().await
+#[test]
+fn four_peer_fresh_custody_bootstrap_reaches_mandatory_pulse() -> Result<()> {
+    // Tokio constructs and polls the full bootstrap future on the calling
+    // thread. Keep the extra stack local to that caller, including construction.
+    std::thread::Builder::new()
+        .name("fresh-custody-bootstrap".into())
+        .stack_size(16 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(4)
+                .enable_all()
+                .build()?
+                .block_on(run_fresh_custody_bootstrap())
+        })?
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
 }
 
 async fn run_fresh_custody_bootstrap() -> Result<()> {

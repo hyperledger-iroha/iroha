@@ -228,6 +228,59 @@ def test_native_file_modes_and_drive_relative_paths(tmp_path: Path, monkeypatch)
         assert not (tmp_path / name).exists()
 
 
+@pytest.mark.parametrize("name,mode", [("receipt", 0o600), ("document", 0o644), ("tool.exe", 0o755)])
+def test_output_execute_access_matches_mode(tmp_path: Path, name: str, mode: int):
+    path = tmp_path / name
+    contract.exclusive_write_bytes(path, PAYLOAD, mode=mode)
+    info, contents = contract.stable_read_path(path, max_size=len(PAYLOAD))
+    assert contents == PAYLOAD and info.mode == mode
+    if mode == 0o755:
+        with contract.windows._metadata(path, contract.windows._FILE_EXECUTE):
+            pass
+    else:
+        with pytest.raises(PermissionError):
+            with contract.windows._metadata(path, contract.windows._FILE_EXECUTE):
+                pytest.fail(f"{name} allowed execution")
+
+
+def test_native_execute_probe_requires_both_normal_open_and_file_grant(tmp_path: Path, monkeypatch):
+    windows = contract.windows
+    receipt = tmp_path / "receipt"
+    program = tmp_path / "program.exe"
+    contract.exclusive_write_bytes(receipt, PAYLOAD, mode=0o600)
+    contract.exclusive_write_bytes(program, PAYLOAD, mode=0o755)
+    assert contract.stable_hash_path(program).mode == 0o755
+    receipt.replace(program)
+    with pytest.raises(contract.ReleaseArtifactError):
+        contract.stable_hash_path(program)
+
+    # Simulate an open succeeding despite a missing execute grant. The
+    # retained descriptor must independently exclude this renamed receipt.
+    create = windows.native._create
+
+    def privileged_open(path, access, share, security, disposition, flags, template):
+        if access & windows._FILE_EXECUTE:
+            assert not flags & windows.native.BACKUP_SEMANTICS
+            access &= ~windows._FILE_EXECUTE
+        return create(path, access, share, security, disposition, flags, template)
+
+    monkeypatch.setattr(windows.native, "_create", privileged_open)
+    with pytest.raises(contract.ReleaseArtifactError, match="lacks an execute grant"):
+        contract.stable_hash_path(program)
+
+
+def test_private_receipt_refuses_owner_execute_grant(tmp_path: Path):
+    windows = contract.windows
+    receipt = tmp_path / "receipt"
+    contract.exclusive_write_bytes(receipt, PAYLOAD, mode=0o600)
+    user = windows._current_user()
+    subprocess.run(["icacls.exe", str(receipt), "/grant", f"*{user}:(X)"],
+                   cwd=tmp_path, check=True, capture_output=True)
+    with windows._metadata(receipt, 0) as handle:
+        with pytest.raises(PermissionError, match="private release file grants execution"):
+            windows._check_access(windows.native._snapshot(handle), user, private=True)
+
+
 def test_native_descriptor_exhaustion_leaves_no_empty_output(tmp_path: Path, monkeypatch):
     def no_descriptors(*_):
         raise OSError("no descriptors available")

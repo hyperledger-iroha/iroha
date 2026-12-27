@@ -112,15 +112,19 @@ fn android_trust_bundle_builds_a_rustls_client_without_a_jvm() {
 
 #[test]
 fn endpoint_and_token_are_validated_without_exposing_runtime_inputs() {
+    // Debug may include paths from an error backtrace. Check for the actual
+    // input marker so a path containing the word "private" cannot mask a leak.
+    const MARKER: &str = "endpoint-secret-7841";
     for url in [
-        "file:///peer",
-        "https://name@host/",
-        "https://name:private@host/",
-        "https://host/?api=private",
-        "https://host/#private",
+        format!("file:///{MARKER}"),
+        format!("https://{MARKER}@host/"),
+        format!("https://name:{MARKER}@host/"),
+        format!("https://host/?api={MARKER}"),
+        format!("https://host/#{MARKER}"),
     ] {
         let error = PaymentHttp::new(url.parse().unwrap(), None).unwrap_err();
-        assert!(!format!("{error:?}").contains("private"));
+        assert!(!format!("{error:?}").contains(MARKER));
+        assert!(!error.to_string().contains(MARKER));
     }
     let url: Url = "https://host/private".parse().unwrap();
     for invalid in ["", " bad", "bad ", "secret\r\nx: injected"] {

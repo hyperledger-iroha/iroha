@@ -4734,7 +4734,9 @@ fi
 [[ "$(grep -Fc 'cargo fetch --locked' "${WORKFLOW_PATH}")" -eq 4 ]]
 [[ "$(grep -Fc 'fetch --locked --manifest-path' "${WORKFLOW_PATH}")" -eq 2 ]]
 [[ "$(grep -Fc 'RUSTUP_DIST_SERVER="https://static.rust-lang.org" \' "${WORKFLOW_PATH}")" -eq 6 ]]
-[[ "$(grep -Fc '"${HOME}/.cargo/bin/rustup" toolchain install \' "${WORKFLOW_PATH}")" -eq 6 ]]
+[[ "$(grep -Fc '"${HOME}/.cargo/bin/rustup" toolchain install \' "${WORKFLOW_PATH}")" -eq 5 ]]
+[[ "$(grep -Fc '"$rustup_path" toolchain install \' "${WORKFLOW_PATH}")" -eq 1 ]]
+[[ "$(grep -Fc 'MOBILE_SDK_RUSTUP_BINARY=$rustup_path' "${WORKFLOW_PATH}")" -eq 1 ]]
 expect_no_match -Fq 'RUSTC_BOOTSTRAP=1' "${LOCK_HELPER_PATH}"
 grep -Fq '"${real_cargo}" metadata --locked --format-version 1 \' \
   "${LOCK_HELPER_PATH}"
@@ -5104,7 +5106,8 @@ def validate(source: str) -> None:
         expected_pins = 4 if name == "privacy_swift_sdk_parse" else 2
         if block.count(frozen) != expected_pins:
             raise AssertionError(f"{name} lost an independently checked canonical graph pin")
-        if block.count("source ci/privacy_sdk_cargo_lockfile.sh") != expected_pins // 2:
+        toolchain_seal_steps = 2 if name == "privacy_swift_sdk_parse" else 0
+        if block.count("source ci/privacy_sdk_cargo_lockfile.sh") != expected_pins // 2 + toolchain_seal_steps:
             raise AssertionError(f"{name} lost canonical graph owner selection")
         for step in re.split(r"(?m)^      - ", block):
             if frozen in step:

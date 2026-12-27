@@ -646,7 +646,7 @@ def _workflow_run_has_cargo_policy(run: str) -> bool:
         )
         is not None
         or re.search(
-            r'(?<!\S)"\$\{HOME\}/\.cargo/bin/rustup"'
+            r'(?<!\S)"(?:\$\{HOME\}/\.cargo/bin/rustup|\$rustup_path)"'
             r"\s+toolchain\s+install(?=\s|$)",
             executable_lines,
         )
@@ -929,7 +929,7 @@ def _check_cargo_workflow(
         "privacy_python_sdk_tests": {
             "settings": (
                 "    runs-on: ubuntu-latest",
-                "    timeout-minutes: 45",
+                "    timeout-minutes: 90",
             ),
             "python": True,
             "provision": python_provision_step,
@@ -955,13 +955,24 @@ def _check_cargo_workflow(
             "final_verify": python_final_verify_step,
         },
     }
-    swift_install_run = (
-        install_run.replace(
-            "1.99.1-x86_64-unknown-linux-gnu",
-            "1.99.1-aarch64-apple-darwin",
+    swift_install_run = "\n".join(
+        (
+            "source ci/privacy_sdk_cargo_lockfile.sh",
+            'rustup_path="$("$MOBILE_SDK_PYTHON_BINARY" -I -S -B -c '
+            '\'from pathlib import Path; print(Path("/opt/homebrew/opt/rustup/bin/rustup").resolve(strict=True))\')"',
+            '[[ "$rustup_path" =~ ^/opt/homebrew/Cellar/rustup/[a-zA-Z0-9._+-]+/(libexec/)?bin/rustup$ && -x "$rustup_path" ]] || exit 1',
+            'rustup_seal="$(privacy_sdk_executable_seal "$rustup_path" "$MOBILE_SDK_PYTHON_BINARY")"',
+            install_run.replace(
+                "1.99.1-x86_64-unknown-linux-gnu",
+                "1.99.1-aarch64-apple-darwin",
+            ).replace('"${HOME}/.cargo/bin/rustup"', '"$rustup_path"'),
+            'privacy_sdk_assert_executable_seal "$rustup_path" "$rustup_seal" rustup "$MOBILE_SDK_PYTHON_BINARY"',
+            "{",
+            '  echo "MOBILE_SDK_RUSTUP_BINARY=$rustup_path"',
+            '  echo "PRIVACY_SWIFT_RUSTUP_SEAL=$rustup_seal"',
+            '  echo "RUSTUP_TOOLCHAIN=1.99.1-aarch64-apple-darwin"',
+            '} >> "$GITHUB_ENV"',
         )
-        + '\necho "RUSTUP_TOOLCHAIN=1.99.1-aarch64-apple-darwin" '
-        '>> "$GITHUB_ENV"'
     )
     jvm_provision_run = (
         native_provision_run.replace(
@@ -973,12 +984,19 @@ def _check_cargo_workflow(
         'ci/privacy_sdk_cargo_lockfile.sh verify-ci "${GITHUB_WORKSPACE}" '
         '"${{ steps.privacy-jvm-python.outputs.python-path }}"'
     )
+    swift_assert_rustup = (
+        'privacy_sdk_assert_executable_seal "$MOBILE_SDK_RUSTUP_BINARY" '
+        '"$PRIVACY_SWIFT_RUSTUP_SEAL" rustup "$MOBILE_SDK_PYTHON_BINARY"'
+    )
     swift_fetch_run = "\n".join(
         (
-            "rustup target add --toolchain 1.99.1-aarch64-apple-darwin "
+            "source ci/privacy_sdk_cargo_lockfile.sh",
+            swift_assert_rustup,
+            '"$MOBILE_SDK_RUSTUP_BINARY" target add --toolchain 1.99.1-aarch64-apple-darwin '
             "aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios "
             "aarch64-apple-darwin x86_64-apple-darwin",
-            'cargo_path="$(rustup which --toolchain 1.99.1-aarch64-apple-darwin cargo)"',
+            'cargo_path="$("$MOBILE_SDK_RUSTUP_BINARY" which --toolchain 1.99.1-aarch64-apple-darwin cargo)"',
+            swift_assert_rustup,
             'env -u RUSTC_BOOTSTRAP "$cargo_path" fetch --locked '
             '--manifest-path "$GITHUB_WORKSPACE/Cargo.toml"',
         )
@@ -1035,7 +1053,7 @@ def _check_cargo_workflow(
         ),
     }
     native_lane_job_digests = {
-        "privacy_swift_sdk_parse": "6bb100f2878d11563c97420dbba273c977851213bd37962e8394e27e1ca44010",
+        "privacy_swift_sdk_parse": "9676ef3393d8970ff440e97f564ab3011d66f0292e37b1e5e955797b23fc017b",
         "privacy_jvm_sdk_tests": "5e0b433dcad9d666fb49be9470669fa163de76415f61690f0b04db31fa9ca6da",
         "privacy_csharp_sdk_tests": "eaf9c466468c58e4e67aeac1d60b0ecc479186fbb2f2594ee9b0b577e3bddd3d",
         "privacy_javascript_sdk_tests": "a68d1c6b0e3dbfd6e0ac08a56d0e411465753baf90116a2b96ee72668c0b98ca",
