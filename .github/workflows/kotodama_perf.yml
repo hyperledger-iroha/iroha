@@ -266,11 +266,8 @@ jobs:
           cargo bench --locked --jobs 1 -p ivm --bench bench_kotodama -- --save-baseline base
           cargo bench --locked --jobs 1 -p iroha_core --bench kotodama_runtime_cache -- --save-baseline base
           cargo bench --locked --jobs 1 -p iroha_core --features bench,iroha-core-tests --bench queries --no-run --message-format=json-render-diagnostics > "$RUNNER_TEMP/frozen-query-build.jsonl"
-          python3 -B ../candidate/scripts/kotodama_baseline_rustc.py --record-query-artifact \
+          python3 -B ../candidate/scripts/kotodama_baseline_rustc.py --measure-query-artifact \
             "$RUNNER_TEMP/frozen-query-build.jsonl" "$RUNNER_TEMP/frozen-query-artifact.json"
-          cargo bench --locked --jobs 1 --message-format=json-render-diagnostics -p iroha_core --features bench,iroha-core-tests --bench queries -- typed_core_query_ --save-baseline base > "$RUNNER_TEMP/frozen-query-measurement.log"
-          python3 -B ../candidate/scripts/kotodama_baseline_rustc.py --verify-measured-query \
-            "$RUNNER_TEMP/frozen-query-measurement.log" "$RUNNER_TEMP/frozen-query-artifact.json"
 
       # Criterion writes a `new` sample even while saving the named `base`.
       # Delete those current slots so a benchmark omitted by the candidate
