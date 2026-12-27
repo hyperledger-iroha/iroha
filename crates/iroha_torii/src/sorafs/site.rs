@@ -852,6 +852,17 @@ mod tests {
         }
     }
     fn write_secure_fixture(bytes: &[u8]) -> (tempfile::TempDir, PathBuf) {
+        // The loader checks every ancestor. A private directory under a
+        // world-writable system temp root would fail before inspecting the file.
+        #[cfg(unix)]
+        let dir = {
+            use std::os::unix::fs::PermissionsExt as _;
+            tempfile::Builder::new()
+                .permissions(fs::Permissions::from_mode(0o700))
+                .tempdir_in(std::env::home_dir().expect("home for private site fixtures"))
+                .expect("create private site binding directory")
+        };
+        #[cfg(not(unix))]
         let dir = tempfile::tempdir().expect("create temporary site binding directory");
         let canonical_dir = fs::canonicalize(dir.path()).expect("canonical temporary directory");
         let path = canonical_dir.join("bindings.json");
