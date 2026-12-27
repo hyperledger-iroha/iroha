@@ -48,7 +48,8 @@ use iroha_data_model::{
         kaigi_session::{ClaimKaigiUsageV1, PruneKaigiV1, RefundKaigiUsageV1, SetKaigiTariffV1},
     },
     kaigi::{
-        KaigiId, KaigiPrivacyMode, NewKaigi,
+        KAIGI_STALE_USAGE_CONTEXT_ERROR_V1, KaigiId, KaigiPrivacyMode, NewKaigi,
+        kaigi_cumulative_gas_v1,
         session::{
             KAIGI_CLAIM_WINDOW_MIN_MS_V1, KaigiDepositV1, KaigiRosterPageKeyV1, KaigiTariffV1,
             KaigiUsageVoucherV1,
@@ -1079,6 +1080,14 @@ fn close(gate: &Gate<'_>, cast: &Cast, room: &mut Room) -> Result<()> {
     )
 }
 
+fn private_call_template(call: &KaigiId, host: &AccountId) -> NewKaigi {
+    let mut template = NewKaigi::with_defaults(call.clone(), host.clone());
+    template.privacy_mode = KaigiPrivacyMode::ZkRosterV1;
+    // prove_kaigi_release_usage_v1 proves 345 gas per 1,200 ms.
+    template.gas_rate_per_minute = 17_250;
+    template
+}
+
 /// A private call: every presence is proven, and members still find each other's media keys.
 fn private_room(gate: &Gate<'_>, cast: &Cast, call: &KaigiId) -> Result<()> {
     let network = gate.network();
@@ -1090,8 +1099,7 @@ fn private_room(gate: &Gate<'_>, cast: &Cast, call: &KaigiId) -> Result<()> {
     let prove = |subject: &AccountId, sequence, state| {
         authorize_kaigi_release_state_v1(network, call, &host_id, subject, sequence, state)
     };
-    let mut template = NewKaigi::with_defaults(call.clone(), host_id.clone());
-    template.privacy_mode = KaigiPrivacyMode::ZkRosterV1;
+    let template = private_call_template(call, &host_id);
     let created = prove(&host_id, 0, KaigiAuthorizationStateV1::HostCreate);
     gate.apply(
         &host.client,
@@ -1170,18 +1178,36 @@ fn private_room(gate: &Gate<'_>, cast: &Cast, call: &KaigiId) -> Result<()> {
     };
     let first = segment(&host)?;
     gate.apply(&host.client, vec![first.clone().into()])?;
-    ensure!(
-        gate.apply(&host.client, vec![first.into()]).is_err(),
-        "a usage segment was recorded twice"
-    );
+    gate.rejected(
+        &host.client,
+        first,
+        refusal(KAIGI_STALE_USAGE_CONTEXT_ERROR_V1),
+    )?;
     gate.refresh(&mut host)?;
     gate.apply(&host.client, vec![segment(&host)?.into()])?;
     gate.refresh(&mut host)?;
+    let recorded = host.reader.call()?;
     ensure!(
-        host.reader.call()?.segments_recorded == 2,
-        "the call counts other usage segments than it proved"
+        recorded.segments_recorded == 2
+            && recorded.total_duration_ms == 2_400
+            && recorded.total_billed_gas == 690,
+        "certified usage differs from the two proven segments"
     );
     gate.apply(&host.client, vec![ended.end(call).into()])?;
+    Ok(())
+}
+
+#[test]
+fn private_usage_matches_the_release_segments() -> Result<()> {
+    let call = KaigiId::new(domain()?, "board".parse()?);
+    let template = private_call_template(&call, &id(&KeyPair::random()));
+    assert_eq!(template.privacy_mode, KaigiPrivacyMode::ZkRosterV1);
+    for (duration_ms, billed_gas) in [(1_200, 345), (2_400, 690)] {
+        assert_eq!(
+            kaigi_cumulative_gas_v1(template.gas_rate_per_minute, duration_ms),
+            Some(billed_gas)
+        );
+    }
     Ok(())
 }
 
@@ -1239,7 +1265,9 @@ fn four_validators_enact_typed_calls_and_certify_membership_media_and_payment() 
     eprintln!("KAIGI_EVICTED restarted_seat={ABSENT}");
     restart_everything(&gate, &cast, &mut room)?;
     settle(&gate, &cast, &mut room)?;
+    eprintln!("KAIGI_SETTLED");
     private_room(&gate, &cast, &KaigiId::new(domain()?, "board".parse()?))?;
+    eprintln!("KAIGI_PRIVATE segments=2 duration_ms=2400 billed_gas=690");
     close(&gate, &cast, &mut room)?;
     settlement::replay_upgrades(&f)?;
     let ended = decision::certified_cut(&f, tip(&f.network.client())?)?;

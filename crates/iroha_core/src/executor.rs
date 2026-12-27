@@ -5990,8 +5990,9 @@ fn fee_exempt_admission_quote(payload: &TransactionPayload) -> FeeAdmissionQuote
 /// Discover the charge limits for an unsigned transaction draft.
 ///
 /// Callers may supply empty or stale limits. The limits themselves contribute to the byte fee.
-/// Prefer an exact fixed point. A transfer-equivalent authority quote that cycles between
-/// canonical decimal widths returns a funded upper bound validated on the final payload.
+/// Prefer an exact fixed point. Under transfer-equivalent pricing, a decimal-width
+/// cycle returns an upper bound funded by the selected authority or sponsor and
+/// validated on the final payload.
 /// Sign the returned [`FeePaymentIntent`] unchanged. Exempt payloads canonicalize
 /// directly to empty charge limits. Queue admission intentionally uses the strict quote API.
 /// Supply the original parent's SCCP time separately from the fee observation horizon, as
@@ -6042,8 +6043,7 @@ pub fn quote_nexus_fee_admission_draft(
     let mut candidate = payload.clone();
     // Match the committed rates only. A zero base excludes private roots, and
     // nonzero work pricing excludes a second pipeline-gas component.
-    let transfer_pricing = matches!(candidate.fee_payment, FeePaymentIntent::Authority(_))
-        && fees.base_fee.is_zero()
+    let transfer_pricing = fees.base_fee.is_zero()
         && fees.per_instruction_fee.is_zero()
         && fees.per_byte_fee == transfer_rates::per_byte_fee()
         && fees.per_gas_unit_fee == transfer_rates::per_gas_unit_fee();
@@ -6083,7 +6083,8 @@ pub fn quote_nexus_fee_admission_draft(
         // Removing trailing decimal zeroes can shorten a higher charge's
         // mantissa. Only after a repeated bound proves a cycle, take a
         // descending step whose signed cap was itself checked for funding.
-        // Neither an untrusted input limit nor the seed counts as funded.
+        // Each sponsored bound has also passed the selected revision's rules,
+        // vault and capacity checks. Neither the input nor the seed counts.
         let cycle_cap = match (candidate.fee_payment.charge_limits(), &quote.charges[..]) {
             ([limit], [charge])
                 if transfer_pricing
