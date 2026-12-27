@@ -82,8 +82,10 @@ The source owner must supply a complete authenticated candidate census: every
 lock, `scripts/build-dist.mjs` and the unpublished prepack dependency/runtime
 guard `scripts/check-node-engine.mjs` plus its pure `node-engine-contract.mjs`
 sibling. Exact package/build/engine recipe
-SHA-256 pins identify the reviewed selection. All 28 mandatory build outputs and
-ten consumer entrypoints are required. Source paths follow the reviewed flat,
+SHA-256 pins identify the reviewed selection. All 29 mandatory build outputs and
+ten consumer entrypoints are required. The outputs include
+`kotodamaCompiler/embeddedStateSchema.js`, which `normalize.js` imports.
+Source paths follow the reviewed flat,
 `public/`, `kotodamaCompiler/`, `petal/` or `query/` layout with ordinary ASCII module basenames,
 optional `.browser`, and `.js`/`.d.ts` suffixes. Selector files, unreviewed
 directories and names that npm would silently omit reject; this owner does not
