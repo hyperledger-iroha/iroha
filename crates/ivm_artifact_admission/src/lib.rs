@@ -174,7 +174,7 @@ fn verify_contract_artifact_owned(
         &parsed.metadata,
         contract_interface,
         &decoded,
-        policy::ValidationProfile::Production,
+        policy::ValidationProfile::Production(parsed.syscall_policy),
     )?;
     literal::validate_literal_table(artifact, &parsed, &decoded)?;
     let contract_interface = parsed
@@ -633,7 +633,17 @@ mod tests {
         norito::to_bytes(descriptor).expect("encode canonical AXT descriptor")
     }
     fn contract_artifact_with_state_type(ty: EmbeddedStateType) -> Vec<u8> {
+        profile_fixture(ty, SyscallPolicy::AbiV1, None, false, "deep_state")
+    }
+    fn profile_fixture(
+        ty: EmbeddedStateType,
+        policy: SyscallPolicy,
+        syscall: Option<u32>,
+        claim_read: bool,
+        name: &str,
+    ) -> Vec<u8> {
         use ivm_abi::{encoding::wide as enc, instruction::wide};
+        let profile = ivm_abi::IvmProfileId::of_policy(policy);
 
         let entrypoint = EmbeddedEntrypointDescriptor {
             name: "main".to_owned(),
@@ -646,7 +656,11 @@ mod tests {
             }),
             authorization:
                 iroha_data_model::smart_contract::manifest::EntrypointAuthorizationV1::Anyone,
-            read_keys: Vec::new(),
+            read_keys: if claim_read {
+                vec!["*".to_owned()]
+            } else {
+                Vec::new()
+            },
             write_keys: Vec::new(),
             access_hints_complete: Some(true),
             access_hints_skipped: Vec::new(),
@@ -664,21 +678,24 @@ mod tests {
             }],
             seiyaku_name: "DeepManifest".to_owned(),
             compiler_fingerprint: "ivm-artifact-admission-tests".to_owned(),
-            abi_hash: ivm_abi::IvmProfileId::C10_ABI_V1.abi_hash(),
+            abi_hash: profile.abi_hash(),
             features_bitmap: 0,
             access_set_hints: None,
             kotoba: Vec::new(),
             entrypoints: vec![entrypoint],
             states: vec![EmbeddedStateDescriptor {
-                name: "deep_state".to_owned(),
+                name: name.to_owned(),
                 ty,
             }],
             error_messages: Vec::new(),
             enum_types: Vec::new(),
             error_types: Vec::new(),
         };
-        let mut artifact = ProgramMetadata::default().encode();
+        let mut artifact = ProgramMetadata::default().encode_for_profile(profile);
         artifact.extend_from_slice(&interface.encode_section());
+        if let Some(number) = syscall {
+            artifact.extend_from_slice(&enc::encode_scall(number).to_le_bytes());
+        }
         for word in [
             enc::encode_store(wide::memory::STORE64, 12, 0, 0),
             enc::encode_ri(wide::arithmetic::ADDI, 10, 12, 0),
@@ -688,6 +705,68 @@ mod tests {
             artifact.extend_from_slice(&word.to_le_bytes());
         }
         artifact
+    }
+
+    #[test]
+    fn oracle_call_requires_exact_authenticated_profile_and_ledger_access() {
+        use ivm_abi::{IvmProfileId, SyscallPolicy::*, syscalls::SYSCALL_ORACLE_LATEST_READING};
+        let image = |policy, read| {
+            profile_fixture(
+                EmbeddedStateType::Bool,
+                policy,
+                Some(SYSCALL_ORACLE_LATEST_READING),
+                read,
+                "prices",
+            )
+        };
+        let oracle = IvmProfileId::of_policy(AbiV1Oracle);
+        let valid = image(AbiV1Oracle, true);
+        let verified = verify_contract_artifact_for_profile(&valid, oracle).unwrap();
+        assert_eq!(verified.profile, oracle);
+        assert_eq!(verified.syscall_policy, AbiV1Oracle);
+        assert!(verify_contract_artifact(&valid).is_err());
+        for other in [AbiV1, AbiV1RuntimeLifecycle] {
+            let id = IvmProfileId::of_policy(other);
+            assert!(verify_contract_artifact_for_profile(&valid, id).is_err());
+            let wrong = image(other, true);
+            let error = verify_contract_artifact_for_profile(&wrong, id).unwrap_err();
+            assert!(error.to_string().contains("disallowed syscall"), "{error}");
+            let mut split = valid.clone();
+            let offset = ivm_abi::metadata::HEADER_ABI_HASH_OFFSET;
+            split[offset..offset + 32].copy_from_slice(&id.abi_hash());
+            assert!(verify_contract_artifact_for_profile(&split, id).is_err());
+        }
+        let error =
+            verify_contract_artifact_for_profile(&image(AbiV1Oracle, false), oracle).unwrap_err();
+        assert!(error.to_string().contains("under-reports"), "{error}");
+    }
+
+    #[test]
+    fn oracle_state_identifier_reservation_is_profile_local() {
+        for policy in [
+            SyscallPolicy::AbiV1,
+            SyscallPolicy::AbiV1RuntimeLifecycle,
+            SyscallPolicy::AbiV1Oracle,
+        ] {
+            let id = ivm_abi::IvmProfileId::of_policy(policy);
+            let image = profile_fixture(
+                EmbeddedStateType::Bool,
+                policy,
+                None,
+                false,
+                "OracleReading",
+            );
+            let result = verify_contract_artifact_for_profile(&image, id);
+            if policy == SyscallPolicy::AbiV1Oracle {
+                let error = result.unwrap_err();
+                assert!(
+                    error.to_string().contains("OracleReading is reserved"),
+                    "{error}"
+                );
+            } else {
+                result.unwrap();
+            }
+        }
     }
     #[test]
     fn funded_artifact_admission_retains_policy_and_releases_temporary_instructions() {

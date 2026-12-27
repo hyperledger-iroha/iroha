@@ -47,7 +47,8 @@ REQUIRED_OUTPUTS = frozenset((
     "tairaTestnetProfile.js", "toriiBrowserClient.js", "toriiClient.js", "toriiOptional.js",
     "kotodamaCompiler/index.js", "kotodamaCompiler/browser.js", "kotodamaCompiler/client.js",
     "kotodamaCompiler/embeddedCallSchema.js", "kotodamaCompiler/embeddedNorito.js",
-    "kotodamaCompiler/embeddedStateSchema.js", "kotodamaCompiler/nativeBridge.js", "kotodamaCompiler/normalize.js",
+    "kotodamaCompiler/embeddedStateSchema.js", "kotodamaCompiler/nativeBridge.js",
+    "kotodamaCompiler/normalize.js",
 ))
 CONSUMER_OUTPUTS = frozenset(("index.js", "native.js", "toriiTestHooks.js", "public/sorafs.js",
                               "public/norito.js", "toriiClient.js", "public/connect.browser.js",

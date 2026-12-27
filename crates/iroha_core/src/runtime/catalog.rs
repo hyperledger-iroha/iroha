@@ -55,6 +55,7 @@ pub mod migrations;
 mod native_amx_capture;
 mod native_escrow_capture;
 mod native_game_capture;
+mod oracle_profile;
 pub(crate) mod parameters;
 pub(crate) mod parliament_runtime_enactment;
 pub(crate) mod private_settlement_padding;
@@ -250,6 +251,8 @@ pub struct ReleaseCatalog {
     )>,
     /// Dormant descriptor contracts; not advertised executable before the host/storage vertical.
     pub(crate) generic_carriers: Option<generic_carriers::ProfileDefinitions>,
+    /// Candidate host identity for review. It is outside the baseline and all support votes.
+    oracle_candidate: Option<DefinitionId>,
     /// The typed committed parameters this release adds after the baseline, by Parameter
     /// definition ([`parameters`]); a root recognizes one only while its selection activates it.
     parameter_additions: parameters::ParameterAdditions,
@@ -747,6 +750,7 @@ impl ReleaseCatalog {
             guarded_child_foundation: None,
             global_foundations: Vec::new(),
             generic_carriers: None,
+            oracle_candidate: None,
             parameter_additions: BTreeMap::new(),
             ironwood: None,
             memo: Some(build_memo::BuildMemo::default()),
@@ -1086,6 +1090,7 @@ impl ReleaseCatalog {
         catalog.compile_retirement()?;
         catalog.compile_child_retirement()?;
         catalog.compile_generic_carriers()?;
+        catalog.compile_oracle_profile()?;
         // Every native bundle of the release now exists.
         super::multisig_registration::compile(&mut catalog)?;
         super::sorafs_reliability::compile(&mut catalog)?;

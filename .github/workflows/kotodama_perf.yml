@@ -24,6 +24,7 @@ on:
       - "crates/kotodama_surface/src/**"
       - "crates/kotodama_toolchain/Cargo.toml"
       - "crates/kotodama_toolchain/src/**"
+      - "crates/kotodama_verify/**"
       - "crates/iroha_core/src/**"
       - "crates/iroha_core/benches/kotodama_runtime_cache.rs"
       - "crates/iroha_core/benches/queries.rs"
@@ -40,10 +41,12 @@ on:
       - "pytests/scripts/kotodama_candidate_benches_test.py"
       - "ci/provision_hosted_build_swap.py"
       - "scripts/check_kotodama_docs.py"
+      - "scripts/regenerate_current_rust_contract_artifact.py"
       - "scripts/regenerate_kotodama_goldens.py"
       - "scripts/ivm_artifacts.tsv"
       - "pytests/scripts/check_kotodama_perf_test.py"
       - "pytests/scripts/kotodama_baseline_rustc_test.py"
+      - "pytests/scripts/current_rust_contract_source_test.py"
       - "pytests/scripts/sdk_ci_workflow_test.py"
       - "pytests/scripts/check_kotodama_docs_test.py"
       - "pytests/scripts/regenerate_kotodama_goldens_test.py"
@@ -68,6 +71,10 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Check the Kotodama performance candidate lockfile
+        run: python3 -m unittest pytests.scripts.check_kotodama_perf_test.KotodamaPerfGateTests.test_candidate_lock_pin_matches_the_checkout
+      - name: Check the JavaScript contract fixture against all compiler inputs
+        run: python3 -m unittest pytests.scripts.current_rust_contract_source_test
       - name: Reject retired codecs
         run: bash scripts/check_no_legacy_codec.sh
       - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f
@@ -686,6 +693,16 @@ jobs:
             cmp -- "$original" "$tool_dir/$tool"
           done
           echo "KOTODAMA_RELEASE_TOOLS=$tool_dir" >> "$GITHUB_ENV"
+
+      # The SDK fixture binds transitive compiler sources even when the
+      # executable contract bytes and manifest are unchanged.
+      - name: Verify the current Rust contract fixture for JavaScript
+        working-directory: candidate
+        run: >-
+          python3 scripts/regenerate_current_rust_contract_artifact.py
+          --check
+          --koto "$KOTODAMA_RELEASE_TOOLS/koto"
+          --cache-root "$KOTODAMA_RELEASE_TOOLS"
 
       - name: Compile every Kotodama documentation source
         working-directory: candidate

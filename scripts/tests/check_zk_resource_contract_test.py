@@ -5265,11 +5265,36 @@ def test_every_term_of_the_path_crates_is_pinned_with_the_limits_it_is_part_of()
     key_width, key_reason = holders[keys, "WIDTH"]
     assert "fixed 42-column order and 37-column bit traces" in key_reason
     assert terms[keys] == key_width["term_of"]
+    # The import scan conservatively records both PAD_BYTES definitions. The
+    # frame offset belongs only to the header in its own module.
+    proof = "crates/iroha_core_zk/src/ram_lfe_proof"
+    key_consumers = [f"{proof}/circuit.rs: KEY", f"{proof}/execution.rs: KEY"]
+    layout_terms = {
+        (f"{proof}/backend.rs", "PAD_BYTES"): (
+            "LEVEL.bytes()", key_consumers, "Byte width of one backend pad"
+        ),
+        ("crates/iroha_parliament_ballot_proof/src/proving.rs", "PAD_BYTES"): (
+            "32", key_consumers, "Fixed pad length of the parliamentary ballot prover"
+        ),
+        (f"{proof}/execution/frames.rs", "CRC"): (
+            "31", [f"{proof}/execution/frames.rs: HEADER"], "Offset of the checksum in a canonical frame"
+        ),
+    }
+    for key, (expression, consumers, prefix) in layout_terms.items():
+        holder, reason = holders[key]
+        assert holder["symbols"] == [key[1]]
+        assert holder["exprs"] == {key[1]: expression}
+        assert excluded_terms[key] == consumers
+        assert reason.startswith(prefix)
     # Every other term retains the general term classification.
     for key in excluded_terms:
         if key[0] == keys:
             assert holders[key] == (key_width, key_reason)
-        elif key not in (geometry_term, swap_depth, slots, pin_margin) and key not in por_terms:
+        elif (
+            key not in (geometry_term, swap_depth, slots, pin_margin)
+            and key not in por_terms
+            and key not in layout_terms
+        ):
             assert holders[key][1].startswith("Terms of excluded limits"), key
     # The cases a reviewer would try: a term of a product limit, of a limit function, of a
     # limit of another crate and of another term.

@@ -99,6 +99,29 @@ fn faucet_fixture() -> (Config, OperationJournalV1) {
 }
 
 #[test]
+fn separate_faucet_work_preserves_both_bounds_and_the_outer_deadline() {
+    let now = Instant::now();
+    let outer = now + Duration::from_secs(15);
+    let work = faucet_work_deadline(30, Some(7200), None).unwrap();
+    assert!(work >= now + Duration::from_secs(7200));
+    assert_eq!(
+        faucet_work_deadline(30, Some(7200), Some(outer)).unwrap(),
+        outer
+    );
+    assert_eq!(faucet_work_deadline(30, None, Some(outer)).unwrap(), outer);
+    assert!(faucet_work_deadline(30, Some(7200), Some(now)).is_err());
+    for seconds in [0, 7201, u64::MAX] {
+        assert!(faucet_work_deadline(30, Some(seconds), None).is_err());
+    }
+    for seconds in [0, 301, u64::MAX] {
+        assert!(faucet_work_deadline(seconds, Some(7200), None).is_err());
+    }
+    let options = PreparationOptions::default();
+    let finished_ms = 7_200_000;
+    assert_eq!(options.expiry(finished_ms).unwrap(), finished_ms + 120_000);
+}
+
+#[test]
 fn request_identity_is_fresh_bounded_and_canonical() {
     let mut args = PreparationOptions {
         timeout_secs: 30,

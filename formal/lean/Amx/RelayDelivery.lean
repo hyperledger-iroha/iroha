@@ -11,10 +11,12 @@ below this projection. The extra lookup of a reopened ambiguous Settle uses the
 same search and prefix steps. An identical send does not change the identity
 ordinal, and the extra lookup cannot take the replacement step.
 
-A durable write requires room in the journal sequence. Dispatch checks capacity
-for its intent and immediate outcome before preparing the send. This check
-does not reserve space for later recovery. A refused write preserves the last
-durable state and cannot count as successful persistence for fair delivery.
+Before sending, dispatch checks journal capacity for intent, response or interruption,
+a possible pipeline observation, finality and one concurrent cancellation. A native
+payment also needs room for its receipt. Each commit advances the sequence by one
+and checks that the resulting state leaves room for required recovery writes.
+A refused write preserves the last durable state and cannot count as successful
+persistence for fair delivery.
 
 The archive is the immutable authenticated destination history. A row models the checked
 external transaction preimage and its execution proof. `prior` is proof history of selected
@@ -44,7 +46,8 @@ identities. The workflow journal may consume additional ordinals before selectio
 -- Rust: crates/irohad/src/amx_relay/pending_custody.rs::fn rebind_after_durable_rejected_attempt(
 -- Rust: crates/irohad/src/amx_relay/pending_custody.rs::fn publish_body(
 -- Rust: crates/iroha_payment/src/workflow/journal.rs::impl TransactionOperationV1 {
--- Rust: crates/iroha_payment/src/workflow/engine.rs::fn sequence_after(
+-- Rust: crates/iroha_payment/src/workflow/engine.rs::fn recovery_writes(
+-- Rust: crates/iroha_payment/src/workflow/engine.rs::fn next_sequence(
 -- Rust: crates/iroha_payment/src/workflow/engine.rs::fn commit(
 -- Rust: crates/iroha_payment/src/workflow/engine.rs::async fn advance_transaction(
 -- Rust: crates/iroha_payment/src/workflow/engine.rs::async fn dispatch_persisted(
