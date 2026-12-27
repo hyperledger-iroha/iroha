@@ -4365,6 +4365,7 @@ mod tests2 {
 
         let crypto = ManifestCrypto {
             allowed_signing: vec![Algorithm::Ed25519, Algorithm::Sm2],
+            allowed_curve_ids: Vec::new(),
             ..ManifestCrypto::default()
         };
 
@@ -4392,6 +4393,7 @@ mod tests2 {
         let crypto = ManifestCrypto {
             default_hash: "sm3-256".to_owned(),
             allowed_signing: vec![Algorithm::Ed25519, Algorithm::Sm2],
+            allowed_curve_ids: Vec::new(),
             ..ManifestCrypto::default()
         };
 
