@@ -41,6 +41,7 @@ const REQUIRED_OUTPUTS = [
   "kotodamaCompiler/index.js",
   "kotodamaCompiler/embeddedCallSchema.js",
   "kotodamaCompiler/embeddedNorito.js",
+  "kotodamaCompiler/embeddedStateSchema.js",
 ];
 
 function runBuild(root, env = {}) {
@@ -498,6 +499,25 @@ test("ambiguous valid crash backups are preserved instead of choosing by mtime",
     assert.equal(existsSync(join(fixtureRoot, ".dist-backup-first")), true);
     assert.equal(existsSync(join(fixtureRoot, ".dist-backup-second")), true);
     assert.equal(existsSync(join(fixtureRoot, ".build-dist.lock")), false);
+  } finally {
+    rmSync(fixtureRoot, { recursive: true, force: true });
+  }
+});
+
+test("a missing embedded state schema leaves the last-good distribution intact", async () => {
+  const fixtureRoot = mkdtempSync(join(tmpdir(), "iroha-js-build-dist-missing-schema-"));
+  try {
+    cpSync(join(ROOT, "src"), join(fixtureRoot, "src"), { recursive: true });
+    await runBuild(fixtureRoot);
+    const lastGoodDigest = directoryDigest(join(fixtureRoot, "dist"));
+
+    rmSync(join(fixtureRoot, "src", "kotodamaCompiler", "embeddedStateSchema.js"));
+    await assert.rejects(
+      runBuild(fixtureRoot),
+      /missing expected output: kotodamaCompiler\/embeddedStateSchema\.js/u,
+    );
+    assert.equal(directoryDigest(join(fixtureRoot, "dist")), lastGoodDigest);
+    assertNoPublicationArtifacts(fixtureRoot);
   } finally {
     rmSync(fixtureRoot, { recursive: true, force: true });
   }
