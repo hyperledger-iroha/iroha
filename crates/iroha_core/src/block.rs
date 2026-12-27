@@ -15332,55 +15332,50 @@ fn dedup_sorted_usize_smallvec(parents: &mut iroha_primitives::small::SmallVec<[
         return;
     }
     #[cfg(feature = "simd")]
-    if let Some(len) = simd_parent_dedup::dedup_sorted_slice(parents.0.as_mut_slice()) {
+    {
+        let len = simd_parent_dedup::dedup_sorted_slice(parents.0.as_mut_slice());
         parents.0.truncate(len);
-        return;
     }
-    let mut write = 1usize;
-    let mut last = parents.0[0];
-    for i in 1..parents.0.len() {
-        let value = parents.0[i];
-        if value != last {
-            parents.0[write] = value;
-            write += 1;
-            last = value;
+    #[cfg(not(feature = "simd"))]
+    {
+        let mut write = 1usize;
+        let mut last = parents.0[0];
+        for i in 1..parents.0.len() {
+            let value = parents.0[i];
+            if value != last {
+                parents.0[write] = value;
+                write += 1;
+                last = value;
+            }
         }
+        parents.0.truncate(write);
     }
-    parents.0.truncate(write);
 }
 
 #[cfg(feature = "simd")]
 mod simd_parent_dedup {
-    use core::simd::{LaneCount, Simd, SimdPartialEq, SupportedLaneCount};
-
     const LANES: usize = 8;
 
-    pub(super) fn dedup_sorted_slice(slice: &mut [usize]) -> Option<usize>
-    where
-        LaneCount<LANES>: SupportedLaneCount,
-    {
+    pub(super) fn dedup_sorted_slice(slice: &mut [usize]) -> usize {
         if slice.len() <= 1 {
-            return Some(slice.len());
+            return slice.len();
         }
         let mut write = 1usize;
         let mut prev = slice[0];
         let mut idx = 1usize;
         while idx + LANES <= slice.len() {
-            let chunk = Simd::<usize, LANES>::from_slice(&slice[idx..idx + LANES]);
-            let mut prev_arr = [prev; LANES];
-            prev_arr[1..].copy_from_slice(&slice[idx..idx + LANES - 1]);
-            let mask = chunk.simd_ne(Simd::from_array(prev_arr));
-            let mut bits = mask.to_bitmask() as u32;
-            let arr = chunk.to_array();
-            while bits != 0 {
-                let lane = bits.trailing_zeros() as usize;
-                let value = arr[lane];
-                slice[write] = value;
-                write += 1;
-                prev = value;
-                bits &= bits - 1;
+            // Snapshot each fixed-width chunk before compacting into the same
+            // slice. This keeps the kernel safe, deterministic, and suitable
+            // for stable-Rust auto-vectorization without aliasing unread data.
+            let mut chunk = [0usize; LANES];
+            chunk.copy_from_slice(&slice[idx..idx + LANES]);
+            for value in chunk {
+                if value != prev {
+                    slice[write] = value;
+                    write += 1;
+                    prev = value;
+                }
             }
-            prev = arr[LANES - 1];
             idx += LANES;
         }
         while idx < slice.len() {
@@ -15392,7 +15387,19 @@ mod simd_parent_dedup {
             }
             idx += 1;
         }
-        Some(write)
+        write
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::dedup_sorted_slice;
+
+        #[test]
+        fn fixed_width_dedup_handles_chunk_boundaries() {
+            let mut values = [1, 1, 2, 3, 3, 3, 4, 5, 5, 6, 7, 7, 8, 9, 9, 10, 10];
+            let len = dedup_sorted_slice(&mut values);
+            assert_eq!(&values[..len], &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+        }
     }
 }
 
