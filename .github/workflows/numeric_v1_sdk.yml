@@ -258,18 +258,12 @@ jobs:
           --console=plain
 
   swift:
-    # This workflow does not own an authenticated ABI-34 Apple artifact handoff.
-    # The release orchestrator must materialize NoritoBridge.xcframework outside
-    # the checkout, set MOBILE_SDK_APPLE_ARTIFACT_DIR to that canonical directory,
-    # and supply the source/tool identity required by check_mobile_sdk_artifacts.sh.
-    # Missing input fails closed; never use or rebuild dist/NoritoBridge.xcframework.
     runs-on: macos-15
-    timeout-minutes: 30
+    timeout-minutes: 360
     env:
       MOBILE_SDK_REQUIRE_EXTERNAL_APPLE_ARTIFACT: "1"
-    defaults:
-      run:
-        working-directory: IrohaSwift
+      MOBILE_SDK_WALLET_RUNTIME_AUTHORITY: ${{ vars.MOBILE_SDK_WALLET_RUNTIME_AUTHORITY }}
+      MOBILE_SDK_WALLET_RUNTIME_TRUST_ED25519_HEX: ${{ vars.MOBILE_SDK_WALLET_RUNTIME_TRUST_ED25519_HEX }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -281,8 +275,45 @@ jobs:
           mobile_python="$(python3 -I -S -B -c 'import pathlib,sys; print(pathlib.Path(sys.executable).resolve(strict=True))')"
           [[ "$("$mobile_python" -I -S -B -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')" == "3.12" ]]
           echo "MOBILE_SDK_PYTHON_BINARY=$mobile_python" >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          toolchain: 1.99.1
+      - name: Prepare the same-source Swift bridge build
+        shell: bash
+        run: |
+          set -euo pipefail
+          : "${MOBILE_SDK_WALLET_RUNTIME_AUTHORITY:?release owner selection required}"
+          : "${MOBILE_SDK_WALLET_RUNTIME_TRUST_ED25519_HEX:?release owner public key required}"
+          umask 077
+          temp="$(cd "$RUNNER_TEMP" && pwd -P)"
+          case "$temp" in
+            "$PWD"|"$PWD"/*) echo "Swift build must be outside the checkout" >&2; exit 1 ;;
+          esac
+          root="$(mktemp -d "$temp/iroha-numeric-swift.XXXXXXXX")"
+          mkdir "$root"/{artifacts,build,cargo,swift}
+          rustup_source="$("$MOBILE_SDK_PYTHON_BINARY" -I -S -B -c 'import pathlib,sys; print(pathlib.Path(sys.argv[1]).resolve(strict=True))' "$(command -v rustup)")"
+          [[ -f "$rustup_source" && -x "$rustup_source" && ! -L "$rustup_source" ]]
+          /bin/cp "$rustup_source" "$root/rustup"
+          chmod 0700 "$root/rustup"
+          "$root/rustup" target add --toolchain 1.99.1 aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios aarch64-apple-darwin x86_64-apple-darwin
+          cargo fetch --locked
+          rustc_path="$("$root/rustup" which --toolchain 1.99.1 rustc)"
+          rustdoc_path="$("$root/rustup" which --toolchain 1.99.1 rustdoc)"
+          epoch="$(git show -s --format=%ct HEAD)"
+          [[ "$epoch" =~ ^[1-9][0-9]*$ ]]
+          printf '%s\n' \
+            "SOURCE_DATE_EPOCH=$epoch" \
+            "MOBILE_SDK_RUSTUP_BINARY=$root/rustup" \
+            "MOBILE_SDK_APPLE_ARTIFACT_DIR=$root/artifacts" \
+            "NORITO_BRIDGE_OUT_DIR=$root/artifacts" \
+            "NORITO_BRIDGE_BUILD_DIR=$root/build" \
+            "MOBILE_SDK_SWIFT_SCRATCH_DIR=$root/swift" \
+            "CARGO_TARGET_DIR=$root/cargo" \
+            "CARGO_BUILD_JOBS=1" "CARGO_INCREMENTAL=0" "CARGO_NET_OFFLINE=true" \
+            "RUSTC=$rustc_path" "RUSTDOC=$rustdoc_path" >> "$GITHUB_ENV"
+      - name: Make reviewed Iroha source read-only
+        run: chmod -R a-w "$GITHUB_WORKSPACE"
       - name: Materialize the authenticated external Apple Cargo lock
-        working-directory: ${{ github.workspace }}
         shell: bash
         run: |
           umask 077
@@ -298,8 +329,9 @@ jobs:
           release_lock="$(IROHA_PRIVACY_CARGO_LOCKFILE_PATH="$release_lock" \
             privacy_sdk_resolve_cargo_lockfile "$GITHUB_WORKSPACE" "$MOBILE_SDK_PYTHON_BINARY")"
           echo "IROHA_PRIVACY_RELEASE_CARGO_LOCKFILE_PATH=$release_lock" >> "$GITHUB_ENV"
+      - name: Build NoritoBridge XCFramework
+        run: scripts/build_norito_xcframework.sh --lockfile-path "$IROHA_PRIVACY_RELEASE_CARGO_LOCKFILE_PATH"
       - name: Authenticate the externally provisioned exact-ABI Swift bridge
-        working-directory: ${{ github.workspace }}
         run: |
           if [[ -z "${MOBILE_SDK_APPLE_ARTIFACT_DIR:-}" ]]; then
             echo "an authenticated external ABI-34 Apple artifact handoff is required" >&2
@@ -315,14 +347,16 @@ jobs:
               exit 1
               ;;
           esac
+          [[ "$MOBILE_SDK_APPLE_ARTIFACT_DIR" == "$NORITO_BRIDGE_OUT_DIR" ]]
           scripts/check_mobile_sdk_artifacts.sh --apple-only --lockfile-path "$IROHA_PRIVACY_RELEASE_CARGO_LOCKFILE_PATH"
       - name: Verify Swift Numeric V1, quantity builders, and manifest policies
+        working-directory: IrohaSwift
         run: |
-          swift test --filter NumericV1Tests
-          swift test --filter TransactionEncoderValidationTests
-          swift test --filter ToriiQuantityReadbackTests
-          swift test --filter testContractManifestDynamicAccessHints
-          swift test --filter ToriiClientTests/testContractCallBoundaryConsumesSharedRustArgumentRecordFixture
+          swift test --disable-automatic-resolution --scratch-path "$MOBILE_SDK_SWIFT_SCRATCH_DIR" --filter NumericV1Tests
+          swift test --disable-automatic-resolution --scratch-path "$MOBILE_SDK_SWIFT_SCRATCH_DIR" --filter TransactionEncoderValidationTests
+          swift test --disable-automatic-resolution --scratch-path "$MOBILE_SDK_SWIFT_SCRATCH_DIR" --filter ToriiQuantityReadbackTests
+          swift test --disable-automatic-resolution --scratch-path "$MOBILE_SDK_SWIFT_SCRATCH_DIR" --filter testContractManifestDynamicAccessHints
+          swift test --disable-automatic-resolution --scratch-path "$MOBILE_SDK_SWIFT_SCRATCH_DIR" --filter ToriiClientTests/testContractCallBoundaryConsumesSharedRustArgumentRecordFixture
 
   python:
     runs-on: ubuntu-latest
