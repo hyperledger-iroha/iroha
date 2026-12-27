@@ -247,7 +247,7 @@ mod model {
         IntoSchema,
         Default,
     )]
-    #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
+    #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type(opaque))]
     #[repr(u8)]
     pub enum Mintable {
         /// Regular asset with elastic supply. Can be minted and burned.

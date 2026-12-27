@@ -244,7 +244,10 @@ impl core::fmt::Display for PvpIsi {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Decode, Encode, IntoSchema)]
 #[cfg_attr(feature = "json", derive(JsonSerialize, JsonDeserialize))]
 #[cfg_attr(feature = "json", norito(tag = "kind", content = "value"))]
-#[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
+#[cfg_attr(
+    any(feature = "ffi_export", feature = "ffi_import"),
+    derive(iroha_ffi::FfiType)
+)]
 #[repr(u8)]
 pub enum SettlementKind {
     /// Delivery-versus-payment trade.
@@ -257,7 +260,10 @@ pub enum SettlementKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Decode, Encode, IntoSchema)]
 #[cfg_attr(feature = "json", derive(JsonSerialize, JsonDeserialize))]
 #[cfg_attr(feature = "json", norito(tag = "kind", content = "value"))]
-#[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
+#[cfg_attr(
+    any(feature = "ffi_export", feature = "ffi_import"),
+    derive(iroha_ffi::FfiType)
+)]
 #[repr(u8)]
 pub enum SettlementLegRole {
     /// Asset leg in a delivery-versus-payment trade.
@@ -274,7 +280,10 @@ pub enum SettlementLegRole {
 #[allow(missing_copy_implementations)]
 #[derive(Debug, Clone, PartialEq, Eq, Decode, Encode, IntoSchema)]
 #[cfg_attr(feature = "json", derive(JsonSerialize, JsonDeserialize))]
-#[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
+#[cfg_attr(
+    any(feature = "ffi_export", feature = "ffi_import"),
+    derive(iroha_ffi::FfiType)
+)]
 pub struct SettlementLegSnapshot {
     /// Logical role of the leg (delivery, payment, primary, counter).
     pub role: SettlementLegRole,
@@ -288,7 +297,10 @@ pub struct SettlementLegSnapshot {
 #[allow(missing_copy_implementations)]
 #[derive(Debug, Clone, PartialEq, Eq, Decode, Encode, IntoSchema)]
 #[cfg_attr(feature = "json", derive(JsonSerialize, JsonDeserialize))]
-#[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
+#[cfg_attr(
+    any(feature = "ffi_export", feature = "ffi_import"),
+    derive(iroha_ffi::FfiType)
+)]
 pub struct SettlementSuccessRecord {
     /// Whether the first leg remained committed after execution.
     pub first_committed: bool,
@@ -301,7 +313,10 @@ pub struct SettlementSuccessRecord {
 /// Snapshot of a failed settlement attempt.
 #[derive(Debug, Clone, PartialEq, Eq, Decode, Encode, IntoSchema)]
 #[cfg_attr(feature = "json", derive(JsonSerialize, JsonDeserialize))]
-#[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
+#[cfg_attr(
+    any(feature = "ffi_export", feature = "ffi_import"),
+    derive(iroha_ffi::FfiType)
+)]
 pub struct SettlementFailureRecord {
     /// Stable failure classification.
     pub reason: String,
@@ -311,7 +326,10 @@ pub struct SettlementFailureRecord {
 #[derive(Debug, Clone, PartialEq, Eq, Decode, Encode, IntoSchema)]
 #[cfg_attr(feature = "json", derive(JsonSerialize, JsonDeserialize))]
 #[cfg_attr(feature = "json", norito(tag = "kind", content = "detail"))]
-#[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
+#[cfg_attr(
+    any(feature = "ffi_export", feature = "ffi_import"),
+    derive(iroha_ffi::FfiType)
+)]
 pub enum SettlementOutcomeRecord {
     /// Settlement completed successfully.
     Success(SettlementSuccessRecord),
@@ -330,7 +348,10 @@ impl SettlementOutcomeRecord {
 /// Ledger entry persisted for auditing and reconciliation.
 #[derive(Debug, Clone, PartialEq, Eq, Decode, Encode, IntoSchema)]
 #[cfg_attr(feature = "json", derive(JsonSerialize, JsonDeserialize))]
-#[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
+#[cfg_attr(
+    any(feature = "ffi_export", feature = "ffi_import"),
+    derive(iroha_ffi::FfiType)
+)]
 pub struct SettlementLedgerEntry {
     /// Unique identifier shared across the settlement lifecycle.
     pub settlement_id: SettlementId,
@@ -357,7 +378,10 @@ pub struct SettlementLedgerEntry {
 /// Auditing trail for a settlement identifier.
 #[derive(Debug, Clone, PartialEq, Eq, Decode, Encode, IntoSchema, Default)]
 #[cfg_attr(feature = "json", derive(JsonSerialize, JsonDeserialize))]
-#[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
+#[cfg_attr(
+    any(feature = "ffi_export", feature = "ffi_import"),
+    derive(iroha_ffi::FfiType)
+)]
 pub struct SettlementLedger {
     /// Chronological sequence of settlement attempts tied to the identifier.
     pub entries: Vec<SettlementLedgerEntry>,

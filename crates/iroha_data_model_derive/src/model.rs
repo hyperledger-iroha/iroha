@@ -198,6 +198,30 @@ fn process_union(
 }
 
 fn expose_ffi(mut attrs: Vec<syn::Attribute>, item: &TokenStream) -> TokenStream {
+    // Model expansion runs before cfg_attr on its items. A conditional
+    // marker needs its derive under the same predicate, and options such
+    // as opaque must follow that derive to be valid helper attributes.
+    for attr in &mut attrs {
+        if !attr.path().is_ident("cfg_attr") {
+            continue;
+        }
+        let Ok(arguments) = attr.parse_args_with(
+            syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+        ) else {
+            continue;
+        };
+        if arguments.len() != 2 || !arguments[1].path().is_ident("ffi_type") {
+            continue;
+        }
+        let predicate = &arguments[0];
+        let marker = &arguments[1];
+        *attr = if matches!(marker, syn::Meta::Path(_)) {
+            parse_quote!(#[cfg_attr(#predicate, derive(iroha_ffi::FfiType))])
+        } else {
+            parse_quote!(#[cfg_attr(#predicate, derive(iroha_ffi::FfiType), #marker)])
+        };
+    }
+
     let mut ffi_attrs = attrs
         .iter()
         .filter(|&attr| attr.path().is_ident("ffi_type"));
@@ -279,6 +303,34 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn conditional_ffi_markers_keep_their_predicate_and_representation() {
+        let input: syn::DeriveInput = parse_quote! {
+            #[cfg_attr(feature = "json", derive(JsonSerialize))]
+            #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type(opaque))]
+            pub struct Id(u64);
+        };
+        let output: ItemStruct = syn::parse2(process_pub_item(input)).expect("struct output");
+        assert_eq!(
+            output.attrs[0],
+            parse_quote!(#[cfg_attr(feature = "json", derive(JsonSerialize))])
+        );
+        assert_eq!(
+            output.attrs[1],
+            parse_quote!(#[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), derive(iroha_ffi::FfiType), ffi_type(opaque))])
+        );
+
+        let input: syn::DeriveInput = parse_quote! {
+            #[cfg_attr(feature = "ffi_export", ffi_type)]
+            pub struct Handle { data: String }
+        };
+        let output: ItemStruct = syn::parse2(process_pub_item(input)).expect("struct output");
+        assert_eq!(
+            output.attrs[0],
+            parse_quote!(#[cfg_attr(feature = "ffi_export", derive(iroha_ffi::FfiType))])
+        );
     }
 
     #[test]

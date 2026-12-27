@@ -2967,7 +2967,7 @@ pub mod account {
             #[derive(Display)]
             #[display("Find account by alias `{alias:?}`")]
             #[repr(transparent)]
-            #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type(unsafe {robust}))]
+            #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type(opaque))]
             pub struct FindAccountByAlias {
                 /// Stable account alias whose bound account should be resolved.
                 pub alias: crate::account::AccountAlias,
@@ -3017,7 +3017,7 @@ pub mod account {
             #[derive(Display)]
             #[display("Find recovery policy for alias `{alias:?}`")]
             #[repr(transparent)]
-            #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type(unsafe {robust}))]
+            #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type(opaque))]
             pub struct FindAccountRecoveryPolicyByAlias {
                 /// Stable account alias whose recovery policy should be loaded.
                 pub alias: crate::account::AccountAlias,
@@ -3027,7 +3027,7 @@ pub mod account {
             #[derive(Display)]
             #[display("Find recovery request for alias `{alias:?}`")]
             #[repr(transparent)]
-            #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type(unsafe {robust}))]
+            #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type(opaque))]
             pub struct FindAccountRecoveryRequestByAlias {
                 /// Stable account alias whose recovery request should be loaded.
                 pub alias: crate::account::AccountAlias,
@@ -3323,7 +3323,7 @@ pub mod oracle {
         #[derive(Display)]
         #[display("Find twitter binding `{binding_hash:?}`")]
         #[repr(transparent)]
-        #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type(unsafe {robust}))]
+        #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type(opaque))]
         pub struct FindTwitterBindingByHash {
             /// Pseudonymous keyed hash used to look up the binding.
             pub binding_hash: KeyedHash,

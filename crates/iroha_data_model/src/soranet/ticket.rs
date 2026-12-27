@@ -45,7 +45,8 @@ pub enum TicketCommitmentError {
 #[cfg_attr(feature = "json", norito(tag = "scope", content = "value"))]
 #[cfg_attr(
     any(feature = "ffi_export", feature = "ffi_import"),
-    ffi_type(unsafe {robust})
+    derive(iroha_ffi::FfiType),
+    ffi_type(opaque)
 )]
 #[allow(clippy::exhaustive_enums)]
 pub enum TicketScopeV1 {
@@ -60,10 +61,7 @@ pub enum TicketScopeV1 {
 /// Canonical ticket payload describing the blinded CID and policy window.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Decode, Encode, IntoSchema)]
 #[cfg_attr(feature = "json", derive(DeriveJsonSerialize, DeriveJsonDeserialize))]
-#[cfg_attr(
-    any(feature = "ffi_export", feature = "ffi_import"),
-    ffi_type(unsafe {robust})
-)]
+#[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), derive(iroha_ffi::FfiType), ffi_type(unsafe {robust}))]
 pub struct TicketBodyV1 {
     /// Blinded content identifier protected by the `SoraNet` salt schedule.
     #[cfg_attr(feature = "json", norito(with = "crate::json_helpers::fixed_bytes"))]
@@ -98,10 +96,7 @@ impl TicketBodyV1 {
 /// Ticket envelope bundling the body, cryptographic commitment, proof, and signature.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Decode, Encode, IntoSchema)]
 #[cfg_attr(feature = "json", derive(DeriveJsonSerialize, DeriveJsonDeserialize))]
-#[cfg_attr(
-    any(feature = "ffi_export", feature = "ffi_import"),
-    ffi_type(unsafe {robust})
-)]
+#[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), derive(iroha_ffi::FfiType), ffi_type(unsafe {robust}))]
 pub struct TicketEnvelopeV1 {
     /// Canonical ticket body.
     pub body: TicketBodyV1,

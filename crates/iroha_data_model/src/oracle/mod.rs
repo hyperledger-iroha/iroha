@@ -32,7 +32,10 @@ pub type FeedSlot = u64;
     feature = "json",
     derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
 )]
-#[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
+#[cfg_attr(
+    any(feature = "ffi_export", feature = "ffi_import"),
+    derive(iroha_ffi::FfiType)
+)]
 pub struct FeedId(pub Name);
 
 impl FeedId {
@@ -65,7 +68,10 @@ impl FromStr for FeedId {
     feature = "json",
     derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
 )]
-#[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
+#[cfg_attr(
+    any(feature = "ffi_export", feature = "ffi_import"),
+    derive(iroha_ffi::FfiType)
+)]
 pub struct FeedConfigVersion(pub u32);
 
 impl From<u32> for FeedConfigVersion {

@@ -225,7 +225,9 @@ mod norito_slice_decode;
 /// Private module defining sealing traits for `iroha_data_model`.
 mod seal {
     /// Seals the [`Instruction`](crate::isi::Instruction) trait.
-    pub trait Instruction {}
+    /// Trigger FFI calls borrow instructions inside a panic boundary. Preserve
+    /// reference unwind safety when boxing a concrete instruction.
+    pub trait Instruction: std::panic::RefUnwindSafe {}
 
     /// Seals the [`SingularQuery`](crate::query::SingularQuery) trait.
     pub trait SingularQuery {}
@@ -317,11 +319,31 @@ mod ffi {
         Ord: { account::Account, asset::value::Asset, domain::Domain, metadata::Metadata, permission::Permission, role::Role },
     }
 
+    #[cfg(all(test, feature = "ffi_export"))]
+    #[test]
+    fn trigger_exports_preserve_opaque_handles_across_panic_boundaries() {
+        fn check<T: iroha_ffi::ir::Ir<Type = iroha_ffi::ir::Opaque> + std::panic::RefUnwindSafe>() {
+        }
+        check::<trigger::Trigger>();
+        check::<trigger::TriggerId>();
+        check::<trigger::action::Action>();
+        check::<transaction::Executable>();
+        check::<events::EventFilterBox>();
+    }
+
+    #[cfg(all(test, feature = "ffi_export"))]
+    #[test]
+    fn ffi_separates_fieldless_enum_values_from_opaque_payloads() {
+        fn byte<T: iroha_ffi::ir::Transmute<Target = u8>>() {}
+        fn opaque<T: iroha_ffi::ir::Ir<Type = iroha_ffi::ir::Opaque>>() {}
+        byte::<asset::AssetBalancePolicy>();
+        byte::<isi::settlement::SettlementKind>();
+        opaque::<asset::Mintable>();
+    }
+
     // NOTE: Makes sure that only one `dealloc` is exported per generated dynamic library
     #[cfg(all(feature = "ffi_export", not(feature = "ffi_import")))]
     mod dylib {
-        use std::alloc;
-
         iroha_ffi::def_ffi_fns! {dealloc}
     }
 }

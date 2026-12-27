@@ -2458,7 +2458,7 @@ pub mod error {
         #[cfg_attr(feature = "json", norito(tag = "kind", content = "content"))]
         #[ignore_extra_doc_attributes]
         #[derive(thiserror::Error)]
-        #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
+        #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type(opaque))]
         pub enum InstructionExecutionError {
             /// Instruction does not adhere to Iroha DSL specification
             Evaluate(#[source] InstructionEvaluationError),
@@ -2504,7 +2504,7 @@ pub mod error {
         )]
         #[cfg_attr(feature = "json", norito(tag = "kind", content = "content"))]
         #[derive(thiserror::Error)]
-        #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
+        #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type(opaque))]
         pub enum AccountAdmissionQuotaScope {
             /// Transaction-scoped quota.
             Transaction,
@@ -2711,7 +2711,7 @@ pub mod error {
         )]
         #[cfg_attr(feature = "json", norito(tag = "kind", content = "content"))]
         #[derive(thiserror::Error)]
-        #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
+        #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type(opaque))]
         pub enum InstructionEvaluationError {
             /// Unsupported parameter type for instruction of type `{0}`
             Unsupported(InstructionType),
@@ -2856,7 +2856,7 @@ pub mod error {
         #[cfg_attr(feature = "json", norito(tag = "kind", content = "content"))]
         #[ignore_extra_doc_attributes]
         #[derive(thiserror::Error)]
-        #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
+        #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type(opaque))]
         pub enum MathError {
             /// Overflow error occurred inside instruction
             Overflow,

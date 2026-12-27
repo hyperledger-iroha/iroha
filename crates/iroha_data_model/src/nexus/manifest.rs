@@ -21,10 +21,7 @@ use norito::json::{self, Map, Value};
 #[cfg_attr(feature = "json", derive(DeriveJsonSerialize, DeriveJsonDeserialize))]
 #[repr(transparent)]
 #[norito(transparent, decode_from_slice)]
-#[cfg_attr(
-    any(feature = "ffi_export", feature = "ffi_import"),
-    ffi_type(unsafe {robust})
-)]
+#[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), derive(iroha_ffi::FfiType), ffi_type(unsafe {robust}))]
 pub struct UniversalAccountId(Hash);
 
 impl UniversalAccountId {
@@ -77,10 +74,7 @@ impl FromStr for UniversalAccountId {
 #[cfg_attr(feature = "json", derive(DeriveJsonSerialize, DeriveJsonDeserialize))]
 #[repr(transparent)]
 #[norito(transparent, decode_from_slice)]
-#[cfg_attr(
-    any(feature = "ffi_export", feature = "ffi_import"),
-    ffi_type(unsafe {robust})
-)]
+#[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), derive(iroha_ffi::FfiType), ffi_type(unsafe {robust}))]
 pub struct SmartContractId(Name);
 
 impl SmartContractId {
@@ -129,7 +123,10 @@ impl FromStr for SmartContractId {
 )]
 #[cfg_attr(feature = "json", derive(DeriveJsonSerialize, DeriveJsonDeserialize))]
 #[cfg_attr(feature = "json", norito(tag = "version", content = "state"))]
-#[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
+#[cfg_attr(
+    any(feature = "ffi_export", feature = "ffi_import"),
+    derive(iroha_ffi::FfiType)
+)]
 pub enum ManifestVersion {
     /// First capability manifest iteration.
     #[default]
@@ -146,7 +143,10 @@ impl From<ManifestVersion> for u16 {
 
 /// Capability manifest describing deterministic allowances for a UAID.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Encode, Decode, IntoSchema)]
-#[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
+#[cfg_attr(
+    any(feature = "ffi_export", feature = "ffi_import"),
+    derive(iroha_ffi::FfiType)
+)]
 pub struct AssetPermissionManifest {
     /// Schema version used to interpret the manifest.
     pub version: ManifestVersion,
@@ -708,7 +708,10 @@ fn parse_numeric(value: &Value, idx: usize) -> Result<Numeric, json::Error> {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Encode, Decode, IntoSchema)]
 #[cfg_attr(feature = "json", derive(DeriveJsonSerialize, DeriveJsonDeserialize))]
 #[cfg_attr(feature = "json", norito(no_fast_from_json))]
-#[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
+#[cfg_attr(
+    any(feature = "ffi_export", feature = "ffi_import"),
+    derive(iroha_ffi::FfiType)
+)]
 pub struct ManifestEntry {
     /// Capability scope matcher.
     pub scope: CapabilityScope,
@@ -736,7 +739,11 @@ pub struct ManifestEntry {
 #[norito(decode_from_slice)]
 #[cfg_attr(feature = "json", derive(DeriveJsonSerialize, DeriveJsonDeserialize))]
 #[cfg_attr(feature = "json", norito(tag = "role", content = "details"))]
-#[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
+#[cfg_attr(
+    any(feature = "ffi_export", feature = "ffi_import"),
+    derive(iroha_ffi::FfiType),
+    ffi_type(opaque)
+)]
 pub enum AmxRole {
     /// Transaction initiator (root of the AMX graph).
     Initiator,
@@ -748,7 +755,10 @@ pub enum AmxRole {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Encode, Decode, IntoSchema)]
 #[cfg_attr(feature = "json", derive(DeriveJsonSerialize, DeriveJsonDeserialize))]
 #[cfg_attr(feature = "json", norito(no_fast_from_json))]
-#[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
+#[cfg_attr(
+    any(feature = "ffi_export", feature = "ffi_import"),
+    derive(iroha_ffi::FfiType)
+)]
 pub struct CapabilityScope {
     /// Optional dataspace selector (defaults to manifest dataspace when omitted).
     #[norito(default)]
@@ -811,7 +821,10 @@ impl CapabilityScope {
 #[cfg_attr(feature = "json", derive(DeriveJsonSerialize, DeriveJsonDeserialize))]
 #[cfg_attr(feature = "json", norito(no_fast_from_json))]
 #[cfg_attr(feature = "json", norito(tag = "decision", content = "details"))]
-#[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
+#[cfg_attr(
+    any(feature = "ffi_export", feature = "ffi_import"),
+    derive(iroha_ffi::FfiType)
+)]
 pub enum ManifestEffect {
     /// Allow the scoped capability subject to the provided allowance.
     Allow(Allowance),
@@ -823,7 +836,10 @@ pub enum ManifestEffect {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Encode, Decode, IntoSchema)]
 #[cfg_attr(feature = "json", derive(DeriveJsonSerialize, DeriveJsonDeserialize))]
 #[cfg_attr(feature = "json", norito(no_fast_from_json))]
-#[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
+#[cfg_attr(
+    any(feature = "ffi_export", feature = "ffi_import"),
+    derive(iroha_ffi::FfiType)
+)]
 pub struct Allowance {
     /// Optional deterministic amount cap enforced by the host.
     #[norito(default)]
@@ -836,7 +852,11 @@ pub struct Allowance {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Encode, Decode, IntoSchema)]
 #[cfg_attr(feature = "json", derive(DeriveJsonSerialize, DeriveJsonDeserialize))]
 #[cfg_attr(feature = "json", norito(tag = "window", content = "details"))]
-#[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
+#[cfg_attr(
+    any(feature = "ffi_export", feature = "ffi_import"),
+    derive(iroha_ffi::FfiType),
+    ffi_type(opaque)
+)]
 pub enum AllowanceWindow {
     /// Per-slot accounting window.
     PerSlot,
@@ -862,7 +882,10 @@ impl AllowanceWindow {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Encode, Decode, IntoSchema)]
 #[cfg_attr(feature = "json", derive(DeriveJsonSerialize, DeriveJsonDeserialize))]
 #[cfg_attr(feature = "json", norito(no_fast_from_json))]
-#[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
+#[cfg_attr(
+    any(feature = "ffi_export", feature = "ffi_import"),
+    derive(iroha_ffi::FfiType)
+)]
 pub struct DenyDirective {
     /// Optional reason recorded for the deny rule.
     #[norito(default)]

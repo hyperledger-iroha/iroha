@@ -24,7 +24,7 @@ mod model {
     #[derive(
         derive_more::Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Decode, Encode, IntoSchema,
     )]
-    #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
+    #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type(opaque))]
     pub enum Executable {
         /// Ordered set of instructions.
         #[cfg_attr(not(feature = "fast_dsl"), debug("{_0:?}"))]

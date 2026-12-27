@@ -30,10 +30,7 @@ pub type MeasurementId = Digest32;
 /// Configuration knobs controlling relay bonding and slashing policy.
 #[derive(Debug, Clone, PartialEq, Eq, Decode, Encode, IntoSchema)]
 #[cfg_attr(feature = "json", derive(DeriveJsonSerialize, DeriveJsonDeserialize))]
-#[cfg_attr(
-    any(feature = "ffi_export", feature = "ffi_import"),
-    ffi_type(unsafe {robust})
-)]
+#[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), derive(iroha_ffi::FfiType), ffi_type(unsafe {robust}))]
 pub struct RelayBondPolicyV1 {
     /// Minimum bond (denominated in XOR) required for relays that expose an exit hop.
     pub minimum_exit_bond: Numeric,
@@ -59,10 +56,7 @@ impl RelayBondPolicyV1 {
 /// Ledger entry recording the bond posted by a `SoraNet` relay.
 #[derive(Debug, Clone, PartialEq, Eq, Decode, Encode, IntoSchema)]
 #[cfg_attr(feature = "json", derive(DeriveJsonSerialize, DeriveJsonDeserialize))]
-#[cfg_attr(
-    any(feature = "ffi_export", feature = "ffi_import"),
-    ffi_type(unsafe {robust})
-)]
+#[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), derive(iroha_ffi::FfiType), ffi_type(unsafe {robust}))]
 pub struct RelayBondLedgerEntryV1 {
     /// Relay fingerprint as advertised in the directory.
     #[cfg_attr(feature = "json", norito(with = "crate::json_helpers::fixed_bytes"))]
@@ -97,10 +91,7 @@ impl RelayBondLedgerEntryV1 {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Decode, Encode, IntoSchema)]
 #[cfg_attr(feature = "json", norito(tag = "status", content = "details"))]
 #[cfg_attr(feature = "json", derive(DeriveJsonSerialize, DeriveJsonDeserialize))]
-#[cfg_attr(
-    any(feature = "ffi_export", feature = "ffi_import"),
-    ffi_type(unsafe {robust})
-)]
+#[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), derive(iroha_ffi::FfiType), ffi_type(unsafe {robust}))]
 pub struct BandwidthConfidenceV1 {
     /// Number of path samples collected for the measurement window.
     pub sample_count: u16,
@@ -121,10 +112,7 @@ impl BandwidthConfidenceV1 {
 /// Proof emitted by a blinded measurement client verifying relay bandwidth contribution.
 #[derive(Debug, Clone, PartialEq, Eq, Decode, Encode, IntoSchema)]
 #[cfg_attr(feature = "json", derive(DeriveJsonSerialize, DeriveJsonDeserialize))]
-#[cfg_attr(
-    any(feature = "ffi_export", feature = "ffi_import"),
-    ffi_type(unsafe {robust})
-)]
+#[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), derive(iroha_ffi::FfiType), ffi_type(unsafe {robust}))]
 pub struct RelayBandwidthProofV1 {
     /// Relay fingerprint for which the bandwidth was measured.
     #[cfg_attr(feature = "json", norito(with = "crate::json_helpers::fixed_bytes"))]
@@ -161,7 +149,8 @@ impl RelayBandwidthProofV1 {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Decode, Encode, IntoSchema)]
 #[cfg_attr(
     any(feature = "ffi_export", feature = "ffi_import"),
-    ffi_type(unsafe {robust})
+    derive(iroha_ffi::FfiType),
+    ffi_type(opaque)
 )]
 #[allow(clippy::exhaustive_enums)]
 pub enum RelayComplianceStatusV1 {
@@ -218,10 +207,7 @@ impl JsonDeserialize for RelayComplianceStatusV1 {
 /// Aggregated metrics for a relay within a specific epoch window.
 #[derive(Debug, Clone, PartialEq, Eq, Decode, Encode, IntoSchema)]
 #[cfg_attr(feature = "json", derive(DeriveJsonSerialize, DeriveJsonDeserialize))]
-#[cfg_attr(
-    any(feature = "ffi_export", feature = "ffi_import"),
-    ffi_type(unsafe {robust})
-)]
+#[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), derive(iroha_ffi::FfiType), ffi_type(unsafe {robust}))]
 pub struct RelayEpochMetricsV1 {
     /// Relay fingerprint as advertised in the directory consensus.
     #[cfg_attr(feature = "json", norito(with = "crate::json_helpers::fixed_bytes"))]
@@ -272,10 +258,7 @@ impl RelayEpochMetricsV1 {
 /// Instruction surfaced to the XOR treasury for rewarding a relay.
 #[derive(Debug, Clone, PartialEq, Eq, Decode, Encode, IntoSchema)]
 #[cfg_attr(feature = "json", derive(DeriveJsonSerialize, DeriveJsonDeserialize))]
-#[cfg_attr(
-    any(feature = "ffi_export", feature = "ffi_import"),
-    ffi_type(unsafe {robust})
-)]
+#[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), derive(iroha_ffi::FfiType), ffi_type(unsafe {robust}))]
 pub struct RelayRewardInstructionV1 {
     /// Relay fingerprint for which the payout is being issued.
     #[cfg_attr(feature = "json", norito(with = "crate::json_helpers::fixed_bytes"))]
@@ -321,7 +304,8 @@ impl RelayRewardInstructionV1 {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Decode, Encode, IntoSchema)]
 #[cfg_attr(
     any(feature = "ffi_export", feature = "ffi_import"),
-    ffi_type(unsafe {robust})
+    derive(iroha_ffi::FfiType),
+    ffi_type(opaque)
 )]
 pub enum RelayRewardDisputeStatusV1 {
     /// Dispute has been recorded and awaits treasury review.
@@ -369,10 +353,7 @@ impl JsonDeserialize for RelayRewardDisputeStatusV1 {
 /// Record describing a relay reward dispute submitted to the treasury.
 #[derive(Debug, Clone, PartialEq, Eq, Decode, Encode, IntoSchema)]
 #[cfg_attr(feature = "json", derive(DeriveJsonSerialize, DeriveJsonDeserialize))]
-#[cfg_attr(
-    any(feature = "ffi_export", feature = "ffi_import"),
-    ffi_type(unsafe {robust})
-)]
+#[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), derive(iroha_ffi::FfiType), ffi_type(unsafe {robust}))]
 pub struct RelayRewardDisputeV1 {
     /// Relay fingerprint associated with the disputed payout.
     #[cfg_attr(feature = "json", norito(with = "crate::json_helpers::fixed_bytes"))]

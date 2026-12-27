@@ -18,7 +18,10 @@ use crate::{
     derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
 )]
 #[display("TimeTriggerEntrypoint")]
-#[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
+#[cfg_attr(
+    any(feature = "ffi_export", feature = "ffi_import"),
+    derive(iroha_ffi::FfiType)
+)]
 pub struct TimeTriggerEntrypoint {
     /// Identifier for this trigger.
     pub id: TriggerId,
