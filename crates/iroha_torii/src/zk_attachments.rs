@@ -985,10 +985,13 @@ fn sandboxed_sanitizer_command_for_search_path(
     #[cfg(target_os = "macos")]
     {
         if let Some(sandbox_exec) = find_executable_in_search_path(search_path, "sandbox-exec") {
+            // Rust queries the page size to install the main thread's stack
+            // guard before main. Darwin can use either page-size selector.
             let profile = r#"(version 1)
 (deny default)
 (allow process*)
 (allow file-read*)
+(allow sysctl-read (sysctl-name "hw.pagesize") (sysctl-name "hw.pagesize_compat"))
 (deny network*)"#;
             let mut cmd = Command::new(sandbox_exec);
             cmd.arg("-p")
@@ -2351,10 +2354,18 @@ mod tests {
 
         let args: Vec<_> = cmd.get_args().collect();
         assert_eq!(args.first().copied(), Some(OsStr::new("-p")));
-        assert!(
-            args.get(1)
-                .and_then(|arg| arg.to_str())
-                .is_some_and(|profile| profile.contains("(deny network*)"))
+        let profile = args[1].to_str().expect("sandbox profile");
+        assert!(profile.contains("(deny default)"));
+        assert!(profile.contains("(deny network*)"));
+        let sysctls: Vec<_> = profile
+            .lines()
+            .filter(|line| line.contains("sysctl"))
+            .collect();
+        assert_eq!(
+            sysctls,
+            [
+                r#"(allow sysctl-read (sysctl-name "hw.pagesize") (sysctl-name "hw.pagesize_compat"))"#
+            ]
         );
         assert_eq!(args.last().copied(), Some(exe.as_os_str()));
 
