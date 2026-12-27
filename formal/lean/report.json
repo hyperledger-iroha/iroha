@@ -30601,7 +30601,11 @@
    "model": "Iroha.Isi.Nexus.Fee.Activate.exec",
    "rust": [
     "crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for nexus::ActivateFeeSponsorProgramRevision",
-    "crates/iroha_core/src/state.rs::pub(crate) fn fee_sponsor_revision_safe_activation_height("
+    "crates/iroha_core/src/state.rs::pub(crate) fn fee_sponsor_revision_safe_activation_height(",
+    "crates/iroha_core/src/state.rs::pub(crate) fn store_fee_sponsor_program(",
+    "crates/iroha_core/src/state.rs::pub(crate) fn fee_sponsor_activation_index_storage(",
+    "crates/iroha_core/src/runtime/catalog/private_sponsorship.rs::pub(crate) fn activation_ready(",
+    "crates/iroha_core/src/executor.rs::fn effective_fee_sponsor_revision("
    ],
    "obligations": [
     {
@@ -30851,7 +30855,13 @@
     "crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for nexus::CreateFeeSponsorProgram",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn ensure_fee_sponsor_program_owner(",
     "crates/iroha_core/src/runtime/catalog/private_sponsorship.rs::pub(crate) fn selected(",
+    "crates/iroha_core/src/runtime/catalog/private_sponsorship.rs::fn owns_family(",
+    "crates/iroha_core/src/runtime/catalog/private_sponsorship.rs::pub(crate) fn custody_protected(",
     "crates/iroha_core/src/runtime/catalog/private_sponsorship.rs::pub(crate) fn check_transition(",
+    "crates/iroha_core/src/runtime/catalog/private_sponsorship.rs::pub(crate) fn check_governed_transition(",
+    "crates/iroha_core/src/runtime/catalog/private_sponsorship.rs::fn drained(",
+    "crates/iroha_core/src/runtime/catalog/private_sponsorship.rs::pub(crate) fn check_foundation(",
+    "crates/iroha_core/src/runtime/catalog/private_sponsorship.rs::pub(crate) fn check_snapshot(",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn private_fee_sponsor_scope(",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn manages_fee_sponsor_program(",
     "crates/iroha_core/src/smartcontracts/isi/domain/asset_alias_scope.rs::fn ensure_account_not_retained_by_private_sponsorship("
@@ -31490,7 +31500,10 @@
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn validate_fee_sponsor_revision(",
     "crates/iroha_data_model/src/nexus/fee_sponsor_program.rs::impl FeeSponsorProgramRevision {",
     "crates/iroha_core/src/runtime/catalog/private_sponsorship.rs::pub(crate) fn local_asset(",
-    "crates/iroha_core/src/executor.rs::fn private_payment_sponsor_asset(",
+    "crates/iroha_core/src/executor.rs::fn private_payment_sponsor_movement<'a>(",
+    "crates/iroha_core/src/executor.rs::fn bare_private_registration(",
+    "crates/iroha_core/src/executor.rs::fn private_self_registration(",
+    "crates/iroha_core/src/executor.rs::fn fee_sponsor_selector_matches_operation(",
     "crates/iroha_core/src/executor.rs::fn validate_fee_sponsor_rules("
    ],
    "obligations": [

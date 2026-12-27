@@ -282,6 +282,10 @@ const MAX_EXECUTOR_OUTPUT_BYTES: u64 = Memory::HEAP_MAX_SIZE;
 enum NativeQueryAccess {
     /// Control-plane or public-definition data available to any registered account.
     Registered,
+    /// Exact program, owner listing, or an unrestricted program listing.
+    SponsorProgram(FeeSponsorProgramId),
+    SponsorOwner(AccountId),
+    SponsorDirectory,
     /// Private data for one exact account.
     Account(AccountId),
     /// Exact account identity or direct permissions eligible for scoped DPN enrollment checks.
@@ -304,6 +308,12 @@ impl core::fmt::Debug for NativeQueryAccess {
         let pretty = formatter.alternate();
         match self {
             Self::Registered => formatter.write_str("Registered"),
+            Self::SponsorProgram(id) => formatter.debug_tuple("SponsorProgram").field(id).finish(),
+            Self::SponsorOwner(account) => formatter
+                .debug_tuple("SponsorOwner")
+                .field(account)
+                .finish(),
+            Self::SponsorDirectory => formatter.write_str("SponsorDirectory"),
             Self::Account(account) => {
                 let mut tuple = formatter.debug_tuple("Account");
                 if pretty {
@@ -383,7 +393,7 @@ fn native_singular_query_access(query: &SingularQueryBox) -> NativeQueryAccess {
             NativeQueryAccess::Account(query.asset_id().account().clone())
         }
         SingularQueryBox::FindFeeSponsorProgramById(query) => {
-            NativeQueryAccess::Account(query.id().sponsor.clone())
+            NativeQueryAccess::SponsorProgram(query.id().clone())
         }
         SingularQueryBox::FindSettlementReceiptById(query) => {
             NativeQueryAccess::Account(query.id.owner().clone())
@@ -744,13 +754,13 @@ fn native_iterable_query_access(
         FeeSponsorProgram
     ) {
         if any_exact!(payload; data_model_query::nexus::prelude::FindFeeSponsorPrograms) {
-            return Ok(NativeQueryAccess::AllLedger);
+            return Ok(NativeQueryAccess::SponsorDirectory);
         }
         if let Some(query) = decode_native_iterable_payload_exact::<
             data_model_query::nexus::prelude::FindFeeSponsorProgramsBySponsor,
         >(payload)
         {
-            return Ok(NativeQueryAccess::Account(query.sponsor().clone()));
+            return Ok(NativeQueryAccess::SponsorOwner(query.sponsor().clone()));
         }
         return Err(invalid_native_iterable_query());
     }
@@ -759,7 +769,7 @@ fn native_iterable_query_access(
         FeeSponsorProgramId
     ) {
         if any_exact!(payload; data_model_query::nexus::prelude::FindFeeSponsorProgramIds) {
-            return Ok(NativeQueryAccess::AllLedger);
+            return Ok(NativeQueryAccess::SponsorDirectory);
         }
         return Err(invalid_native_iterable_query());
     }
@@ -917,10 +927,69 @@ fn validate_builtin_native_query_permission(
         // validating and advancing this cursor. Raw public validation cannot construct Continue.
         QueryRequest::Continue(_) => return Ok(()),
     };
+    // Resolve the program-specific gate before generic ledger/account reads.
+    // The Global owner keeps its existing account and directory policies.
+    let access = match access {
+        NativeQueryAccess::SponsorDirectory
+            if crate::runtime::catalog::private_sponsorship::custody_protected(world) =>
+        {
+            return Err(ValidationFail::NotPermitted(
+                "private sponsor directory is unavailable".into(),
+            )
+            .into());
+        }
+        NativeQueryAccess::SponsorDirectory => NativeQueryAccess::AllLedger,
+        NativeQueryAccess::SponsorProgram(id)
+            if crate::runtime::catalog::private_sponsorship::custody_protected(world) =>
+        {
+            let key = FeeSponsorEnrollmentKey {
+                program_id: id.clone(),
+                beneficiary: authority.clone(),
+            };
+            if world
+                .fee_sponsor_enrollments()
+                .get(&key)
+                .is_some_and(|row| row.key == key)
+            {
+                return Ok(());
+            }
+            NativeQueryAccess::SponsorOwner(id.sponsor)
+        }
+        NativeQueryAccess::SponsorProgram(id) => NativeQueryAccess::Account(id.sponsor),
+        NativeQueryAccess::SponsorOwner(owner)
+            if !crate::runtime::catalog::private_sponsorship::custody_protected(world) =>
+        {
+            NativeQueryAccess::Account(owner)
+        }
+        other => other,
+    };
     let has_global = || authority_has_native_global_read_permission(world, authority);
     let enrollment_query = matches!(&access, NativeQueryAccess::EnrollmentAccount(_));
     match access {
         NativeQueryAccess::Registered => Ok(()),
+        NativeQueryAccess::SponsorOwner(owner) => {
+            use iroha_executor_data_model::permission::nexus::CanManageFeeSponsorProgram;
+            if *authority == owner
+                || authority_has_borrowed_permission(
+                    world,
+                    authority,
+                    "CanManageFeeSponsorProgram",
+                    |permission| {
+                        read_permission_payload::<CanManageFeeSponsorProgram>(permission)
+                            .map(|grant| grant.is_some_and(|grant| grant.sponsor == owner))
+                    },
+                )?
+            {
+                return Ok(());
+            }
+            Err(ValidationFail::NotPermitted(
+                "private sponsor access requires explicit authority".into(),
+            )
+            .into())
+        }
+        NativeQueryAccess::SponsorProgram(_) | NativeQueryAccess::SponsorDirectory => {
+            Err(ValidationFail::NotPermitted("unresolved sponsor query".into()).into())
+        }
         NativeQueryAccess::AssetFiOwner(definition, account) => {
             let asset = world.asset_definition(&definition).map_err(|_| {
                 ValidationFail::NotPermitted("FI relationship asset is unavailable".into())
@@ -2787,10 +2856,10 @@ mod ironwood_classifier_tests {
 /// The settlement wire is a family. Only a sole, payer-owned atomic payment
 /// can match a private asset-specific allow. Escrows and multi-leg settlement
 /// have independent obligations and never inherit this permission.
-fn private_payment_sponsor_asset(
+fn private_payment_sponsor_movement<'a>(
     world: &impl WorldReadOnly,
-    payload: &TransactionPayload,
-) -> Option<AssetDefinitionId> {
+    payload: &'a TransactionPayload,
+) -> Option<&'a iroha_data_model::isi::AtomicSettlementMovement> {
     use iroha_data_model::{
         isi::{SettleAtomic, SettlementInstructionBox},
         transaction::TransactionDomain,
@@ -2822,7 +2891,31 @@ fn private_payment_sponsor_asset(
     {
         return None;
     }
-    Some(movement.source.definition().clone())
+    Some(movement)
+}
+
+// NewAccount equality compares only IDs. Inspect each field explicitly.
+fn bare_private_registration(instruction: &InstructionBox, authority: &AccountId) -> bool {
+    let any = instruction.as_any();
+    let registration = match any.downcast_ref::<RegisterBox>() {
+        Some(RegisterBox::Account(registration)) => registration,
+        _ => match any.downcast_ref::<Register<Account>>() {
+            Some(registration) => registration,
+            None => return false,
+        },
+    };
+    let row = registration.object();
+    row.id == *authority
+        && row.label.is_none()
+        && row.uaid.is_none()
+        && row.controller.is_none()
+        && row.opaque_ids.is_empty()
+        && row.metadata.is_empty()
+}
+
+fn private_self_registration(payload: &TransactionPayload) -> bool {
+    matches!(&payload.instructions, Executable::Instructions(body)
+        if matches!(body.as_ref(), [only] if bare_private_registration(only, &payload.authority)))
 }
 
 fn validate_fee_sponsor_rules(
@@ -2833,6 +2926,7 @@ fn validate_fee_sponsor_rules(
     context: fee_sponsor_multisig::RuleContext,
 ) -> Result<(), crate::execution_attempt::ExecutionAttemptError<NexusFeeAdmissionError>> {
     let mut operations = fee_sponsor_operations(&payload.instructions, world.runtime_selection())?;
+    let mut payment = None;
     if private_sponsorship_enabled(world) {
         let deny = || {
             NexusFeeAdmissionError::sponsor(
@@ -2853,7 +2947,21 @@ fn validate_fee_sponsor_rules(
         ] = operations.as_mut_slice()
             && wire_id.as_str() == iroha_data_model::isi::SettlementInstructionBox::WIRE_ID
         {
-            *asset_definition_id = private_payment_sponsor_asset(world, payload);
+            let movement = private_payment_sponsor_movement(world, payload).ok_or_else(deny)?;
+            *asset_definition_id = Some(movement.source.definition().clone());
+            payment = Some((&movement.recipient, &movement.quantity));
+        }
+        let absent = world.accounts().get(beneficiary).is_none();
+        let registration = operations.iter().any(|op| matches!(op,
+            FeeSponsorOperation::NativeInstruction {wire_id, ..} if wire_id.as_str() == RegisterBox::WIRE_ID));
+        if registration || absent {
+            if !registration
+                || beneficiary != &payload.authority
+                || !private_self_registration(payload)
+                || (!absent && !context.is_settlement())
+            {
+                return Err(deny().into());
+            }
         }
         for (index, op) in operations.iter().enumerate() {
             let FeeSponsorOperation::NativeInstruction {
@@ -2885,6 +2993,23 @@ fn validate_fee_sponsor_rules(
                         any.downcast_ref::<Transfer<Asset, Quantity, Account>>()
                             .ok_or_else(deny)?
                     };
+                if operations.len() == 1
+                    && matches!(&payload.instructions, Executable::Instructions(_))
+                {
+                    payment = Some((&transfer.destination, &transfer.object));
+                } else if revision
+                    .rules
+                    .iter()
+                    .flat_map(|rule| &rule.selectors)
+                    .any(|s| {
+                        matches!(s, FeeSponsorRuleSelector::PrivatePayment(p)
+                        if &p.wire_id == wire_id && &p.asset_definition_id == id)
+                    })
+                {
+                    // A mixed body cannot sidestep a bounded deny by changing
+                    // the payment shape or splitting the principal.
+                    return Err(deny().into());
+                }
                 if transfer.source.account() != beneficiary
                     || transfer.source.scope() != &AssetBalanceScope::Dataspace(root.dataspace)
                 {
@@ -2908,6 +3033,15 @@ fn validate_fee_sponsor_rules(
             for rule in revision.rules.iter().filter(|rule| rule.effect == effect) {
                 for selector in &rule.selectors {
                     let matches = match selector {
+                        FeeSponsorRuleSelector::PrivatePayment(selector) => {
+                            matches!(operation, FeeSponsorOperation::NativeInstruction { wire_id, asset_definition_id: Some(id) }
+                                if wire_id == &selector.wire_id && id == &selector.asset_definition_id)
+                                && payment.is_some_and(|(recipient, amount)| {
+                                    *recipient == selector.recipient
+                                        && !amount.is_zero()
+                                        && amount <= &selector.max_amount
+                                })
+                        }
                         FeeSponsorRuleSelector::EnrolledMultisigContractCall(selector) => {
                             fee_sponsor_multisig::selector_matches(
                                 world,
@@ -2969,36 +3103,53 @@ fn resolve_fee_sponsor_program(
     )
 }
 
-fn resolve_fee_sponsor_at_height(
+/// Project the private program selected for the next block, without reserving fees.
+/// Callers exposing this projection must first authorize the exact program read.
+///
+/// # Errors
+/// Returns an error for missing private authority, containment or an unusable program.
+pub fn effective_private_fee_sponsor_revision(
     world: &impl WorldReadOnly,
-    route_default: Option<&FeeSponsorProgramId>,
-    (program_id, signed_revision): (&FeeSponsorProgramId, u64),
-    beneficiary: &AccountId,
-    payload: &TransactionPayload,
-    block_height: u64,
-    context: fee_sponsor_multisig::RuleContext,
-) -> Result<
-    ResolvedSponsorProgram,
-    crate::execution_attempt::ExecutionAttemptError<NexusFeeAdmissionError>,
-> {
-    let private = private_sponsorship_enabled(world);
-    let enrollment_key = FeeSponsorEnrollmentKey {
-        program_id: program_id.clone(),
-        beneficiary: beneficiary.clone(),
-    };
-    let enrolled = world
-        .fee_sponsor_enrollments()
-        .get(&enrollment_key)
-        .is_some();
-    // Do not expose private program existence, lifecycle or current revision
-    // to a signer outside the enrollment registry.
-    if private && !enrolled {
-        return Err(NexusFeeAdmissionError::sponsor(
-            FeeRejectionCode::BeneficiaryNotEligible,
-            "private sponsorship requires enrollment",
+    program_id: &FeeSponsorProgramId,
+    next_block_height: u64,
+) -> Result<u64, NexusFeeAdmissionError> {
+    if next_block_height <= 1
+        || world.runtime_child_admin_state().as_ref().is_none()
+        || !crate::runtime::catalog::private_sponsorship::admits(
+            world.runtime_selection(),
+            next_block_height,
         )
-        .into());
+    {
+        return Err(NexusFeeAdmissionError::sponsor(
+            FeeRejectionCode::ProgramNotActive,
+            "private sponsorship unavailable",
+        ));
     }
+    let revision = effective_fee_sponsor_revision(world, program_id, next_block_height, true)?;
+    let key = FeeSponsorProgramRevisionKey::new(program_id.clone(), revision);
+    if !world
+        .fee_sponsor_program_revisions()
+        .get(&key)
+        .is_some_and(|r| {
+            r.program_id == *program_id
+                && r.revision == revision
+                && r.eligibility == FeeSponsorEligibility::EnrolledOnly
+        })
+    {
+        return Err(NexusFeeAdmissionError::sponsor(
+            FeeRejectionCode::RevisionNotFound,
+            "private sponsorship unavailable",
+        ));
+    }
+    Ok(revision)
+}
+
+fn effective_fee_sponsor_revision(
+    world: &impl WorldReadOnly,
+    program_id: &FeeSponsorProgramId,
+    block_height: u64,
+    private: bool,
+) -> Result<u64, NexusFeeAdmissionError> {
     let program = world
         .fee_sponsor_programs()
         .get(program_id)
@@ -3011,6 +3162,15 @@ fn resolve_fee_sponsor_at_height(
     let due_revision = program
         .scheduled_activation
         .filter(|activation| activation.activate_at_height <= block_height)
+        .filter(|activation| {
+            !private
+                || crate::runtime::catalog::private_sponsorship::activation_ready(
+                    world,
+                    program_id,
+                    activation.revision,
+                    block_height,
+                )
+        })
         .map(|activation| {
             fee_sponsor_revision_safe_activation_height(
                 world,
@@ -3038,14 +3198,53 @@ fn resolve_fee_sponsor_at_height(
                 "fee sponsor program `{program_id}` is {:?}",
                 program.lifecycle
             ),
+        ));
+    }
+    effective_revision.ok_or_else(|| {
+        NexusFeeAdmissionError::sponsor(
+            FeeRejectionCode::RevisionNotActive,
+            "fee sponsor program has no active revision",
+        )
+    })
+}
+
+fn resolve_fee_sponsor_at_height(
+    world: &impl WorldReadOnly,
+    route_default: Option<&FeeSponsorProgramId>,
+    (program_id, signed_revision): (&FeeSponsorProgramId, u64),
+    beneficiary: &AccountId,
+    payload: &TransactionPayload,
+    block_height: u64,
+    context: fee_sponsor_multisig::RuleContext,
+) -> Result<
+    ResolvedSponsorProgram,
+    crate::execution_attempt::ExecutionAttemptError<NexusFeeAdmissionError>,
+> {
+    let private = private_sponsorship_enabled(world);
+    let enrollment_key = FeeSponsorEnrollmentKey {
+        program_id: program_id.clone(),
+        beneficiary: beneficiary.clone(),
+    };
+    let enrolled = world
+        .fee_sponsor_enrollments()
+        .get(&enrollment_key)
+        .is_some_and(|entry| entry.key == enrollment_key);
+    // Do not expose private program existence, lifecycle or current revision
+    // to a signer outside the enrollment registry.
+    if private && !enrolled {
+        return Err(NexusFeeAdmissionError::sponsor(
+            FeeRejectionCode::BeneficiaryNotEligible,
+            "private sponsorship requires enrollment",
         )
         .into());
     }
-    if effective_revision != Some(signed_revision) {
+    let effective_revision =
+        effective_fee_sponsor_revision(world, program_id, block_height, private)?;
+    if effective_revision != signed_revision {
         return Err(NexusFeeAdmissionError::sponsor(
             FeeRejectionCode::RevisionNotActive,
             format!(
-                "fee sponsor program `{program_id}` active revision is {effective_revision:?}; transaction selected {signed_revision}"
+                "fee sponsor program `{program_id}` active revision is {effective_revision}; transaction selected {signed_revision}"
             ),
         ).into());
     }
@@ -3062,7 +3261,7 @@ fn resolve_fee_sponsor_at_height(
                 format!("fee sponsor program `{program_id}` revision {signed_revision} is missing"),
             )
         })?;
-    if revision.program_id != *program_id {
+    if revision.program_id != *program_id || revision.revision != signed_revision {
         return Err(NexusFeeAdmissionError::sponsor(
             FeeRejectionCode::InvalidProgramConfiguration,
             "fee sponsor revision key does not match its embedded program id",
@@ -3274,7 +3473,23 @@ fn evaluate_fee_sponsor_capacity(
         }
         let beneficiary_after =
             checked_quantity_add(&beneficiary_spent, &amount, "beneficiary epoch budget")?;
-        if beneficiary_after > budget.per_beneficiary_epoch {
+        // Settlement and queue reservations consume the same persistent counter.
+        // A change of terms or removal and re-enrollment never resets the epoch.
+        let beneficiary_limit = resolved
+            .revision
+            .rules
+            .iter()
+            .flat_map(|rule| &rule.selectors)
+            .find_map(|s| match s {
+                FeeSponsorRuleSelector::BeneficiaryLimit(limit)
+                    if limit.beneficiary == *beneficiary =>
+                {
+                    Some((&limit.per_epoch).min(&budget.per_beneficiary_epoch))
+                }
+                _ => None,
+            })
+            .unwrap_or(&budget.per_beneficiary_epoch);
+        if &beneficiary_after > beneficiary_limit {
             return Err(NexusFeeAdmissionError::sponsor(
                 FeeRejectionCode::BeneficiaryEpochBudgetExhausted,
                 format!(
@@ -3333,7 +3548,7 @@ fn evaluate_fee_sponsor_capacity(
                     &program_spent,
                 ),
                 beneficiary_epoch_remaining: remaining_capacity(
-                    &budget.per_beneficiary_epoch,
+                    beneficiary_limit,
                     &beneficiary_spent,
                 ),
             },
@@ -8126,6 +8341,7 @@ impl Executor {
             .map_err(crate::execution_attempt::ExecutionAttemptError::Deferred)?;
         let result = self.execute_transaction_body(state_transaction, authority, input, ivm_cache);
         state_transaction.direct_payment_id = None;
+        state_transaction.private_sponsor_registration = None;
         state_transaction.clear_sccp_forgery_source();
         // The self-claim marker belongs to the signed body only, never to later callbacks.
         state_transaction.sccp_exempt_self_claim = None;
@@ -8297,6 +8513,17 @@ impl Executor {
         )?;
         state_transaction.bind_governance_ballot_entrypoint_v1(governance_ballot_binding);
         state_transaction.bind_kagemusha_load_entrypoint_v1(Some(transaction));
+        // Only the admitted, signed, one-instruction carrier may supply this
+        // root-local scope. Nested instructions never acquire it by wire ID.
+        if fee_sponsor.is_some()
+            && !skip_nexus_fee
+            && !generic_carrier
+            && private_sponsorship_enabled(&state_transaction.world)
+            && private_self_registration(transaction.payload())
+            && state_transaction.world.accounts.get(authority).is_none()
+        {
+            state_transaction.private_sponsor_registration = Some(authority.clone());
+        }
         state_transaction.begin_execution_fee_meter(transaction, tx_bytes_len, fee_exemption)?;
         // `specs/account_id_commitment.md` section 7.1: the authority's controller record,
         // read once, after the fee meter opens (write 3 is a transaction-level charge) and
@@ -9369,6 +9596,7 @@ impl Executor {
             state_transaction.clear_direct_parliament_candidate_testing();
         }
         if contract_runtime_context.is_some() {
+            state_transaction.private_sponsor_registration = None;
             state_transaction.child_runtime_admin_entrypoint = None;
         }
         // Resolution comes before any check that depends on what the instruction is: an

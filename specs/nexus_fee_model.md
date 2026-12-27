@@ -81,8 +81,10 @@ Clients should use the following flow:
 1. Build one exact unsigned `TransactionPayload`. Fix the chain, authority,
    executable, timestamps, nonce, metadata, payer, exact sponsor-program
    revision, and gas bound. Charge maxima may initially be empty.
-2. Account-sign `POST /v1/fees/quote` with JSON `{"payload": <payload>}`. The
-   request signer must be the payload authority.
+2. Account-sign `POST /v1/fees/quote` with JSON
+   `{"payload": <payload>, "authority_witness": <witness>}`. The request
+   signer must be the payload authority. Meter the same witness that will
+   accompany the signed payload.
 3. Inspect the returned ledger observation, canonical route dataspace, charge
    components, sponsor capacities, debit source, and recommended intent.
 4. Verify that the quote retained the selected payer, exact program revision,
@@ -92,10 +94,11 @@ Clients should use the following flow:
 The quote endpoint normally authenticates against the authority's committed
 account record. One narrow bootstrap exception permits a canonical single-key
 authority that is not yet committed when the payload's first instruction
-registers that exact authority. Torii verifies the request with the controller
-embedded in the canonical `AccountId`; aliases, multisig witnesses, other
-endpoints, and payloads registering another account do not receive this
-exception. If the account already exists, its committed controller remains
+registers that exact authority. Torii verifies the request with the
+supplied key and checks its commitment against the canonical `AccountId`.
+Aliases, multisig witnesses, other endpoints and registrations of a different
+account are excluded. Private sponsorship further requires a sole bare
+registration and prior enrollment for that exact identity. If the account already exists, its committed controller remains
 authoritative.
 
 Torii derives routing through the same queue router used by admission. The
@@ -104,16 +107,23 @@ ledger state, a quote is an observation rather than a reservation; queue
 admission repeats the checks and creates deterministic maximum-bound
 reservations to prevent concurrent oversubscription.
 
-For a selected private program, the Rust caller can pin its ID with
-`active_fee_sponsor_intent` and use the resulting draft for the same quote
-flow. Program lookup requires the sponsor, a manager for that sponsor, or
-a currently enrolled beneficiary. A private quote exposes capacity for this
+For private sponsorship, account-sign `POST /v1/fee-sponsor-programs/effective`
+with the exact program ID. The caller checks the data space, program, next
+height and selected revision. In Rust use
+`effective_private_fee_sponsor_program(&id, expected_dataspace_id)` followed
+by `confirmed_intent(approved_revision, gas_limit)`. A changed revision
+requires fresh approval. A prospective account must already know the pinned
+program and revision to quote its registration. A registered sponsor, manager
+for that sponsor or enrolled beneficiary can read one program. Native owner
+listings require the sponsor or manager. The private program directory is
+closed to general ledger and account grants. A private quote exposes capacity for this
 draft alone. Each capacity equals the one charge bound and the projected
 floor is zero. A wallet must request a fresh quote for a different payment.
-These values cannot be used to infer the program balance or plan a batch.
-The queue uses the actual internal limits. A decision or repeated probes can
-still reveal whether a specific amount fits, and authorized ledger readers
-can see balances, enrollments and receipts.
+The queue uses actual internal limits. Private vault, program, transaction,
+block and beneficiary capacity refusals share `program_transaction_limit_exceeded`
+on quote and submission. Repeated decisions can still reveal whether a
+specific charge fits. Authorized readers of the underlying ledger can see
+balances, enrollment transactions and receipts.
 
 Rejections include a stable fee code, whether retrying can help, the observed
 height, the exact program/revision when applicable, and remediation guidance.
@@ -185,11 +195,20 @@ The catalog entry, route default, publication and scheduled change confer no
 spending authority. During emergency containment new sponsored charges stop.
 A child without this selection continues to require direct fees.
 
+- New governed private deployments sign the `iroha.dataspace.fee_custody.v1`
+  selection into H1. It rejects ordinary custody credits even before activation.
+  A previously governed child can adopt the guard first and drain earlier
+  deposits under the existing owner's authority. This grants no new right to
+  debit a keyless account. A root lacking a signed administrator foundation,
+  a distinct fee custody account or authority to clear a prior deposit cannot
+  solve those omissions through a node configuration change.
 - At cutover the signed private currency must be local and restricted. Its
   registered custody must be separate from the sink, free of ordinary funds,
   retail enrollment and conflicting escrow obligations. Sponsor records and
-  receipt allocations must be empty. A retail DAY asset requires customer
-  identity and reserve handling incompatible with this fee account. It can
+  receipt allocations must be empty except for drained closed records and
+  immutable revision history where the governed successor permits them.
+  A retail DAY asset requires customer identity and reserve handling
+  incompatible with this fee account. It can
   be the payment principal when the fee currency is separate.
 - The signed child owns a single World and one immutable fee currency.
   The existing vault and counter keys identify a program and definition
@@ -209,7 +228,23 @@ A child without this selection continues to require direct fees.
   address, code hash and nonempty entrypoint set. Multisig requires the
   enrolled contract-call selector. Opaque actions, generic multisig approvals,
   transfer batches and unbound IVM programs cannot authorize payment.
-  Each operation is checked and any matching deny prevails.
+  Each operation is checked and any matching deny prevails. An
+  `iroha.register` allow authorizes only a previously enrolled single-key
+  signer registering itself as the sole instruction, with no controller,
+  metadata, alias, UAID or opaque IDs in the account builder.
+- A `private_payment` selector binds `wire_id`, `asset_definition_id`,
+  `recipient` and an inclusive positive `max_amount`. It requires a single
+  direct movement. A broader allow for the same wire and asset cannot
+  coexist with a bounded allow. A `beneficiary_limit` selector on an allow
+  rule sets a revision-wide `per_epoch` ceiling for one `beneficiary`, up to
+  the ordinary beneficiary cap. Each identity can have one such limit.
+  A limit alone authorizes no operation or enrollment.
+- A private revision has at most 256 selectors. At most 16 private programs
+  may schedule activation for one height. A derived index recovers due work
+  from the canonical program rows. Quote and block application recheck
+  remaining funding, enrollment, asset and contract bindings and containment.
+  A failed due check clears the schedule and preserves the prior lifecycle.
+  A higher revision may supersede an unscheduled stage.
 - One immutable revision sets a single budget for the root currency.
   The per-transaction cap, block cap, program and beneficiary epoch caps,
   and reserve floor all apply on admission. Settlement repeats the checks
@@ -219,11 +254,40 @@ A child without this selection continues to require direct fees.
   idle root advances no windows. Each debit removes at most one expired
   block, program and beneficiary row before inserting the current rows,
   bounding rows per program by two plus peak distinct spenders in one epoch.
-  Historical costs remain in the certified receipts.
+  Historical costs remain in the certified receipts. Each close attempt
+  clears at most 64 counter rows. Repeat closing while the program remains
+  `Closing`. After all programs have closed, all enrollments have been
+  removed and every obligation has drained, the administrators can govern
+  the whole instruction family back to custody protection. Closed program
+  identifiers remain reserved.
 - Fund the sponsor's own maintenance transactions separately. In particular,
   [AMX recovery](native_amx_relay.md) uses funded authority accounts. A
-  separate recovery signer can pay for Settle and Global handoffs when
-  Prepare capacity is exhausted. Provision enough for retries and rejections.
+  private relay route requires a separate funded recovery key for Settle
+  when Prepare funds are exhausted. Global handoffs use their own route.
+  Provision for retries and rejections. Key isolation is enforced across
+  configured routes. Other holders of the same key can still spend its funds.
+
+#### Four-validator qualification
+
+The [paid private sponsorship test](../integration_tests/tests/support/private_fee_sponsor.rs)
+passed on a local signed child root with four validators, mandatory network
+execution and the `local-release` binaries. The [run instructions](../integration_tests/README.md#running-tests)
+name the exact test. The following heights and amounts identify that run.
+
+| Height | Verified outcome |
+| --- | --- |
+| 3–14 | The administrators scheduled the change at 3. All four validators attested and the root selected sponsorship at 14. An ordinary custody credit had already failed under the guard. |
+| 15–16 | The sponsor funded 100,000 local units and scheduled revision 1. A pre-enrolled signer registered itself at 16 using that pinned revision. |
+| 18–19 | The permitted transfer moved two units. A second transfer with insufficient principal was included and charged, leaving one unit with the payer. Wrong-recipient and over-limit requests failed admission. |
+| 20–25 | The 15-unit beneficiary limit survived revocation and re-enrollment. Two beneficiaries submitted concurrently at rollover. All four validators restarted and recovered the same final tip without a successor block. The spent limit still applied. |
+
+Each validator supplied a genesis-verified history with five successful
+sponsored inputs and one paid rejection. The authenticated fee receipts
+totaled 33,522 units burned and the custody query returned 66,478. The
+height-25 certified context was
+`373fa82d00b5e3ebe4b7cdd7c1cdab56c38eb6333b5ebed4dfe34f6eccad89af`.
+The child used a pinned parent identity. Parent anchoring and production
+release qualification remain separate.
 
 ### Pipeline gas
 

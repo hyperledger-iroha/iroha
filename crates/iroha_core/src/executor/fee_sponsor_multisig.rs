@@ -28,6 +28,10 @@ struct SettlementContext {
 }
 
 impl RuleContext {
+    pub(super) fn is_settlement(self) -> bool {
+        self.settlement.is_some()
+    }
+
     pub(super) fn admission(observation_time_ms: u64) -> Self {
         Self {
             observation_time_ms,

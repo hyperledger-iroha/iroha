@@ -282,7 +282,7 @@ fn founded_lineage(
         ));
     }
     let (selection, definitions) = catalog
-        .child_foundation()
+        .signed_child_foundation(recipe.selection)
         .map_err(|error| invalid(&error.to_string()))?;
     let bytes = norito::core::classify_decode_attempt(|| norito::encode_canonical(&selection))
         .map_err(|original| canonical_decode_attempt_error(original, |error| error.to_string()))?;

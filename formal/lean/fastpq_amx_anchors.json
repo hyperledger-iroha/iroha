@@ -46,9 +46,10 @@
   "Amx.HandoffSettlement": {
     "crates/iroha_core/src/retail_fee/amx.rs::fn collect_after_delivery(": "c5c7c352505ca0c0aa8bb384fcc3ab3f3928b01e65724c54201b2f114cc32d85",
     "crates/iroha_core/src/retail_fee/amx.rs::pub(crate) fn commit_native_amx_payment(": "ed2fe8b4ed11180a9e03d65dd651c0f6bb031fa04e9c9acf6718ce1139a763e7",
-    "crates/iroha_core/src/runtime/catalog/private_sponsorship.rs::pub(crate) fn check_transition(": "02d272a475ea3886f51794401b7a7542e759f5c18da6cf8dd7bd5eb70c608fb4",
-    "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn ensure_not_private_fee_custody(": "d4c4d58c7856d7651abe130ea42de5e9311fa0641645554523b7182dbefe16dd",
-    "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn ensure_resolved_numeric_asset_transfer_policies(": "64dc9e7a30b7f2a3dde9f27216e8c2f8f68970845e46fc15d73e1b82a519e9bc",
+    "crates/iroha_core/src/runtime/catalog/private_sponsorship.rs::pub(crate) fn check_transition(": "a7fcec065f9c4bc2cc572f2695b903944f04b8e4f0c80f40a1462b547acc8518",
+    "crates/iroha_core/src/runtime/catalog/private_sponsorship.rs::pub(crate) fn custody_protected(": "1813436a35339f651b5876899895ac49fff029bad86fc5c529d986e4b99ae72e",
+    "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn ensure_not_private_fee_custody(": "feabcb269db252dfe0fd543f90bc2a102de0b25e718264575d611b3d9f199fed",
+    "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn ensure_resolved_numeric_asset_transfer_policies(": "7f60383e800b528b89b763e8b4e85273609ed487d3046d539e742b36da3f612b",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn execute_verified_amx_movement(": "6824c61fac2ff33cfe6f76eb267affb90c7851c4f3fb3706180198518b02121a",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn precheck_numeric_asset_transfer_delta_exact_with_control_policy(": "4aec892d79bae48894a4e74cf01e7c7d7a5dd24804d18b454b7e2746533d6d66",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn retained(": "a4af3a972c7f76cee31c96e56e9e0ca059f2a77c88af43da72b7f5a3ebc3b7aa",
@@ -202,7 +203,7 @@
   },
   "Amx.Settlement": {
     "crates/iroha_core/src/retail_fee/amx.rs::fn collect_after_delivery(": "c5c7c352505ca0c0aa8bb384fcc3ab3f3928b01e65724c54201b2f114cc32d85",
-    "crates/iroha_core/src/retail_fee/amx.rs::fn disjoint_from_private_sponsor_custody(": "44f35f9de05d4703870199936aea8596a2139e4b72b0139e03f1796bfb4d55f2",
+    "crates/iroha_core/src/retail_fee/amx.rs::fn disjoint_from_private_sponsor_custody(": "0adb9c6ed7bf08dd00d72bb60573ed8d9bbe0db9e9be91e9e5a536e33bb44bf4",
     "crates/iroha_core/src/retail_fee/amx.rs::pub(crate) fn admit_native_amx_fee(": "34620f84427af04efcb653eff8272c2feecbfca5227a1f7e68f68664b82cd5da",
     "crates/iroha_core/src/retail_fee/amx.rs::pub(crate) fn commit_native_amx_payment(": "ed2fe8b4ed11180a9e03d65dd651c0f6bb031fa04e9c9acf6718ce1139a763e7",
     "crates/iroha_core/src/retail_fee/amx.rs::pub(crate) fn native_amx_funding_amount(": "2f5004b173479d591f034ec69507955190f6a49df4dde9f502c31e890720fd4b",

@@ -348,7 +348,7 @@ impl GenesisRuntimeFoundation {
         let (selection, definitions, authority) = match &self.recipe {
             Recipe::Child(recipe) => {
                 let (selection, definitions) = catalog
-                    .child_foundation()
+                    .signed_child_foundation(recipe.selection)
                     .map_err(|error| invalid(error.to_string()))?;
                 let authority = ChildRuntimeAdminStateV1 {
                     root: self.root(state)?,
@@ -410,6 +410,8 @@ impl GenesisRuntimeFoundation {
                 "executed genesis changed its signed runtime foundation",
             ));
         }
+        crate::runtime::catalog::private_sponsorship::check_foundation(&state.world)
+            .map_err(|error| invalid(error.to_string()))?;
         Ok(())
     }
 }

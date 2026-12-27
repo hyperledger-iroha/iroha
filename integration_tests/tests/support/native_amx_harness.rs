@@ -608,6 +608,13 @@ fn four_running_processes_cannot_substitute_a_candidate_for_a_genesis_voter() ->
 
 impl Exchange {
     pub(crate) fn start(initial: InitialRelays) -> Result<Self> {
+        Self::start_with_bank_funding(initial, [BankFeeProfile::Metered; 2])
+    }
+
+    pub(crate) fn start_with_bank_funding(
+        initial: InitialRelays,
+        fees: [BankFeeProfile; 2],
+    ) -> Result<Self> {
         let permits = std::env::var("IROHA_TEST_NETWORK_PARALLELISM")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
@@ -623,13 +630,7 @@ impl Exchange {
         runtime.block_on(global.network.start_all())?;
         let (genesis, successor) = parent_registration_sources(&global, &runtime)?;
         Self::attach(
-            global,
-            runtime,
-            &genesis,
-            &successor,
-            [BankFeeProfile::Metered; 2],
-            600_000,
-            initial,
+            global, runtime, &genesis, &successor, fees, 600_000, initial,
         )
     }
     pub(crate) fn attach(
@@ -706,6 +707,12 @@ impl Exchange {
         ensure!(currency(0) != currency(1));
         ensure!(account(&payer(0)) != account(&payer(1)));
         ensure!((0..2).all(|bank| account(&payer(bank)) != account(&relay(bank + 1))));
+        for bank in 1..=2 {
+            let dedicated = account(&recovery(bank));
+            ensure!(dedicated != account(&recovery(3 - bank)));
+            ensure!((0..=2).all(|index| dedicated != account(&relay(index))));
+            ensure!((0..2).all(|index| dedicated != account(&payer(index))));
+        }
         Ok(Self {
             roots,
             runtime,

@@ -300,6 +300,77 @@ async fn private_program_lookup_checks_sponsor_scope_before_disclosing_existence
 }
 
 #[tokio::test]
+async fn effective_private_program_requires_signed_exact_enrollment_even_for_managers() {
+    let _guard = app_auth_test_guard(crate::app_auth::CanonicalRequestAuthConfig::default());
+    let sponsor_key = checked_torii_test_ed25519_keypair(0xe0, "private sponsor");
+    let manager_key = checked_torii_test_ed25519_keypair(0xe1, "private manager");
+    let sponsor = AccountId::new(sponsor_key.public_key().clone());
+    let manager = AccountId::new(manager_key.public_key().clone());
+    let program = FeeSponsorProgramId::new(sponsor.clone(), "private".parse().unwrap());
+    let uri: Uri = route_catalog::fees::SPONSOR_PROGRAM_EFFECTIVE_PATH
+        .parse()
+        .unwrap();
+    let body = norito::json::to_vec(&FeeSponsorProgramByIdRequest::new(&program)).unwrap();
+    for private in [false, true] {
+        let accounts = [&sponsor, &manager]
+            .into_iter()
+            .map(|id| Account::new(id.clone()).build(id));
+        let world = iroha_core::state::World::with([], accounts, []);
+        let app =
+            crate::tests_runtime_handlers::app_with_root_scope_for_handler_test(world, private);
+        grant_account_permissions_for_test(
+            &app,
+            &manager,
+            [
+                Permission::from(CanManageFeeSponsorProgram {
+                    sponsor: sponsor.clone(),
+                }),
+                Permission::from(CanReadAllLedgerData),
+            ],
+        );
+        let read = |headers: HeaderMap| {
+            handler_fee_sponsor_program_effective(
+                State(app.clone()),
+                Method::POST,
+                uri.clone(),
+                headers,
+                body.clone().into(),
+            )
+        };
+        assert_eq!(
+            read(HeaderMap::new()).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        for (caller, key) in [(&sponsor, &sponsor_key), (&manager, &manager_key)] {
+            let headers = crate::tests_runtime_handlers::signed_network_app_headers(
+                app.state.network_id_ref(),
+                caller,
+                key,
+                &Method::POST,
+                &uri,
+                &body,
+            );
+            assert_eq!(read(headers).await.unwrap().status(), StatusCode::FORBIDDEN);
+        }
+        let other_uri = route_catalog::fees::SPONSOR_PROGRAM_BY_ID_PATH
+            .parse()
+            .unwrap();
+        let headers = crate::tests_runtime_handlers::signed_network_app_headers(
+            app.state.network_id_ref(),
+            &sponsor,
+            &sponsor_key,
+            &Method::POST,
+            &other_uri,
+            &body,
+        );
+        let substituted = read(headers)
+            .await
+            .unwrap_or_else(IntoResponse::into_response);
+        assert_eq!(substituted.status(), StatusCode::UNAUTHORIZED);
+    }
+}
+
+#[tokio::test]
 async fn fee_enrollment_point_read_rejects_expired_replayed_and_substituted_authentication() {
     use iroha_torii_shared::{FeeSponsorEnrollmentByIdRequest, FeeSponsorEnrollmentByIdResponse};
 

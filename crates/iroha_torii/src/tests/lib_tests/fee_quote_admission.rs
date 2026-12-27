@@ -710,6 +710,45 @@ async fn private_sponsor_rejections_guide_explicit_enrollment_and_never_switch_p
         assert!(fee.remediation.unwrap().contains(expected));
         assert!(fee.available.is_none());
     }
+    assert!(
+        fee_admission_remediation(FeeRejectionCode::BeneficiaryNotEligible)
+            .contains("explicit enrollment")
+    );
+    assert!(fee_admission_remediation(FeeRejectionCode::RevisionNotActive).contains("next block"));
+    assert!(
+        fee_admission_remediation(FeeRejectionCode::AuthorityPayerInsufficient)
+            .contains("only where sponsorship is active")
+    );
+    let mut private_body = None;
+    for code in [
+        FeeRejectionCode::ProgramTransactionLimitExceeded,
+        FeeRejectionCode::ProgramBlockBudgetExhausted,
+        FeeRejectionCode::ProgramEpochBudgetExhausted,
+        FeeRejectionCode::BeneficiaryEpochBudgetExhausted,
+        FeeRejectionCode::VaultInsufficient,
+    ] {
+        for audience in [
+            FeeQuoteAudience::PrivateBeneficiary { enabled: true },
+            FeeQuoteAudience::Standard,
+        ] {
+            let response = fee_quote_rejection_response(code, &payload, 19, audience);
+            assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+            let body = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            let envelope: ErrorEnvelope = norito::decode_from_bytes(&body).unwrap();
+            let fee = envelope.details.unwrap().fee.unwrap();
+            if matches!(audience, FeeQuoteAudience::Standard) {
+                assert_eq!(fee.code, code.as_str());
+            } else {
+                assert_eq!(fee.code, "program_transaction_limit_exceeded");
+                assert!(fee.remediation.unwrap().contains("contact the sponsor"));
+                assert!(!fee.retryable);
+                assert!(fee.available.is_none());
+                assert_eq!(&body, private_body.get_or_insert_with(|| body.clone()));
+            }
+        }
+    }
     let mut authority = payload;
     authority.fee_payment = FeePaymentIntent::authority(vec![], None);
     for (audience, expected) in [

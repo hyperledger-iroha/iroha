@@ -3,8 +3,8 @@ use super::*;
 use iroha_data_model::{
     isi::{Log, nexus::*},
     nexus::{
-        FeeSponsorAssetBudget, FeeSponsorNativeInstructionSelector, FeeSponsorProgram,
-        FeeSponsorRule,
+        FeeSponsorAssetBudget, FeeSponsorBeneficiaryLimit, FeeSponsorNativeInstructionSelector,
+        FeeSponsorPrivatePaymentSelector, FeeSponsorProgram, FeeSponsorRule,
     },
     transaction::TransactionBuilder,
 };
@@ -30,21 +30,39 @@ fn private_fee_sponsor_quotes_reserves_charges_and_revokes_local_funds() {
         rules: vec![FeeSponsorRule {
             id: "messages".parse().unwrap(),
             effect: FeeSponsorRuleEffect::Allow,
-            selectors: vec![FeeSponsorRuleSelector::NativeInstruction(
-                FeeSponsorNativeInstructionSelector {
+            selectors: vec![
+                FeeSponsorRuleSelector::NativeInstruction(FeeSponsorNativeInstructionSelector {
                     wire_id: "iroha.log".into(),
                     asset_definition_id: None,
-                },
-            )],
+                }),
+                FeeSponsorRuleSelector::BeneficiaryLimit(FeeSponsorBeneficiaryLimit {
+                    beneficiary: BOB_ID.clone(),
+                    per_epoch: 400u32.into(),
+                }),
+            ],
         }],
         asset_budgets: vec![budget],
     };
+    let stage: InstructionBox = StageFeeSponsorProgramRevision {
+        revision: revision.clone(),
+    }
+    .into();
+    let baseline = &crate::runtime::release_catalog().unwrap().baseline;
+    assert!(crate::runtime::envelope::refuse_unexecutable_envelope(baseline, 2, &stage).is_err());
+    assert!(
+        crate::runtime::envelope::refuse_unexecutable_envelope(
+            state.world_view().runtime_selection(),
+            2,
+            &stage
+        )
+        .is_ok()
+    );
     let setup: [InstructionBox; 5] = [
         CreateFeeSponsorProgram {
             program: FeeSponsorProgram::new(program.clone(), ALICE_ID.clone()),
         }
         .into(),
-        StageFeeSponsorProgramRevision { revision }.into(),
+        stage,
         FundFeeSponsorProgram {
             program_id: program.clone(),
             asset_definition_id: currency.clone(),
@@ -136,7 +154,31 @@ fn private_fee_sponsor_quotes_reserves_charges_and_revokes_local_funds() {
     }
     let tx = block.transaction();
     assert!(quote(&tx, DataSpaceId::UNIVERSAL).is_err());
+    assert_eq!(
+        effective_private_fee_sponsor_revision(&tx.world, &program, 2).unwrap(),
+        1
+    );
+    assert!(effective_private_fee_sponsor_revision(&tx.world, &program, 1).is_err());
+    let request = QueryRequest::Singular(SingularQueryBox::FindFeeSponsorProgramById(
+        iroha_data_model::query::nexus::prelude::FindFeeSponsorProgramById {
+            id: program.clone(),
+        },
+    ));
+    for (reader, allowed) in [
+        (&*ALICE_ID, true),
+        (&*BOB_ID, true),
+        (&*CARPENTER_ID, false),
+    ] {
+        assert_eq!(
+            validate_builtin_native_query_permission(&tx.world, reader, &request, 1).is_ok(),
+            allowed
+        );
+    }
     let approved = quote(&tx, ds).unwrap();
+    assert_eq!(
+        approved.quote.capacities[&currency].beneficiary_epoch_remaining,
+        Quantity::from(400u32)
+    );
     assert_eq!(
         approved.quote.debit_source,
         FeeDebitSource::SponsorProgram(program.clone())
@@ -289,6 +331,7 @@ fn private_fee_sponsor_quotes_reserves_charges_and_revokes_local_funds() {
         crate::execution_attempt::expect_completed_rejection(quote(&tx, ds).unwrap_err()).code(),
         FeeRejectionCode::BeneficiaryNotEligible
     );
+    assert!(validate_builtin_native_query_permission(&tx.world, &BOB_ID, &request, 1).is_err());
     EnrollFeeSponsorBeneficiary {
         program_id: program.clone(),
         beneficiary: BOB_ID.clone(),
@@ -297,7 +340,7 @@ fn private_fee_sponsor_quotes_reserves_charges_and_revokes_local_funds() {
     .unwrap();
     assert_eq!(
         quote(&tx, ds).unwrap().quote.capacities[&currency].beneficiary_epoch_remaining,
-        Quantity::from(393u32)
+        Quantity::from(343u32)
     );
     let mut mismatched = tx.world.fee_sponsor_vaults().get(&vault).unwrap().clone();
     mismatched.balance = Quantity::from(444u32);
@@ -442,6 +485,37 @@ fn private_fee_sponsor_matches_only_payer_owned_local_payment_assets() {
     ] {
         assert!(check(&revision, body).is_err());
     }
+    let mut limited = revision.clone();
+    limited.rules[0].selectors = [SettlementInstructionBox::WIRE_ID, TransferBox::WIRE_ID]
+        .into_iter()
+        .map(|wire| {
+            FeeSponsorRuleSelector::PrivatePayment(FeeSponsorPrivatePaymentSelector {
+                wire_id: wire.to_owned(),
+                asset_definition_id: currency.clone(),
+                recipient: ALICE_ID.clone(),
+                max_amount: Quantity::one(),
+            })
+        })
+        .collect();
+    assert!(check(&limited, vec![atomic(&BOB_ID, scope)]).is_ok());
+    assert!(check(&limited, vec![transfer(&BOB_ID, scope)]).is_ok());
+    for body in [
+        vec![Transfer::asset_quantity(source(&BOB_ID, scope), 1u32, CARPENTER_ID.clone()).into()],
+        vec![Transfer::asset_quantity(source(&BOB_ID, scope), 2u32, ALICE_ID.clone()).into()],
+        vec![transfer(&BOB_ID, scope), transfer(&BOB_ID, scope)],
+    ] {
+        assert!(check(&limited, body).is_err());
+    }
+    limited.rules[0].effect = FeeSponsorRuleEffect::Deny;
+    limited.rules.push(revision.rules[0].clone());
+    assert!(check(&limited, vec![transfer(&BOB_ID, scope)]).is_err());
+    assert!(
+        check(
+            &limited,
+            vec![transfer(&BOB_ID, scope), transfer(&BOB_ID, scope)]
+        )
+        .is_err()
+    );
     let mut deny = revision.rules[0].clone();
     deny.effect = FeeSponsorRuleEffect::Deny;
     deny.id = "deny".parse().unwrap();
@@ -453,4 +527,85 @@ fn private_fee_sponsor_matches_only_payer_owned_local_payment_assets() {
         .code(),
         FeeRejectionCode::OperationDenied
     );
+}
+
+#[test]
+fn private_fee_sponsor_bootstrap_is_an_exact_once_only_self_registration() {
+    let (state, _, _) = root_fees::private_sponsor_fixture();
+    let world = state.world_view();
+    let pair = iroha_crypto::KeyPair::from_seed(vec![0x34; 32], iroha_crypto::Algorithm::Ed25519);
+    let fresh = AccountId::new(pair.public_key().clone());
+    let revision = FeeSponsorProgramRevision {
+        program_id: FeeSponsorProgramId::new(ALICE_ID.clone(), "onboard".parse().unwrap()),
+        revision: 1,
+        eligibility: FeeSponsorEligibility::EnrolledOnly,
+        rules: vec![FeeSponsorRule {
+            id: "join".parse().unwrap(),
+            effect: FeeSponsorRuleEffect::Allow,
+            selectors: vec![FeeSponsorRuleSelector::NativeInstruction(
+                FeeSponsorNativeInstructionSelector {
+                    wire_id: RegisterBox::WIRE_ID.into(),
+                    asset_definition_id: None,
+                },
+            )],
+        }],
+        asset_budgets: vec![],
+    };
+    let check = |authority: &AccountId, body: Vec<InstructionBox>, context| {
+        let tx = TransactionBuilder::new(
+            state.network_id,
+            authority.clone(),
+            FeePaymentIntent::sponsor(revision.program_id.clone(), 1, vec![], None),
+        )
+        .with_instructions(body)
+        .sign(if authority == &fresh {
+            pair.private_key()
+        } else {
+            BOB_KEYPAIR.private_key()
+        });
+        validate_fee_sponsor_rules(&world, &revision, authority, tx.payload(), context)
+    };
+    let self_register =
+        |id: &AccountId| -> InstructionBox { Register::account(Account::new(id.clone())).into() };
+    let admission = fee_sponsor_multisig::RuleContext::admission(1);
+    assert!(check(&fresh, vec![self_register(&fresh)], admission).is_ok());
+    assert!(check(&BOB_ID, vec![self_register(&BOB_ID)], admission).is_err());
+    assert!(
+        check(
+            &BOB_ID,
+            vec![self_register(&BOB_ID)],
+            fee_sponsor_multisig::RuleContext::settlement(2, None, 2)
+        )
+        .is_ok()
+    );
+    let revealed = Account::new(fresh.clone()).with_controller(Some(
+        iroha_data_model::account::AccountController::single(pair.public_key().clone()),
+    ));
+    for body in [
+        vec![self_register(&BOB_ID)],
+        vec![self_register(&fresh), self_register(&fresh)],
+        vec![Register::account(revealed).into()],
+    ] {
+        assert!(check(&fresh, body, admission).is_err());
+    }
+}
+
+#[test]
+fn private_fee_sponsor_registration_survives_both_scope_reviews_and_is_consumed() {
+    let (state, ds, _) = root_fees::private_sponsor_fixture();
+    let pair = iroha_crypto::KeyPair::from_seed(vec![0x34; 32], iroha_crypto::Algorithm::Ed25519);
+    let fresh = AccountId::new(pair.public_key().clone());
+    let instruction: InstructionBox = Register::account(Account::new(fresh.clone())).into();
+    let mut block = state.block(BlockHeader::new(2.try_into().unwrap(), None, None, 1000, 0));
+    let mut tx = block.transaction_for_fastpq_testing(Hash::new(b"private bootstrap"));
+    tx.current_dataspace_id = Some(ds);
+    tx.world.current_dataspace_id = Some(ds);
+    assert!(root_scope::ensure_instruction_scope(&instruction, &fresh, &mut tx).is_err());
+    tx.private_sponsor_registration = Some(fresh.clone());
+    root_scope::ensure_instruction_scope(&instruction, &fresh, &mut tx).unwrap();
+    crate::smartcontracts::isi::execute_borrowed_instruction(&instruction, &fresh, &mut tx)
+        .unwrap();
+    assert!(tx.private_sponsor_registration.is_none());
+    assert!(tx.world.accounts.get(&fresh).is_some());
+    assert!(root_scope::ensure_instruction_scope(&instruction, &fresh, &mut tx).is_err());
 }

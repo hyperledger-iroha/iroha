@@ -462,6 +462,71 @@ impl FeeSponsorProgramByIdRequest {
     }
 }
 
+/// An enrolled beneficiary's next-block observation for one private program.
+///
+/// A proposal for wallet review only. The observation neither reserves a fee
+/// budget nor establishes finality. The quote still checks the exact draft.
+#[derive(
+    JsonDeserialize, JsonSerialize, NoritoDeserialize, NoritoSerialize, Debug, Clone, PartialEq, Eq,
+)]
+#[norito(deny_unknown_fields)]
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii_shared::EffectiveFeeSponsorProgram")]
+pub struct EffectiveFeeSponsorProgram {
+    /// Independently signed data space root that owns this program.
+    pub dataspace_id: DataSpaceId,
+    /// Exact program chosen by the caller.
+    pub program_id: FeeSponsorProgramId,
+    /// Revision effective at the next candidate height, including due activation.
+    pub program_revision: u64,
+    /// Candidate height on this root.
+    pub next_block_height: u64,
+}
+
+impl EffectiveFeeSponsorProgram {
+    /// Bind an observation to an explicitly configured data space and program.
+    ///
+    /// # Errors
+    /// Rejects a foreign scope or program, a zero revision or a pre-genesis view.
+    pub fn validate_for(
+        &self,
+        dataspace_id: DataSpaceId,
+        program_id: &FeeSponsorProgramId,
+    ) -> Result<(), &'static str> {
+        if dataspace_id == DataSpaceId::UNIVERSAL || self.dataspace_id != dataspace_id {
+            return Err("expected a matching private data space");
+        }
+        if &self.program_id != program_id {
+            return Err("effective sponsor program differs from the selected program");
+        }
+        if self.program_revision == 0 || self.next_block_height <= 1 {
+            return Err("invalid sponsor revision or next block height");
+        }
+        Ok(())
+    }
+
+    /// Build an unquoted sponsor intent only for a separately approved revision.
+    ///
+    /// # Errors
+    /// Rejects malformed observations and revisions lacking explicit confirmation.
+    pub fn confirmed_intent(
+        &self,
+        approved_revision: u64,
+        gas_limit: Option<std::num::NonZeroU64>,
+    ) -> Result<FeePaymentIntent, &'static str> {
+        self.validate_for(self.dataspace_id, &self.program_id)?;
+        if self.program_revision != approved_revision {
+            return Err("effective sponsor revision requires fresh approval");
+        }
+        Ok(FeePaymentIntent::sponsor(
+            self.program_id.clone(),
+            approved_revision,
+            Vec::new(),
+            gas_limit,
+        ))
+    }
+}
+
 /// Canonical selector for one sponsor-program enrollment, without enumeration.
 #[derive(
     JsonDeserialize, JsonSerialize, NoritoDeserialize, NoritoSerialize, Debug, Clone, PartialEq, Eq,
@@ -1505,6 +1570,42 @@ mod tests {
         };
         (payload, quote, program_id, assets)
     }
+    #[test]
+    fn effective_private_program_requires_exact_scope_revision_and_confirmation() {
+        use super::EffectiveFeeSponsorProgram;
+        let (_, _, id, _) = sponsored_fee_quote_fixture();
+        let scope = DataSpaceId::new(u64::MAX - 1);
+        let mut observation = EffectiveFeeSponsorProgram {
+            dataspace_id: scope,
+            program_id: id.clone(),
+            program_revision: 9,
+            next_block_height: 14,
+        };
+        let json = norito::json::to_vec(&observation).unwrap();
+        assert_eq!(
+            norito::json::from_slice::<EffectiveFeeSponsorProgram>(&json).unwrap(),
+            observation
+        );
+        assert!(observation.validate_for(scope, &id).is_ok());
+        assert!(observation.validate_for(DataSpaceId::new(1), &id).is_err());
+        let other = FeeSponsorProgramId::new(id.sponsor.clone(), "other".parse().unwrap());
+        assert!(observation.validate_for(scope, &other).is_err());
+        assert!(observation.confirmed_intent(8, None).is_err());
+        let gas = NonZeroU64::new(123);
+        assert_eq!(
+            observation.confirmed_intent(9, gas).unwrap(),
+            FeePaymentIntent::sponsor(id.clone(), 9, Vec::new(), gas)
+        );
+        observation.next_block_height = 1;
+        assert!(observation.confirmed_intent(9, None).is_err());
+        observation.next_block_height = 2;
+        observation.program_revision = 0;
+        assert!(observation.confirmed_intent(0, None).is_err());
+        observation.program_revision = 9;
+        observation.dataspace_id = DataSpaceId::UNIVERSAL;
+        assert!(observation.confirmed_intent(9, None).is_err());
+    }
+
     fn authority_fee_quote_fixture() -> (TransactionPayload, FeeQuoteResponse) {
         let authority = AccountId::new(checked_test_keypair(0x33).public_key().clone());
         let intent = FeePaymentIntent::authority(

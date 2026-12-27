@@ -4064,6 +4064,67 @@ mod tests {
         ));
     }
     #[test]
+    fn unregistered_single_key_can_quote_pinned_sponsorship_but_cannot_discover_a_revision() {
+        let _guard = test_guard(CanonicalRequestAuthConfig::default());
+        let key_pair = checked_app_auth_key_fixture();
+        let authority = AccountId::new(key_pair.public_key().clone());
+        let state = minimal_state_without_accounts();
+        let method = Method::POST;
+        let raw = fee_quote_body(
+            AccountController::single(key_pair.public_key().clone()),
+            &authority,
+        );
+        let mut request: FeeQuoteRequest = norito::json::from_slice(&raw).unwrap();
+        let id = iroha_data_model::nexus::FeeSponsorProgramId::new(
+            ALICE_ID.clone(),
+            "welcome".parse().unwrap(),
+        );
+        request.payload.fee_payment = FeePaymentIntent::sponsor(id.clone(), 4, Vec::new(), None);
+        let quote = norito::json::to_vec(&request).unwrap();
+        let lookup =
+            norito::json::to_vec(&iroha_torii_shared::FeeSponsorProgramByIdRequest::new(&id))
+                .unwrap();
+        let quote_path = iroha_torii_shared::route_catalog::fees::QUOTE_PATH;
+        for (path, body, nonce) in [
+            (quote_path, &quote, "bootstrap-quote"),
+            (
+                iroha_torii_shared::route_catalog::fees::SPONSOR_PROGRAM_BY_ID_PATH,
+                &lookup,
+                "bootstrap-program",
+            ),
+            (
+                iroha_torii_shared::route_catalog::fees::SPONSOR_PROGRAM_EFFECTIVE_PATH,
+                &lookup,
+                "bootstrap-effective",
+            ),
+        ] {
+            let uri: Uri = path.parse().unwrap();
+            let headers = signed_headers_for_test(
+                state.network_id_ref(),
+                &authority,
+                &key_pair,
+                &method,
+                &uri,
+                body,
+                nonce,
+            );
+            let result = verify_fee_quote_canonical_request(
+                &state,
+                &headers,
+                &method,
+                &uri,
+                body,
+                &standalone_auth_context(),
+            );
+            if path == quote_path {
+                assert_eq!(result.unwrap().unwrap().account, authority);
+            } else {
+                assert_missing_account_rejection(result.unwrap_err());
+            }
+        }
+    }
+
+    #[test]
     fn fee_quote_auth_fallback_is_limited_to_the_exact_self_registering_request() {
         let _guard = test_guard(CanonicalRequestAuthConfig::default());
         let key_pair = checked_app_auth_key_fixture();

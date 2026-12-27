@@ -64,6 +64,9 @@ mod listener_credential;
 #[path = "support/multisig_activation.rs"]
 mod multisig_activation;
 
+#[path = "support/private_fee_sponsor.rs"]
+mod private_fee_sponsor;
+
 const LABEL: &str = "child-runtime-admin";
 const HEIGHT_TIMEOUT: Duration = Duration::from_secs(240);
 const MULTISIG_REGISTRATION: &str = "iroha.multisig.derived_registration.v1";
@@ -135,6 +138,10 @@ fn foundation() -> Result<SelectionId> {
 }
 
 fn builder() -> Result<NetworkBuilder> {
+    child_builder(false)
+}
+
+fn child_builder(sponsorship: bool) -> Result<NetworkBuilder> {
     let key = KeyPair::from_seed(vec![0x61; 32], Algorithm::Ed25519);
     let owner = AccountId::new(key.public_key().clone());
     let chain: ChainId = LABEL.into();
@@ -150,7 +157,11 @@ fn builder() -> Result<NetworkBuilder> {
     let mut parameters = vec![
         Parameter::Custom(
             ChildRuntimeFoundationV1 {
-                selection: foundation()?,
+                selection: if sponsorship {
+                    iroha_core::runtime::guarded_child_foundation_selection_id()?
+                } else {
+                    foundation()?
+                },
                 policy: policy(),
             }
             .to_custom_parameter()?,
@@ -159,7 +170,11 @@ fn builder() -> Result<NetworkBuilder> {
             RootFeePolicy {
                 fee_asset_id: fee_asset.clone(),
                 fee_sink_account_id: owner.clone(),
-                sponsor_vault_custody_account_id: owner.clone(),
+                sponsor_vault_custody_account_id: if sponsorship {
+                    private_fee_sponsor::custody()
+                } else {
+                    owner.clone()
+                },
                 successful_claim_fee_exempt_authorities: Default::default(),
                 base_fee: Quantity::one(),
                 per_byte_fee: Quantity::zero(),
@@ -211,6 +226,19 @@ fn builder() -> Result<NetworkBuilder> {
         )
         .into(),
     ];
+    if sponsorship {
+        instructions.push(Register::account(Account::new(private_fee_sponsor::custody())).into());
+        instructions.push(
+            Register::account(
+                Account::new(iroha_test_samples::BOB_ID.clone()).with_controller(Some(
+                    iroha_data_model::account::AccountController::single(
+                        iroha_test_samples::BOB_KEYPAIR.public_key().clone(),
+                    ),
+                )),
+            )
+            .into(),
+        );
+    }
     for account in [owner, ALICE_ID.clone()] {
         instructions.push(
             Mint::asset_quantity(
@@ -485,7 +513,7 @@ fn support(
     Ok(())
 }
 
-fn verify_history(network: &Network, through: u64) -> Result<Hash> {
+fn child_verifier(network: &Network) -> Result<SumeragiFinalityVerifier> {
     let genesis = network.genesis().0;
     let validators = iroha_genesis::signed_genesis_validator_pops(&genesis)?
         .into_iter()
@@ -494,8 +522,15 @@ fn verify_history(network: &Network, through: u64) -> Result<Hash> {
             proof_of_possession,
         })
         .collect();
-    let original =
-        SumeragiFinalityVerifier::new(&genesis, network.chain_id().as_ref(), validators)?;
+    Ok(SumeragiFinalityVerifier::new(
+        &genesis,
+        network.chain_id().as_ref(),
+        validators,
+    )?)
+}
+
+fn verify_history(network: &Network, through: u64) -> Result<Hash> {
+    let original = child_verifier(network)?;
     let mut common = None;
     for peer in network.validators() {
         let mut verifier = original.clone();

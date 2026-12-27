@@ -311,10 +311,11 @@ Private roots select
 an exact dataspace-restricted currency and decimal transaction rates with positive
 base and gas charges. Private execution derives its fee schedule from that committed
 policy and burns the payer's exact private balance. Node-local currency/rate settings
-cannot replace it; the global XOR economy remains separate. Private sponsors require
-a separately implemented dataspace-local vault owner and are currently rejected.
-Genesis recipes author the policy directly; node configuration accepts no monetary
-override. Both signed policy digests are still checked at startup. Runtime startup,
+cannot replace it. The global XOR economy remains separate. New governed private
+roots reserve fee custody at genesis. Activating the [private sponsor program
+owner](nexus_fee_model.md#independent-private-data-spaces) requires a child
+administrator certificate and validator support. Genesis recipes author the
+policy directly. Node configuration accepts no monetary override. Both signed policy digests are still checked at startup. Runtime startup,
 committed policy changes and paid private execution require combined qualification.
 
 The parent now retains a canonical `PrivateDataspaceRegistry` and native

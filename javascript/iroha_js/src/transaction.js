@@ -243,14 +243,21 @@ function exactU64InstructionSlots(payload) {
 
 function parseTransactionPayloadJson(json, signed = false) {
   const parsed = JSON.parse(json);
-  const slots = exactU64InstructionSlots(signed ? parsed?.payload : parsed);
-  if (slots.length === 0) return parsed;
-  // Native owns this schema. Read its original numeric tokens, then replace
-  // only the exact-u64 instruction views; all other public projections stay unchanged.
+  const payload = signed ? parsed?.payload : parsed;
+  const slots = exactU64InstructionSlots(payload);
+  const fee = payload?.fee_payment?.value;
+  const wideFields = ["program_revision", "gas_limit"].filter(
+    (field) => typeof fee?.[field] === "number" && !Number.isSafeInteger(fee[field]),
+  );
+  if (slots.length === 0 && wideFields.length === 0) return parsed;
+  // Native owns this schema. Restore only exact-u64 instruction and fee
+  // fields from the original tokens, leaving the metadata view unchanged.
   const exact = parseStrictLosslessJson(`{"transaction":${json}}`, "Native transaction JSON", {
     floatingPointPaths: [["transaction"]],
   }).transaction;
-  const exactSlots = exactU64InstructionSlots(signed ? exact?.payload : exact);
+  const exactPayload = signed ? exact?.payload : exact;
+  for (const field of wideFields) fee[field] = exactPayload.fee_payment.value[field];
+  const exactSlots = exactU64InstructionSlots(exactPayload);
   slots.forEach(({ parent, key }, index) => {
     const instruction = exactSlots[index].instruction;
     exactU64InstructionJson(instruction);
@@ -259,9 +266,27 @@ function parseTransactionPayloadJson(json, signed = false) {
   return parsed;
 }
 
+// Emit only the two typed fee fields as raw u64 tokens. A similarly named
+// metadata key must never gain special treatment during signing.
+function feeIntegerReplacer(intent) {
+  const fields = intent?.value;
+  return function (key, value) {
+    if (this !== fields || (key !== "program_revision" && key !== "gas_limit")
+        || (key === "gas_limit" && value === null)) {
+      return value;
+    }
+    if (typeof value !== "number" && typeof value !== "bigint") {
+      throw new TypeError(`fee_payment.value.${key} must be a canonical unsigned integer`);
+    }
+    const literal = canonicalFeeUnsigned(value, `fee_payment.value.${key}`, { nonZero: true });
+    return typeof value === "bigint" ? JSON.rawJSON(literal) : value;
+  };
+}
+
 function serializeTransactionPayloadJson(payload) {
   const slots = exactU64InstructionSlots(payload);
-  if (slots.length === 0) return JSON.stringify(payload);
+  const feeInteger = feeIntegerReplacer(payload?.fee_payment);
+  if (slots.length === 0) return JSON.stringify(payload, feeInteger);
   const replacements = new Map();
   const exact = slots.map(({ parent, key, instruction }, index) => {
     const fields = replacements.get(parent) ?? new Map();
@@ -271,7 +296,7 @@ function serializeTransactionPayloadJson(payload) {
   });
   const seen = new Uint8Array(slots.length);
   const json = JSON.stringify(payload, function (key, value) {
-    return replacements.get(this)?.get(key) ?? value;
+    return replacements.get(this)?.get(key) ?? feeInteger.call(this, key, value);
   }).replace(/"__iroha-exact-u64-instruction-(\d+)__"/gu, (_token, indexText) => {
     const index = Number(indexText);
     if (!Number.isSafeInteger(index) || index >= exact.length || seen[index] !== 0) {
@@ -1143,7 +1168,7 @@ export function signQuotedTransactionPayload(input, options = {}) {
     typeof quoted === "string"
       ? quoted
       : quoted && typeof quoted === "object" && "payer" in quoted && "value" in quoted
-        ? JSON.stringify(quoted)
+        ? JSON.stringify(quoted, feeIntegerReplacer(quoted))
         : feePaymentIntentToNoritoJson(quoted);
   const result = native.signQuotedTransactionPayload(
     networkId,
@@ -1400,8 +1425,9 @@ export function feePaymentFromQuote(quote, options = {}) {
  *
  * Authenticate the quote as the wallet, using its registered off-chain signing
  * key when applicable. The wallet's transaction witness must bind the draft
- * authority. Scale the quoted maxima by feeLimitMarginBps / 10000 (default
- * 20000, rounded up) before asking the wallet to sign signingHash.
+ * authority. A sponsor draft must pin a program and revision. The default
+ * feeLimitMarginBps is 10000 for sponsor drafts (exact limits) and 20000
+ * for authority drafts (twice the quote).
  *
  * @param {ToriiClient} client
  * @param {object} input {@link buildTransactionPayload} fields with the wallet as authority
@@ -1413,7 +1439,7 @@ export async function prepareExternalSignerTransactionPayload(client, input, opt
     throw new TypeError("client must provide quoteFees(payload, options)");
   }
   const {
-    canonicalAuth, authorityWitness, feeLimitMarginBps = FEE_LIMIT_MARGIN_BPS_DEFAULT, signal,
+    canonicalAuth, authorityWitness, feeLimitMarginBps, signal,
   } = options;
   const cancellation = followAbortSignal(signal);
   cancellation?.throwIfAborted();
@@ -1423,11 +1449,9 @@ export async function prepareExternalSignerTransactionPayload(client, input, opt
   if (authorityWitness === undefined) {
     throw new TypeError("options.authorityWitness (the wallet's witness) is required to quote its bytes");
   }
-  if (!Number.isSafeInteger(feeLimitMarginBps) || feeLimitMarginBps < 10_000) {
+  if (feeLimitMarginBps !== undefined &&
+      (!Number.isSafeInteger(feeLimitMarginBps) || feeLimitMarginBps < 10_000)) {
     throw new RangeError("options.feeLimitMarginBps must be a safe integer >= 10000");
-  }
-  if (input?.feePayment?.payer !== "authority") {
-    throw new TypeError("input.feePayment must use payer authority for an external signer");
   }
   const prepared = prepareTransactionInput(this, input, {});
   const walletDraft = buildPreparedTransactionPayload(prepared);
@@ -1438,10 +1462,8 @@ export async function prepareExternalSignerTransactionPayload(client, input, opt
   const quote = ToriiClient.validateFeeQuoteForDraft(
     walletDraft, response, "prepareExternalSignerTransactionPayload fee quote",
   );
-  if (quote.intent?.payer !== "authority") {
-    throw new Error("fee quote did not return an authority-paid intent");
-  }
-  const feePayment = feePaymentFromQuote(quote, { marginBps: feeLimitMarginBps });
+  const defaultMargin = quote.intent.payer === "sponsor" ? 10_000 : FEE_LIMIT_MARGIN_BPS_DEFAULT;
+  const feePayment = feePaymentFromQuote(quote, { marginBps: feeLimitMarginBps ?? defaultMargin });
   cancellation?.throwIfAborted();
   const draft = buildPreparedTransactionPayload({
     ...prepared,

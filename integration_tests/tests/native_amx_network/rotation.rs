@@ -120,7 +120,13 @@ fn global_root() -> Result<amx::Root> {
             ),
         )));
     }
-    amx::Root::from_network(0, builder.build(), ConsensusMode::Npos, api_token)
+    amx::Root::from_network(
+        0,
+        builder.build(),
+        ConsensusMode::Npos,
+        api_token,
+        amx::BankFeeProfile::Metered,
+    )
 }
 
 fn operators(network: &Network) -> Result<BTreeMap<PeerId, Operator>> {
@@ -539,8 +545,8 @@ fn freeze_original_rotation_payment(
             .runtime
             .block_on(evidence::global_at(&exchange.roots[0], global_tip, None))?;
     ensure!(certified.commitment().schedule.current.authorization.epoch == 0);
-    // The funding was consumed only by Prepare; Settle is durably signed but
-    // cannot debit principal or fees until explicitly replenished after rotation.
+    // Prepare exhausted its own account. The separately signed Settle cannot
+    // debit principal or fees until its recovery key is funded after rotation.
     let original_pending =
         evidence::pause_with_pending(exchange, transaction.id()?, PendingKind::Settle)?;
     evidence::wait_frozen_obligation(
@@ -806,10 +812,10 @@ fn release_original_rotation_payment(
                     amx::account(&amx::genesis_key(2)),
                     AssetBalanceScope::Dataspace(amx::DATASPACES[1]),
                 ),
-                // Fund the original delivery and one separately authorized replay
-                // control; both pay the same positive immutable schedule.
+                // Fund the recovery signer for the original Settle and one
+                // separately authorized replay. Prepare remains exhausted.
                 settle_fee.checked_add(&settle_fee)?,
-                amx::account(&amx::relay(2)),
+                amx::account(&amx::recovery(2)),
             )
             .into(),
         ],

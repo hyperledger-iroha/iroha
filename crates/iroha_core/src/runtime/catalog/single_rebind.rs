@@ -37,11 +37,19 @@ impl ReleaseCatalog {
         };
         let mut composed = Vec::new();
         'owners: for (id, descriptor) in &self.definitions {
+            let source = self.native_module(id);
+            // The child can reserve custody first, then activate sponsorship,
+            // and after all obligations drain return to custody-only bindings.
+            let custody_pair = (module == additions::PRIVATE_SPONSORSHIP.module
+                && source == Some(additions::PRIVATE_FEE_CUSTODY.module))
+                || (module == additions::PRIVATE_FEE_CUSTODY.module
+                    && source == Some(additions::PRIVATE_SPONSORSHIP.module));
             if self.single_rebinds.contains_key(&(module, *id))
-                || !matches!(
-                    self.native_module(id),
-                    Some(BASELINE_MODULE | LIFECYCLE_MODULE | "iroha.ironwood.v1")
-                )
+                || !(custody_pair
+                    || matches!(
+                        source,
+                        Some(BASELINE_MODULE | LIFECYCLE_MODULE | "iroha.ironwood.v1")
+                    ))
             {
                 continue;
             }

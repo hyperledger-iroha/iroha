@@ -52,6 +52,12 @@ The [affine study](affine/README.md) uses `--affine-study` to combine both
 PLONK identities and all ten tensor evaluations per parent. It retains
 the sealed wallet's source authentication through a new FRI composition.
 
+The [power study](power/README.md) uses `--power-study` to check a masked
+sum over every Poseidon2 substitution in all three Send trees. The 33
+rounds leave one linear query on a private trace. The experiment streams
+six passes over the trees. It sends no trace data and still requires FRI
+for both parents and the offline recipient.
+
 The [line study](line/README.md) uses `--line-study` to reduce both
 points to one 23-variable evaluation of the original coefficient table.
 A two-round masked sumcheck reduces that value and a degree test to

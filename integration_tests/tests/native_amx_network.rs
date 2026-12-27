@@ -19,7 +19,12 @@ use harness::*;
 #[ignore = "12 validators across 3 roots; set IROHA_TEST_NETWORK_PARALLELISM=3 and use isolated permits with --test-threads=1"]
 fn autonomous_two_bank_paid_pvp_survives_all_root_restart_without_successor_traffic() -> Result<()>
 {
-    let exchange = Exchange::start(InitialRelays::All)?;
+    // Bank B's signed H1 provisions exactly one Prepare. The authenticated fee
+    // audit must prove an empty primary account and independently paid Settle.
+    let exchange = Exchange::start_with_bank_funding(
+        InitialRelays::All,
+        [BankFeeProfile::Metered, BankFeeProfile::ExactPrepare],
+    )?;
     let (transaction, approvals) = exchange.begin(VOTED_DECISION_EXPIRY_SECS, 0xA1, false)?;
     let first = exchange.observe(&transaction, &approvals, AmxOutcomeV1::Commit, [true; 2])?;
     let heights = exchange.quiescent_fee_heights()?;

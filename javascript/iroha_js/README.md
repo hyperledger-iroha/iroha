@@ -1056,12 +1056,20 @@ of the same kind and asset whose maximum is at least the computed amount, and
 only the computed amount is debited.
 `prepareExternalSignerTransactionPayload(client, input, { canonicalAuth, authorityWitness })`
 quotes the wallet draft and scales the quoted maxima by
-`feeLimitMarginBps / 10000` (default 2x, rounded up). Authenticate as the wallet
+`feeLimitMarginBps / 10000` (rounded up). Authenticate as the wallet
 with its registered off-chain signing key when applicable. Supply the wallet
 controller in `authorityWitness` using its JSON form
 (`{ kind: "Single", payload: "<key multihash>" }`). Torii requires the witness
 to bind the draft authority and includes its encoded size in the quote. The
-wallet account pays the fee and must hold the fee asset. The signing payload
+default is twice the quoted limits for authority payment. For sponsorship, pass
+`feePayment: { payer: "sponsor", programId, programRevision, chargeLimits: [] }`
+with the confirmed program and revision. Include `gasLimit` for contract calls.
+The sponsor default keeps the exact quoted limits. Changed payer, program,
+revision or gas bound aborts signing. Private sponsor capacities project the
+quoted amount with a zero reserve floor. Quote revisions, gas bounds and
+observations, including `quote.observation.route_dataspace_id`, use `bigint`
+above `Number.MAX_SAFE_INTEGER`. Keep those values exact throughout signing.
+The signing payload
 retains the quoted instructions, metadata, nonce, lifetime and creation time,
 including a creation time chosen automatically by the native builder.
 `feePaymentFromQuote(quote, { marginBps })` converts a quote's signed intent

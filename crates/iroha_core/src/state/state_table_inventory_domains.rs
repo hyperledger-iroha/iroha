@@ -2179,6 +2179,8 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
         reason: "Content-addressed identities of live-upgrade definitions and root selections (specs/live_runtime_upgrades.md §3), the fixed labels of the reference closures and statements of the baseline and of each release addition after it, and the names of baseline definitions and release-addition modules, which are hashed only inside their canonical descriptors. Each hashes one canonical descriptor, selection record or baseline or addition subject; none commits to State content, and the State commitment remains the World root",
         literals: &[
             r"iroha.account.signing_key.v1",
+            r"iroha.dataspace.fee_custody.v1",
+            r"iroha.dataspace.fee_sponsorship.v1",
             r"iroha.dataspace.restricted_read_delegation.v1",
             r"iroha.events.data.ironwood.v1",
             r"iroha.events.data.v1",

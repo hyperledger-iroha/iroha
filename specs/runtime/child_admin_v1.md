@@ -52,7 +52,11 @@ a new data space keeps the baseline. A managed restart may omit the file or
 repeat the original policy. A different policy is refused. Later rotations
 use the governed certificate path.
 
-The governed recipe also signs and registers a separate empty sponsor account.
+The governed deployment signs the child foundation with the
+`iroha.dataspace.fee_custody.v1` guard. It registers a separate empty sponsor
+account and refuses ordinary credits to it from the first block. The original
+child foundation remains independently identifiable. Its administrators may
+adopt the guard by the same governed change process.
 Its keyless ID uses the deployment gas custody domain with three framed fields,
 `private-fee-sponsor-vault-v1`, the fee sink's account ID bytes, and the
 big-endian 64-bit data space ID. The fee sink uses one field. No program or
@@ -115,10 +119,9 @@ family they draft and relay. Upgrade drafts use the founded child's exact scope.
 
 ## Qualification
 
-The model, source-bound handlers, canonical State owner, genesis foundation,
-lineage reader, queue scope, support-draft integration and snapshot checks are implemented
-in source. Current-candidate compilation and execution, the authored snapshot/current-and-undo
-regressions, full four-validator governed journeys, restart and every-root
-retirement evidence remain required. Component fixtures that populate a World
-exercise those components only; they do not establish signed-genesis or network
-qualification.
+The [private fee sponsorship run](../nexus_fee_model.md#four-validator-qualification)
+verified signed child genesis, threshold scheduling, four validator attestations,
+activation and cold restart on the guarded foundation. The wider governance
+suite still requires snapshot and undo regressions, the remaining governed
+journeys and retirement evidence on every root. Component fixtures that
+populate a World exercise those components only.
