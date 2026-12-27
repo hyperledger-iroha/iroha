@@ -632,6 +632,8 @@ fn swap_output_charges_the_actual_fee_once_or_refuses_the_overlay() {
         ("0", "5.123456789", Some("3.123456789")),
         ("0", "2", Some("0")),
         ("0", "1.999999999", None),
+        // Spending the opening XOR down to zero must fail even if the asset is removed.
+        ("1", "1", None),
         ("1", "1.999999999", None),
         ("1", "2", Some("1")),
         // Funding up front keeps normal fee semantics.

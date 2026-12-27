@@ -181,21 +181,22 @@ fn canonical_query_keeps_sealed_outer_identity_authority_time_and_result_filters
         panic!("newest input must remain sealed");
     };
     assert_eq!(sealed.entrypoint_hash, sealed.entrypoint.hash());
-    assert_ne!(
-        sealed.entrypoint_hash,
-        reveal.signed_transaction().hash_as_entrypoint()
-    );
-    // Query literals use display text. Generic Norito JSON encodes a hash
-    // with a tag and checksum, which is invalid in a transaction predicate.
+    let inner_hash = reveal.signed_transaction().hash_as_entrypoint();
+    assert_ne!(sealed.entrypoint_hash, inner_hash);
+    // Query hashes use lowercase hex. Check both predicates parsed so an
+    // invalid literal cannot make the inner-hash rejection pass by accident.
+    for (hash, matches) in [(sealed.entrypoint_hash, true), (inner_hash, false)] {
+        let filter = CompoundPredicate::<CommittedTransaction>::build(|p| {
+            p.equals("entrypoint_hash", hash.to_string())
+        });
+        assert_eq!(filter.committed_tx_filters().unwrap().entry_eq, Some(hash));
+        assert_eq!(filter.applies(sealed), matches);
+    }
     let authority = sealed
         .entrypoint
         .authority_opt()
         .expect("sealed authority fixture");
     for (field, value) in [
-        (
-            "entrypoint_hash",
-            norito::json::Value::String(sealed.entrypoint_hash.to_string()),
-        ),
         (
             "authority",
             norito::json::Value::String(authority.to_string()),
@@ -206,13 +207,7 @@ fn canonical_query_keeps_sealed_outer_identity_authority_time_and_result_filters
         let filter = CompoundPredicate::<CommittedTransaction>::build(|p| p.equals(field, value));
         assert!(filter.applies(sealed), "field {field}");
     }
-    let inner = CompoundPredicate::<CommittedTransaction>::build(|p| {
-        p.equals(
-            "entrypoint_hash",
-            reveal.signed_transaction().hash_as_entrypoint().to_string(),
-        )
-    });
-    assert!(!inner.applies(sealed));
+    // Generic Norito JSON adds a tag and checksum, which the query rejects.
     let tagged = CompoundPredicate::<CommittedTransaction>::build(|p| {
         p.equals("entrypoint_hash", sealed.entrypoint_hash)
     });

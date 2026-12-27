@@ -116,16 +116,16 @@ async fn fee_enrollment_point_read_observes_native_revocation_and_exact_registra
             transaction.apply();
             block.commit_world_overlay_for_testing().unwrap();
         }
-        // Enrollment admits this beneficiary to both reads for exactly this program.
-        // Only the lifecycle read also accepts the sponsor without enrollment.
+        // Beneficiary access to both views follows the exact enrollment.
+        // An unenrolled sponsor can inspect only the program lifecycle.
         {
             let world = app.state.world_view();
             for read in [
                 FeeSponsorProgramRead::Lifecycle,
                 FeeSponsorProgramRead::Effective,
             ] {
-                let can_read = |caller, program_id| {
-                    can_read_private_fee_sponsor_program(&world, caller, program_id, read).unwrap()
+                let can_read = |caller, id| {
+                    can_read_private_fee_sponsor_program(&world, caller, id, read).unwrap()
                 };
                 assert_eq!(can_read(&beneficiary, &program), enrolled);
                 assert!(!can_read(&beneficiary, &unrelated));

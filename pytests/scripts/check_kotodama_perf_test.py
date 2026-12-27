@@ -1417,6 +1417,48 @@ class KotodamaPerfGateTests(unittest.TestCase):
             )
             self.assertEqual(result.stdout.strip(), revision)
 
+    def test_lock_and_fixture_checks_cover_unfiltered_prs_and_main_pushes(self) -> None:
+        lock_check = (
+            "python3 -m unittest pytests.scripts.check_kotodama_perf_test."
+            "KotodamaPerfGateTests.test_candidate_lock_pin_matches_the_checkout"
+        )
+        command = "python3 -m unittest pytests.scripts.current_rust_contract_source_test"
+        for workflow, job in (("pr.yml", "ivm_only"), ("kotodama_perf.yml", "sdk-and-codec-guards")):
+            with self.subTest(workflow=workflow):
+                events, jobs = (ROOT / ".github/workflows" / workflow).read_text().split("\njobs:\n", 1)
+                if workflow == "pr.yml":
+                    self.assertIn("  pull_request:", events)
+                    self.assertNotIn("    paths", events)
+                else:
+                    self.assertIn("  push:\n    branches: [main]\n  pull_request:", events)
+                block = jobs.split(f"  {job}:\n", 1)[1].split("\n\n", 1)[0]
+                self.assertIn(f"        run: {lock_check}\n", block)
+                self.assertIn(f"        run: {command}\n", block)
+                self.assertLess(block.index(lock_check), block.index(command))
+                self.assertNotIn("continue-on-error:", block)
+                self.assertNotIn("if:", block)
+
+    def test_rust_sdk_fixture_uses_the_staged_candidate_compiler(self) -> None:
+        workflow = (ROOT / ".github/workflows/kotodama_perf.yml").read_text()
+        producer = "scripts/regenerate_current_rust_contract_artifact.py"
+        paths, jobs = workflow.split("\njobs:\n", 1)
+        for source in (producer, "crates/kotodama_verify/**", "crates/iroha_data_model_derive/**"):
+            self.assertIn(f'      - "{source}"', paths)
+        job = jobs.split("  representative-regression:\n", 1)[1]
+        steps = job.split("      - name: ")
+        checks = [step for step in steps if producer in step]
+        self.assertEqual(len(checks), 1)
+        step = checks[0]
+        self.assertLess(job.index("Stage single-link release tools"), job.index(step))
+        self.assertIn("working-directory: candidate", step)
+        self.assertNotIn("continue-on-error", step)
+        self.assertNotIn("if:", step)
+        self.assertEqual(
+            " ".join(step.split("run: >-", 1)[1].split()),
+            f'python3 {producer} --check --koto "$KOTODAMA_RELEASE_TOOLS/koto" '
+            '--cache-root "$KOTODAMA_RELEASE_TOOLS"',
+        )
+
     def test_release_workflow_runs_the_complete_artifact_gate(self) -> None:
         workflow = (
             ROOT / ".github" / "workflows" / "kotodama_perf.yml"

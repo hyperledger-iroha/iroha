@@ -654,7 +654,10 @@ test("NexusAppClient bounds and validates custom payload byte containers before 
   }
 });
 
-test("NexusAppClient runs connect approval, wallet signature, finalize, submit, wait", async () => {
+test("NexusAppClient runs connect approval, wallet signature, finalize, submit, wait", async (t) => {
+  // The in-memory waiter completes immediately. Host scheduling must not
+  // consume its 1 ms budget. Separate deadline tests advance this clock.
+  t.mock.method(performance, "now", () => 1000);
   const payloadBytes = fixturePayloadBytes;
   const walletSignature = fixtureWalletSignature;
   const signedTransaction = fixtureSignedTransaction;
@@ -701,7 +704,8 @@ test("NexusAppClient runs connect approval, wallet signature, finalize, submit, 
         submitted.push(Buffer.from(payload));
         return { accepted: true };
       },
-      async waitForTransactionStatus(txHashHex) {
+      async waitForTransactionStatus(txHashHex, { timeoutMs }) {
+        assert.equal(timeoutMs, 1);
         waited.push(txHashHex);
         return authoritativeAppliedStatus(txHashHex);
       },

@@ -6,7 +6,6 @@ import json
 import os
 import platform
 import re
-import runpy
 import shutil
 import subprocess
 import sys
@@ -435,19 +434,70 @@ def _koto_version_lines() -> list[str]:
     ]
 
 
+def _check_koto_output(payload: str, version: str | None = None) -> subprocess.CompletedProcess:
+    """Load the checker in the isolated interpreter required by native Windows."""
+    return subprocess.run(
+        [sys.executable, "-I", "-B", "-S", "-c", """
+import json, runpy, sys
+from pathlib import Path
+if sys.platform != "win32":
+    sys.path.insert(0, str(Path("scripts").resolve()))
+checker = runpy.run_path("ci/release_bundle.py")
+if sys.argv[1]:
+    checker["check_koto_probe"](sys.stdin.read().splitlines(), sys.argv[1])
+else:
+    print(json.dumps(checker["check_koto_arguments"](sys.stdin.buffer.read())))
+""", version or ""],
+        cwd=REPO_ROOT, input=payload, text=True, capture_output=True, timeout=30,
+    )
+
+
 def test_native_koto_probe_checks_the_full_compiler_identity() -> None:
-    check = runpy.run_path(str(REPO_ROOT / "ci/release_bundle.py"))["check_koto_probe"]
     lines = _koto_version_lines()
-    check(lines, VERSION)
+    _check_koto_output("\n".join(lines), VERSION).check_returncode()
     for malformed in [
         ["Python 3.12"], lines[:-1], lines + ["extra"], ["koto 1", *lines[1:]],
         [lines[0], "compiler: kotodama_lang/1", *lines[2:]],
         [*lines[:2], "target: other", lines[3]], [*lines[:3], "abi_hash: " + "00" * 32],
     ]:
-        with pytest.raises(ValueError, match="koto --version"):
-            check(malformed, VERSION)
-    with pytest.raises(ValueError, match="koto --version"):
-        check(lines, "1.0.0")
+        result = _check_koto_output("\n".join(malformed), VERSION)
+        assert result.returncode and "koto --version" in result.stderr
+    result = _check_koto_output("\n".join(lines), "1.0.0")
+    assert result.returncode and "koto --version" in result.stderr
+
+
+def _koto_argument_report() -> dict:
+    return {
+        "seiyaku": "Chain", "target": "chain.ko", "passed": 1, "failed": 0,
+        "tests": [{
+            "name": "independent_arguments", "file": "chain.test.ko", "passed": True,
+            "failure": None, "gas": 7615,
+            "calls": [{"kotoage": "zero", "gas": 3685}, {"kotoage": "any", "gas": 3930}],
+        }],
+    }
+
+
+def test_native_koto_probe_requires_executed_calls() -> None:
+    raw = json.dumps(_koto_argument_report())
+    valid = _check_koto_output(raw)
+    valid.check_returncode()
+    assert json.loads(valid.stdout) == {"zero": 3685, "any": 3930}
+    for invalid in ('{"failed":1,' + raw[1:], '{"duration_ns":NaN,' + raw[1:]):
+        result = _check_koto_output(invalid)
+        assert result.returncode and "koto test" in result.stderr
+    for change in ({"passed": 0}, {"failed": 1}, {"passed": True}, {"failed": False},
+                   {"tests": []}, {"target": "other.ko"}):
+        report = {**_koto_argument_report(), **change}
+        result = _check_koto_output(json.dumps(report))
+        assert result.returncode and "koto test" in result.stderr
+    for change in ({"passed": False}, {"failure": {}}, {"name": "other"}, {"gas": 0}, {"gas": 7616},
+                   {"gas": 2**64, "calls": [{"kotoage": "zero", "gas": 1},
+                                            {"kotoage": "any", "gas": 2**64 - 1}]},
+                   {"calls": []}, {"calls": [{"kotoage": "zero", "gas": 3685}] * 2}):
+        report = _koto_argument_report()
+        report["tests"][0].update(change)
+        result = _check_koto_output(json.dumps(report))
+        assert result.returncode and "koto test" in result.stderr
 
 
 @pytest.mark.parametrize(
@@ -472,13 +522,18 @@ def test_bundle_ci_consumes_real_archive_across_targets(
     for path in binaries.iterdir():
         path.write_bytes(body)
     if native:
-        # Use a real native executable with the same four-line output contract.
+        # Exercise both commands through the archive's native executable.
         version = json.dumps("\n".join(_koto_version_lines()))
+        report = json.dumps(json.dumps(_koto_argument_report()))
         compiler = binaries / ("koto.exe" if os_tag == "win" else "koto")
         subprocess.run(
             ["rustc", "--crate-name", "koto_probe", "-o", compiler, "-"],
-            input=('fn main() { assert_eq!(std::env::args().nth(1).unwrap(), "--version"); '
-                   f'println!("{{}}", {version}); }}'),
+            input=('fn main() { let args = std::env::args().skip(1).collect::<Vec<_>>(); '
+                   'if args == ["--version"] { '
+                   f'println!("{{}}", {version}); }} else {{ '
+                   'assert_eq!(args, ["test", "chain.test.ko", "--format", "json"]); '
+                   'assert!(std::path::Path::new("chain.ko").is_file()); '
+                   f'println!("{{}}", {report}); }} }}'),
             text=True, check=True, cwd=REPO_ROOT,
         )
     compressor = shutil.which("zstd")
@@ -520,6 +575,7 @@ def test_bundle_ci_consumes_real_archive_across_targets(
         assert entry["native_probes"] == "passed"
         koto, = (row for row in executables if Path(row["name"]).stem == "koto")
         assert koto["command_output"] == _koto_version_lines()
+        assert koto["argument_probe_gas"] == {"zero": 3685, "any": 3930}
         assert {row["command"] for row in executables if "command" in row} == {
             f"{program}{'.exe' if os_tag == 'win' else ''} {option}"
             for program, option in (("iroha3d", "--version"), ("iroha", "--help"), ("kagami", "--help"), ("koto", "--version"))

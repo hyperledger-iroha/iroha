@@ -3058,6 +3058,9 @@ impl Compiler {
         source_name: Option<&str>,
     ) -> Result<LoweredCompilation, DiagnosticBundle> {
         let incompatible = match (self.opts.host_policy, self.opts.mode) {
+            (crate::SyscallPolicy::AbiV1Oracle, _) => {
+                Some("the candidate oracle profile is unavailable for artifact publication")
+            }
             (crate::SyscallPolicy::AbiV1GenericCarrier, _) => Some(
                 "the generic carrier host accepts only raw IVM programs without a contract interface or test harness",
             ),

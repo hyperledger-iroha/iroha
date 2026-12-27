@@ -1692,6 +1692,24 @@ mod tests {
         assert_eq!(validate_catalog(&[route]), Ok(()));
     }
     #[test]
+    fn pending_oracle_windows_require_private_account_authentication() {
+        let route = application_api::SORACLES_FEEDS_BY_FEED_ID_PENDING_GET;
+        assert_eq!(route.path(), "/v1/soracles/feeds/{feed_id}/pending");
+        assert_eq!(route.method(), HttpMethod::Get);
+        assert_eq!(route.effect(), RouteEffect::ReadOnly);
+        assert_eq!(route.admission(), AdmissionPolicy::AuthenticatedAccount);
+        assert_eq!(
+            route.authentication(),
+            AuthenticationPolicy::CanonicalAccountSignature
+        );
+        assert!(route.requires_private_no_store());
+        assert!(route.projections().sdk());
+        assert!(!route.projections().openapi());
+        assert!(!route.projections().mcp());
+        assert!(CATALOGED_ROUTES.contains(&route));
+        assert_eq!(validate_catalog(&[route]), Ok(()));
+    }
+    #[test]
     fn kaigi_participation_is_a_private_per_account_read() {
         let route = application_api::KAIGI_CALLS_BY_CALL_ID_PARTICIPATION_GET;
         assert_eq!(route.effect(), RouteEffect::ReadOnly);

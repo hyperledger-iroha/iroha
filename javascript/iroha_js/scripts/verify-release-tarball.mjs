@@ -200,7 +200,16 @@ export async function verifyReleaseTarball(options = {}) {
 async function defaultLocalPackRunner({ keepTemp }) {
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "iroha-js-local-pack-"));
   const { entries, tarballPath } = await runNpmPack({
-    args: ["pack", "--json", "--pack-destination", tmpDir],
+    // The local SDK must run its engine guard and distribution build, even
+    // with ignore-scripts set in npm config. Keep their output out of JSON.
+    args: [
+      "pack",
+      "--json",
+      "--ignore-scripts=false",
+      "--foreground-scripts=false",
+      "--pack-destination",
+      tmpDir,
+    ],
     packDir: tmpDir,
   });
   validatePackEntries(entries);
@@ -222,6 +231,7 @@ async function defaultRemotePackRunner({ version, registry, keepTemp }) {
       "pack",
       `@iroha/iroha-js@${version}`,
       "--json",
+      "--ignore-scripts",
       "--pack-destination",
       tmpDir,
       "--registry",

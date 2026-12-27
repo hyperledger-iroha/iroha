@@ -4542,6 +4542,7 @@ pub mod application_api {
         SORACLES_DEFI_ATTESTATIONS_LATEST_GET => app_sdk_get("application.soracles_defi_attestations_latest_get", "/v1/soracles/defi/attestations/latest");
         SORACLES_FEEDS_GET => app_sdk_get("application.soracles_feeds_get", "/v1/soracles/feeds");
         SORACLES_FEEDS_BY_FEED_ID_HISTORY_GET => app_sdk_get("application.soracles_feeds_by_feed_id_history_get", "/v1/soracles/feeds/{feed_id}/history");
+        SORACLES_FEEDS_BY_FEED_ID_PENDING_GET => account_private_sdk_get("application.soracles_feeds_by_feed_id_pending_get", "/v1/soracles/feeds/{feed_id}/pending");
         EXPLORER_METRICS_GET => authenticated_telemetry_documented_get("application.explorer_metrics_get", "/v1/explorer/metrics");
         EXPLORER_INSTRUCTIONS_STREAM_GET => dataspace_telemetry_protocol_get("application.explorer_instructions_stream_get", "/v1/explorer/instructions/stream");
         TELEMETRY_PEERS_INFO_GET => telemetry_documented_get("application.telemetry_peers_info_get", "/v1/telemetry/peers-info");

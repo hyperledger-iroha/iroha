@@ -474,6 +474,7 @@ impl CompilerSession {
         match self.options.host_policy {
             crate::SyscallPolicy::AbiV1 => default_policy,
             crate::SyscallPolicy::AbiV1RuntimeLifecycle
+            | crate::SyscallPolicy::AbiV1Oracle
             | crate::SyscallPolicy::AbiV1GenericCarrier => iroha_crypto::Hash::new_from_chunks(&[
                 b"kotodama-compiler-named-host-policy-v1\0",
                 default_policy.as_ref(),

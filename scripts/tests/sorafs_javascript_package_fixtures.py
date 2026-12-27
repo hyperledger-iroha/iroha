@@ -30,8 +30,7 @@ REQUIRED_OUTPUTS = (
     "toriiBrowserClient.js", "toriiClient.js", "toriiOptional.js", "kotodamaCompiler/index.js",
     "kotodamaCompiler/browser.js", "kotodamaCompiler/client.js",
     "kotodamaCompiler/embeddedCallSchema.js", "kotodamaCompiler/embeddedNorito.js",
-    "kotodamaCompiler/embeddedStateSchema.js",
-    "kotodamaCompiler/nativeBridge.js",
+    "kotodamaCompiler/embeddedStateSchema.js", "kotodamaCompiler/nativeBridge.js",
     "kotodamaCompiler/normalize.js",
 )
 

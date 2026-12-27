@@ -1761,7 +1761,10 @@ Source code uses namespaced capabilities. Representative roots are:
 - `ledger::account::set_metadata` and `ledger::nft::set_metadata`
 - `ledger::role::register`, `ledger::role::unregister`, `ledger::role::grant`,
   and `ledger::role::revoke`
-- `ledger::query::seiyaku_manifest` and `ledger::query::seiyaku_instance`
+- `ledger::query::parameter`, `ledger::query::seiyaku_manifest`, and
+  `ledger::query::seiyaku_instance` return the canonical Norito frame as
+  `bytes`. The compiler copies the host's `NoritoBytes` payload into a
+  `Blob` for the Kotodama call boundary. The VM meters this allocation and copy.
 - `ledger::seiyaku::grant_permission` and
   `ledger::seiyaku::revoke_permission` for the current immutable seiyaku address
   and a declared instance-scoped permission

@@ -227,10 +227,8 @@ fn record_encoding_rejects_truncation_before_commitment() {
     let bound = 4_666_572_550_426_329_344;
     assert_eq!(encode_record(&mut bytes, -1, -21, 1, bound, 0), 0);
     assert_eq!(bytes[0], 2 | (43 << 2));
-    assert_eq!(
-        &bytes[1..],
-        &(-i64::try_from(bound).expect("test bound fits i64")).to_le_bytes()
-    );
+    let negative_bound = -i64::try_from(bound).expect("test bound fits in i64");
+    assert_eq!(&bytes[1..], &negative_bound.to_le_bytes());
     assert_eq!(encode_record(&mut bytes, 1, 21, 0, bound, 0), 0);
     assert_eq!(bytes[0], 1 | (21 << 2));
     assert_eq!(&bytes[1..], &bound.to_le_bytes());

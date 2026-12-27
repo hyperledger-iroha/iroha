@@ -239,6 +239,10 @@ fn cancelled_fresh_faucet_preparation_does_not_fetch_a_puzzle_or_create_custody(
         .prepare_faucet(&request, &PreparationOptions::default(), &path)
         .unwrap_err();
     assert!(error.to_string().contains("cancelled"));
+    let error = service
+        .prepare_faucet_with_work_timeout(&request, &PreparationOptions::default(), &path, 7200)
+        .unwrap_err();
+    assert!(error.to_string().contains("cancelled"));
     assert!(!path.exists());
     assert!(fixture.observed().is_empty());
 }
