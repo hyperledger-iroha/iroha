@@ -231,7 +231,7 @@ std::thread_local! {
 }
 
 #[cfg(test)]
-fn before_child_named_validation(name: &OsStr) {
+pub(super) fn before_child_named_validation(name: &OsStr) {
     let hook = CHILD_NAMED_HOOK.with(|slot| {
         let mut slot = slot.borrow_mut();
         if slot
@@ -314,12 +314,7 @@ fn validate_directory(file: &File, private: bool) -> io::Result<FileIdentity> {
     // This fresh metadata identifies the live, privately held descriptor. Its
     // device/inode pair cannot change while the descriptor is held: links record
     // it at admission, and each walk checks a freshly opened named handle against it.
-    let mut object = [0; 16];
-    object[..8].copy_from_slice(&metadata.ino().to_le_bytes());
-    Ok(FileIdentity {
-        volume: metadata.dev(),
-        object,
-    })
+    Ok(FileIdentity::from_unix(&metadata))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -359,26 +354,11 @@ fn validate_file_links(file: &File, private: bool, links: LinkPolicy) -> io::Res
 
 pub fn identity(file: &File) -> io::Result<FileIdentity> {
     let metadata = file.metadata()?;
-    let mut object = [0; 16];
-    object[..8].copy_from_slice(&metadata.ino().to_le_bytes());
-    Ok(FileIdentity {
-        volume: metadata.dev(),
-        object,
-    })
+    Ok(FileIdentity::from_unix(&metadata))
 }
 
 fn unchanged(before: &fs::Metadata, after: &fs::Metadata) -> bool {
-    before.dev() == after.dev()
-        && before.ino() == after.ino()
-        && before.mode() == after.mode()
-        && before.uid() == after.uid()
-        && before.gid() == after.gid()
-        && before.nlink() == after.nlink()
-        && before.len() == after.len()
-        && before.mtime() == after.mtime()
-        && before.mtime_nsec() == after.mtime_nsec()
-        && before.ctime() == after.ctime()
-        && before.ctime_nsec() == after.ctime_nsec()
+    FileSnapshot::from_metadata(before) == FileSnapshot::from_metadata(after)
 }
 
 #[path = "unix/directory_move.rs"]
@@ -637,121 +617,15 @@ impl Directory {
         Ok(())
     }
 
-    pub(super) fn child_reader(&self, name: &OsStr) -> io::Result<Self> {
-        match self.child_reader_admission(name)? {
-            NativeChildOutcome::Present(child) => Ok(child),
-            NativeChildOutcome::InitialAbsence(error) => Err(error),
-        }
-    }
-
-    pub(super) fn child_reader_optional(&self, name: &OsStr) -> io::Result<Option<Self>> {
-        let result = match self.child_reader_admission(name) {
-            Ok(NativeChildOutcome::Present(child)) => return Ok(Some(child)),
-            Ok(NativeChildOutcome::InitialAbsence(_)) => Ok(None),
-            Err(error) => Err(error),
-        };
-        #[cfg(test)]
-        before_child_named_validation(name);
-        self.revalidate()?;
-        result
-    }
-
-    fn child_reader_admission(&self, name: &OsStr) -> io::Result<NativeChildOutcome<Self>> {
-        self.revalidate()?;
-        let descriptor = match rustix::fs::openat(
-            &self.current().file,
-            name,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        ) {
-            Ok(descriptor) => descriptor,
-            Err(rustix::io::Errno::NOENT) => {
-                return Ok(NativeChildOutcome::InitialAbsence(
-                    rustix::io::Errno::NOENT.into(),
-                ));
-            }
-            Err(error) => return Err(error.into()),
-        };
-        let file = File::from(descriptor);
-        let held = validate_directory(&file, false)?;
-        let mut links = self.links.clone();
-        if links.len() >= 128 {
-            return Err(invalid("private directory depth bound exceeded"));
-        }
-        links.push(Arc::new(Link {
-            sealed: None,
-            path: self.path().join(name),
-            file,
-            identity: held,
-            private: false,
-            access: DirectoryAccess::Read,
-        }));
-        let result = Self { links };
-        #[cfg(test)]
-        before_child_named_validation(name);
-        result.revalidate()?;
-        Ok(NativeChildOutcome::Present(result))
-    }
-
-    pub(super) fn child(&self, name: &OsStr, create: bool, exclusive: bool) -> io::Result<Self> {
-        self.child_policy(name, create, exclusive, true)
-    }
-
-    pub(super) fn child_owned(
+    pub(super) fn child_admission(
         &self,
         name: &OsStr,
+        policy: ChildPolicy,
         create: bool,
         exclusive: bool,
-    ) -> io::Result<Self> {
-        self.child_policy(name, create, exclusive, false)
-    }
-
-    fn child_policy(
-        &self,
-        name: &OsStr,
-        create: bool,
-        exclusive: bool,
-        private: bool,
-    ) -> io::Result<Self> {
-        match self.child_admission(name, create, exclusive, private)? {
-            NativeChildOutcome::Present(child) => Ok(child),
-            NativeChildOutcome::InitialAbsence(error) => Err(error),
-        }
-    }
-
-    pub(super) fn child_optional(&self, name: &OsStr) -> io::Result<Option<Self>> {
-        self.child_optional_policy(name, true)
-    }
-
-    pub(super) fn child_owned_optional(&self, name: &OsStr) -> io::Result<Option<Self>> {
-        self.child_optional_policy(name, false)
-    }
-
-    fn child_optional_policy(&self, name: &OsStr, private: bool) -> io::Result<Option<Self>> {
-        let result = match self.child_admission(name, false, false, private) {
-            // The admitted child already closed its complete retained ancestry.
-            Ok(NativeChildOutcome::Present(child)) => return Ok(Some(child)),
-            Ok(NativeChildOutcome::InitialAbsence(_)) => Ok(None),
-            Err(error) => Err(error),
-        };
-        // No body failure or initial absence may skip the original parent exit.
-        #[cfg(test)]
-        before_child_named_validation(name);
-        if let Err(error) = self.revalidate() {
-            drop(result);
-            return Err(error);
-        }
-        result
-    }
-
-    fn child_admission(
-        &self,
-        name: &OsStr,
-        create: bool,
-        exclusive: bool,
-        private: bool,
-    ) -> io::Result<NativeChildOutcome<Self>> {
+    ) -> io::Result<NativeAdmission<Self>> {
         self.revalidate()?;
+        let private = policy == ChildPolicy::Private;
         if create {
             match rustix::fs::mkdirat(&self.current().file, name, Mode::from_raw_mode(0o700)) {
                 Ok(()) => {
@@ -764,12 +638,12 @@ impl Directory {
         let descriptor = match rustix::fs::openat(
             &self.current().file,
             name,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            DirectoryAccess::Read.flags(),
             Mode::empty(),
         ) {
             Ok(descriptor) => descriptor,
             Err(rustix::io::Errno::NOENT) => {
-                return Ok(NativeChildOutcome::InitialAbsence(
+                return Ok(NativeAdmission::InitialAbsence(
                     rustix::io::Errno::NOENT.into(),
                 ));
             }
@@ -777,7 +651,9 @@ impl Directory {
         };
         let file = File::from(descriptor);
         let held = validate_directory(&file, private)?;
-        if file.metadata()?.uid() != rustix::process::geteuid().as_raw() {
+        if policy != ChildPolicy::Reader
+            && file.metadata()?.uid() != rustix::process::geteuid().as_raw()
+        {
             return Err(denied("child directory requires current ownership"));
         }
         let mut links = self.links.clone();
@@ -796,7 +672,7 @@ impl Directory {
         #[cfg(test)]
         before_child_named_validation(name);
         result.revalidate()?;
-        Ok(NativeChildOutcome::Present(result))
+        Ok(NativeAdmission::Present(result))
     }
 
     fn open_read(&self, name: &OsStr) -> io::Result<File> {
@@ -806,15 +682,6 @@ impl Directory {
             OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
             Mode::empty(),
         )?))
-    }
-
-    pub(super) fn open_readonly(&self, name: &OsStr) -> io::Result<File> {
-        self.revalidate()?;
-        let file = self
-            .open_readonly_native(name, false)?
-            .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
-        self.revalidate()?;
-        Ok(file)
     }
 
     // Sole original readonly-open admission, with no ancestry observation. Only the initial
@@ -870,82 +737,19 @@ impl Directory {
         )
     }
 
-    pub(super) fn read(
-        &self,
-        name: &OsStr,
-        maximum: usize,
-        private: bool,
-    ) -> io::Result<Zeroizing<Vec<u8>>> {
-        self.revalidate()?;
-        self.read_native(name, maximum, private, |bytes| {
-            self.revalidate()?;
-            Ok(bytes)
-        })
-    }
-
-    pub(super) fn read_optional(
-        &self,
-        name: &OsStr,
-        maximum: usize,
-        private: bool,
-    ) -> io::Result<Option<Zeroizing<Vec<u8>>>> {
-        self.revalidate()?;
-        let mut exit_checked = false;
-        let result = checked_name(name).and_then(|name| {
-            self.read_optional_native(name, maximum, private, |bytes| {
-                exit_checked = true;
-                self.revalidate()?;
-                Ok(bytes)
-            })
-        });
-        if !exit_checked {
-            self.revalidate()?;
-        }
-        result
-    }
-
-    // Required admission over the sole native leaf recipe. Initial absence retains the
-    // original native error; file/snapshot owners remain live through the internal consumer.
-    // No consumer or file descriptor is exposed by the closed public comparison API.
-    pub(super) fn read_native<T>(
-        &self,
-        name: &OsStr,
-        maximum: usize,
-        private: bool,
-        consume: impl FnOnce(Zeroizing<Vec<u8>>) -> io::Result<T>,
-    ) -> io::Result<T> {
-        match self.read_leaf_native(name, maximum, private, consume)? {
-            NativeReadOutcome::InitialAbsence(error) => Err(error),
-            NativeReadOutcome::Present(value) => Ok(value),
-        }
-    }
-
-    pub(super) fn read_optional_native<T>(
-        &self,
-        name: &OsStr,
-        maximum: usize,
-        private: bool,
-        consume: impl FnOnce(Zeroizing<Vec<u8>>) -> io::Result<T>,
-    ) -> io::Result<Option<T>> {
-        match self.read_leaf_native(name, maximum, private, consume)? {
-            NativeReadOutcome::InitialAbsence(_) => Ok(None),
-            NativeReadOutcome::Present(value) => Ok(Some(value)),
-        }
-    }
-
     // Sole leaf recipe: every error after the first open remains a native refusal.
     // Its original held/named owners stay live through the internal consumer.
-    fn read_leaf_native<T>(
+    pub(super) fn read_leaf_native<T>(
         &self,
         name: &OsStr,
         maximum: usize,
         private: bool,
         consume: impl FnOnce(Zeroizing<Vec<u8>>) -> io::Result<T>,
-    ) -> io::Result<NativeReadOutcome<T>> {
+    ) -> io::Result<NativeAdmission<T>> {
         let mut file = match self.open_read(name) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return Ok(NativeReadOutcome::InitialAbsence(error));
+                return Ok(NativeAdmission::InitialAbsence(error));
             }
             Err(error) => return Err(error),
         };
@@ -958,7 +762,7 @@ impl Directory {
         if !unchanged(&before, &after) || !unchanged(&after, &validate_file(&named, private)?) {
             return Err(changed());
         }
-        consume(bytes).map(NativeReadOutcome::Present)
+        consume(bytes).map(NativeAdmission::Present)
     }
 
     pub(super) fn open_regular_native(&self, name: &OsStr) -> io::Result<Option<File>> {
@@ -1645,13 +1449,8 @@ impl FileSnapshot {
         )
     }
     fn from_metadata(value: &fs::Metadata) -> Self {
-        let mut object = [0; 16];
-        object[..8].copy_from_slice(&value.ino().to_le_bytes());
         Self {
-            identity: FileIdentity {
-                volume: value.dev(),
-                object,
-            },
+            identity: FileIdentity::from_unix(value),
             mode: value.mode(),
             owner: value.uid(),
             group: value.gid(),
@@ -1778,12 +1577,7 @@ impl<D: Borrow<Directory>, N: AsRef<OsStr>> RetainedFile<D, N> {
         &mut self.file
     }
     pub(super) fn identity(&self) -> io::Result<FileIdentity> {
-        let mut object = [0; 16];
-        object[..8].copy_from_slice(&self.before.ino().to_le_bytes());
-        let expected = FileIdentity {
-            volume: self.before.dev(),
-            object,
-        };
+        let expected = FileIdentity::from_unix(&self.before);
         if identity(&self.file)? != expected {
             return Err(changed());
         }

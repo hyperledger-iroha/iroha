@@ -46,6 +46,87 @@ fn global(tx: &mut StateTransaction<'_, '_>) {
 }
 
 #[test]
+fn axt_governed_universal_receipts_need_disable_notice_and_all_supporters() {
+    use crate::runtime::{self, attestation::sign_support};
+    use iroha_data_model::runtime::axt_source_receipts as receipts;
+
+    // Isolate the scheduling effect of Parliament approval on an already keyed
+    // universal root. The child-chain test carries its own signed approvals.
+    for supporters in [3, 4] {
+        let mut world = World::new();
+        runtime::keyed_state::install_for_test(&mut world);
+        let state = State::new_for_testing(
+            world,
+            crate::kura::Kura::blank_kura_for_testing(),
+            crate::query::store::LiveQueryStore::start_test(),
+        );
+        let signers = test_support::install_support_committee(&state, 5);
+        let committee = signers
+            .iter()
+            .map(|key| key.public_key().clone())
+            .collect::<Vec<_>>();
+        let mut block = state.block(header_at(5));
+        let mut tx = block.transaction();
+        global(&mut tx);
+        let mut rules = policy(2, 1);
+        rules.disable.blocks = 5;
+        test_support::commit_policy(&mut tx, &rules);
+        let draft = |height| {
+            runtime::draft_addition(
+                &tx.world,
+                tx.network_id,
+                receipts::MODULE,
+                height,
+                [0xA7; 32],
+            )
+            .unwrap()
+        };
+        let short = proposal(&draft(9));
+        assert!(admit_proposal(&short.action, Some(&[]), &tx).is_err());
+        assert!(anonymous::admit_proposal(&short.action, &[], &tx).is_err());
+        let change = draft(10);
+        let id = change.id().unwrap();
+        let mut approved = proposal(&change);
+        let admitted = admit_proposal(&approved.action, Some(&[]), &tx).unwrap();
+        assert_eq!(
+            anonymous::admit_proposal(&approved.action, &[], &tx).unwrap(),
+            admitted
+        );
+        (approved.notice, approved.proposed_ms) = admitted;
+        assert_eq!(approved.notice, rules.disable);
+        enact(&mut tx, &approved).unwrap();
+        for signer in &signers[..supporters] {
+            let signed = sign_support(&tx.world, &committee, 5, id, signer, [0xA8; 32]).unwrap();
+            crate::runtime::change_set::attest(&mut tx, signed).unwrap();
+        }
+        activate_due(&mut tx.world, 9, 11_000, &committee).unwrap();
+        assert_eq!(
+            tx.world.runtime_selection.get().id().unwrap(),
+            change.predecessor
+        );
+        activate_due(&mut tx.world, 10, 12_000, &committee).unwrap();
+        let selected = tx.world.runtime_selection.get();
+        let record = tx.world.runtime_change_sets.get(&id).unwrap();
+        assert_eq!(record.attestations.len(), supporters);
+        assert_eq!(
+            receipts::selected(
+                selected,
+                &PublishedDefinitions(&tx.world.runtime_definitions)
+            )
+            .unwrap(),
+            supporters == 4
+        );
+        if supporters == 4 {
+            assert_eq!(record.status, ChangeSetStatusV1::Activated(10));
+            assert_eq!(selected.id().unwrap(), change.successor);
+        } else {
+            assert_eq!(record.status, ChangeSetStatusV1::Lapsed(10));
+            assert_eq!(selected.id().unwrap(), change.predecessor);
+        }
+    }
+}
+
+#[test]
 fn approval_freezes_the_current_width_and_keeps_the_original_notice() {
     for anonymous in [false, true] {
         let state = fixture();

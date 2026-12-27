@@ -19,6 +19,8 @@ use std::{
 };
 use zeroize::Zeroizing;
 
+mod admission;
+use admission::{ChildPolicy, NativeAdmission};
 mod admitted_read;
 
 #[cfg(windows)]
@@ -356,13 +358,6 @@ pub struct PrivateFileComparison<'a> {
 #[derive(Debug)]
 pub struct PrivateDirectory {
     inner: platform::Directory,
-}
-
-// Only the first named child open can establish absence. Preserve its genuine native error
-// for required callers; parent and admitted-child failures never construct this outcome.
-enum NativeChildOutcome<T> {
-    InitialAbsence(io::Error),
-    Present(T),
 }
 
 /// A borrowed read-only view inside one private-directory read transaction.
@@ -2488,13 +2483,6 @@ fn validate_atomic_staging_inventory(
         staged += 1;
     }
     Ok(())
-}
-
-// Only the first raw leaf open can produce this absence. Retain its original native error
-// so required readers preserve the complete error, including errno and message.
-enum NativeReadOutcome<T> {
-    InitialAbsence(io::Error),
-    Present(T),
 }
 
 fn bounded_read(file: &mut File, length: u64, maximum: usize) -> io::Result<Zeroizing<Vec<u8>>> {

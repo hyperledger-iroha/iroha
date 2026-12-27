@@ -1,5 +1,6 @@
 //! Current authenticated-owner PRF evaluation and original opening verification.
 use super::*;
+use iroha_crypto::evaluate_commitment;
 use iroha_data_model::{
     identifier::{
         hkdf_identifier_execution_metadata_v1, hkdf_identifier_input_commitment_v1,
@@ -96,11 +97,10 @@ impl IdentifierResolutionService {
             .map_err(|error| IdentifierResolutionError::Encoding(error.to_string()))?,
             associated_data: program_id_bytes(&program_policy.program_id),
         };
-        let evaluation = evaluate_commitment_with_hidden_program(
+        let evaluation = evaluate_commitment(
             runtime.secret.as_ref(),
             &program_policy.commitment,
             &request,
-            None,
         );
         request.normalized_input.zeroize();
         let mut evaluated = evaluation?;
@@ -328,6 +328,26 @@ mod owner_prf_current_tests {
         let second = service
             .execute_owner_prf(&program, "alice@example.test", &[2; 32], &network)
             .unwrap();
+        let request = ClientRequest {
+            normalized_input: hkdf_identifier_request_payload_v1(
+                &network,
+                &program.program_id,
+                "alice@example.test",
+            )
+            .unwrap(),
+            associated_data: norito::encode_canonical(&program.program_id).unwrap(),
+        };
+        let runtime = service.runtime(&program).unwrap();
+        let expected =
+            evaluate_commitment(runtime.secret.as_ref(), &program.commitment, &request).unwrap();
+        assert_eq!(first.output.as_slice(), expected.opaque_id.as_ref());
+        assert_ne!(first.output, expected.output);
+        let output_hash = ram_lfe_output_hash(expected.opaque_id.as_ref());
+        assert_eq!(first.output_hash, output_hash);
+        assert_eq!(
+            (first.opaque_hash, first.receipt_hash),
+            identifier_hashes_from_output_hash(&request.associated_data, &output_hash)
+        );
         assert_eq!(first.output.len(), 32);
         assert_eq!(first.output, second.output);
         assert_eq!(first.receipt_hash, second.receipt_hash);

@@ -54,6 +54,18 @@ fn every_public_vm_constructor_exposes_the_same_v1_stack_top() {
         ),
     ];
     assert_eq!(observed, [expected; 4]);
+    let budget = iroha_allocation::AllocationBudget::new(64 * 1024 * 1024);
+    let funded = IVM::try_new_with_memory_budget(GAS_LIMIT, &budget).unwrap();
+    assert_eq!(observe_stack_top(funded, &program), expected);
+    let mut external =
+        IVM::try_new_for_external_host_with_memory_budget(GAS_LIMIT, &budget).unwrap();
+    external.load_program(&program).unwrap();
+    external
+        .run_with_host(&mut ivm::host::DefaultHost::new())
+        .unwrap();
+    assert_eq!(external.register(1), expected);
+    drop(external);
+    assert_eq!(budget.reserved_bytes(), 0);
 }
 #[test]
 fn guest_stack_top_is_an_exclusive_memory_boundary() {
@@ -189,9 +201,18 @@ fn production_ivm_sources_have_no_mutable_guest_stack_policy() {
         IVM_SOURCE.contains("Memory::new_with_stack_limit(config.stack_limit_for_gas())?"),
         "the production VM constructor must propagate the fallible one-argument memory constructor"
     );
+    let funded = IVM_SOURCE
+        .split_once("fn try_new_funded(")
+        .expect("one funded constructor for owned and external hosts")
+        .1
+        .split_once("fn try_new_from_memory(")
+        .expect("shared memory installation")
+        .0;
     assert!(
-        IVM_SOURCE
-            .contains("Memory::new_with_stack_limit_funded(config.stack_limit_for_gas(), budget)?"),
+        funded.contains("let stack_limit = IvmStackPolicy::V1.stack_limit_for_gas(gas_limit);")
+            && funded.contains(
+                "let memory = Memory::new_with_stack_limit_funded(stack_limit, budget)?;"
+            ),
         "the budget-funded VM constructor must derive the same stack limit and propagate refusal"
     );
     let node_configuration_sources = [

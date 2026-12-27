@@ -65,11 +65,11 @@ encoded = ledger.counts.canonical
 
 
 def read(path: Path) -> dict:
-    return probe.strict_json(path.read_text())
+    return probe.strict_json(ledger.evidence_member(path).read_text())
 
 
 def hash_file(path: Path) -> str:
-    return probe.digest(path.read_bytes())
+    return probe.digest(ledger.evidence_member(path).read_bytes())
 
 
 def run_plan():
@@ -111,6 +111,54 @@ def build_logs(root: Path, compiler: str) -> dict:
     return hashes
 
 
+def standalone_artifacts(root: Path, label: str, mode: str, profile: str, names: list[str],
+                         compiled: dict[str, str]) -> dict[str, Path]:
+    """Derive each executable and provider again from the retained Cargo stream."""
+    output = ledger.evidence_member(root / f"build-{label}.out", nonempty=True)
+    records = [probe.strict_json(line) for line in output.read_text().splitlines()]
+    require(records and all(isinstance(row, dict) for row in records)
+            and all(row.get("reason") in ("compiler-artifact", "compiler-message", "build-script-executed")
+                    for row in records[:-1])
+            and records[-1].get("reason") == "build-finished" and records[-1].get("success") is True,
+            f"{label}: unfinished or ambiguous build")
+    flags = ["accel"] if mode == "accel" else []
+    expected = {name: [*flags, "default", "diagnostics"] for name in [*names, driver.PROOF]}
+    expected["iroha_zkp_vole"] = flags
+    expected["aes"] = ["hardware", "zeroize"] if mode == "accel" else ["zeroize"]
+    binaries, seen = {}, set()
+    for row in records:
+        if row["reason"] != "compiler-artifact":
+            continue
+        path = Path(row["manifest_path"])
+        if path.is_relative_to(ROOT):
+            require(path.relative_to(ROOT).as_posix() in compiled and path.name == "Cargo.toml"
+                    and row["package_id"].partition("#")[0] == "path+" + path.parent.as_uri(),
+                    f"{label}: unrecorded local dependency {path}")
+        else:
+            require(path.is_absolute() and row["package_id"].startswith("registry+"),
+                    f"{label}: unrecorded external dependency {path}")
+        target = row["target"]
+        name = target["name"]
+        if name not in expected:
+            continue
+        package = driver.PROOF if name in names else name
+        folder = ROOT / ("vendor/aes" if package == "aes" else f"crates/{package}")
+        require(name not in seen and row["features"] == expected[name] and path == folder / "Cargo.toml",
+                f"{label}: duplicate or wrong provider or features for {name}")
+        seen.add(name)
+        if name in names:
+            options = row["profile"]
+            binary = root / "target" / profile / "examples" / name
+            require(options["opt_level"] == "3" and options["debug_assertions"] is False
+                    and options["overflow_checks"] is False and options["test"] is False
+                    and target["kind"] == ["example"] and target["src_path"] == str(folder / "examples" / (name + ".rs"))
+                    and row["executable"] == str(binary) and row["fresh"] is False,
+                    f"{label}: unexpected profile or stale executable for {name}")
+            binaries[name] = binary
+    require(seen == expected.keys(), f"{label}: missing targets {sorted(expected.keys() - seen)}")
+    return binaries
+
+
 def build(root: Path) -> None:
     """Compile the proof diagnostics and the standalone reservation workers serially."""
     root.mkdir(mode=0o700)
@@ -121,38 +169,18 @@ def build(root: Path) -> None:
         (str(contract.FIXTURES) + "/", "specs/", "scripts/check_", "scripts/tests/"))}
     binaries, hashes = {}, {}
     for label, mode, profile, names, command in build_plan():
-        features = ["default", "diagnostics"]
-        if mode == "accel":
-            features.insert(0, "accel")
-        output = driver.run(root / f"build-{label}", command)
-        records = [probe.strict_json(line) for line in output.read_text().splitlines()]
-        require(records[-1]["reason"] == "build-finished" and records[-1]["success"] is True, "unfinished build")
-        artifacts = [row for row in records if row["reason"] == "compiler-artifact"]
-        for row in artifacts:
-            path = Path(row["manifest_path"])
-            require((path.is_relative_to(ROOT) and path.relative_to(ROOT).as_posix() in compiled)
-                    or row["package_id"].startswith("registry+"), f"unrecorded dependency {path}")
-        for name in [*names, driver.PROOF, "iroha_zkp_vole", "aes"]:
-            event, = [row for row in artifacts if row["target"]["name"] == name]
-            expected = features
-            if name == "iroha_zkp_vole":
-                expected = ["accel"] if mode == "accel" else []
-            if name == "aes":
-                expected = ["hardware", "zeroize"] if mode == "accel" else ["zeroize"]
-            package = driver.PROOF if name in names else name
-            folder = "vendor/aes" if package == "aes" else f"crates/{package}"
-            require(event["features"] == expected and Path(event["manifest_path"]) == ROOT / folder / "Cargo.toml",
-                    f"{label}: wrong provider or features for {name}")
-            if name in names:
-                binary = Path(event["executable"])
-                require(binary == root / "target" / profile / "examples" / name and event["fresh"] is False,
-                        "unexpected or stale executable")
-                copy = root / f"{label}-{name}"
-                copy.write_bytes(binary.read_bytes())
-                copy.chmod(0o500)
-                hashes[copy.name] = hash_file(copy)
-                if name == CHARGED:
-                    binaries[mode] = {"sha256": hashes[copy.name], "features": features}
+        driver.run(root / f"build-{label}", command)
+        for name, binary in standalone_artifacts(root, label, mode, profile, names, compiled).items():
+            require(binary.resolve() == binary and binary.is_file() and binary.stat().st_size > 0,
+                    f"{label}: invalid Cargo output {binary}")
+            copy = root / f"{label}-{name}"
+            with copy.open("xb") as stream:
+                stream.write(binary.read_bytes())
+            copy.chmod(0o500)
+            hashes[copy.name] = hash_file(copy)
+            if name == CHARGED:
+                features = (["accel"] if mode == "accel" else []) + ["default", "diagnostics"]
+                binaries[mode] = {"sha256": hashes[copy.name], "features": features}
         require(sources == contract.source_inventory(ROOT), "standalone source changed during compilation")
     hashes.update(build_logs(root, compiler))
     receipt = {"compiler": compiler, "started_source_sha256": compiled, "source_changes": {},
@@ -180,6 +208,13 @@ def bound(root: Path, *, historical: bool = False) -> str:
                 features = (["accel"] if mode == "accel" else []) + ["default", "diagnostics"]
                 require(receipt["binaries"][mode]["features"] == features, f"{mode}: wrong worker features")
     require(hashes == receipt["artifacts"], "standalone build artifact or transcript changed")
+    images = set()
+    for label, mode, profile, names, _ in build_plan():
+        targets = standalone_artifacts(root, label, mode, profile, names, receipt["started_source_sha256"])
+        for name in targets:
+            sha = hashes[f"{label}-{name}"]
+            require(sha not in images and sha != probe.digest(b""), f"{label}: duplicate or empty standalone image")
+            images.add(sha)
     return receipt["source_id"]
 
 
@@ -525,7 +560,7 @@ def charged_series(path: Path, mode: str, identities: dict, timings: dict, profi
 def canonical(workers: Path, mode: str, identities: dict, timings: dict) -> None:
     """Replay the cold runner's raw reports, including first launches and every miss."""
     root = workers / mode / "cold"
-    ledger.checked_manifest((root / "SHA256SUMS").read_bytes(), root, exhaustive=True)
+    ledger.checked_manifest(ledger.evidence_member(root / "SHA256SUMS").read_bytes(), root, exhaustive=True)
     for name in (driver.WORKER, "build-record.json", "features.json", "source.sha256"):
         require(hash_file(root / name) == hash_file(root.parent / name), f"{mode}: stale cold build")
     summary = read(root / "summary.json")
@@ -653,7 +688,7 @@ def matched_sources(root: Path) -> None:
     standalone_sources = read(root / "sources.json")
     canonical_sources = {}
     manifest = root.parent / ledger.MODES[0] / "source.sha256"
-    for line in manifest.read_text().splitlines():
+    for line in ledger.evidence_member(manifest).read_text().splitlines():
         digest, sep, name = line.partition("  ")
         path = Path(name)
         require(sep and name and not path.is_absolute() and ".." not in path.parts
@@ -677,7 +712,7 @@ def cold_transcript(workers: Path, host: dict) -> dict[Path, str]:
         parts = {}
         for suffix in ("command.json", "out", "err", "exit"):
             path = workers / f"cold-{mode}.{suffix}"
-            require(path.is_file() and path.resolve() == path, f"{mode}: missing or linked cold transcript")
+            ledger.evidence_member(path, f"{mode}: missing or linked cold transcript")
             parts[suffix] = path.read_bytes()
             hashes[path] = probe.digest(parts[suffix])
         command = probe.strict_json(parts["command.json"].decode())
@@ -749,10 +784,10 @@ def reconcile(root: Path, compare: Path | None) -> int:
     workers = driver.bound_inputs(root.parent)
     report = replay(root, source, workers)
     if compare:
-        compare = compare.resolve()
-        prior = compare.parent
+        compare = compare.absolute()
+        prior = compare.parent.resolve()
         require(prior != root.resolve(), "comparison requires an independent prior capture")
-        raw = compare.read_bytes()
+        raw = ledger.evidence_member(compare, nonempty=True).read_bytes()
         old = probe.strict_json(raw.decode())
         # A previous build may predate an optimization. Its retained source snapshot and
         # raw data are the relevant evidence, never the current checkout or summary alone.
@@ -781,9 +816,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--stage", choices=("build", "measure", "reconcile", "all"), default="all")
     parser.add_argument("--compare", type=Path, help="matching timing.json from a prior run of this driver")
     args = parser.parse_args(argv)
-    workers = args.workers.resolve()
-    root = workers / "timing"
     try:
+        workers = ledger.evidence_root(args.workers)
+        root = workers / "timing"
         require(workers.is_dir() and not workers.is_relative_to(ROOT) and workers.stat().st_uid == os.geteuid()
                 and not workers.stat().st_mode & 0o077, "requires a private external worker directory")
         if args.stage in ("all", "build"):

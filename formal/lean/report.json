@@ -14,7 +14,7 @@
   }
  ],
  "totals": {
-  "proved": 3970,
+  "proved": 3971,
   "refuted": 0,
   "unknown": 0,
   "unsupported": 0
@@ -26,6 +26,11 @@
    "model": "Iroha.Isi.Account.Alias.Primary.exec",
    "rust": [
     "crates/iroha_core/src/smartcontracts/isi/sns.rs::impl Execute for CompareAndSetPrimaryAccountAlias",
+    "crates/iroha_core/src/state.rs::pub(crate) fn set_account_primary_label(",
+    "crates/iroha_core/src/state.rs::fn refresh_account_scope_directory_entry(",
+    "crates/iroha_core/src/state.rs::fn derive_account_scope_directory_entry(",
+    "crates/iroha_core/src/state.rs::fn replace_account_scope_accounts_index_entry(",
+    "crates/iroha_core/src/state/account_scope_restore.rs::pub(super) fn entry<'a>(",
     "crates/iroha_core/src/smartcontracts/isi/sns.rs::fn ensure_active_alias_record(",
     "crates/iroha_core/src/smartcontracts/isi/sns.rs::fn ensure_alias_lifecycle_authority(",
     "crates/iroha_core/src/smartcontracts/isi/domain/asset_alias_scope.rs::pub(crate) fn ensure_alias_can_change_recovery_binding(",
@@ -86,6 +91,20 @@
      "kind": "invariant",
      "status": "proved",
      "title": "∀ (a id : Iroha.AccountId) (expected next : Option Iroha.Isi.Account.Alias.Resolved)\n  (w w' : Iroha.World Iroha.Isi.Account.Alias.Bindings),\n  (Iroha.Isi.Account.Alias.Primary.exec a id expected next).run w = Except.ok ((), w') →\n    w'.fam.primaryLabel id = Option.map Iroha.Isi.Account.Alias.Resolved.label next ∧\n      ∀ (k : Iroha.Isi.Account.Alias.Resolved), next = some k → w'.fam.owner k.label = some id",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Account.Alias.Primary.scope_after_change",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ (a id : Iroha.AccountId) (expected next : Option Iroha.Isi.Account.Alias.Resolved)\n  (w v : Iroha.World Iroha.Isi.Account.Alias.Bindings),\n  (Iroha.Isi.Account.Alias.Primary.exec a id expected next).run w = Except.ok ((), v) →\n    w.fam.primaryLabel id ≠ Option.map Iroha.Isi.Account.Alias.Resolved.label next →\n      v.fam.scopeDirectory id = some (Iroha.Isi.Account.Alias.deriveEntry v.fam id)",
      "location": null,
      "axioms": [
       "Classical.choice",
@@ -1337,6 +1356,12 @@
     "crates/iroha_core/src/smartcontracts/isi/sns.rs::fn grant_exact_alias_permissions(",
     "crates/iroha_core/src/alias_setup.rs::fn classify_account_state(",
     "crates/iroha_core/src/smartcontracts/isi/domain/asset_alias_scope.rs::pub(crate) fn repair_account_alias_setup_state(",
+    "crates/iroha_core/src/state.rs::pub(crate) fn insert_account_alias_binding(",
+    "crates/iroha_core/src/state.rs::pub(crate) fn set_account_primary_label(",
+    "crates/iroha_core/src/state.rs::fn refresh_account_scope_directory_entry(",
+    "crates/iroha_core/src/state.rs::fn derive_account_scope_directory_entry(",
+    "crates/iroha_core/src/state.rs::fn replace_account_scope_accounts_index_entry(",
+    "crates/iroha_core/src/state/account_scope_restore.rs::pub(super) fn entry<'a>(",
     "crates/iroha_core/src/smartcontracts/isi/domain/asset_alias_scope.rs::impl Execute for Register<Account>"
    ],
    "obligations": [
@@ -3459,6 +3484,7 @@
     "crates/iroha_core/src/retail_fee.rs::fn credit_treasury(",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::pub(crate) fn admit_native_amx_delivery(",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn ensure_numeric_asset_holding_limit(",
+    "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn ensure_numeric_asset_holding_limit_for_account(",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::pub(crate) fn execute_verified_amx_movement"
    ],
    "obligations": [
@@ -5980,6 +6006,7 @@
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn ensure_usage_policy_for_accounts<'a>(",
     "crates/iroha_core/src/state.rs::pub fn numeric_spec_for(",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::pub(crate) fn ensure_numeric_asset_transfer_availability(",
+    "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn check_numeric_asset_availability_for_nonzero_transfer(",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn active_control_record(",
     "crates/iroha_data_model/src/parameter/custom/collection.rs::pub fn get_by_name(",
     "crates/iroha_core/src/retail_fee.rs::fn registry(",
@@ -6315,6 +6342,7 @@
     "crates/iroha_core/src/state/fastpq_quantity_capture.rs::pub(crate) fn asset_definition_metadata_mut(",
     "crates/iroha_data_model/src/asset/definition.rs::pub fn consume_one(",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::pub(crate) fn precheck_numeric_asset_credit_exact(",
+    "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn ensure_numeric_asset_holding_limit_for_account(",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn apply_prechecked_numeric_asset_credit_exact(",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn apply_with_supply_quantity_candidate<T>(",
     "crates/iroha_core/src/state.rs::pub(crate) fn precheck_asset_total_amount_change(",
@@ -6523,6 +6551,8 @@
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn ensure_usage_policy_for_accounts<'a>(",
     "crates/iroha_core/src/state.rs::pub fn numeric_spec_for(",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::pub(crate) fn ensure_numeric_asset_transfer_availability(",
+    "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn check_numeric_asset_availability_for_nonzero_transfer(",
+    "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn ensure_numeric_asset_holding_limit_for_account(",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn active_control_record(",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::pub(crate) fn prepare_outbound_asset_transfer_control_update(",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn bucket_start_ms(",
@@ -39687,6 +39717,10 @@
     "crates/iroha_data_model/src/runtime/lifecycle.rs::pub fn capture(",
     "crates/iroha_data_model/src/runtime/lifecycle.rs::pub fn check_at(",
     "crates/iroha_data_model/src/runtime/definition.rs::pub fn check_closure(",
+    "crates/iroha_data_model/src/runtime/axt_source_receipts.rs::pub const MODULE:",
+    "crates/iroha_data_model/src/runtime/axt_source_receipts.rs::pub const SERVICE:",
+    "crates/iroha_data_model/src/runtime/axt_source_receipts.rs::pub const SERVICE_CLOSURE:",
+    "crates/iroha_data_model/src/runtime/axt_source_receipts.rs::pub(super) fn selected_in(",
     "crates/iroha_data_model/src/runtime/definition.rs::pub fn typed_dependencies(",
     "crates/iroha_core/src/runtime/ironwood.rs::pub(crate) fn enabled(",
     "crates/iroha_core/src/runtime/ironwood/admission.rs::pub(crate) fn instructions(",
@@ -47086,6 +47120,7 @@
     "crates/iroha_core/src/runtime.rs::fn draft_addition_for_selection(",
     "crates/iroha_core/src/runtime/catalog/parliament_runtime_enactment.rs::pub(super) fn draft_parliament_anonymous(",
     "crates/iroha_core/src/runtime/catalog/service_addition.rs::pub(super) fn draft_service_addition(",
+    "crates/iroha_core/src/runtime/catalog/service_addition.rs::pub(super) fn draft_service_change(",
     "crates/iroha_core/src/runtime/change_set.rs::pub fn needs_disable_notice(",
     "crates/iroha_core/src/runtime/change_set.rs::pub fn notice_for(",
     "crates/iroha_core/src/runtime/change_set/anonymous.rs::pub(crate) fn require_global(",
@@ -49291,10 +49326,14 @@
     "crates/iroha_core/src/runtime/catalog/global_foundation.rs::const SCCP_CITIZEN_REFERENDA: Recipe",
     "crates/iroha_core/src/runtime/catalog/global_foundation.rs::const NPOS_ELECTION: Recipe",
     "crates/iroha_core/src/runtime/catalog/global_foundation.rs::const STAKING_COMMISSION: Recipe",
+    "crates/iroha_core/src/runtime/catalog/global_foundation.rs::const AXT_SOURCE_RECEIPTS: Recipe",
     "crates/iroha_core/src/runtime/catalog/additions.rs::pub const NPOS_ELECTION: Addition",
     "crates/iroha_core/src/runtime/catalog/additions.rs::pub const STAKING_COMMISSION: Addition",
+    "crates/iroha_core/src/runtime/catalog/additions.rs::pub const RUNTIME_LIFECYCLE: Addition",
+    "crates/iroha_core/src/runtime/catalog/additions.rs::pub const NATIVE_AMX_CAPTURE: Addition",
     "crates/iroha_core/src/runtime/catalog/global_foundation.rs::const RECIPES",
     "crates/iroha_core/src/runtime/catalog/global_foundation.rs::pub(crate) fn names_global_foundation(",
+    "crates/iroha_core/src/runtime/catalog/global_foundation.rs::fn validate_foundation_ownership(",
     "crates/iroha_core/src/runtime/catalog/global_foundation.rs::pub(super) fn compile_global_foundations(",
     "crates/iroha_core/src/runtime/lifecycle_activation.rs::pub(crate) fn owns_global_foundation(",
     "crates/iroha_core/src/runtime/lifecycle_activation.rs::fn globally_founded(",

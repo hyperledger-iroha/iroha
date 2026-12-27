@@ -491,6 +491,29 @@ fn storage_error(error: &super::storage::WorkflowStorageError) -> WorkflowError 
     WorkflowError::new(code, WorkflowStage::Store, error.detail.clone())
 }
 
+// Check restored sequences before starting work. A dispatch or round effect
+// needs room for both its durable intent and its subsequent observation.
+fn sequence_after(journal: &WorkflowJournalV1, writes: u64) -> Result<u64, WorkflowError> {
+    journal.sequence.checked_add(writes).ok_or_else(|| {
+        let mut error = WorkflowError::new(
+            WorkflowErrorCode::ResourceLimitExceeded,
+            WorkflowStage::Store,
+            "insufficient remaining journal sequence numbers",
+        )
+        .with_progress(journal.progress());
+        error.bounds = Some(WorkflowBounds {
+            actual: writes,
+            maximum: u64::MAX - journal.sequence,
+        });
+        if let Some(index) = journal.current_step() {
+            error = error
+                .with_step(index)
+                .with_transaction(current_identity(journal, index));
+        }
+        error
+    })
+}
+
 impl Session<'_> {
     fn reload(&mut self) -> Result<(), WorkflowError> {
         let previous = self.journal.sequence;
@@ -525,7 +548,7 @@ impl Session<'_> {
     ) -> Result<Stored, WorkflowError> {
         let mut next = self.journal.clone();
         change(&mut next)?;
-        next.sequence += 1;
+        next.sequence = sequence_after(&self.journal, 1)?;
         next.updated_at_ms = self.engine.clock.now_unix_ms();
         let record = next.encode_record()?;
         match self
@@ -869,7 +892,7 @@ impl WorkflowEngine {
             if !next.request_cancel() {
                 return Ok(journal.progress());
             }
-            next.sequence += 1;
+            next.sequence = sequence_after(&journal, 1)?;
             next.updated_at_ms = self.clock.now_unix_ms();
             let record = next.encode_record()?;
             match self.storage.compare_and_store(&id, Some(&stored), &record) {
@@ -1023,8 +1046,12 @@ impl WorkflowEngine {
                         .map(drop)
                 })?;
             }
-            S::Proving => self.build(session, index, driver).await?,
+            S::Proving => {
+                sequence_after(&session.journal, 1)?;
+                self.build(session, index, driver).await?;
+            }
             S::ReadyToSign => {
+                sequence_after(&session.journal, 1)?;
                 self.sign(session, index).await?;
                 effects.newly_signed_step = Some(index);
             }
@@ -1151,6 +1178,7 @@ impl WorkflowEngine {
         index: usize,
         retransmission: bool,
     ) -> Result<(), WorkflowError> {
+        sequence_after(&session.journal, 2)?;
         let retained = session.journal.steps[index]
             .transaction
             .as_ref()
@@ -1345,6 +1373,7 @@ impl WorkflowEngine {
                     return Ok(false);
                 }
                 // The round identity is durable before the driver starts the round.
+                sequence_after(&session.journal, 2)?;
                 let stored = session.commit(|journal| {
                     journal
                         .apply_round(index, RoundInputV1::Intent { round_id })
@@ -1389,6 +1418,7 @@ impl WorkflowEngine {
                     // replaced while the recovery was in flight, and a runner that loses
                     // this compare-and-swap starts nothing.
                     RoundRecovery::NotStarted => {
+                        sequence_after(&session.journal, 2)?;
                         let stored = session.commit(|journal| {
                             journal
                                 .apply_round(index, RoundInputV1::RestartIntent)
@@ -1430,6 +1460,7 @@ impl WorkflowEngine {
             if let RoundReport::Waiting(status) = report {
                 bound(&status).map_err(|detail| round_binding_error(index, detail))?;
                 let participants = status.participants.clone();
+                sequence_after(&session.journal, 2)?;
                 let stored = session.commit(|journal| {
                     journal
                         .apply_round(

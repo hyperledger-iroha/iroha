@@ -5,12 +5,13 @@ use std::collections::BTreeMap;
 
 use iroha_data_model::{
     NetworkId,
-    isi::layout_successors::LAYOUTS,
+    isi::layout_successors::{LAYOUTS, LayoutPair},
     runtime::{
         definition::{
             DefinitionDescriptorV1 as Definition, DefinitionId, DefinitionLookup, EntrypointV1,
-            ImplementationCodeV1, MigrationDescriptorV1, ProjectionV1, ResourceLimitsV1,
-            RestrictionEntryV1, RestrictionV1, RootSelectionV1, SchemaV1, StorageShapeV1,
+            ImplementationCodeV1, ImplementationDescriptorV1, MigrationDescriptorV1, ProjectionV1,
+            ResourceLimitsV1, RestrictionEntryV1, RestrictionV1, RootSelectionV1, SchemaV1,
+            StorageShapeV1,
         },
         lifecycle::{
             ChangeSetStatusV1, ChangeSetV1, RestrictionKindV1, RootScopeV1,
@@ -28,7 +29,10 @@ use super::{
 use crate::{
     runtime::{
         CatalogError, ReleaseCatalog,
-        catalog::{MigrationStep, addition_digest},
+        catalog::{
+            MigrationStep, addition_digest,
+            parliament_runtime_enactment::TIMED_OVN_ADMISSION_WIRE_IDS,
+        },
         change_set::{self, PublishedDefinitions},
         draft_scope, migration, release_catalog,
     },
@@ -36,6 +40,9 @@ use crate::{
 };
 
 const MODULE: &str = "iroha.runtime.governed_layouts.v1";
+
+mod replay;
+pub use replay::SuccessorReplay;
 
 fn fail(reason: impl ToString) -> CatalogError {
     CatalogError::Addition {
@@ -129,15 +136,67 @@ fn rewrite(ids: &mut [DefinitionId], replacements: &Replacements) -> bool {
     changed
 }
 
+// The trigger source is the baseline storage contract. Ironwood's trigger
+// projection and its separate interface family require their own migration.
+fn target_interface(
+    catalog: &ReleaseCatalog,
+    pair: &LayoutPair,
+) -> Result<(DefinitionId, Definition), CatalogError> {
+    let binding = catalog
+        .baseline
+        .bindings
+        .iter()
+        .find(|b| b.wire_id == pair.installed)
+        .ok_or_else(|| fail(format!("missing baseline binding {}", pair.installed)))?;
+    let Some(Definition::Interface(interface)) = catalog.definitions.get(&binding.interface) else {
+        return Err(fail("unrecognized source interface"));
+    };
+    let mut target = interface.clone();
+    target.wire_id = pair.successor.into();
+    target.payload = SchemaV1::Codec(format!("norito:{}@0.0.2", (pair.payload)()));
+    target.contract_statement = addition_digest(MODULE, &[b"interface", pair.successor.as_bytes()]);
+    Ok((binding.interface, Definition::Interface(target)))
+}
+
 // Replace affected owners, including handlers reached only by invocation.
 // Permissions, services, events, metering, code kind, call depth and effect
-// bounds are retained. No dependency on an old table may survive cutover.
+// bounds are retained. Reuse the exact projection when checking retirement.
+fn target_owner(
+    id: DefinitionId,
+    original: &ImplementationDescriptorV1,
+    storage: &Replacements,
+    interfaces: &Replacements,
+) -> Result<Option<Definition>, CatalogError> {
+    let mut owner = original.clone();
+    let mut changed = rewrite(&mut owner.reads, storage);
+    changed |= rewrite(&mut owner.writes, storage);
+    changed |= rewrite(&mut owner.scans, storage);
+    changed |= rewrite(&mut owner.invokes, interfaces);
+    if let EntrypointV1::Instructions(ids) = &mut owner.entrypoint {
+        changed |= rewrite(ids, interfaces);
+    }
+    if !changed {
+        return Ok(None);
+    }
+    if !matches!(original.code, ImplementationCodeV1::Native { .. }) {
+        return Err(fail(
+            "non-native owner needs a separately qualified replacement",
+        ));
+    }
+    owner.code = ImplementationCodeV1::Native {
+        module: format!("{MODULE}.owner.{}", hex::encode(id.0)),
+        reference_closure: addition_digest(MODULE, &[b"owner", &id.0]),
+    };
+    Ok(Some(Definition::Implementation(owner)))
+}
+
 fn cutover(
     catalog: &ReleaseCatalog,
     successor: &mut RootSelectionV1,
     storage: &Replacements,
     definitions: &mut Definitions,
     transitions: &mut Vec<Transition>,
+    effective_height: u64,
 ) -> Result<(), CatalogError> {
     let mut replacements = Replacements::new();
     let mut wires = BTreeMap::new();
@@ -147,11 +206,8 @@ fn cutover(
             .iter()
             .find(|binding| binding.wire_id == pair.installed)
             .ok_or_else(|| fail(format!("missing source binding {}", pair.installed)))?;
-        let Some(Definition::Interface(interface)) = catalog.definitions.get(&binding.interface)
-        else {
-            return Err(fail("unrecognized source interface"));
-        };
-        if interface.wire_id != pair.installed
+        let (source, target) = target_interface(catalog, pair)?;
+        if binding.interface != source
             || successor
                 .bindings
                 .iter()
@@ -159,12 +215,7 @@ fn cutover(
         {
             return Err(fail("unexpected instruction binding"));
         }
-        let mut target = interface.clone();
-        target.wire_id = pair.successor.into();
-        target.payload = SchemaV1::Codec(format!("norito:{}@0.0.2", (pair.payload)()));
-        target.contract_statement =
-            addition_digest(MODULE, &[b"interface", pair.successor.as_bytes()]);
-        let id = declare(definitions, Definition::Interface(target))?;
+        let id = declare(definitions, target)?;
         replacements.insert(binding.interface, id);
         wires.insert(pair.installed, pair.successor);
     }
@@ -172,45 +223,48 @@ fn cutover(
         let Some(Definition::Implementation(original)) = catalog.definitions.get(id) else {
             continue;
         };
-        let mut owner = original.clone();
-        let mut changed = rewrite(&mut owner.reads, storage);
-        changed |= rewrite(&mut owner.writes, storage);
-        changed |= rewrite(&mut owner.scans, storage);
-        changed |= rewrite(&mut owner.invokes, &replacements);
-        if let EntrypointV1::Instructions(ids) = &mut owner.entrypoint {
-            changed |= rewrite(ids, &replacements);
+        if let Some(owner) = target_owner(*id, original, storage, &replacements)? {
+            replacements.insert(*id, declare(definitions, owner)?);
         }
-        if !changed {
-            continue;
-        }
-        if !matches!(original.code, ImplementationCodeV1::Native { .. }) {
-            return Err(fail(
-                "non-native owner needs a separately qualified replacement",
-            ));
-        }
-        owner.code = ImplementationCodeV1::Native {
-            module: format!("{MODULE}.owner.{}", hex::encode(id.0)),
-            reference_closure: addition_digest(MODULE, &[b"owner", &id.0]),
-        };
-        replacements.insert(
-            *id,
-            declare(definitions, Definition::Implementation(owner))?,
-        );
     }
     for (&definition, &target) in &replacements {
-        if successor
-            .restrictions
-            .iter()
-            .any(|entry| entry.definition == definition)
-        {
-            return Err(fail("resolve predecessor restrictions before cutover"));
-        }
         transitions.push(Transition::Restrict {
             definition,
             restriction: RestrictionKindV1::Disabled,
         });
         transitions.push(Transition::Deactivate(definition));
         transitions.push(Transition::Activate(target));
+        if let Some(entry) = successor
+            .restrictions
+            .iter_mut()
+            .find(|r| r.definition == definition)
+        {
+            // The anonymous family closes both timed-OVN admission wires. A
+            // fresh wire must never reopen its creator or relax a stronger hold.
+            if !matches!(catalog.definitions.get(&definition), Some(Definition::Interface(old))
+                if TIMED_OVN_ADMISSION_WIRE_IDS.contains(&old.wire_id.as_str()))
+            {
+                return Err(fail("resolve predecessor restrictions before cutover"));
+            }
+            let restriction = match entry.restriction {
+                RestrictionV1::AdmissionClosed(h) if h <= effective_height => {
+                    RestrictionKindV1::AdmissionClosed
+                }
+                RestrictionV1::CompletionOnly(h) if h <= effective_height => {
+                    RestrictionKindV1::CompletionOnly
+                }
+                RestrictionV1::Disabled(h) if h <= effective_height => RestrictionKindV1::Disabled,
+                _ => return Err(fail("invalid timed-OVN predecessor restriction")),
+            };
+            transitions.push(Transition::Restrict {
+                definition: target,
+                restriction,
+            });
+            *entry = RestrictionEntryV1 {
+                definition: target,
+                restriction: restriction.at(effective_height),
+            };
+        }
     }
     rewrite(&mut successor.active, &replacements);
     for binding in &mut successor.bindings {
@@ -251,6 +305,8 @@ fn require_drained_obligations(world: &impl WorldReadOnly) -> Result<(), Catalog
 // A status tag is insufficient on a restored root. The kernel counts even an
 // empty final copy as one stage. It records cutover at a separate boundary
 // before the first drain stage, retaining the copy cursor and row count.
+// The block-start census visits each migration at most once per height.
+// Suspension can skip heights, so elapsed blocks give only an upper bound.
 fn require_progress(
     table: &Table,
     record: &MigrationRecordV1,
@@ -258,24 +314,43 @@ fn require_progress(
     restriction: Option<RestrictionV1>,
     effective_height: u64,
 ) -> Result<(), CatalogError> {
-    let ready = match (step, record.status, restriction) {
-        (MigrationStep::CutOver, MigrationStatusV1::Complete(at), None) => {
-            record.stages > 0 && record.started_at <= at && at < effective_height
+    let invalid = || fail(format!("{} is not ready for {step:?}", table.source));
+    let (fewest_copies, most_copies) = match (step, record.status, restriction) {
+        (MigrationStep::CutOver, MigrationStatusV1::Complete(at), None)
+            if record.stages > 0
+                && record.started_at <= at
+                && at < effective_height
+                && record.stages - 1 <= at - record.started_at =>
+        {
+            (record.stages, record.stages)
         }
         (
             MigrationStep::Retire,
             MigrationStatusV1::Drained(at),
             Some(RestrictionV1::CompletionOnly(cutover)),
-        ) => {
-            record.stages >= 2
-                && record.started_at < cutover
-                && cutover < at
-                && at < effective_height
+        ) if record.stages >= 2
+            && record.started_at < cutover
+            && cutover < at
+            && at < effective_height
+            && record.stages <= at - record.started_at =>
+        {
+            // Drains consume stages but never increase the copied-row count.
+            // At least one copy and one drain must fit on opposite sides of cutover.
+            (
+                record.stages.saturating_sub(at - cutover).max(1),
+                (record.stages - 1).min(cutover - record.started_at),
+            )
         }
-        _ => false,
+        _ => return Err(invalid()),
     };
-    if !ready {
-        return Err(fail(format!("{} is not ready for {step:?}", table.source)));
+    // Every nonfinal copy consumed a full stage and one lookahead. The last
+    // copy can be empty if intervening writes deleted that lookahead. Match
+    // the kernel's saturating row counter for this fixed-width program.
+    let width = u64::from(ROWS_PER_STAGE);
+    let minimum = (fewest_copies - 1).saturating_mul(width);
+    let maximum = most_copies.saturating_mul(width);
+    if !(minimum..=maximum).contains(&record.rows) {
+        return Err(invalid());
     }
     if record.cursor.is_empty() != (record.rows == 0) {
         return Err(fail(format!(
@@ -362,22 +437,12 @@ fn build<'records>(
     effective_height: u64,
     qualification: [u8; 32],
 ) -> Result<ChangeSetV1, CatalogError> {
-    current.check_closure(published)?;
-    // A signed publication may be valid in the abstract but outside this
-    // release's compiled family. Never silently leave such an owner behind.
-    if step != MigrationStep::Retire {
-        for id in &current.active {
-            if let Some(implementation @ Definition::Implementation(_)) = published.definition(id)
-                && catalog.definitions.get(id) != Some(implementation)
-            {
-                return Err(fail("unrecognized predecessor implementation"));
-            }
-        }
-    }
+    replay::check_selection(catalog, current, published, step, effective_height)?;
     let mut successor = current.clone();
     let mut definitions = Definitions::new();
     let mut storage = Replacements::new();
     let mut transitions = Vec::new();
+    let mut started_at = None;
     for table in TABLES {
         let (from, destination, program) =
             storage_program(catalog, current.services_profile, table)?;
@@ -419,6 +484,12 @@ fn build<'records>(
         }
         let progress = record(&migration);
         if let Some(progress) = progress {
+            if started_at
+                .replace(progress.started_at)
+                .is_some_and(|height| height != progress.started_at)
+            {
+                return Err(fail("migration cohort did not start together"));
+            }
             require_progress(
                 table,
                 progress,
@@ -469,6 +540,7 @@ fn build<'records>(
             &storage,
             &mut definitions,
             &mut transitions,
+            effective_height,
         )?;
     }
     successor.installed_storage.sort_unstable();
@@ -513,12 +585,13 @@ mod tests {
 
     #[test]
     fn retained_progress_requires_an_ordered_copy_cutover_and_drain() {
+        let counts = super::super::table("world.sccp_pending_counts").unwrap();
         let cut = |record: &MigrationRecordV1| {
-            require_progress(&TABLES[0], record, MigrationStep::CutOver, None, 4)
+            require_progress(counts, record, MigrationStep::CutOver, None, 4)
         };
         let retire = |record: &MigrationRecordV1, cutover| {
             require_progress(
-                &TABLES[0],
+                counts,
                 record,
                 MigrationStep::Retire,
                 Some(RestrictionV1::CompletionOnly(cutover)),
@@ -530,6 +603,22 @@ mod tests {
         assert!(cut(&record).is_err());
         record.stages = 1;
         cut(&record).unwrap();
+        record.stages = 2;
+        assert!(cut(&record).is_err());
+        record.cursor = norito::codec::encode_bare_with_layout(
+            &(iroha_data_model::bridge::SccpNetworkV1::TonTestnet, 2_u32),
+            norito::core::WireLayout::Compact,
+        )
+        .unwrap();
+        record.rows = 2;
+        cut(&record).unwrap();
+        for stages in [3, u64::MAX] {
+            record.stages = stages;
+            assert!(cut(&record).is_err());
+        }
+        record.stages = 1;
+        record.status = MigrationStatusV1::Complete(2);
+        cut(&record).unwrap();
         for at in [1, 4, 5] {
             record.status = MigrationStatusV1::Complete(at);
             assert!(cut(&record).is_err());
@@ -538,6 +627,13 @@ mod tests {
         assert!(retire(&record, 4).is_err());
         record.stages = 2;
         retire(&record, 4).unwrap();
+        record.stages = 3;
+        retire(&record, 4).unwrap();
+        for stages in [4, u64::MAX] {
+            record.stages = stages;
+            assert!(retire(&record, 4).is_err());
+        }
+        record.stages = 2;
         for cutover in [1, 2, 5, 6] {
             assert!(retire(&record, cutover).is_err());
         }
@@ -553,14 +649,56 @@ mod tests {
     }
 
     #[test]
+    fn copy_row_bounds_exclude_drain_stages_and_allow_a_deleted_lookahead() {
+        let counts = super::super::table("world.sccp_pending_counts").unwrap();
+        let mut record = MigrationRecordV1::started(2);
+        record.cursor = norito::codec::encode_bare_with_layout(
+            &(iroha_data_model::bridge::SccpNetworkV1::TonTestnet, 7_u32),
+            norito::core::WireLayout::Compact,
+        )
+        .unwrap();
+        record.stages = 2;
+        for rows in [1, 2, 3, 4, 5, 6, u64::MAX] {
+            record.rows = rows;
+            record.status = MigrationStatusV1::Complete(3);
+            assert_eq!(
+                require_progress(counts, &record, MigrationStep::CutOver, None, 4).is_ok(),
+                (2..=4).contains(&rows)
+            );
+            record.status = MigrationStatusV1::Drained(6);
+            record.stages = 4;
+            let retired = |at| {
+                require_progress(
+                    counts,
+                    &record,
+                    MigrationStep::Retire,
+                    Some(RestrictionV1::CompletionOnly(at)),
+                    7,
+                )
+                .is_ok()
+            };
+            // Four stages across heights 2..=6. The cutover height is not a stage.
+            assert_eq!(retired(3), rows <= 2);
+            assert_eq!(retired(4), (2..=4).contains(&rows));
+            assert_eq!(retired(5), (4..=6).contains(&rows));
+            record.stages = 2;
+        }
+        record.status = MigrationStatusV1::Complete(u64::MAX - 1);
+        record.stages = u64::MAX - 2;
+        record.rows = u64::MAX;
+        require_progress(counts, &record, MigrationStep::CutOver, None, u64::MAX).unwrap();
+        record.rows -= 1;
+        assert!(require_progress(counts, &record, MigrationStep::CutOver, None, u64::MAX).is_err());
+    }
+
+    #[test]
     fn transition_checks_the_cursor_under_the_installed_key_codec() {
         use iroha_data_model::bridge::SccpNetworkV1;
         use norito::core::WireLayout;
 
         let counts = super::super::table("world.sccp_pending_counts").unwrap();
         let cursor = |network| {
-            norito::codec::encode_bare_with_layout(&(network, 1_u32), WireLayout::Compact)
-                .unwrap()
+            norito::codec::encode_bare_with_layout(&(network, 1_u32), WireLayout::Compact).unwrap()
         };
         let mut record = MigrationRecordV1::started(2);
         record.stages = 1;
@@ -627,6 +765,7 @@ mod tests {
         let copying = applied.selection;
         assert_eq!(before.bindings, copying.bindings);
         known.extend(applied.published);
+        assert!(SuccessorReplay::bind(&copying, &known, network, 3).is_err());
         let skip = copying
             .active
             .iter()
@@ -642,6 +781,14 @@ mod tests {
             status: MigrationStatusV1::Faulted(3),
             ..complete.clone()
         };
+        let late_start = MigrationRecordV1 {
+            started_at: 3,
+            ..complete.clone()
+        };
+        assert!(matches!(
+            build(catalog, &copying, &known, |id| Some(if *id == skip { &late_start } else { &complete }), network, MigrationStep::CutOver, 4, [4;32]),
+            Err(CatalogError::Addition { reason, .. }) if reason.contains("did not start together")
+        ));
         let ready = |_: &DefinitionId| Some(&complete);
         let try_cut = |current: &RootSelectionV1| {
             build(
@@ -660,7 +807,11 @@ mod tests {
                 catalog,
                 &copying,
                 &known,
-                |id| if *id == skip { Some(&faulted) } else { ready(id) },
+                |id| if *id == skip {
+                    Some(&faulted)
+                } else {
+                    ready(id)
+                },
                 network,
                 MigrationStep::CutOver,
                 4,
@@ -692,6 +843,24 @@ mod tests {
         let applied = change.apply(&copying, &known).unwrap();
         known.extend(applied.published);
         let cut = applied.selection;
+        assert!(SuccessorReplay::bind(&cut, &known, network, 3).is_err());
+        let mut split = cut.clone();
+        split
+            .restrictions
+            .iter_mut()
+            .find(|r| r.definition == skip)
+            .unwrap()
+            .restriction = RestrictionV1::CompletionOnly(3);
+        assert!(SuccessorReplay::bind(&split, &known, network, 4).is_err());
+        let mut changed = known.clone();
+        let Definition::Implementation(modified) =
+            changed.get_mut(&cut.bindings[0].implementation).unwrap()
+        else {
+            panic!("selected implementation");
+        };
+        modified.limits.max_effects ^= 1;
+        cut.check_closure(&changed).unwrap();
+        assert!(SuccessorReplay::bind(&cut, &changed, network, 4).is_err());
         assert_eq!(before.bindings.len(), cut.bindings.len());
         for pair in LAYOUTS {
             let old = before
@@ -766,6 +935,9 @@ mod tests {
         )
         .unwrap();
         let retired = end.apply(&cut, &known).unwrap().selection;
+        for (selection, height) in [(&cut, 4), (&retired, 6)] {
+            check_successor_replay(selection, &known, height);
+        }
         assert_eq!(
             before.installed_storage.len(),
             retired.installed_storage.len()
@@ -782,6 +954,240 @@ mod tests {
                 .iter()
                 .all(|(id, d)| known.get(id) == Some(d))
         );
+    }
+
+    fn check_successor_replay(selection: &RootSelectionV1, known: &Definitions, height: u64) {
+        use crate::{
+            execution_attempt::ExecutionAttemptError::{Deferred, Rejected},
+            runtime::layout_upgrade::{MigrationError, Row},
+        };
+        use iroha_data_model::{
+            bridge::SccpNetworkV1,
+            isi::{layout_successors::Successor, sccp::RecordSccpMessage},
+        };
+        use norito::{codec::encode_bare_with_layout, core::WireLayout};
+
+        let replay = SuccessorReplay::bind(selection, known, network(), height).unwrap();
+        let wire = RecordSccpMessage::SUCCESSOR_ID;
+        let binding = selection
+            .bindings
+            .iter()
+            .find(|b| b.wire_id == wire)
+            .unwrap();
+        let payload = norito::encode_canonical(&RecordSccpMessage {
+            network: SccpNetworkV1::TonTestnetKusd,
+            expected_revision: 1,
+            amount: 1_u32.into(),
+            recipient: vec![7; 32],
+        })
+        .unwrap();
+        let inspect = |interface, owner, id: &str, frame: &[u8]| {
+            replay.check_instruction(interface, owner, id, frame)
+        };
+        let (i, owner) = (binding.interface, binding.implementation);
+        inspect(i, owner, wire, &payload).unwrap();
+        let limits = norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX);
+        assert!(matches!(
+            norito::with_decode_limits_scope(limits, || inspect(i, owner, wire, &payload)),
+            Err(Deferred(_))
+        ));
+        assert!(matches!(
+            inspect(i, owner, wire, &payload[1..]),
+            Err(Rejected(_))
+        ));
+        assert!(matches!(inspect(i, i, wire, &payload), Err(Rejected(_))));
+        assert!(matches!(
+            inspect(owner, owner, wire, &payload),
+            Err(Rejected(_))
+        ));
+        assert!(matches!(
+            inspect(
+                i,
+                owner,
+                "iroha.instruction.v1::sccp::RecordSccpMessage",
+                &payload
+            ),
+            Err(Rejected(_))
+        ));
+
+        let catalog = release_catalog().unwrap();
+        let table = super::super::table("world.sccp_pending_counts").unwrap();
+        let (from, target, _) =
+            storage_program(catalog, selection.services_profile, table).unwrap();
+        let to = target.id().unwrap();
+        let key = encode_bare_with_layout(&(SccpNetworkV1::TonTestnet, 1_u32), WireLayout::Compact)
+            .unwrap();
+        let value = encode_bare_with_layout(&(1_u64, 2_u64), WireLayout::Compact).unwrap();
+        let row = Row {
+            key: &key,
+            value: &value,
+        };
+        replay.check_migrated_row(from, row, to, row).unwrap();
+        let last_key =
+            encode_bare_with_layout(&(SccpNetworkV1::TonTestnet, 256_u32), WireLayout::Compact)
+                .unwrap();
+        let last = Row {
+            key: &last_key,
+            ..row
+        };
+        let rows = [row, last];
+        replay.check_migrated_table(from, [], to, []).unwrap();
+        replay.check_migrated_table(from, rows, to, rows).unwrap();
+        for bad in [[last, row], [row, row]] {
+            assert_eq!(
+                replay.check_migrated_table(from, bad, to, bad),
+                Err(MigrationError::InvalidOrder)
+            );
+        }
+        assert_eq!(
+            replay.check_migrated_table(from, rows, to, [row]),
+            Err(MigrationError::InvalidTarget)
+        );
+        assert_eq!(
+            replay.check_migrated_table(from, [row], to, rows),
+            Err(MigrationError::InvalidTarget)
+        );
+        for (a, b) in [(to, to), (from, from), (to, from)] {
+            assert_eq!(
+                replay.check_migrated_table(a, [], b, []),
+                Err(MigrationError::UnknownTable)
+            );
+            assert_eq!(
+                replay.check_migrated_row(a, row, b, row),
+                Err(MigrationError::UnknownTable)
+            );
+        }
+        for altered in [
+            Row {
+                key: &key[1..],
+                ..row
+            },
+            Row {
+                value: &value[1..],
+                ..row
+            },
+        ] {
+            assert_eq!(
+                replay.check_migrated_row(from, row, to, altered),
+                Err(MigrationError::InvalidTarget)
+            );
+        }
+    }
+
+    #[test]
+    fn governed_cutover_keeps_timed_ovn_closed_after_anonymous_activation() {
+        use crate::runtime::{blocking_restriction, catalog::additions};
+        let catalog = release_catalog().unwrap();
+        let mut known = catalog.definitions.clone();
+        let network = network();
+        let mut current = catalog.baseline.clone();
+        for (height, addition) in [
+            (1, additions::PARLIAMENT_ANONYMOUS),
+            (2, additions::RUNTIME_LIFECYCLE),
+        ] {
+            let activated = catalog
+                .activation(addition.module, &current, &known, network, height, [1; 32])
+                .unwrap()
+                .apply(&current, &known)
+                .unwrap();
+            known.extend(activated.published);
+            current = activated.selection;
+        }
+        let start = build(
+            catalog,
+            &current,
+            &known,
+            |_| None,
+            network,
+            MigrationStep::Start,
+            3,
+            [2; 32],
+        )
+        .unwrap();
+        let applied = start.apply(&current, &known).unwrap();
+        known.extend(applied.published);
+        let copying = applied.selection;
+        let complete = MigrationRecordV1 {
+            status: MigrationStatusV1::Complete(3),
+            stages: 1,
+            ..MigrationRecordV1::started(3)
+        };
+        let pair = LAYOUTS
+            .iter()
+            .find(|p| TIMED_OVN_ADMISSION_WIRE_IDS.contains(&p.installed))
+            .unwrap();
+        let creator = copying
+            .bindings
+            .iter()
+            .find(|b| b.wire_id == pair.installed)
+            .unwrap()
+            .interface;
+        let submit = copying
+            .bindings
+            .iter()
+            .find(|b| b.wire_id == TIMED_OVN_ADMISSION_WIRE_IDS[1])
+            .unwrap()
+            .interface;
+        let mut bad = known.clone();
+        let Definition::Interface(contract) = bad.get_mut(&creator).unwrap() else {
+            panic!("installed interface");
+        };
+        contract.contract_statement[0] ^= 1;
+        copying.check_closure(&bad).unwrap();
+        let cut = |root: &RootSelectionV1, published: &Definitions| {
+            build(
+                catalog,
+                root,
+                published,
+                |_| Some(&complete),
+                network,
+                MigrationStep::CutOver,
+                4,
+                [3; 32],
+            )
+        };
+        assert!(cut(&copying, &bad).is_err());
+        for removed in [creator, submit] {
+            let mut open = copying.clone();
+            open.restrictions.retain(|r| r.definition != removed);
+            assert!(cut(&open, &known).is_err());
+        }
+        for kind in [
+            RestrictionKindV1::AdmissionClosed,
+            RestrictionKindV1::CompletionOnly,
+            RestrictionKindV1::Disabled,
+        ] {
+            let mut predecessor = copying.clone();
+            predecessor
+                .restrictions
+                .iter_mut()
+                .find(|r| r.definition == creator)
+                .unwrap()
+                .restriction = kind.at(1);
+            let applied = cut(&predecessor, &known)
+                .unwrap()
+                .apply(&predecessor, &known)
+                .unwrap();
+            let next = applied.selection;
+            let successor = next
+                .bindings
+                .iter()
+                .find(|b| b.wire_id == pair.successor)
+                .unwrap();
+            assert_eq!(
+                blocking_restriction(&next, &successor.interface, 4),
+                Some(kind.at(4))
+            );
+            assert_eq!(
+                blocking_restriction(&next, &submit, 4),
+                blocking_restriction(&copying, &submit, 3)
+            );
+            assert!(next.active.binary_search(&creator).is_err());
+            let mut published = known.clone();
+            published.extend(applied.published);
+            SuccessorReplay::bind(&next, &published, network, 4).unwrap();
+            assert!(catalog.unsupported(&next).is_some());
+        }
     }
 
     #[test]

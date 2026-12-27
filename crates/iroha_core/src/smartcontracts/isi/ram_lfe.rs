@@ -1142,13 +1142,9 @@ mod current_hkdf_execution_tests {
             normalized_input: b"native-hkdf-component-input".to_vec(),
             associated_data: norito::encode_canonical(&program).unwrap(),
         };
-        let evaluated = iroha_crypto::evaluate_commitment_with_hidden_program(
-            secret.as_ref(),
-            &policy.commitment,
-            &request,
-            None,
-        )
-        .unwrap();
+        let evaluated =
+            iroha_crypto::evaluate_commitment(secret.as_ref(), &policy.commitment, &request)
+                .unwrap();
         let output = iroha_crypto::ram_lfe_output_hash(evaluated.opaque_id.as_ref());
         let (program_digest, parameter_digest, evaluation_key_digest) =
             iroha_data_model::identifier::hkdf_identifier_execution_metadata_v1(&policy.commitment)

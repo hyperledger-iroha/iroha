@@ -22,6 +22,11 @@ else:
     from parliament_ballot_envelope_accounting import PROOF
 
 
+# Index of the fixed-width digest in AuthenticatedBallotContextV1.
+# derive_checked compares these in order before computing the scope.
+DIGEST_FIELDS = {"body_digest": 2, "list_digest": 3, "policy_hash": 8}
+
+
 def semantic_cases(original: probe.Case) -> tuple[probe.Case, ...]:
     """Derive single-field refusals independently of heap limits and journals."""
     envelope, context = original.envelope, original.context
@@ -38,18 +43,22 @@ def semantic_cases(original: probe.Case) -> tuple[probe.Case, ...]:
     ballot = wire.split(record)
     fields = wire.split(context[wire.HEADER:])
     if (len(network) != 32 or len(ballot) != 7 or len(ballot[4]) != 64 or len(ballot[6]) != PROOF or len(fields) != 9
-            or len(fields[3]) != 64 or encode(network, ballot) != envelope
+            or any(len(fields[i]) != 64 for i in DIGEST_FIELDS.values()) or encode(network, ballot) != envelope
             or wire.frame("AuthenticatedBallotContextV1", wire.join(fields)) != context):
         raise ValueError("expected canonical V1 framing")
     # A new checksum on each frame lets the worker reach the semantic check.
     wrong_profile = ballot.copy()
     wrong_profile[4] = change(ballot[4])
-    fields[3] = change(fields[3])  # derived list digest
-    wrong_context = wire.frame("AuthenticatedBallotContextV1", wire.join(fields))
+    mismatches = []
+    for name, index in DIGEST_FIELDS.items():
+        modified = fields.copy()
+        modified[index] = change(fields[index])
+        wrong = wire.frame("AuthenticatedBallotContextV1", wire.join(modified))
+        mismatches.append(probe.Case(f"bad_{name}", envelope, wrong, (), 4, "worker_error", "context_check"))
     return (
         probe.Case("other_network", encode(change(network), ballot), context, (), 1, "rejected", "envelope_network"),
         probe.Case("other_profile", encode(network, wrong_profile), context, (), 1, "rejected", "envelope_profile"),
-        probe.Case("bad_list_digest", envelope, wrong_context, (), 4, "worker_error", "context_check"),
+        *mismatches,
         # The exact-length type must refuse before stamp verification. Rebuild
         # all enclosing lengths and the checksum so only the field is invalid.
         *(probe.Case(name, encode(network, [*ballot[:6], proof]), context, (), 1, "rejected", "envelope_decode")

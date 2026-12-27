@@ -1045,6 +1045,52 @@ fn fee_quote_and_execution_bill_the_same_bytes_for_single_key_and_multisig_trans
 }
 
 #[test]
+fn transfer_controller_quote_charges_only_the_live_authority_write() {
+    use iroha_data_model::account::AccountController;
+
+    let (mut world, nexus, _, _) = multi_component_fee_quote_fixture();
+    let signer = checked_keypair_with_algorithm(Algorithm::Ed25519);
+    let controller = AccountController::single(signer.public_key().clone());
+    let authority = controller.account_id().unwrap();
+    let network = executor_test_network_id(b"transfer-controller-quote");
+    let rows = [InstructionBox::from(Transfer::asset_quantity(
+        AssetId::new(nexus.fees.fee_asset_id, authority.clone()),
+        1_u32,
+        BOB_ID.clone(),
+    ))];
+    let transaction = TransactionBuilder::new(
+        network,
+        authority.clone(),
+        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+    )
+    .with_instructions(rows.clone())
+    .sign(signer.private_key());
+    let input = ExecutionFeeInput::new(&transaction);
+    let write = crate::gas::account_controller_record_gas(&controller);
+    assert!(write > 0);
+    for expected in [write, 0] {
+        let view = world.view();
+        assert_eq!(
+            controller_record::simulate_for_testing(&view, &authority, 0, network, &rows),
+            (0, 0),
+        );
+        for subject in [
+            FeeQuoteSubject::Signed(&transaction),
+            FeeQuoteSubject::Execution(&input),
+        ] {
+            assert_eq!(
+                controller_record::quoted_controller_record_gas(&view, subject, 0).unwrap(),
+                expected,
+            );
+        }
+        drop(view);
+        if expected == write {
+            world.record_account_controllers_for_tests([controller.clone()]);
+        }
+    }
+}
+
+#[test]
 fn transfer_quote_reuses_its_own_measurement_and_keeps_bounded_charges() {
     let signer = checked_keypair_with_algorithm(Algorithm::Ed25519);
     let authority = AccountId::new(signer.public_key().clone());

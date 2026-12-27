@@ -123,18 +123,61 @@ impl Lane {
         }
     }
 
-    const fn whitening_seed(self) -> u32 {
-        match self {
-            Self::D => 0x444F_5453,                             // "DOTS"
-            Self::Field(sector) => 0x5045_5430 + sector as u32, // "PET0" … "PET3"
+    fn codec(self) -> LaneCodec {
+        LaneCodec {
+            word_len: self.word_len(),
+            parity: self.parity_len(),
+            seed: match self {
+                Self::D => 0x444F_5453,                             // "DOTS"
+                Self::Field(sector) => 0x5045_5430 + sector as u32, // "PET0" … "PET3"
+            },
         }
     }
 
     /// The fixed whitening sequence of the lane.
     #[must_use]
     pub fn whitening(self) -> Vec<u8> {
-        let mut rng = Xorshift32::new(self.whitening_seed());
-        (0..self.word_len()).map(|_| rng.next_byte()).collect()
+        self.codec().masks().collect()
+    }
+}
+
+/// The common transmitted word format for base, turn and kana lanes.
+pub(crate) struct LaneCodec {
+    pub word_len: usize,
+    pub parity: usize,
+    pub seed: u32,
+}
+
+impl LaneCodec {
+    pub(crate) fn masks(&self) -> impl Iterator<Item = u8> {
+        let mut rng = Xorshift32::new(self.seed);
+        (0..self.word_len).map(move |_| rng.next_byte())
+    }
+
+    pub(crate) fn encode(&self, data: &[u8]) -> Vec<u8> {
+        let mut word = ReedSolomon::new(self.parity).encode(data);
+        for (byte, mask) in word.iter_mut().zip(self.masks()) {
+            *byte ^= mask;
+        }
+        word
+    }
+
+    pub(crate) fn decode(
+        &self,
+        transmitted: &[u8],
+        erasures: &[usize],
+    ) -> Result<(Vec<u8>, usize), RsError> {
+        if transmitted.len() != self.word_len {
+            return Err(RsError::InvalidShape);
+        }
+        let mut word: Vec<_> = transmitted
+            .iter()
+            .zip(self.masks())
+            .map(|(byte, mask)| byte ^ mask)
+            .collect();
+        let corrected = ReedSolomon::new(self.parity).decode(&mut word, erasures)?;
+        word.truncate(self.word_len - self.parity);
+        Ok((word, corrected))
     }
 }
 
@@ -145,11 +188,7 @@ impl Lane {
 #[must_use]
 pub fn encode_lane(lane: Lane, data: &[u8]) -> Vec<u8> {
     assert_eq!(data.len(), lane.data_len(), "lane data length mismatch");
-    let mut word = ReedSolomon::new(lane.parity_len()).encode(data);
-    for (byte, mask) in word.iter_mut().zip(lane.whitening()) {
-        *byte ^= mask;
-    }
-    word
+    lane.codec().encode(data)
 }
 
 /// Decodes a transmitted codeword, returning the lane data bytes.
@@ -172,17 +211,7 @@ pub fn decode_lane_counted(
     transmitted: &[u8],
     erasures: &[usize],
 ) -> Result<(Vec<u8>, usize), RsError> {
-    if transmitted.len() != lane.word_len() {
-        return Err(RsError::InvalidShape);
-    }
-    let mut word: Vec<u8> = transmitted
-        .iter()
-        .zip(lane.whitening())
-        .map(|(byte, mask)| byte ^ mask)
-        .collect();
-    let corrected = ReedSolomon::new(lane.parity_len()).decode(&mut word, erasures)?;
-    word.truncate(lane.data_len());
-    Ok((word, corrected))
+    lane.codec().decode(transmitted, erasures)
 }
 
 /// Every cell of one frame: what a renderer draws and a decoder samples.

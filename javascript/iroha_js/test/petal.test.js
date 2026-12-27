@@ -1662,9 +1662,14 @@ test("cached vector marks keep the original turn and never share custom colours"
   const turned = petalDrawList(cells);
   assert.equal(turned.dots[0], first.dots[0]);
   assert.equal(turned.petals[0].angle - first.petals[0].angle, turnAngle(1));
-  const custom = petalDrawList(cells, { palette: { pink: [22, 33, 44] } });
+  const pink = [22, 33, 44];
+  const custom = petalDrawList(cells, { palette: { pink, light: null } });
+  pink[0] = 0;
+  assert.deepEqual(custom.palette, { ...PETAL_PALETTE, pink: [22, 33, 44] });
+  assert.ok(Object.isFrozen(custom.palette) && Object.values(custom.palette).every(Object.isFrozen));
   assert.deepEqual(custom.dots[0].fill, [22, 33, 44]);
   assert.equal(petalDrawList(cells).dots[0].fill, PETAL_PALETTE.pink);
+  assert.throws(() => petalDrawList(cells, { palette: { ink: [0, 0, 256] } }), /palette\.ink/);
 });
 
 test("the draw list reproduces the software renderer's geometry", () => {
@@ -1685,6 +1690,7 @@ test("the draw list reproduces the software renderer's geometry", () => {
   assert.deepEqual([list.backdrop.x, list.backdrop.y, list.backdrop.r], [512, 512, 390]);
   assert.deepEqual(list.petal, { halfLength: 6, halfWidth: 3.73, notchRadius: 1.12, notchDistance: 6.24 });
   for (const finder of list.finders) {
+    assert.ok(Object.isFrozen(finder.petals) && finder.petals.every(Object.isFrozen));
     assert.equal(finder.core.r, 12);
     assert.equal(finder.petals.length, 5);
     assert.equal(finder.notches.length, 5);

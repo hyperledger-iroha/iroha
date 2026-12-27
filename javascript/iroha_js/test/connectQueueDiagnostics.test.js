@@ -71,15 +71,20 @@ test("connect queue root resolves config before env and gates env usage", () => 
     const defaultRoot = path.join(os.homedir(), ".iroha", "connect");
     assert.equal(defaultConnectQueueRoot(), path.resolve(defaultRoot));
 
-    const configRoot = path.join(os.tmpdir(), "iroha-js-config-root");
-    const resolvedFromConfig = defaultConnectQueueRoot({
-      connectConfig: { connect: { queue: { root: configRoot } } },
-    });
-    assert.equal(resolvedFromConfig, path.resolve(configRoot));
-
     const envRoot = path.resolve(process.env.IROHA_CONNECT_QUEUE_ROOT);
-    const withEnvAllowed = defaultConnectQueueRoot({ allowEnvOverride: true });
-    assert.equal(withEnvAllowed, envRoot);
+    const configRoot = path.join(os.tmpdir(), "iroha-js-config-root");
+    const connectConfig = { connect: { queue: { root: configRoot } } };
+    assert.equal(defaultConnectQueueRoot({ connectConfig }), path.resolve(configRoot));
+    for (const [options, expected] of [
+      [{}, envRoot],
+      [{ connectConfig }, configRoot],
+      [{ connectConfig, rootDir: "explicit" }, "explicit"],
+      [{ connectConfig: "  configured  " }, "configured"],
+      [{ connectConfig: { connectQueueRoot: "  configured  " } }, "  configured  "],
+      [{ connectConfig: { connect_queue_root: "  " } }, envRoot],
+    ]) {
+      assert.equal(defaultConnectQueueRoot({ ...options, allowEnvOverride: true }), path.resolve(expected));
+    }
 
     process.env.NODE_ENV = "test";
     const withTestEnv = defaultConnectQueueRoot();
@@ -87,13 +92,14 @@ test("connect queue root resolves config before env and gates env usage", () => 
     const testEnvAllowed = defaultConnectQueueRoot({ allowEnvOverride: true });
     assert.equal(testEnvAllowed, envRoot);
 
-    const sessionDir = deriveConnectSessionDirectory({
-      sid: "AQIDBA",
-      connectConfig: { connect: { queue: { root: configRoot } } },
-    });
+    const sessionDir = deriveConnectSessionDirectory({ sid: "AQIDBA", connectConfig });
     assert.ok(sessionDir.startsWith(path.resolve(configRoot)));
   } finally {
-    process.env.IROHA_CONNECT_QUEUE_ROOT = originalEnvRoot;
+    if (originalEnvRoot === undefined) {
+      delete process.env.IROHA_CONNECT_QUEUE_ROOT;
+    } else {
+      process.env.IROHA_CONNECT_QUEUE_ROOT = originalEnvRoot;
+    }
     if (originalNodeEnv === undefined) {
       delete process.env.NODE_ENV;
     } else {
@@ -194,7 +200,9 @@ test("in-place and asynchronous snapshot updates commit complete records in invo
     const options = { rootDir };
     const sid = Uint8Array.of(1, 2, 3);
     const first = updateConnectQueueSnapshot(sid, (draft) => {
+      assert.deepEqual(draft.app_to_wallet, draft.wallet_to_app);
       draft.app_to_wallet.depth = 5;
+      assert.equal(draft.wallet_to_app.depth, 0);
     }, options);
     sid.fill(0);
     const next = updateConnectQueueSnapshot("AQID", async (draft) => {

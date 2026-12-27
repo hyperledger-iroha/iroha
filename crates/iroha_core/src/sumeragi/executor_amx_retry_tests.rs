@@ -865,7 +865,9 @@ fn rejected_amx_worker_occurrence_retains_source_prefix_and_replays_before_later
 }
 
 fn original_quantity_layout(frame: &[u8]) -> usize {
-    use iroha_data_model::{account::AccountId, asset::AssetId};
+    use iroha_data_model::{
+        account::AccountId, asset::AssetId, validation_fee::RetailFeeAssessmentV1,
+    };
     use iroha_primitives::numeric::{Quantity, QuantityDecodePlan};
     use norito::core as codec;
     let view = codec::from_bytes_view(frame).unwrap();
@@ -874,6 +876,9 @@ fn original_quantity_layout(frame: &[u8]) -> usize {
         let mut offset = 0;
         let _source = codec::framed_field::<AssetId>(view.as_bytes(), &mut offset).unwrap();
         let _receiver = codec::framed_field::<AccountId>(view.as_bytes(), &mut offset).unwrap();
+        let _assessment =
+            codec::framed_field::<Option<RetailFeeAssessmentV1>>(view.as_bytes(), &mut offset)
+                .unwrap();
         codec::framed_field::<Quantity>(view.as_bytes(), &mut offset)
             .unwrap()
             .with_payload(|bytes| {

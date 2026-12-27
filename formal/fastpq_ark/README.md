@@ -27,9 +27,14 @@ The [main project](../lean/README.md#fastpq-security-reductions) uses Lean 4.30.
 | `circuit` | For observers with finite classical control, `Observer.Source` and `Observer.Verified` supply the sample layouts, program and checks on register wiring. Lean derives the adaptive bound for this program. [ObserverRouting](../lean/Fastpq/Security/ObserverRouting.lean) constructs the intermediate wiring from the encodings at each operation and at measurement. |
 
 The check prints theorem types and audits their axioms. It exports 59
-theorems from the combined project. Four standard-library exports cover
+theorems from the combined project. Six standard-library exports cover
 four trace results, five measurement results, seventeen decision and
-reporting results and six wiring results. [check_export.py](check_export.py)
+reporting results, six wiring results, 70 results for register execution,
+resource accounting, statement binding and coherent observers, and eight
+results for ordered debits, refusals and frame admission.
+A final [combined export](CompiledBounds.lean) proves the classical and
+quantum bounds using the returned decision, and the adaptive bound for
+coherent circuits with a measured history. [check_export.py](check_export.py)
 checks each name component and permits only `propext`, `Classical.choice`
 and `Quot.sound`. For each export, `leanchecker --from-export` replays
 the proofs and their dependencies in a fresh kernel.
@@ -69,14 +74,20 @@ The [source checks](../lean/README.md#fastpq-and-native-amx-safety-and-liveness)
 compare the transcript, array layout, Merkle traversal, fold walk,
 payloads, frames, masks, query composition and verifier policy. The
 [MIR comparison](../../scripts/formal/fastpq_verifier_mir.py) checks the
-default library's normal control flow. The checks rely on the translators,
-Rust name resolution, library behavior, the context and public statement
-mapping, host resource accounting and the compiler. Lean has no general
-semantics for the generated native instructions in this project.
+default library's normal control flow. [MirTranslation](../lean/Fastpq/Security/MirTranslation.lean)
+proves the lowering from projected registers to branch trees.
+[Implementation](../lean/Fastpq/Security/Implementation.lean) uses one
+source for both the absorbed label and public inputs. Its decoder derives
+the resource demand from the typed vectors and the available budgets.
+The link from compiler output to the projected registers relies on
+the extractor. Library behavior outside the modeled operations, the
+target's data layout and native code generation are also trusted.
 
-[ObserverCompiler](../lean/Fastpq/Security/ObserverCompiler.lean) covers
-reversible operations on computational basis states. The broader coherent
-model still requires a circuit realization. Rust sends a work report
-or rejection to a process observer. That callback is separate from
-the experiment's adversary. The probability bounds use ideal oracles
+[CoherentPrivacy](../lean/Fastpq/Security/CoherentPrivacy.lean) takes
+finite real matrices, sample layouts and local column and label checks.
+It derives the transition laws for the measured histories and allows
+interference within each request. [ObserverCompiler](../lean/Fastpq/Security/ObserverCompiler.lean)
+specializes to reversible operations on basis states. The Rust process
+observer receives a work report or rejection. The circuit belongs to
+the privacy experiment. The probability bounds use ideal oracles
 and independent uniform input words.

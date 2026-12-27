@@ -563,27 +563,28 @@ const SCCP_HTTP_READ_ROUTES_V1: [AppReadHttpRoute; 3] = [
     },
 ];
 fn app_routed_read_http_endpoint(route_id: &str) -> Option<AppReadHttpRoute> {
-    if let Some(entry) = SCCP_HTTP_READ_ROUTES_V1
-        .iter()
-        .copied()
-        .find(|entry| entry.route.stable_route_id() == route_id)
-    {
-        return Some(entry);
-    }
-    #[cfg(feature = "app_api")]
-    {
-        APP_ROUTED_READ_HTTP_ENDPOINTS_V1
-            .iter()
-            .map(|entry| AppReadHttpRoute {
-                endpoint: AppReadHttpIdentity::Routed(entry.endpoint),
-                route: entry.route,
-                decoder: entry.decoder,
-            })
-            .chain(APP_LOCAL_COLLECTION_HTTP_ROUTES_V1.iter().copied())
-            .find(|entry| entry.route.stable_route_id() == route_id)
-    }
-    #[cfg(not(feature = "app_api"))]
-    None
+    // Non-routed requests go through this admission layer too. Index the
+    // closed route tables once instead of scanning all descriptors on a miss.
+    static ROUTES: std::sync::LazyLock<std::collections::HashMap<&'static str, AppReadHttpRoute>> =
+        std::sync::LazyLock::new(|| {
+            let routes = SCCP_HTTP_READ_ROUTES_V1.into_iter();
+            #[cfg(feature = "app_api")]
+            let routes = routes
+                .chain(
+                    APP_ROUTED_READ_HTTP_ENDPOINTS_V1
+                        .iter()
+                        .map(|entry| AppReadHttpRoute {
+                            endpoint: AppReadHttpIdentity::Routed(entry.endpoint),
+                            route: entry.route,
+                            decoder: entry.decoder,
+                        }),
+                )
+                .chain(APP_LOCAL_COLLECTION_HTTP_ROUTES_V1);
+            routes
+                .map(|entry| (entry.route.stable_route_id(), entry))
+                .collect()
+        });
+    ROUTES.get(route_id).copied()
 }
 async fn enforce_app_routed_read_http_admission(
     State(app): State<SharedAppState>,

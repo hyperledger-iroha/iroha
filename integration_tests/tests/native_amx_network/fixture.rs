@@ -807,26 +807,25 @@ impl Root {
         deadline: tokio::time::Instant,
     ) -> Result<()> {
         let peer = &self.network.validators()[0];
-        tokio::time::timeout_at(deadline, async {
-            peer.shutdown().await;
+        restart_service_until(
+            self.index,
+            deadline,
+            peer.shutdown(),
             // Spawn completion is not HTTP readiness. With no genesis argument,
             // this existing owner requires ServerStarted for the current run;
             // its Kura bootstrap fallback cannot authorize a restart.
-            peer.start_checked(
-                self.network
-                    .config_layers_for_peer(peer)
-                    .chain(with_relay.then_some(Cow::Borrowed(&self.relay_layer))),
-                None,
-            )
-            .await
-        })
+            async {
+                peer.start_checked(
+                    self.network
+                        .config_layers_for_peer(peer)
+                        .chain(with_relay.then_some(Cow::Borrowed(&self.relay_layer))),
+                    None,
+                )
+                .await
+            },
+            || peer.is_running(),
+        )
         .await
-        .map_err(|error| {
-            eyre!(
-                "root {} peer did not reach HTTP readiness within the restart phase: {error}",
-                self.index
-            )
-        })?
     }
     pub async fn restart_service(&self) -> Result<()> {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
@@ -862,6 +861,35 @@ impl Root {
         )
         .await
     }
+}
+
+// Keep shutdown and fresh HTTP readiness on the same clock. The running
+// flag is diagnostic only and cannot substitute for the new server event.
+async fn restart_service_until(
+    root: usize,
+    deadline: tokio::time::Instant,
+    shutdown: impl std::future::Future<Output = ()>,
+    startup: impl std::future::Future<Output = Result<()>>,
+    running: impl FnOnce() -> bool,
+) -> Result<()> {
+    use eyre::WrapErr as _;
+    let started = tokio::time::Instant::now();
+    let mut stopped = None;
+    let outcome = tokio::time::timeout_at(deadline, async {
+        shutdown.await;
+        stopped = Some(started.elapsed());
+        startup.await
+    })
+    .await;
+    outcome.wrap_err_with(|| match stopped {
+        None => format!("root {root} restart deadline during peer shutdown"),
+        Some(elapsed) => format!(
+            "root {root} peer did not reach HTTP readiness within the restart phase (shutdown_ms={}, startup_ms={}, running={})",
+            elapsed.as_millis(),
+            started.elapsed().saturating_sub(elapsed).as_millis(),
+            running()
+        ),
+    })?
 }
 
 // Kura can expose the original tip before replay publishes the applied State.
@@ -929,6 +957,50 @@ mod restart_tests {
     use tokio::time::{Instant, sleep};
 
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn service_restart_reports_the_expired_phase_without_resetting_its_deadline() {
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let error = restart_service_until(
+            0,
+            deadline,
+            future::pending(),
+            async { panic!("cannot start before shutdown") },
+            || panic!("no new process to inspect"),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("during peer shutdown"));
+        assert!(error.is::<tokio::time::error::Elapsed>());
+        assert_eq!(Instant::now(), deadline);
+
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let error = restart_service_until(
+            1,
+            deadline,
+            sleep(Duration::from_millis(300)),
+            future::pending(),
+            || true,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("shutdown_ms=300, startup_ms=700, running=true")
+        );
+        assert!(error.is::<tokio::time::error::Elapsed>());
+        assert_eq!(Instant::now(), deadline);
+        restart_service_until(
+            2,
+            Instant::now() + Duration::from_secs(1),
+            future::ready(()),
+            future::ready(Ok(())),
+            || panic!("successful startup needs no diagnostic"),
+        )
+        .await
+        .unwrap();
+    }
 
     #[tokio::test(start_paused = true)]
     async fn restart_checks_all_four_validators_concurrently_until_the_last_catches_up() {

@@ -3473,7 +3473,7 @@
    }
   },
   "ram-lfe": {
-   "description": "RAM-LFE canonical records, policy secrets, PRF backend and test circuits.",
+   "description": "RAM-LFE canonical records, policy secrets, owner PRF, experimental affine execution, decryption and identifier derivation.",
    "uses": {
     "blake2b": {
      "class": "ledger-identity",
@@ -3482,7 +3482,7 @@
     },
     "blake3": {
      "class": "role",
-     "note": "The live HKDF policy secret uses a raw 32-byte commitment. The initializer separately derives its memory lanes with a BLAKE3 XOF.",
+     "note": "The live HKDF policy secret uses a raw 32-byte commitment. The initializer derives its memory lanes with a BLAKE3 XOF. The affine projection circuit constrains that XOF and the F257 reduction.",
      "roles": ["ram-lfe.policy-secret-blake3"]
     },
     "digest384": {
@@ -3495,10 +3495,18 @@
      "note": "PRF backend.",
      "roles": ["ram-lfe.prf-hkdf-sha3-512"]
     },
+    "hmac": {
+     "class": "in-circuit",
+     "note": "The experimental identifier circuit constrains HMAC-SHA3-384 over the function identity and 64 ordered F257 slots using the same private key as the registered public image."
+    },
     "iroha-hash": {
      "class": "ledger-identity",
      "note": "Typed ledger hashes and live HKDF receipt data.",
      "roles": ["ledger.identity-hash"]
+    },
+    "keccak": {
+     "class": "in-circuit",
+     "note": "The affine circuits use the shared two-round Keccak gadget for every SHA3-384 sponge block, including the tape, packed columns, partial sums, decryption witnesses, output commitments and both HMAC pads."
     },
     "poseidon": {
      "class": "test-or-tooling",
@@ -3506,8 +3514,12 @@
     },
     "sha3": {
      "class": "role",
-     "note": "SHA3-384 for public and private V1 commitments. The HKDF backend uses SHA3-512.",
+     "note": "SHA3-384 for public and private V1 commitments. The identifier candidate uses SHA3-384 for the PRF key image and HMAC. The HKDF backend uses SHA3-512.",
      "roles": ["ram-lfe.private-commitment-sha3-384", "ram-lfe.public-commitment-sha3-384", "ram-lfe.prf-hkdf-sha3-512"]
+    },
+    "shake": {
+     "class": "proof-internal",
+     "note": "The VOLE backend computes H2Mu with SHAKE256 over the relation dimensions and length-bound statement in separate projection, product, decryption and derivation domains."
     }
    }
   },
@@ -4461,7 +4473,7 @@
    }
   },
   "vole-in-the-head": {
-   "description": "State-free FAEST v3.0-derived VOLE-in-the-head backend, owned only by crates/iroha_zkp_vole. Experimental and unqualified; distinct from Halo2, Bulletproofs, lattice PCS and Spartan/Nova, with no Core integration or binding protocol effect.",
+   "description": "State-free FAEST v3.0-derived VOLE-in-the-head backend, owned only by crates/iroha_zkp_vole. Experimental and unqualified; distinct from Halo2, Bulletproofs, lattice PCS and Spartan/Nova, with experimental derivation in iroha_core_zk and no binding protocol effect.",
    "uses": {
     "keccak": {
      "class": "proof-internal",
@@ -5022,6 +5034,7 @@
    "crates/iroha_core/src/receiver_snapshot/fastpq_source_archive_bridge_tests.rs": ["iroha-hash"],
    "crates/iroha_core/src/receiver_snapshot/fastpq_source_archive_tests.rs": ["iroha-hash"],
    "crates/iroha_core/src/runtime/catalog/axt_source_receipts.rs": ["iroha-hash"],
+   "crates/iroha_core/src/runtime/child_admin/certified_tests/axt.rs": ["iroha-hash"],
    "crates/iroha_core/src/runtime/soracloud_service_permission.rs": ["iroha-hash"],
    "crates/iroha_core/src/smartcontracts/isi/asset/core_numeric_mutation_tests.rs": ["iroha-hash", "poseidon"],
    "crates/iroha_core/src/smartcontracts/isi/asset/prepared_independent_occurrence_tests.rs": ["iroha-hash", "poseidon"],
@@ -5598,6 +5611,15 @@
    "crates/iroha_core_zk/src/native_pipa_r_tests.rs": ["iroha-hash"],
    "crates/iroha_core_zk/src/ram_lfe_poseidon.rs": ["poseidon"],
    "crates/iroha_core_zk/src/ram_lfe_poseidon_tests.rs": ["poseidon"],
+   "crates/iroha_core_zk/src/ram_lfe_proof.rs": ["hmac", "sha3"],
+   "crates/iroha_core_zk/src/ram_lfe_proof/affine_test.rs": ["iroha-hash"],
+   "crates/iroha_core_zk/src/ram_lfe_proof/backend.rs": ["sha3", "shake"],
+   "crates/iroha_core_zk/src/ram_lfe_proof/circuit.rs": ["hmac", "keccak", "sha3"],
+   "crates/iroha_core_zk/src/ram_lfe_proof/decryption/relation.rs": ["sha3"],
+   "crates/iroha_core_zk/src/ram_lfe_proof/execution.rs": ["blake3", "keccak", "sha3"],
+   "crates/iroha_core_zk/src/ram_lfe_proof/execution/frames.rs": ["keccak", "sha3"],
+   "crates/iroha_core_zk/src/ram_lfe_proof/execution/initialize.rs": ["blake3"],
+   "crates/iroha_core_zk/src/ram_lfe_proof/execution/link.rs": ["sha3"],
    "crates/iroha_core_zk/src/ram_lfe_word.rs": ["blake2b", "blake3"],
    "crates/iroha_core_zk/src/ram_lfe_word_tests.rs": ["blake3"],
    "crates/iroha_core_zk/src/stark.rs": ["digest384", "poseidon"],
@@ -5686,7 +5708,9 @@
    "crates/iroha_crypto/src/public_key_decode.rs": ["sha2-256", "sm3"],
    "crates/iroha_crypto/src/ram_lfe.rs": ["hkdf", "iroha-hash", "sha3"],
    "crates/iroha_crypto/src/ram_lfe/availability_tests.rs": ["hkdf", "iroha-hash", "sha3"],
-   "crates/iroha_crypto/src/ram_lfe/canonical.rs": ["sha3"],
+   "crates/iroha_crypto/src/ram_lfe/bgv_affine.rs": ["sha3"],
+   "crates/iroha_crypto/src/ram_lfe/bgv_affine_tests.rs": ["sha3"],
+   "crates/iroha_crypto/src/ram_lfe/canonical.rs": ["blake3", "sha3"],
    "crates/iroha_crypto/src/ram_lfe/canonical_tests.rs": ["sha3"],
    "crates/iroha_crypto/src/ram_lfe/canonical_transcript_tests.rs": ["hkdf", "iroha-hash", "sha3"],
    "crates/iroha_crypto/src/ram_lfe/class.rs": ["blake3"],
@@ -6417,7 +6441,6 @@
    "crates/ivm/src/gas.rs": ["iroha-hash", "pedersen"],
    "crates/ivm/src/host.rs": ["blake2b", "iroha-hash", "keccak", "sha2-256", "sha3", "sm3"],
    "crates/ivm/src/host/stateless_memory.rs": ["iroha-hash"],
-   "crates/ivm/src/host/syscall_context.rs": ["iroha-hash"],
    "crates/ivm/src/host/tests/quantity_pointer_tests.rs": ["iroha-hash", "sha2-256"],
    "crates/ivm/src/iso20022.rs": ["sha2-256"],
    "crates/ivm/src/ivm.rs": ["iroha-hash", "pedersen", "sha2-256"],
@@ -6667,6 +6690,7 @@
    "csharp/tests/Hyperledger.Iroha.Sdk.Tests/PrivacyExact12CapabilityManifestV1Tests.cs": ["sha2-256"],
    "csharp/tests/Hyperledger.Iroha.Sdk.Tests/PrivacyNativeTests.cs": ["sha2-256"],
    "csharp/tests/Hyperledger.Iroha.Sdk.Tests/VerifyingKeyBackendTagTests.cs": ["poseidon", "poseidon2", "sha2-256", "sha2-512"],
+   "integration_tests/tests/child_runtime_admin.rs": ["iroha-hash", "poseidon"],
    "integration_tests/tests/kaigi_privacy_network.rs": ["iroha-hash"],
    "integration_tests/tests/nexus/cross_dataspace_zk_stark_localnet.rs": ["iroha-hash", "poseidon"],
    "integration_tests/tests/nexus/privacy_proof_enforcement.rs": ["iroha-hash"],

@@ -41,27 +41,34 @@ fn public_evaluators_reject_before_secret_request_or_program_validation() {
             Err(RamLfeError::InsecureBfvProfile)
         );
         assert_eq!(
-            evaluate_commitment_with_hidden_program(&[], &policy, &request, None),
+            evaluate_taira_bfv_with_hidden_program("mainnet", &[], &policy, &request, None),
             Err(RamLfeError::InsecureBfvProfile)
         );
     }
 }
 
 #[test]
-fn public_trace_cannot_bypass_production_admission() {
+fn diagnostic_tracing_and_production_evaluation_require_distinct_backends() {
     let policy = diagnostic_policy(RamLfeBackend::BfvProgrammedV1);
     let request = ClientRequest {
         normalized_input: vec![0xff],
         associated_data: Vec::new(),
     };
-    let error = evaluate_programmed_with_trace(
-        &[],
-        &policy,
-        &request,
-        &default_bfv_programmed_hidden_program(),
-    )
-    .unwrap_err();
-    assert_eq!(error, RamLfeError::InsecureBfvProfile);
+    assert_eq!(
+        evaluate_commitment(&[], &policy, &request),
+        Err(RamLfeError::InsecureBfvProfile)
+    );
+    let secret = &[0x74; 32];
+    let prf = policy_commitment(secret, Vec::new()).unwrap();
+    assert!(matches!(
+        evaluate_diagnostic_programmed_with_trace(
+            secret,
+            &prf,
+            &request,
+            &default_bfv_programmed_hidden_program(),
+        ),
+        Err(RamLfeError::UnsupportedBackend(_))
+    ));
 }
 
 #[test]
@@ -73,7 +80,7 @@ fn explicit_prf_evaluation_still_uses_public_facade() {
         associated_data: b"public-associated-data".to_vec(),
     };
     let first = evaluate_commitment(secret, &policy, &request).unwrap();
-    let second = evaluate_commitment_with_hidden_program(secret, &policy, &request, None).unwrap();
+    let second = evaluate_hkdf_prf(secret, &policy, &request).unwrap();
     assert_eq!(first, second);
     assert_eq!(first.backend, RamLfeBackend::HkdfSha3_512PrfV1);
 }

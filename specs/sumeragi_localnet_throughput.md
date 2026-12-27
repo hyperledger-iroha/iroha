@@ -975,6 +975,11 @@ Pipeline edits stay local. Rust callers replace an entire field through its
 mutable dereference, for example `*transaction.nexus = updated`.
 
 The World journal reserves a two-pointer slot for each ordinary map child.
+World applies those slots in place in the original field order. Each slot
+releases its parent or opened journal exactly once. A later failure leaves
+the remaining children under normal rollback. Keeping the empty slots in
+the aggregate avoids tracking a partial move for every successive field
+during unwinding.
 The release flag, execution phase and map admission fields are grouped
 near the start of each parent to reduce cache traffic on wide traversals.
 Only the in-memory layout changes. Publication and cleanup owners still
@@ -1049,10 +1054,19 @@ publishes that copy. A prepared catalog transition supplies the replacement
 before publication. Directory refresh and expiry use the child's active
 lane map and slot. For one active configured lane the child keeps the
 height-filtered binding inline until a directory operation needs the map.
+For a catalog containing only the target lane, execution checks that
+lane's active data space at the current height and supplies the singleton
+directly to manifest authority resolution. It still checks readiness,
+rules and quorum. Other catalogs use the full eligible set. The native
+AMX, game and escrow capture services each reuse the digest of their fixed
+release definition. Each invocation checks the selected services profile.
 
 A block's transfer digest plan can also retain up to 256 distinct source
 identities, their authority digests and multisig lookup paths within the
-same scratch budget. It reads live account and contract state on every
+same scratch budget. After preparing both runs, a plan with at least eight
+identities can charge 1,024 bytes of remaining scratch for lookup hints.
+A hit requires full account equality. Misses, collisions and insufficient
+scratch use the sorted rows. It reads live account and contract state on every
 use. A direct transfer can reuse its authorization digest only with the
 same debit owner, authority, policies, purpose, resolved source and
 destination IDs, mantissa and scale. The per-call hash, balance arithmetic,
@@ -1060,8 +1074,17 @@ intermediate writes, fees, events and rollback stay ordered even for a
 shared recipient. Netting credits would lose the intermediate preimages.
 The controller write quote is zero whenever the original record exists,
 including conflicts. Execution still checks that record against the
-bound witness. Root-only account routing uses the directory keys directly.
+bound witness. A single native asset transfer needs only the authority
+record quote. It still reads the block gas limit and resolves the catalog
+before checking that record. Transparent transfer policy reads the live
+definition at the current height without copying its metadata or display
+alias. Root-only account routing uses the directory keys directly.
 An entry containing domains must still qualify all of them.
+
+Each transfer precheck borrows the receiver account across its availability
+and holding checks. It decodes each control at the original point, so a
+refusal, a codec charge or a later change to the account remains observable.
+Zero and credit-exempt legs retain their original debit-first checks.
 
 For a present balance the write port uses one live read for physical
 presence and the permit preimage. It still consumes the exact ordered
@@ -1250,6 +1273,10 @@ After transcript shape and digest checks, the public seal for at least
 context and order. Both threads must be at unmetered codec roots. They
 join even on failure and the ordered census retains first error priority.
 Quota reconciliation and capture still follow both checks.
+Reconciliation counts transcript keys during the unique inventory walk,
+including present empty bundles. The count must equal the map length.
+Removing the independently checked native and mandatory purposes from
+that inventory leaves the exact set of ordinary calls to reconcile.
 
 An unmetered public transcript seal collects complete canonical field
 frames in 2 KiB of scratch. The last batch hash, recipient, asset,
@@ -1267,6 +1294,11 @@ in 2 KiB of reusable storage. Its domain, count, ordered lengths and
 complete wires include every signature and witness. Any miss discards
 the partial digest and runs the ordinary bounded passes. This also
 preserves the first refusal for mixed inputs and exhausted wire budgets.
+For closed transfers in a fully compared compact proposal, the digest
+worker can read the bare entry bytes from that same immutable payload.
+It checks the count, charges every V1 wire length against the remaining
+limit and requires the exact end of the sequence. A miss uses the typed
+writer. Registry, chain, codec and original wire checks still apply.
 
 Publication frames each event in the World vector. The event Merkle
 tree separately hashes the bare bytes of each leaf. Each traversal

@@ -32,6 +32,8 @@ use std::{
 pub mod confidential;
 /// Shared confidential note, tree, and verifier-key primitives.
 pub mod confidential_v2;
+/// Experimental affine execution, decryption and identifier proofs outside ledger admission.
+pub mod ram_lfe_proof;
 mod ivm_proof_identity;
 mod native_key_carrier;
 mod verification;

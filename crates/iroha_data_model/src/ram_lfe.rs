@@ -1,10 +1,9 @@
-//! Generic hidden-program RAM-LFE policy and receipt types.
+//! RAM-LFE policy, request, receipt and opening statements.
 //!
-//! [`crate::ram_lfe::RamLfeReceiptV1`] and [`crate::ram_lfe::RamLfeOpeningV1`] are the canonical V1 execution
-//! receipt and opening. Together with `iroha_crypto::RamLfePolicyV1` they are
-//! specified in `specs/ram_lfe_execution_proof.md`. The signed policy, receipt
-//! and opening types beside them are superseded and stay only until the tasks
-//! named at each `TODO` switch their consumers.
+//! [`RamLfeReceiptV1`] and [`RamLfeOpeningV1`] bind the request and
+//! `iroha_crypto::RamLfePolicyV1` as specified in `specs/ram_lfe_execution_proof.md`.
+//! A verifier still needs execution and opening proofs. The owner PRF and
+//! Taira BFV services use separate signed attestations.
 
 use crate::{DeriveJsonDeserialize, DeriveJsonSerialize};
 use crate::{NetworkId, account::AccountId, proof::ProofBox};
@@ -558,14 +557,6 @@ pub struct RamLfeExecutionReceipt {
     pub attestation: RamLfeReceiptAttestation,
 }
 impl RamLfeExecutionReceipt {
-    /// Encode the canonical payload frame for commitment and proof consumers.
-    /// Use [`RamLfeAttestationPayload::attestation_message`] for signatures.
-    ///
-    /// # Errors
-    /// Returns the underlying Norito encoding error when serialization fails.
-    pub fn payload_bytes(&self) -> Result<Vec<u8>, norito::core::Error> {
-        self.payload.to_bytes()
-    }
     /// Verify the signature over the payload.
     ///
     /// # Errors
@@ -1355,6 +1346,12 @@ mod tests {
     fn signed_receipt_verifies_only_signed_attestation() {
         let signer = checked_random_keypair();
         let receipt = signed_receipt(&signer, receipt_payload());
+        let canonical = norito::encode_canonical(&receipt.payload).unwrap();
+        assert_eq!(receipt.payload.to_bytes().unwrap(), canonical);
+        assert_eq!(
+            receipt.payload.payload_hash().unwrap(),
+            Hash::new(canonical)
+        );
         receipt
             .verify_signature(signer.public_key())
             .expect("signed attestation should verify");

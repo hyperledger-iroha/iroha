@@ -1265,6 +1265,9 @@ async fn schema_handler_ok() {
 #[tokio::test]
 async fn telemetry_handlers_ok() {
     let app = mk_native_app_state_for_tests();
+    #[cfg(feature = "app_api")]
+    super::Torii::sample_pin_registry_metrics(&app.state, &app.telemetry_handle())
+        .expect("sample pin resource usage on an idle store");
     let headers = HeaderMap::new();
     // Status root
     let resp = super::handler_status_root(

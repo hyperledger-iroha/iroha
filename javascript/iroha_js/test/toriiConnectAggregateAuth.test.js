@@ -25,6 +25,23 @@ test("Connect aggregate status requires operator context before dispatch", async
   assert.equal(dispatched, false);
 });
 
+test("Connect aggregate validates required policy limits before optional counters", async () => {
+  const payload = { policy: { ws_max_sessions: 0 }, p2p_ttl_drops_total: -1 };
+  const client = new ToriiClient("https://torii.example", {
+    operatorSigningContext: makeTestOperatorSigningContext(NETWORK_ID),
+    fetchImpl: async () => Response.json(payload),
+  });
+  await assert.rejects(() => client.getConnectStatus(), {
+    name: "ValidationError",
+    message: "connect status response.policy.ws_per_ip_max_sessions must be a non-negative integer",
+  });
+  delete payload.policy;
+  await assert.rejects(() => client.getConnectStatus(), {
+    name: "RangeError",
+    message: "connect status response.p2p_ttl_drops_total must be non-negative",
+  });
+});
+
 test("Connect aggregate status signs the exact one-shot target", async () => {
   const calls = [];
   const client = new ToriiClient("https://torii.example", {

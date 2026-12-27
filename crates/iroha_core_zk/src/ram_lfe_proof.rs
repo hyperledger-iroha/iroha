@@ -1,0 +1,260 @@
+//! Experimental public verification of affine RAM-LFE execution and opening.
+//!
+//! A single receipt binds the committed program, encrypted evaluation,
+//! single-key decryption, packed output and identifier derivation.
+//! TODO(R.3, R.8, R.11): reduce proof volume, qualify the backend, and
+//! require client input, key and circuit privacy proofs before admission.
+//! No consensus dispatch accepts these experimental streams.
+
+use iroha_crypto::{
+    RamLfeBgvAffineOpeningWitnessV1, RamLfeClassV1, RamLfeError, RamLfePolicyV1,
+    RamLfePrfKeyCommitmentV1, RamLfeRelationIdV1,
+};
+use iroha_data_model::{
+    account::AccountId,
+    ram_lfe::{RamLfeOpeningV1, RamLfeReceiptV1, RamLfeReplayDomainV1, RamLfeRequestV1},
+};
+use rand::{rand_core::TryRng as _, rngs::SysRng};
+use sha3::{Digest as _, Sha3_384};
+use zeroize::Zeroizing;
+
+#[cfg(test)]
+mod affine_test;
+mod backend;
+pub use backend::{ProofWorkload, proof_workload};
+mod circuit;
+pub mod decryption;
+pub mod execution;
+mod packing {
+    pub(super) mod transform;
+}
+
+const KEY_DOMAIN: &[u8] = b"iroha.ram_lfe.v1.identifier_key";
+
+/// Identity of the experimental affine execution and opening relations.
+///
+/// # Errors
+/// Propagates canonical descriptor encoding failures.
+pub fn relation_id() -> Result<RamLfeRelationIdV1, RamLfeError> {
+    RamLfeRelationIdV1::from_descriptor(
+        b"iroha.ram_lfe.v1.experimental.affine_execution_decryption_and_identifier/f257/n32768-q6-level1/256-rows/65-columns/64-broadcasts/4-blocks/6-key-2-phase/64-le16/128-packed-le16/sha3-384/hmac-sha3-384/vole-faest-256f-extended",
+    )
+}
+
+/// Proof failures never contain plaintext slots, key bytes or witness positions.
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    /// Canonical statement validation failed.
+    #[error(transparent)]
+    Statement(#[from] RamLfeError),
+    /// This policy, replay domain or registered key cannot authorize this subrelation.
+    #[error("incorrect RAM-LFE policy, domain or key")]
+    Policy,
+    /// Local decryption or canonical output validation failed.
+    #[error("invalid RAM-LFE opening")]
+    Opening,
+    /// The canonical padded frame cannot be represented.
+    #[error("inconsistent padded output encoding")]
+    Layout,
+    /// Construction of a checked proof failed.
+    #[error("RAM-LFE proof construction failed")]
+    Construction,
+    /// The producer failed to deliver a complete ordered proof stream.
+    #[error("incomplete RAM-LFE proof stream")]
+    Incomplete,
+    /// The proof was malformed or did not verify.
+    #[error("RAM-LFE proof rejected")]
+    Rejected,
+}
+
+/// Private opener-owned HMAC key. Only its public image is disclosed.
+pub struct IdentifierKey(Zeroizing<[u8; 48]>);
+
+impl std::fmt::Debug for IdentifierKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("IdentifierKey([REDACTED])")
+    }
+}
+
+impl IdentifierKey {
+    /// Generate an independent 384-bit identifier secret using the OS RNG.
+    ///
+    /// # Errors
+    /// Rejects unavailable entropy and the all-zero value.
+    pub fn generate() -> Result<Self, Error> {
+        let mut bytes = Zeroizing::new([0u8; 48]);
+        SysRng
+            .try_fill_bytes(&mut bytes[..])
+            .map_err(|_| RamLfeError::RandomnessUnavailable)?;
+        if *bytes == [0; 48] {
+            return Err(RamLfeError::RandomnessUnavailable.into());
+        }
+        Ok(Self(bytes))
+    }
+
+    fn image(&self) -> [u8; 48] {
+        Sha3_384::new()
+            .chain_update(KEY_DOMAIN)
+            .chain_update(&self.0[..])
+            .finalize()
+            .into()
+    }
+
+    /// Public material commitment registered in the RAM-LFE policy.
+    ///
+    /// # Errors
+    /// Propagates canonical encoding failures.
+    pub fn commitment(&self) -> Result<RamLfePrfKeyCommitmentV1, Error> {
+        Ok(RamLfePrfKeyCommitmentV1::commit(&self.image())?)
+    }
+}
+
+/// Public derivation evidence. Receipt consumption and admission are separate.
+#[derive(Debug)]
+pub struct DerivationProof {
+    /// Hiding commitment and receipt binding.
+    pub opening: RamLfeOpeningV1,
+    /// SHA3-384 image checked against the authority's PRF key registration.
+    pub key_image: [u8; 48],
+    /// HMAC-SHA3-384 over the function identity and 64 ordered output slots.
+    pub identifier: [u8; 48],
+    /// Blinded commitment to the 128 strided coefficients of the plaintext.
+    pub packed_plaintext: [u8; 48],
+    /// Exact-length VOLE proof of the derivation.
+    pub proof: Vec<u8>,
+}
+
+/// Authoritative inputs supplied separately from the derivation proof.
+#[derive(Debug)]
+pub struct OpeningContext<'a> {
+    /// Registered policy.
+    pub policy: &'a RamLfePolicyV1,
+    /// Execution statement to open.
+    pub receipt: &'a RamLfeReceiptV1,
+    /// Original submitted request.
+    pub request: &'a RamLfeRequestV1,
+    /// Authenticated requester.
+    pub requester: &'a AccountId,
+    /// Current ledger time in milliseconds.
+    pub now_ms: u64,
+}
+
+impl OpeningContext<'_> {
+    fn check(&self, image: &[u8; 48]) -> Result<[u8; 48], Error> {
+        if self.policy.relation != relation_id()?
+            || self.policy.function.class != RamLfeClassV1::Affine
+            || self.receipt.replay.domain != RamLfeReplayDomainV1::IdentifierClaim
+            || self.policy.prf_key != RamLfePrfKeyCommitmentV1::commit(image)?
+        {
+            return Err(Error::Policy);
+        }
+        self.receipt
+            .verify_request(self.policy, self.request, self.now_ms)?;
+        self.receipt.verify_opening_requester(self.requester)?;
+        Ok(*self.policy.function.id()?.as_hash())
+    }
+
+    /// Verify the evaluator's and opener's streams against one authoritative
+    /// request. Both use the same public key, ring and exact output frame.
+    /// The returned identifier is tied to this opening. Phone ownership,
+    /// replay consumption and client input provenance remain separate.
+    ///
+    /// # Errors
+    /// Rejects an unauthorized requester, expired or mismatched statements,
+    /// invalid proofs, and any missing, reordered or surplus stream element.
+    pub fn verify_execution_and_opening(
+        &self,
+        material: execution::ExecutionMaterial<'_>,
+        evidence: &DerivationProof,
+        execution: impl IntoIterator<Item = execution::ExecutionPart>,
+        decryption: impl IntoIterator<Item = decryption::DecryptionRow>,
+    ) -> Result<[u8; 48], Error> {
+        self.check(&evidence.key_image)?;
+        evidence
+            .opening
+            .verify_request(self.policy, self.receipt, self.requester)?;
+        execution::ExecutionContext {
+            policy: self.policy,
+            receipt: self.receipt,
+            request: self.request,
+            now_ms: self.now_ms,
+        }
+        .verify_execution(material, execution)?;
+        let opening = decryption::OpeningMaterial {
+            profile: material.profile,
+            public: material.public,
+            output: material.output,
+        };
+        self.verify_opening(opening, evidence, decryption)?;
+        Ok(evidence.identifier)
+    }
+
+    fn derive(
+        &self,
+        key: &IdentifierKey,
+        opened: &RamLfeBgvAffineOpeningWitnessV1,
+        bytes: &[u8; 32],
+    ) -> Result<DerivationProof, Error> {
+        let key_image = key.image();
+        let function = self.check(&key_image)?;
+        let opening = RamLfeOpeningV1::new(self.policy, self.receipt, opened.commitment())?;
+        let circuit = circuit::Circuit::get()?;
+        let (witness, public) =
+            circuit.trace(&function, &key.0, bytes, opened.output().scalars())?;
+        if public.key_image != key_image
+            || &public.packed != opened.packed_commitment()
+            || &public.output != opening.output.as_bytes()
+        {
+            return Err(Error::Layout);
+        }
+        let proof = backend::prove(circuit, &statement(&opening, &public)?, &public, &witness)
+            .map_err(|_| Error::Construction)?;
+        Ok(DerivationProof {
+            opening,
+            key_image,
+            identifier: public.identifier,
+            packed_plaintext: public.packed,
+            proof,
+        })
+    }
+
+    /// Verify the output, scalar packing, PRF key and identifier relationship.
+    /// This does not prove execution, decryption, phone ownership or uniqueness.
+    ///
+    /// # Errors
+    /// Rejects mismatched authority, time, request, key, opening or proof.
+    fn verify_derivation(&self, evidence: &DerivationProof) -> Result<(), Error> {
+        let function = self.check(&evidence.key_image)?;
+        evidence
+            .opening
+            .verify_request(self.policy, self.receipt, self.requester)?;
+        let public = circuit::Public {
+            function,
+            key_image: evidence.key_image,
+            output: *evidence.opening.output.as_bytes(),
+            identifier: evidence.identifier,
+            packed: evidence.packed_plaintext,
+        };
+        backend::verify(
+            circuit::Circuit::get()?,
+            &statement(&evidence.opening, &public)?,
+            &public,
+            &evidence.proof,
+        )
+        .map_err(|_| Error::Rejected)
+    }
+}
+
+// All six fields are fixed-width 48-byte digests. The opening commitment
+// includes the receipt, policy and both registered key commitments.
+fn statement(opening: &RamLfeOpeningV1, public: &circuit::Public) -> Result<Vec<u8>, Error> {
+    Ok([
+        *opening.commitment()?.as_hash(),
+        public.function,
+        public.key_image,
+        public.output,
+        public.identifier,
+        public.packed,
+    ]
+    .concat())
+}

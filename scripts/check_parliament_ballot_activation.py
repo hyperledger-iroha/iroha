@@ -42,16 +42,16 @@ STAGES = (
 HEIGHT = r"[1-9][0-9]{0,19}"
 COUNTERS = {
     "native_genesis": "validators=4 height=1",
-    "native_install": f"validators=4 height={HEIGHT}",
-    "pulse_verified": f"validators=4 height={HEIGHT}",
+    "native_install": "validators=4 height=5",
+    "pulse_verified": "validators=4 height=7",
     "signed_genesis": "testing=true activation=(?:true|false)",
     "activation_consent": "signatures=4",
     "candidate_scheduled": f"height={HEIGHT}",
     "candidate_attested": "validators=4",
     "candidate_activated": f"height={HEIGHT}",
-    "citizens": f"count={HEIGHT}",
+    "citizens": "count=24",
     "proposal_stored": "validators=4",
-    "sortition": f"bodies=7 citizens={HEIGHT}",
+    "sortition": "bodies=7 citizens=24",
     "registrations_checked": "accepted=3 refused=2",
     "casting_opened": "findings=6 stamp_bits=28 window_ms=1800000",
     "open_restart": "validators=4",
@@ -251,7 +251,7 @@ def case_verdict(name: str, exit_code: int, lines: list[str]) -> dict:
                 and stages_by_name["replayed"].get("committed_duplicates") in ("0", "1")
             )
             if passed:
-                record["pins"] = (*seal_pins, change)
+                record["pins"] = (*seal_pins, change, scheduled, activated)
     record["passed"] = passed
     return record
 
@@ -298,7 +298,7 @@ def public_files(folder: Path) -> dict[str, str]:
 
 def replay(reader: Path, folder: Path, pins: tuple[str, ...], env: dict[str, str], emit,
            observed: dict[str, str]) -> dict[str, str]:
-    chain, network, seal, position, change, daemon = pins
+    chain, network, seal, position, change, scheduled, activated, daemon = pins
     files = public_files(folder)
     receipt = (folder / "verified.json").read_bytes()
     def unique(pairs):
@@ -309,7 +309,7 @@ def replay(reader: Path, folder: Path, pins: tuple[str, ...], env: dict[str, str
     data = json.loads(receipt, object_pairs_hook=unique)
     require(isinstance(data, dict) and data.keys() == {
         "chain", "network_id", "seal", "closure", "result_root", "blocks", "ballots_verified",
-        "other_scope_ballots", "accepted", "rejected_duplicate", "rejected_outside_window",
+        "other_scope_ballots", "accepted", "casts", "rejected_duplicate", "rejected_outside_window",
     }, "unexpected replay receipt fields")
     closed = data["closure"]
     anchors = (data["seal"], closed["opening_anchor"], closed["closure_anchor"])
@@ -346,12 +346,32 @@ def replay(reader: Path, folder: Path, pins: tuple[str, ...], env: dict[str, str
         and data["rejected_outside_window"] == data["other_scope_ballots"] == 0
         and re.fullmatch("[0-9a-f]{128}", data["result_root"]), "inconsistent replay counters",
     )
+    casts = data["casts"]
+    require(
+        type(casts) is list and len(casts) == 2 and all(
+            type(cast) is dict and cast.keys() == {
+                "height", "input_index", "vote_code", "nullifier", "envelope_digest",
+            }
+            and type(cast["height"]) is int and type(cast["input_index"]) is int
+            and 0 <= cast["input_index"] < 1 << 32
+            and type(cast["vote_code"]) is int and cast["vote_code"] == index
+            and isinstance(cast["nullifier"], str) and re.fullmatch("[0-9a-f]{256}", cast["nullifier"])
+            and isinstance(cast["envelope_digest"], str)
+            and re.fullmatch("[0-9a-f]{128}", cast["envelope_digest"])
+            for index, cast in enumerate(casts)
+        )
+        and clock < casts[0]["height"] < casts[1]["height"] < end
+        and casts[0]["nullifier"] != casts[1]["nullifier"]
+        and casts[0]["envelope_digest"] != casts[1]["envelope_digest"],
+        "inconsistent replay casts",
+    )
     proofs = folder / "proofs"
 
     def check(label: str, *, root=proofs, source_chain=chain, origin=network, candidate=change,
-              executable=daemon, slot=position, opened=folder / "sealed-board.nrt", reason=None):
+              executable=daemon, slot=position, opened=folder / "sealed-board.nrt",
+              schedule_height=scheduled, activation_height=activated, reason=None):
         args = [str(reader), "--json", "--offline", source_chain, origin, str(root),
-                "--governed", candidate, executable, str(opened),
+                "--governed", candidate, executable, schedule_height, activation_height, str(opened),
                 str(folder / "closed.nrt"), seal, slot]
         result = subprocess.run(args, cwd=ROOT, env=env, capture_output=True)
         if reason is None:
@@ -366,6 +386,10 @@ def replay(reader: Path, folder: Path, pins: tuple[str, ...], env: dict[str, str
     check("wrong-chain", source_chain=chain + "-other", reason=b"proof breaks authenticated instance")
     check("wrong-candidate", candidate=f"{int(change, 16) ^ 1:064x}", reason=b"wrong candidate change set")
     check("wrong-daemon", executable=f"{int(daemon, 16) ^ 1:064x}", reason=b"wrong candidate daemon")
+    check("wrong-scheduling-height", schedule_height=str(int(scheduled) + 1),
+          reason=b"wrong candidate scheduling height")
+    check("wrong-activation-height", activation_height=str(int(activated) - 1),
+          reason=b"wrong candidate activation height")
     check("wrong-open-board", opened=folder / "closed.nrt",
           reason=b"archived open board differs from the pre-cast board")
     check("wrong-seal-position", slot=str(int(position) ^ 1), reason=b"ballot receipt disagrees with its board or anchor")
@@ -382,8 +406,11 @@ def replay(reader: Path, folder: Path, pins: tuple[str, ...], env: dict[str, str
         check("copy", root=root)
         # Isolate each fault in a complete copy. A truncated prefix would also
         # hide the closure and every intervening certified height.
-        for label, height in (("genesis", 1), ("seal", int(seal)), ("opening", opening),
-                              ("clock", clock), ("closure", end)):
+        for label, height in (("genesis", 1), ("schedule", int(scheduled)),
+                              ("activation", int(activated)), ("seal", int(seal)),
+                              ("opening", opening), ("clock", clock),
+                              ("first-cast", casts[0]["height"]), ("second-cast", casts[1]["height"]),
+                              ("closure", end)):
             changed = root / f"height-{height:05}.nrt"
             saved = changed.rename(Path(scratch) / changed.name)
             check(f"missing-{height}", root=root, reason=f"block {height} is not available".encode())
@@ -399,6 +426,9 @@ def replay(reader: Path, folder: Path, pins: tuple[str, ...], env: dict[str, str
     check("original-after-controls")
     require(public_files(folder) == files, "public evidence changed during replay")
     emit({"authenticated_replay": {"blocks": data["blocks"], "accepted": data["accepted"],
+          "scheduled": int(scheduled), "activated": int(activated), "seal": data["seal"],
+          "opening": closed["opening_anchor"], "casting_clock": clock, "casts": casts,
+          "closure": closed["closure_anchor"],
           "result_root": data["result_root"], "duplicate": (
               "committed_rejection" if data["rejected_duplicate"] else "no_committed_duplicate")}})
     return files

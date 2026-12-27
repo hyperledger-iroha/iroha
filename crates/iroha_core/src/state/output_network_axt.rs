@@ -255,7 +255,7 @@ mod tests {
     #[test]
     fn receipt_effects_bind_the_ordered_events_transfers_quantity_tape_and_result() {
         let _guard = exec_witness::begin_exec_witness_capture().unwrap();
-        let receipt = SourceReceipt {
+        let mut receipt = SourceReceipt {
             capture: exec_witness::current_exec_witness_capture_identity().unwrap(),
             index: 0,
             call: Hash::new(b"call"),
@@ -302,6 +302,13 @@ mod tests {
         ] {
             assert_ne!(digest, changed.unwrap());
         }
+        receipt.before[0] ^= 1;
+        assert_ne!(
+            digest,
+            receipt
+                .effects_digest([2; 32], &result, &events, &transfers, tape)
+                .unwrap()
+        );
     }
 
     #[test]

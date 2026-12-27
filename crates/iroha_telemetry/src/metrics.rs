@@ -19,8 +19,8 @@ use iroha_data_model::{
 };
 use iroha_torii_shared::status::*;
 use prometheus::{
-    CounterVec, Encoder, Gauge, Histogram, HistogramOpts, HistogramVec, IntCounter, IntCounterVec,
-    IntGauge, IntGaugeVec, Opts, Registry,
+    CounterVec, Gauge, Histogram, HistogramOpts, HistogramVec, IntCounter, IntCounterVec, IntGauge,
+    IntGaugeVec, Opts, Registry,
     core::{AtomicU64, GenericGauge, GenericGaugeVec},
 };
 pub use prometheus::{
@@ -7209,18 +7209,57 @@ impl Metrics {
     /// Convert the current [`Metrics`] into a Prometheus-readable format.
     ///
     /// # Errors
-    /// - If [`Encoder`] fails to encode the data
-    /// - If the buffer produced by [`Encoder`] causes [`String::from_utf8`] to fail.
+    /// Returns an error if the Prometheus text encoder rejects a metric family.
     pub fn try_to_string(&self) -> eyre::Result<String> {
-        let _projection_exposition_guard = self.lock_sorafs_orderbook_projection_exposition();
-        let _gateway_compliance_exposition_guard = self.lock_sorafs_gateway_compliance_exposition();
-        let mut buffer = Vec::new();
-        let encoder = prometheus::TextEncoder::new();
-        let metric_families = self.registry.gather();
-        Encoder::encode(&encoder, &metric_families, &mut buffer)?;
-        Ok(String::from_utf8(buffer)?)
+        let families = {
+            let _projection = self.lock_sorafs_orderbook_projection_exposition();
+            let _compliance = self.lock_sorafs_gateway_compliance_exposition();
+            self.registry.gather()
+        };
+        // Gather returns owned families. Formatting them and releasing the
+        // snapshot no longer needs to block either producer.
+        Ok(encode_prometheus_text(&families)?)
     }
 }
+
+/// Most built-in families are single unlabelled gauges or counters. Write
+/// these directly into the response to avoid allocating a type string, a
+/// lowercase copy and a value string for every sample. The Prometheus encoder
+/// owns validation, escaping and formatting for all other shapes.
+fn encode_prometheus_text(families: &[proto::MetricFamily]) -> prometheus::Result<String> {
+    use std::fmt::Write as _;
+
+    let encoder = prometheus::TextEncoder::new();
+    // Reserve for typical HELP, TYPE and sample lines. Labelled families and
+    // histograms can grow the buffer normally.
+    let mut text = String::with_capacity(families.len() * 256);
+    for family in families {
+        let name = family.name();
+        let help = family.help();
+        if let [sample] = family.get_metric()
+            && sample.get_label().is_empty()
+            && sample.timestamp_ms() == 0
+            && !name.is_empty()
+            && !help.is_empty()
+            && !help.contains(['\\', '\n'])
+            && let Some((kind, value)) = match family.get_field_type() {
+                proto::MetricType::GAUGE => Some(("gauge", sample.get_gauge().get_value())),
+                proto::MetricType::COUNTER => Some(("counter", sample.get_counter().get_value())),
+                _ => None,
+            }
+        {
+            writeln!(
+                text,
+                "# HELP {name} {help}\n# TYPE {name} {kind}\n{name} {value}"
+            )
+            .expect("writing to a String is infallible");
+        } else {
+            encoder.encode_utf8(std::slice::from_ref(family), &mut text)?;
+        }
+    }
+    Ok(text)
+}
+
 include!("metrics/tail_projection.rs");
 #[cfg(test)]
 #[path = "metrics/test.rs"]

@@ -1,11 +1,23 @@
 //! Policy-neutral descriptor metadata with stable native identities.
 
 use crate::FileIdentity;
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt as _;
 use std::{
     fs::{File, Metadata},
     io,
     ops::Deref,
 };
+
+#[cfg(unix)]
+impl FileIdentity {
+    pub(super) fn from_unix(metadata: &Metadata) -> Self {
+        Self {
+            volume: metadata.dev(),
+            object: u128::from(metadata.ino()).to_le_bytes(),
+        }
+    }
+}
 
 /// One descriptor's ordinary metadata, complete native identity and hard-link count.
 ///
@@ -20,6 +32,15 @@ pub struct FileMetadata {
 }
 
 impl FileMetadata {
+    #[cfg(unix)]
+    fn from_unix(ordinary: Metadata) -> Self {
+        Self {
+            identity: FileIdentity::from_unix(&ordinary),
+            links: ordinary.nlink(),
+            ordinary,
+        }
+    }
+
     /// Inspect one retained file or directory without resolving its pathname.
     ///
     /// # Errors
@@ -28,20 +49,7 @@ impl FileMetadata {
     pub fn of(file: &File) -> io::Result<Self> {
         #[cfg(unix)]
         {
-            use std::os::unix::fs::MetadataExt as _;
-            let ordinary = file.metadata()?;
-            let mut object = [0; 16];
-            object[..8].copy_from_slice(&ordinary.ino().to_le_bytes());
-            let identity = FileIdentity {
-                volume: ordinary.dev(),
-                object,
-            };
-            let links = ordinary.nlink();
-            Ok(Self {
-                ordinary,
-                identity,
-                links,
-            })
+            file.metadata().map(Self::from_unix)
         }
         #[cfg(windows)]
         {
@@ -78,20 +86,7 @@ impl FileMetadata {
     pub fn symlink_metadata(path: impl AsRef<std::path::Path>) -> io::Result<Self> {
         #[cfg(unix)]
         {
-            use std::os::unix::fs::MetadataExt as _;
-            let ordinary = std::fs::symlink_metadata(path)?;
-            let mut object = [0; 16];
-            object[..8].copy_from_slice(&ordinary.ino().to_le_bytes());
-            let identity = FileIdentity {
-                volume: ordinary.dev(),
-                object,
-            };
-            let links = ordinary.nlink();
-            Ok(Self {
-                ordinary,
-                identity,
-                links,
-            })
+            std::fs::symlink_metadata(path).map(Self::from_unix)
         }
         #[cfg(windows)]
         {
@@ -144,6 +139,16 @@ mod tests {
         let file = File::open(&source).unwrap();
         let original = FileMetadata::of(&file).unwrap();
         assert_eq!(original.identity(), FileIdentity::of(&file).unwrap());
+        #[cfg(unix)]
+        {
+            let metadata = file.metadata().unwrap();
+            let mut object = [0; 16];
+            object[..8].copy_from_slice(&metadata.ino().to_le_bytes());
+            assert_eq!(
+                original.identity().local_parts(),
+                (1, metadata.dev(), object)
+            );
+        }
         let named = FileMetadata::symlink_metadata(&source).unwrap();
         assert_eq!(named.identity(), original.identity());
         assert_eq!(named.links(), original.links());

@@ -113,6 +113,11 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
     },
     OtherDomains {
         usage: Use::Name,
+        reason: "Governed module name for root-local fee sponsorship programs.",
+        literals: &[r"iroha.dataspace.fee_sponsorship.v1"],
+    },
+    OtherDomains {
+        usage: Use::Name,
         reason: "Governed keyed State service that selects AXT source receipts",
         literals: &[r"iroha.runtime.axt.source_receipts.v1"],
     },

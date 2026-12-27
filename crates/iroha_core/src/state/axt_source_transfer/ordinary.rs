@@ -196,7 +196,8 @@ mod tests {
     use super::*;
     use crate::{
         fastpq::{FastpqSourceOpeningBuildLimits, fastpq_ordinary_source_statement_opening_v1},
-        state::axt_spend_issuer::tests::{deploy, fixture, issuer_world, sign_public_spend},
+        runtime::child_admin::certified_tests::axt as governed,
+        state::axt_spend_issuer::tests::{deploy, fixture_for, issuer_world, sign_public_spend},
         sumeragi::test_chain::{CertifiedTestChain, Signers, TestChainConfig},
     };
     use iroha_data_model::{
@@ -210,65 +211,99 @@ mod tests {
         nexus::{axt_ordered_transaction_slice_digest_v1, axt_source_transfer_digest_v1},
     };
     use iroha_model_base::{domain::DomainId, topology::DataSpaceId};
-    use iroha_test_samples::{ALICE_ID, ALICE_KEYPAIR, BOB_ID};
+    use iroha_test_samples::{ALICE_KEYPAIR, BOB_ID};
 
     #[test]
     fn ordinary_source_joins_the_original_opening_tape_and_exact_transfer() {
-        certified_transfer(false);
+        certified_transfer(DataSpaceId::UNIVERSAL, false);
     }
 
     #[test]
     fn axt_certified_source_authorizes_standalone_remote_spends_once() {
-        certified_transfer(true);
+        certified_transfer(DataSpaceId::UNIVERSAL, true);
     }
 
-    fn certified_transfer(redeem: bool) {
+    #[test]
+    fn axt_governed_activation_authorizes_standalone_remote_spends_once() {
+        std::thread::Builder::new()
+            .stack_size(32 * 1024 * 1024)
+            .spawn(|| certified_transfer(DataSpaceId::new(119), true))
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    fn certified_transfer(home: DataSpaceId, redeem: bool) {
         let _epoch = crossbeam_epoch::pin();
-        let domain = DomainId::try_new("wonderland", "universal").unwrap();
+        let child = home != DataSpaceId::UNIVERSAL;
+        let alias = if child {
+            "child-runtime-certified"
+        } else {
+            "universal"
+        };
+        let domain = DomainId::try_new("wonderland", alias).unwrap();
         let definition = AssetDefinitionId::derive_from_components(
             domain.clone(),
             "ordinary_source".parse().unwrap(),
         );
-        let asset = AssetId::new(definition.clone(), ALICE_ID.clone());
-        let fixture = fixture();
+        let fixture = fixture_for(home);
         let issuer = &fixture.issuer;
         let template = fixture.spend.clone();
-        let (world, manifest_root) = issuer_world(issuer, Vec::new());
+        let (world, manifest_root) = issuer_world(issuer, Vec::new(), home);
         assert_eq!(manifest_root, template.draft.handle.manifest_view_root);
-        let mut config = TestChainConfig::new(world, 1_000);
-        config
-            .genesis_parameters
-            .push(iroha_data_model::parameter::Parameter::Custom(
-                crate::runtime::catalog::axt_source_receipts_genesis_parameter_v1().unwrap(),
-            ));
-        config.genesis_key = ALICE_KEYPAIR.clone();
-        config.genesis_instructions = vec![
+        let mut config = if child {
+            governed::config(world, home)
+        } else {
+            let mut config = TestChainConfig::new(world, 1_000);
+            config
+                .genesis_parameters
+                .push(iroha_data_model::parameter::Parameter::Custom(
+                    crate::runtime::catalog::axt_source_receipts_genesis_parameter_v1().unwrap(),
+                ));
+            config.genesis_key = ALICE_KEYPAIR.clone();
+            config
+        };
+        let payer = config.genesis_key.clone();
+        let (policy, scope) = if child {
+            (
+                AssetBalancePolicy::DataspaceRestricted,
+                AssetBalanceScope::Dataspace(home),
+            )
+        } else {
+            (AssetBalancePolicy::Global, AssetBalanceScope::Global)
+        };
+        config.genesis_instructions.extend([
             Register::domain(Domain::new(domain.clone())).into(),
             Register::account(Account::new(BOB_ID.clone())).into(),
             Register::asset_definition(AssetDefinition::numeric(
-                definition,
+                definition.clone(),
                 "ordinary source",
-                AssetBalancePolicy::Global,
+                policy,
                 Some(domain),
             ))
             .into(),
-        ];
+        ]);
         let mut chain = CertifiedTestChain::start(config).unwrap();
+        if child {
+            governed::activate(&mut chain);
+        }
+        let asset = AssetId::with_scope(definition, chain.genesis_account().clone(), scope);
+        let issued = chain.committed(chain.height()).block_time_ms() + 1;
         // Input 1 has statement index 0. The mint takes effect ordinal 0,
         // so transfer pair 1 has effect ordinal 2.
         let first = chain.sign(
-            &ALICE_KEYPAIR,
+            &payer,
             [Log::new(iroha_data_model::Level::INFO, "no quantity effect".into()).into()],
-            1_001,
+            issued,
         );
         let payment = chain.sign(
-            &ALICE_KEYPAIR,
+            &payer,
             [
                 Mint::asset_quantity(10_u32, asset.clone()).into(),
                 Transfer::asset_quantity(asset.clone(), 2_u32, BOB_ID.clone()).into(),
                 Transfer::asset_quantity(asset, 2_u32, BOB_ID.clone()).into(),
             ],
-            1_001,
+            issued,
         );
         let proposal = chain.proposal(None, vec![first, payment]);
         let mut pending = chain
@@ -430,7 +465,7 @@ mod tests {
                 (anchor.finalized_height + 1).try_into().unwrap(),
                 Some(block.hash()),
                 None,
-                3_000,
+                block.header().creation_time_ms + 2_000,
                 0,
             );
             let mut destination = chain.state().block(next);
@@ -449,7 +484,7 @@ mod tests {
                 Err(Error::SourceReceipt)
             ));
             if redeem {
-                let spends = positive::prove_spends(&spend, issuer, transcripts, &opening);
+                let spends = positive::prove_spends(&spend, issuer, transcripts, &opening, alias);
                 assert_eq!(spends.len(), 2);
                 let (leaf, _) = deploy(&mut tx, &fixture);
                 CompletedAxt::from_signed_spends_for_test(&spends, &leaf)

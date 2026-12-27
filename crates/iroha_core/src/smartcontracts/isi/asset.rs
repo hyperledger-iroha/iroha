@@ -26,6 +26,7 @@ pub mod isi {
     use iroha_crypto::Hash;
     use iroha_data_model::events::SharedDataEvent;
     use iroha_data_model::{
+        account::AccountEntry,
         asset::{
             ASSET_ISSUER_USAGE_POLICY_METADATA_KEY, ASSET_TRANSFER_CONTROL_METADATA_KEY,
             AssetBalancePolicy, AssetIssuerUsagePolicyV1, AssetSubjectBindingV1,
@@ -123,8 +124,7 @@ pub mod isi {
                 .assets
                 .get(&resolved_id)
                 .ok_or_else(|| FindError::Asset(resolved_id.clone().into()))?
-                .as_ref()
-                .clone();
+                .as_ref();
             assert_numeric_spec_with(quantity.as_numeric(), spec)?;
             let candidate = quantity
                 .checked_sub(amount)
@@ -214,22 +214,26 @@ pub mod isi {
                     (false, false)
                 }
             };
-            if !amount.is_zero() {
-                if enforce_debit_controls {
-                    self.ensure_numeric_asset_transfer_availability(
-                        source_id,
-                        &(amount.clone()),
-                        AssetTransferDirection::Outgoing,
-                    )?;
-                }
-                if enforce_credit_controls {
-                    self.ensure_numeric_asset_transfer_availability(
-                        destination_id,
-                        &(amount.clone()),
-                        AssetTransferDirection::Incoming,
-                    )?;
-                }
+            if enforce_debit_controls {
+                self.ensure_numeric_asset_transfer_availability(
+                    source_id,
+                    amount,
+                    AssetTransferDirection::Outgoing,
+                )?;
             }
+            // Reuse only the account borrowed during this read-only precheck. Each
+            // control still decodes at its original point for metering and errors.
+            let receiver = if enforce_credit_controls && !amount.is_zero() {
+                let account = self.account(destination_id.account())?;
+                self.check_numeric_asset_availability_for_nonzero_transfer(
+                    &account,
+                    destination_id.definition(),
+                    AssetTransferDirection::Incoming,
+                )?;
+                Some(account)
+            } else {
+                None
+            };
             let (source_spec, _) =
                 crate::state::asset_quantity_fields(self, source_id.definition())?;
             assert_numeric_spec_with(amount.as_numeric(), source_spec)?;
@@ -243,7 +247,11 @@ pub mod isi {
             let from_balance_after = source_current
                 .checked_sub(amount)
                 .map_err(|_| MathError::NotEnoughQuantity)?;
-            self.account(destination_id.account())?;
+            // Zero and credit-exempt legs first require the receiver after the debit.
+            let receiver = match receiver {
+                Some(account) => account,
+                None => self.account(destination_id.account())?,
+            };
             let to_balance_before = if source_id == destination_id {
                 from_balance_after.clone()
             } else {
@@ -268,7 +276,11 @@ pub mod isi {
             )
             .map_err(|error| self.attempt_error_to_instruction_error(error))?;
             if enforce_credit_controls {
-                self.ensure_numeric_asset_holding_limit(destination_id, &to_balance_after)?;
+                self.ensure_numeric_asset_holding_limit_for_account(
+                    destination_id,
+                    &to_balance_after,
+                    &receiver,
+                )?;
             }
             Ok(TransferDeltaTranscript {
                 from_account: source_id.account().clone(),
@@ -522,7 +534,7 @@ pub mod isi {
                     "native game custody accepts only exact native entry funding".into(),
                 ));
             }
-            self.account(id.account())?;
+            let account = self.account(id.account())?;
             let (spec, _) = crate::state::asset_quantity_fields(self, id.definition())?;
             assert_numeric_spec_with(amount.as_numeric(), spec)?;
             let current = crate::retail_fee::projected_balance(self, id, self.retail_fee_now_ms)
@@ -541,7 +553,7 @@ pub mod isi {
                 .checked_add(amount)
                 .map_err(|_| MathError::Overflow)?;
             assert_numeric_spec_with(candidate.as_numeric(), spec)?;
-            self.ensure_numeric_asset_holding_limit(id, &candidate)?;
+            self.ensure_numeric_asset_holding_limit_for_account(id, &candidate, &account)?;
             asset_uid::check_credit(self, id, &candidate)?;
             Ok(candidate)
         }
@@ -590,6 +602,14 @@ pub mod isi {
             candidate: &Quantity,
         ) -> Result<(), Error> {
             let account = self.account(asset_id.account())?;
+            self.ensure_numeric_asset_holding_limit_for_account(asset_id, candidate, &account)
+        }
+        fn ensure_numeric_asset_holding_limit_for_account(
+            &self,
+            asset_id: &AssetId,
+            candidate: &Quantity,
+            account: &AccountEntry<'_>,
+        ) -> Result<(), Error> {
             let store = load_asset_transfer_control_store_with_world(
                 account.id(),
                 account.metadata(),
@@ -665,12 +685,24 @@ pub mod isi {
                 return Ok(());
             }
             let account = self.account(asset_id.account())?;
+            self.check_numeric_asset_availability_for_nonzero_transfer(
+                &account,
+                asset_id.definition(),
+                direction,
+            )
+        }
+        fn check_numeric_asset_availability_for_nonzero_transfer(
+            &self,
+            account: &AccountEntry<'_>,
+            definition: &AssetDefinitionId,
+            direction: AssetTransferDirection,
+        ) -> Result<(), Error> {
             let store = load_asset_transfer_control_store_with_world(
                 account.id(),
                 account.metadata(),
                 Some(self),
             )?;
-            let Some(record) = store.find(asset_id.definition()) else {
+            let Some(record) = store.find(definition) else {
                 return Ok(());
             };
             let enabled = match direction {
@@ -682,8 +714,8 @@ pub mod isi {
             }
             let detail = format!(
                 "account {} on asset definition {} at availability revision {}",
-                asset_id.account(),
-                asset_id.definition(),
+                account.id(),
+                definition,
                 record.availability_revision
             )
             .into();
@@ -839,12 +871,12 @@ pub mod isi {
         asset_def_id: &AssetDefinitionId,
         violation_message: &'static str,
     ) -> Result<(), Error> {
-        let policy_mode = state_transaction
-            .world
-            .asset_definition(asset_def_id)
-            .map_err(Error::from)?
-            .confidential_policy()
-            .effective_mode(state_transaction.block_height());
+        // The display alias and metadata do not participate in the live policy.
+        let policy_mode =
+            crate::state::stored_asset_definition(&state_transaction.world, asset_def_id)
+                .map_err(Error::from)?
+                .confidential_policy()
+                .effective_mode(state_transaction.block_height());
         if matches!(policy_mode, ConfidentialPolicyMode::ShieldedOnly) {
             return Err(InstructionExecutionError::InvariantViolation(
                 violation_message.into(),
@@ -10632,7 +10664,7 @@ pub mod isi {
             authority: &AccountId,
             state_transaction: &mut StateTransaction<'_, '_>,
         ) -> Result<(), Error> {
-            let asset_id = self.destination().clone();
+            let asset_id = self.destination;
             ensure_global_asset_write_on_authoritative_route(
                 state_transaction,
                 asset_id.definition(),
@@ -10647,7 +10679,7 @@ pub mod isi {
                 .resolve_asset_id_for_current_scope(&asset_id)?;
             ensure_not_private_fee_custody(&state_transaction.world, &resolved_asset_id)?;
             reject_uncovered_retail_asset_mutation(state_transaction, &resolved_asset_id, "burn")?;
-            let quantity = self.object().clone();
+            let quantity = self.object;
             crate::validation_fee_rewards::ensure_reward_custody_debit(
                 state_transaction,
                 &resolved_asset_id,
@@ -10696,7 +10728,7 @@ pub mod isi {
                     state_transaction
                         .world
                         .emit_asset_event(AssetEvent::Removed(AssetChanged {
-                            asset: asset_id.clone(),
+                            asset: asset_id,
                             amount: quantity,
                         }));
                     Ok(())
@@ -10927,9 +10959,9 @@ pub mod isi {
             execute_user_numeric_asset_transfer(
                 state_transaction,
                 authority,
-                self.source().clone(),
-                self.destination().clone(),
-                self.object().clone(),
+                self.source,
+                self.destination,
+                self.object,
             )
         }
     }

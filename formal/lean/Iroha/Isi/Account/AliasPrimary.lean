@@ -27,7 +27,7 @@ def permitsChange (w : World Bindings) (id : AccountId) (old next : Option Label
 
 def finish (s : Bindings) (id : AccountId) (old next : Option Label) : Check Bindings :=
   if old = next then .ok s else
-  let written := {s with primaryLabel := put s.primaryLabel id next}
+  let written := setPrimaryLabel s id next
   match next with
   | none => .ok written
   | some k =>
@@ -92,6 +92,23 @@ theorem authority (a id expected next) (w w' : World Bindings)
     · exact authorizes_row _ _ _ h₁
     · exact authorizes_row _ _ _ h₂
 
+theorem finish_changed {s v : Bindings} {id : AccountId} {old next : Option Label}
+    (changed : old ≠ next) (h : finish s id old next = .ok v) :
+    v.owner = s.owner ∧ v.primaryLabel = put s.primaryLabel id next ∧
+    v.scopeDirectory id = some (deriveEntry v id) := by
+  cases next with
+  | none =>
+    simp [finish,changed] at h
+    subst v
+    exact ⟨rfl,rfl,setPrimaryLabel_scope s id none⟩
+  | some k =>
+    cases hr : reassigned (setPrimaryLabel s id (some k)) k id with
+    | error e => simp [finish,changed,hr] at h
+    | ok row =>
+      simp [finish,changed,hr] at h
+      subst v
+      exact ⟨rfl,rfl,setPrimaryLabel_scope s id (some k)⟩
+
 theorem finish_frame {s s' : Bindings} {id : AccountId} {next}
     (h : finish s id (s.primaryLabel id) next = .ok s') :
     s'.owner = s.owner ∧ s'.primaryLabel = put s.primaryLabel id next := by
@@ -99,15 +116,17 @@ theorem finish_frame {s s' : Bindings} {id : AccountId} {next}
   · simp [finish,eq] at h
     subst s'; refine ⟨rfl,?_⟩; funext k
     by_cases e : k = id <;> simp [put,e,eq]
-  · cases next with
-    | none => simp [finish,eq] at h; cases h; exact ⟨rfl,rfl⟩
-    | some k =>
-      let written := {s with primaryLabel := put s.primaryLabel id (some k)}
-      cases hr : reassigned written k id with
-      | error e => simp [finish,eq,written] at hr h; rw [hr] at h; cases h
-      | ok v =>
-        change reassigned {s with primaryLabel := put s.primaryLabel id (some k)} k id = .ok v at hr
-        simp [finish,eq,hr] at h; cases h; exact ⟨rfl,rfl⟩
+  · obtain ⟨ho,hp,_⟩ := finish_changed eq h
+    exact ⟨ho,hp⟩
+
+/-- A successful promotion, replacement or clear repairs the subject's entry
+even if the materialized directory differed from the input bindings. -/
+theorem scope_after_change (a id expected next) (w v : World Bindings)
+    (h : (exec a id expected next).run w = .ok ((),v))
+    (changed : w.fam.primaryLabel id ≠ next.map Resolved.label) :
+    v.fam.scopeDirectory id = some (deriveEntry v.fam id) := by
+  obtain ⟨_,_,_,_,_,_,_,s,hf,rfl⟩ := (exec_ok ..).mp h
+  exact (finish_changed changed hf).2.2
 
 theorem new_primary (a id expected next) (w w' : World Bindings)
     (h : (exec a id expected next).run w = .ok ((),w')) :
@@ -121,6 +140,11 @@ theorem new_primary (a id expected next) (w w' : World Bindings)
 
 isi "iroha.account.alias.primary.compare_and_set" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/sns.rs::impl Execute for CompareAndSetPrimaryAccountAlias",
+    "crates/iroha_core/src/state.rs::pub(crate) fn set_account_primary_label(",
+    "crates/iroha_core/src/state.rs::fn refresh_account_scope_directory_entry(",
+    "crates/iroha_core/src/state.rs::fn derive_account_scope_directory_entry(",
+    "crates/iroha_core/src/state.rs::fn replace_account_scope_accounts_index_entry(",
+    "crates/iroha_core/src/state/account_scope_restore.rs::pub(super) fn entry<'a>(",
     "crates/iroha_core/src/smartcontracts/isi/sns.rs::fn ensure_active_alias_record(",
     "crates/iroha_core/src/smartcontracts/isi/sns.rs::fn ensure_alias_lifecycle_authority(",
     "crates/iroha_core/src/smartcontracts/isi/domain/asset_alias_scope.rs::pub(crate) fn ensure_alias_can_change_recovery_binding(",
@@ -136,6 +160,6 @@ isi "iroha.account.alias.primary.compare_and_set" where
   characterization := [exec_ok]
   effects := [within]
   authority := [authority]
-  invariant := [new_primary]
+  invariant := [new_primary, scope_after_change]
 
 end Iroha.Isi.Account.Alias.Primary

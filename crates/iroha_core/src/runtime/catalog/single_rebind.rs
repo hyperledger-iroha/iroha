@@ -35,8 +35,12 @@ impl ReleaseCatalog {
         else {
             return Err(failure(module, "missing declared implementation"));
         };
+        // Profiles often share a bundle's entire interface list. Resolve each list
+        // by value once for this rule and this immutable view, including misses.
+        // The successor still inherits its own predecessor's services and access.
+        let mut resolved = BTreeMap::new();
         let mut composed = Vec::new();
-        'owners: for (id, descriptor) in &self.definitions {
+        for (id, descriptor) in &self.definitions {
             if self.single_rebinds.contains_key(&(module, *id))
                 || !matches!(
                     self.native_module(id),
@@ -51,23 +55,25 @@ impl ReleaseCatalog {
             let EntrypointV1::Instructions(interfaces) = &owner.entrypoint else {
                 continue;
             };
-            let mut addition = base.clone();
-            for (wire, binding) in &mut addition.rebinds {
-                let Some(&interface) = interfaces.iter().find(|id| {
-                    matches!(
-                        self.definitions.get(*id),
-                        Some(DefinitionDescriptorV1::Interface(entry)) if entry.wire_id == *wire
-                    )
-                }) else {
-                    continue 'owners;
-                };
-                *binding = interface;
-            }
+            let Some((addition, entrypoint)) = resolved.entry(interfaces).or_insert_with(|| {
+                let mut addition = base.clone();
+                for (wire, binding) in &mut addition.rebinds {
+                    *binding = *interfaces.iter().find(|id| {
+                        matches!(
+                            self.definitions.get(*id),
+                            Some(DefinitionDescriptorV1::Interface(entry)) if entry.wire_id == *wire
+                        )
+                    })?;
+                }
+                let ids = sorted(addition.rebinds.values().copied().collect());
+                Some((addition, EntrypointV1::Instructions(ids)))
+            }) else {
+                continue;
+            };
             let mut successor = owner.clone();
             successor.code = declared.code.clone();
-            successor.entrypoint =
-                EntrypointV1::Instructions(sorted(addition.rebinds.values().copied().collect()));
-            composed.push((*id, addition, successor));
+            successor.entrypoint = entrypoint.clone();
+            composed.push((*id, addition.clone(), successor));
         }
         for (predecessor, mut addition, successor) in composed {
             addition.implementation =
@@ -124,15 +130,22 @@ impl ReleaseCatalog {
         self.single_rebinds
             .get(&(rule.module, binding.implementation))
             .filter(|addition| {
-                addition.rebinds.iter().all(|(wire, interface)| {
-                    current
-                        .bindings
-                        .binary_search_by(|b| b.wire_id.as_str().cmp(wire))
-                        .is_ok_and(|at| {
-                            current.bindings[at].implementation == binding.implementation
-                                && current.bindings[at].interface == *interface
-                        })
-                })
+                // The first binding locates the predecessor. Every interface
+                // in a multi-instruction family must still be selected on it.
+                addition.rebinds.len() == rule.rebinds.len()
+                    && rule.rebinds.iter().all(|wire| {
+                        let Some(interface) = addition.rebinds.get(wire) else {
+                            return false;
+                        };
+                        current.active.binary_search(interface).is_ok()
+                            && current
+                                .bindings
+                                .binary_search_by(|b| b.wire_id.as_str().cmp(wire))
+                                .is_ok_and(|at| {
+                                    current.bindings[at].implementation == binding.implementation
+                                        && current.bindings[at].interface == *interface
+                                })
+                    })
             })
             .ok_or_else(|| failure(rule.module, "unsupported or already selected owner"))
     }
@@ -173,6 +186,138 @@ pub(crate) fn nomination_weighted_election(
 mod tests {
     use super::*;
     const CANDIDATE: &str = NPOS_ELECTION.rebinds[0];
+
+    #[test]
+    fn equal_interface_lists_share_resolution_but_keep_each_predecessor() {
+        let rule = additions::PRIVATE_SPONSORSHIP;
+        let mut catalog = ReleaseCatalog::build_from(&[rule]).unwrap();
+        let base = catalog.additions[0].clone();
+        let DefinitionDescriptorV1::Implementation(declared) =
+            catalog.definitions[&base.implementation].clone()
+        else {
+            panic!("declared implementation");
+        };
+        let DefinitionDescriptorV1::Implementation(mut owner) =
+            catalog.definitions[&catalog.baseline.bindings[0].implementation].clone()
+        else {
+            panic!("native bundle");
+        };
+        // Recompile after the build memo has gone away. Only per-rule reuse
+        // can share the sorted successor list for these independent allocations.
+        assert!(catalog.memo.is_none());
+        let mut predecessors = Vec::new();
+        for profile in [
+            catalog.baseline.services_profile,
+            catalog.lifecycle.services_profile,
+        ] {
+            owner.services_profile = profile;
+            owner.limits.max_effects -= 1;
+            owner.entrypoint =
+                EntrypointV1::Instructions(sorted(base.rebinds.values().copied().collect()));
+            let id = catalog
+                .publish(DefinitionDescriptorV1::Implementation(owner.clone()))
+                .unwrap();
+            predecessors.push((id, owner.clone()));
+        }
+        catalog.compile_single_rebind(rule).unwrap();
+        let mut lists = Vec::new();
+        for (id, mut expected) in predecessors {
+            expected.code = declared.code.clone();
+            let successor = &catalog.single_rebinds[&(rule.module, id)];
+            assert_eq!(successor.rebinds, base.rebinds);
+            let descriptor = DefinitionDescriptorV1::Implementation(expected);
+            assert_eq!(successor.implementation, descriptor.id().unwrap());
+            let actual = &catalog.definitions[&successor.implementation];
+            assert_eq!(actual, &descriptor);
+            let DefinitionDescriptorV1::Implementation(ImplementationDescriptorV1 {
+                entrypoint: EntrypointV1::Instructions(ids),
+                ..
+            }) = actual
+            else {
+                panic!("rebound instructions");
+            };
+            lists.push(ids);
+        }
+        assert!(lists[0].shares_storage_with(lists[1]));
+    }
+
+    #[test]
+    fn rebind_resolution_preserves_first_match_and_skips_incomplete_families() {
+        let rule = additions::PRIVATE_SPONSORSHIP;
+        let mut catalog = ReleaseCatalog::build_from(&[rule]).unwrap();
+        let base = catalog.additions[0].clone();
+        let wire = rule.rebinds[0];
+        let first = base.rebinds[wire];
+        let other = catalog
+            .ironwood
+            .as_ref()
+            .unwrap()
+            .selection
+            .bindings
+            .iter()
+            .find(|binding| binding.wire_id == wire)
+            .unwrap()
+            .interface;
+        let unrelated = catalog
+            .baseline
+            .bindings
+            .iter()
+            .find(|binding| !base.rebinds.contains_key(binding.wire_id.as_str()))
+            .unwrap()
+            .interface;
+        assert_ne!(first, other);
+        let DefinitionDescriptorV1::Implementation(mut owner) =
+            catalog.definitions[&catalog.baseline.bindings[0].implementation].clone()
+        else {
+            panic!("native bundle");
+        };
+        let mut install = |with: &[DefinitionId]| {
+            owner.entrypoint = EntrypointV1::Instructions(sorted(with.to_vec()));
+            catalog
+                .publish(DefinitionDescriptorV1::Implementation(owner.clone()))
+                .unwrap()
+        };
+        let mut ids: Vec<_> = base
+            .rebinds
+            .values()
+            .copied()
+            .filter(|id| *id != first)
+            .collect();
+        let partial = install(&ids);
+        let absent = install(&[unrelated]);
+        ids.push(other);
+        let replaced = install(&ids);
+        ids.push(first);
+        let both = install(&ids);
+        catalog.compile_single_rebind(rule).unwrap();
+        assert!(!catalog.single_rebinds.contains_key(&(rule.module, partial)));
+        assert!(!catalog.single_rebinds.contains_key(&(rule.module, absent)));
+        assert_eq!(
+            catalog.single_rebinds[&(rule.module, replaced)].rebinds[wire],
+            other
+        );
+        assert_eq!(
+            catalog.single_rebinds[&(rule.module, both)].rebinds[wire],
+            first.min(other)
+        );
+    }
+
+    #[test]
+    fn family_rebind_requires_every_predecessor_interface_to_be_active() {
+        let catalog = release_catalog().unwrap();
+        let rule = additions::PRIVATE_SPONSORSHIP;
+        let before = &catalog.baseline;
+        let successor = catalog.single_rebind_for(before, rule).unwrap();
+        assert_eq!(successor.rebinds.len(), rule.rebinds.len());
+        assert!(rule.rebinds.len() > 1);
+        for wire in rule.rebinds {
+            let mut partial = before.clone();
+            let interface = successor.rebinds[wire];
+            let at = partial.active.binary_search(&interface).unwrap();
+            partial.active.remove(at);
+            assert!(catalog.single_rebind_for(&partial, rule).is_err(), "{wire}");
+        }
+    }
 
     #[test]
     fn commission_only_registration_requires_the_selected_validator_owner() {

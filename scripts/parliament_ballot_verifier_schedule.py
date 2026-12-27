@@ -562,8 +562,8 @@ def report(repo: Path = ROOT) -> dict:
             "adapter. Canonical outcome bounds cover the worker's scheduled hashes only. Local "
             "exceptions retain the entire admitted reservation. No cleanup or runtime hook hash "
             "cost is inferred from this table.",
-            "The typed registration starts at verify_registration_v1 after transaction admission "
-            "and has no canonical worker. The diagnostic debit and copy operations apply only to "
+            "The typed registration starts at verify_registration_v1 after transaction admission. "
+            "The signed fixture checks the admission prefix separately. Debit and copy operations apply only to "
             "the in-memory workers. The recorded caps include admitted malformed inputs.",
             "The Norito pass breakdown covers the outer frames of structurally valid inputs. "
             "Only the initial decode CRC ceiling applies to arbitrary admitted bytes. Schema "

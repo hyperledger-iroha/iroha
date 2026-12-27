@@ -2439,7 +2439,7 @@ impl LaneManifestRegistry {
         lane_id: LaneId,
         dataspace_id: DataSpaceId,
     ) -> Result<Option<&GovernanceRules>, GovernanceGuardError> {
-        self.dataspace_authority_rules_inner(lane_id, dataspace_id, None)
+        self.dataspace_authority_rules_inner(lane_id, dataspace_id, std::iter::empty(), |_| true)
     }
 
     pub(crate) fn dataspace_authority_rules_for_lanes(
@@ -2448,26 +2448,41 @@ impl LaneManifestRegistry {
         dataspace_id: DataSpaceId,
         eligible_lanes: &BTreeSet<LaneId>,
     ) -> Result<Option<&GovernanceRules>, GovernanceGuardError> {
-        self.dataspace_authority_rules_inner(lane_id, dataspace_id, Some(eligible_lanes))
+        self.dataspace_authority_rules_inner(
+            lane_id,
+            dataspace_id,
+            eligible_lanes.iter().copied(),
+            |lane| eligible_lanes.contains(&lane),
+        )
+    }
+
+    /// Project an already checked singleton catalog without building a one-node tree.
+    pub(crate) fn dataspace_authority_rules_for_single_lane(
+        &self,
+        lane_id: LaneId,
+        dataspace_id: DataSpaceId,
+    ) -> Result<Option<&GovernanceRules>, GovernanceGuardError> {
+        self.dataspace_authority_rules_inner(lane_id, dataspace_id, [lane_id], |lane| {
+            lane == lane_id
+        })
     }
 
     fn dataspace_authority_rules_inner(
         &self,
         lane_id: LaneId,
         dataspace_id: DataSpaceId,
-        eligible_lanes: Option<&BTreeSet<LaneId>>,
+        required: impl IntoIterator<Item = LaneId>,
+        eligible: impl Fn(LaneId) -> bool,
     ) -> Result<Option<&GovernanceRules>, GovernanceGuardError> {
         let target_status = self.status(lane_id);
         if target_status.is_some_and(|status| status.dataspace != dataspace_id) {
             return Err(GovernanceGuardError::unknown_lane(lane_id));
         }
-        if let Some(eligible_lanes) = eligible_lanes {
-            for eligible_lane in eligible_lanes {
-                if let Some(status) = self.status(*eligible_lane) {
-                    self.ensure_lane_ready(*eligible_lane)?;
-                    if status.dataspace != dataspace_id {
-                        return Err(GovernanceGuardError::unknown_lane(*eligible_lane));
-                    }
+        for lane in required {
+            if let Some(status) = self.status(lane) {
+                self.ensure_lane_ready(lane)?;
+                if status.dataspace != dataspace_id {
+                    return Err(GovernanceGuardError::unknown_lane(lane));
                 }
             }
         }
@@ -2479,9 +2494,7 @@ impl LaneManifestRegistry {
             .statuses
             .values()
             .filter(|status| status.dataspace == dataspace_id)
-            .filter(|status| {
-                eligible_lanes.is_none_or(|eligible_lanes| eligible_lanes.contains(&status.lane))
-            })
+            .filter(|status| eligible(status.lane))
         {
             let Some(rules) = status.rules() else {
                 continue;
@@ -3900,6 +3913,45 @@ mod tests {
         assert_eq!(registry.lane_quorum(LaneId::new(0)), Some(2));
         assert_eq!(registry.lane_quorum(LaneId::new(1)), Some(2));
     }
+    #[test]
+    fn singleton_authority_matches_the_exact_set_even_with_sibling_rules() {
+        let space = DataSpaceId::UNIVERSAL;
+        let source = LaneId::new(0);
+        let target = LaneId::new(1);
+        let registry = LaneManifestRegistry::from_statuses(BTreeMap::from([
+            (
+                source,
+                manifest_status_for_test(
+                    source,
+                    space,
+                    authority_rules_for_test(vec![ALICE_ID.clone()], Some(1)),
+                ),
+            ),
+            (
+                target,
+                manifest_status_for_test(target, space, GovernanceRules::default()),
+            ),
+        ]));
+        for lane in [source, target] {
+            let projected = registry
+                .dataspace_authority_rules_for_single_lane(lane, space)
+                .unwrap();
+            let exact = registry
+                .dataspace_authority_rules_for_lanes(lane, space, &BTreeSet::from([lane]))
+                .unwrap();
+            assert_eq!(
+                projected.map(std::ptr::from_ref),
+                exact.map(std::ptr::from_ref)
+            );
+            assert_eq!(projected.is_some(), lane == source);
+            assert!(
+                registry
+                    .dataspace_authority_rules_for_single_lane(lane, DataSpaceId::new(42))
+                    .is_err()
+            );
+        }
+    }
+
     #[test]
     fn dataspace_authority_projection_ignores_policy_only_target_manifest() {
         let source_lane = LaneId::new(0);

@@ -350,9 +350,10 @@ fn torii_call_order_is_what_the_inventory_states() {
             < position(execute, "UnsupportedBackend(")
     );
     assert!(position(execute, "UnsupportedBackend(") < position(execute, "self.runtime("));
+    assert!(position(execute, "SignerMismatch") < position(execute, "evaluate_commitment("));
     assert!(
-        position(execute, "SignerMismatch")
-            < position(execute, "evaluate_commitment_with_hidden_program(")
+        position(execute, "evaluate_commitment(")
+            < position(execute, "request.normalized_input.zeroize()")
     );
     assert!(
         position(execute, "request.normalized_input.zeroize()")
@@ -769,12 +770,10 @@ fn specification_states_the_normalizing_lowering_contract() {
         oracle
             .contains("The sibling `bgv_affine` module consumes affine forms with genuine RNS-BGV")
     );
-    assert!(oracle.contains("TODO(R.3, R.11): prove normalization and the encrypted relation"));
     assert!(
-        oracle.contains(
-            "TODO: R.3 must prove that the encrypted affine evaluation uses the committed"
-        )
+        oracle.contains("TODO(R.3, R.11): bound proof volume, authenticate client inputs and keys")
     );
+    assert!(oracle.contains("broadcast proof checks those columns against the committed tape"));
 }
 
 #[test]

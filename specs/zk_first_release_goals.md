@@ -481,15 +481,16 @@ Facts it records about the current tree:
   submission. The check fails when a second assembler, carrier, dispatch
   call, native-verifier caller or effect consumer appears.
 - A typed refusal stands where a relation is missing for the proved IVM
-  executable, RAM-LFE proof mode, both BFV backends, every SoraCloud FHE job,
+  executable, RAM-LFE proof mode, production BFV execution, every SoraCloud FHE job,
   standalone ZK ballots and tallies, and bridge proofs. Two more refusals
   close AXT: the host refuses every dataspace FASTPQ proof a contract carries
   into an envelope, because its only production admission mode is the
   unanchored one, and block validation refuses every envelope that carries a
   spend before any proof is examined. The one instruction that consumes an
-  AXT FASTPQ proof is the fee-sponsor vault allocation. The accepted HKDF
-  RAM-LFE backend has no consumer, and identifier claims rest on a resolver
-  signature.
+  AXT FASTPQ proof is the fee-sponsor vault allocation. The [Torii owner PRF](../crates/iroha_torii/src/identifier_resolution/owner_prf.rs)
+  uses the HKDF RAM-LFE backend. Identifier claims require the signed receipt
+  and a separate opening signature. Retail phone claims also require a
+  pinned canonicality attestor.
 - Seventeen operations have an `implemented` verifier. Thirteen cite default
   tests. Recording Kaigi usage with a proof requires a feature-gated test.
   Ordinary RaceV1 settlement, committee validation of a settlement leg and
@@ -976,37 +977,31 @@ associated SDK/CLI consumers are retired. Production `IvmProved` admission stays
 closed until the complete native transition relation and authoritative finalized
 State binding exist; G3 in the [IVM goals](kotodama_ivm_completion.md) owns this work.
 
-RAM-LFE registration, activation, restoration, evaluation and receipts reject the
-insecure signed/proof BFV modes before private work. The exact-lift profile loses
-public-key noise modulo 257. The diagnostic interpreter's clearing tape, bounded
-initializer, reduction and commitments are prerequisites, not an execution proof.
-Secure encryption replacement, exact refresh, malicious-key/input validation,
-circuit privacy, the complete program relation and integrated qualification remain
-open under the [replacement contract](ram_lfe_encryption_replacement.md).
-The [canonical V1 contract](ram_lfe_execution_proof.md#canonical-v1-contract)
-(roles, leakage bound and lifetime query limit, three classes, function identity,
-policy, receipt, opening and cleartext reference) is implemented as types,
-commitments and tests; no evaluator, relation or Core path consumes it yet.
-It requires a proved normalizing lowering under one fixed public schedule for
-each class profile, because instruction-by-instruction evaluation of the
-RNS-BGV starting candidates does not hold the maximum shape. That lowering is
-specified with a cleartext oracle; no encrypted normalizer, schedule or proof
-of it exists.
+Production RAM-LFE rejects both BFV backends and proof mode. Registered
+[Taira test programs](ram_lfe_execution_proof.md#registered-programs-on-taira)
+use signed BFV evaluation with public synthetic data. The
+[canonical V1 contract](ram_lfe_execution_proof.md#canonical-v1-contract)
+defines the three classes, query limits, commitments and cleartext reference.
+RNS-BGV evaluators consume the normal forms. The experimental
+[affine proof stream](ram_lfe_execution_proof.md#private-affine-projections)
+links a committed tape to the broadcast schedule, single-key decryption and
+identifier. The full stream exceeds 10 TB before framing. Authenticated
+inputs and keys, circuit privacy, bounded and refresh proofs, usable proof
+sizes and independent qualification remain open under the
+[replacement contract](ram_lfe_encryption_replacement.md).
 
 The [provider-backed phone-control contract](ram_lfe_execution_proof.md#provider-backed-phone-control)
-(challenge, credential, provider key policy and a hiding number commitment over
-the unqualified six-lane Goldilocks digest) is implemented as types and tests.
-Nothing consumes it: phone claims still name the pinned canonicality attestor
-and still refuse, and the private relation, State enforcement and the one-call
-flow are open.
+defines the challenge, credential, provider key policy and a hiding number
+commitment over the unqualified six-lane Goldilocks digest. The private
+relation, State enforcement and one-call flow remain open. Current retail
+phone claims use the pinned canonicality attestor.
 
 The candidate [packing](ram_lfe_plaintext_packing.md) and
 [semantic](ram_lfe_semantic_commitments.md) interfaces preserve private length,
 ordered scalar output including 256, clearing owners and explicit public
 policy/key/profile/context binding. They authenticate no submitted key or proof.
-Input and proof-envelope caps remain independently 1 MiB, with the configured
-proof cap at 192 KiB. Input and output ciphertexts do not share the same input
-frame; complete replacement proof encoding and total working memory remain open.
+The experimental proof streams have no admitted ledger envelope. Complete
+replacement encoding and total working memory remain open.
 A separate fixed-basis native RNS key-switch component passes ten native tests,
 nine complete public-fixture parity cases and 16 adversarial/public controls;
 independent review verifies its public roots, primes and exact division. Its
@@ -1506,8 +1501,9 @@ Dedicated independent source reads, derivations and adversarial controls are
 recorded against exact protocol artifacts. Their scope is explicit: component
 arithmetic, conditional soundness/hiding bounds and authentic native verification
 do not establish complete soundness, zero-knowledge, transcript security,
-side-channel resistance or release qualification. RAM-LFE construction and full
-IVM semantics remain absent. X509 now has a verified joint maximum proof, but
+side-channel resistance or release qualification. The experimental RAM-LFE relations exceed
+the VOLE backend's reviewed hash ranges. Production RAM-LFE qualification
+and full IVM semantics remain open. X509 now has a verified joint maximum proof, but
 complete relation/transcript/hiding review and time compliance remain open.
 The current nonce-bearing maximum and conservative resource observer have actual
 fresh evidence; these controls do not establish whole-prover side-channel safety.

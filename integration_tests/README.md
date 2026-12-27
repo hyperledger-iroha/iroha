@@ -276,7 +276,13 @@ successor traffic is submitted. The bank restarts before explicitly funded
 recovery. A separately paid replay must reject; another bank restart must retain
 the original successful carrier, execution-output hash, fee receipt and Decision.
 The cold audit also requires exactly one rejection with the replay's original
-signed wire. The 240-second settlement deadline covers both banks. Failure
+signed wire. A service restart has one 120-second deadline covering peer
+shutdown, process startup, Strict replay and fresh HTTP readiness. A timeout
+reports the expired phase. When shutdown finished, the diagnostic includes
+both elapsed times and the process running flag. Only the new server's
+readiness event permits the test to continue.
+
+The subsequent 240-second settlement deadline covers both banks. Failure
 diagnostics report their certified heights, carriers and balance checks separately.
 This P0 isolation deliberately pauses the Global relay and is separate from the
 autonomous healthy/idle-finality cases above.

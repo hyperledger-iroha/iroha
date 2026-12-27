@@ -968,6 +968,19 @@ async fn ram_lfe_receipt_verify_rejects_insecure_payload_even_when_output_matche
     }
 }
 #[cfg(feature = "app_api")]
+#[test]
+fn ram_lfe_receipt_verify_requires_exact_unprefixed_output_bytes() {
+    for valid in ["c0ffee", "C0FFEE"] {
+        assert_eq!(
+            parse_hex_bytes(valid, "output_hex").unwrap(),
+            [0xc0, 0xff, 0xee]
+        );
+    }
+    for invalid in ["", " ", "0x", "0xff", "0x0xff", " ff", "ff ", "fff", "gg"] {
+        assert!(parse_hex_bytes(invalid, "output_hex").is_err(), "{invalid}");
+    }
+}
+#[cfg(feature = "app_api")]
 #[tokio::test]
 async fn ram_lfe_receipt_verify_rejects_expired_receipt() {
     let (app, _, signer, _, program) = registered_hkdf_identifier_app(0xb6);
@@ -1441,12 +1454,17 @@ fn identifier_claim_expiry_uses_actual_delivery_time_not_original_opening_time()
         verified_at_ms: 100,
         expires_at_ms: Some(200),
     };
-    assert!(identifier_claim_is_live_at(&claim, 150)); // Original opening was at 150.
-    assert!(identifier_claim_is_live_at(&claim, 199));
-    assert!(!identifier_claim_is_live_at(&claim, 200));
-    assert!(!identifier_claim_is_live_at(&claim, 250)); // Expired after the original opening.
-    assert!(!identifier_claim_is_live_at(&claim, 99));
-    assert!(!identifier_claim_is_live_at(&claim, 0));
+    assert!(claim.is_live_at(150)); // Original opening was at 150.
+    assert!(claim.is_live_at(199));
+    assert!(!claim.is_live_at(200));
+    assert!(!claim.is_live_at(250)); // Expired after the original opening.
+    assert!(!claim.is_live_at(99));
+    assert!(!claim.is_live_at(0));
+    let mut invalid = claim;
+    for expiry in [None, Some(120_101)] {
+        invalid.expires_at_ms = expiry;
+        assert!(!invalid.is_live_at(150));
+    }
 }
 #[cfg(feature = "app_api")]
 /// Check that the public opening projection preserves every original signed field.
@@ -1964,6 +1982,24 @@ async fn identifier_receipt_lookup_returns_not_found_without_an_admitted_claim()
     assert_eq!(dto.account_id, claim.account_id.to_string());
     assert_eq!(dto.verified_at_ms, 100);
     assert_eq!(dto.expires_at_ms, Some(200));
+    let canonical = claim.receipt_hash.to_string();
+    for alias in [
+        format!(" {canonical}"),
+        format!("{canonical} "),
+        format!("0x{canonical}"),
+        canonical.to_uppercase(),
+    ] {
+        assert!(
+            handler_identifier_receipt_lookup(
+                State(app.clone()),
+                HeaderMap::new(),
+                crate::loopback_connect_info(),
+                AxPath(alias),
+            )
+            .await
+            .is_err()
+        );
+    }
     let response = handler_identifier_receipt_lookup(
         State(app),
         HeaderMap::new(),

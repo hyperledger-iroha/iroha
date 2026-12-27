@@ -327,10 +327,30 @@ pub struct IdentifierClaimRecord {
     pub account_id: AccountId,
     /// Verification timestamp in milliseconds since Unix epoch.
     pub verified_at_ms: u64,
-    /// Optional expiry timestamp.
+    /// Exclusive expiry in Unix milliseconds. Claims without a deadline are invalid.
     #[norito(skip_serializing_if = "Option::is_none")]
     #[norito(default)]
     pub expires_at_ms: Option<u64>,
+}
+impl IdentifierClaimRecord {
+    /// Whether this record has a positive original lease of at most two minutes.
+    ///
+    /// Snapshot restoration checks the interval without consulting the local clock.
+    #[must_use]
+    pub fn has_bounded_lease(&self) -> bool {
+        self.verified_at_ms > 0
+            && self.expires_at_ms.is_some_and(|expires| {
+                expires > self.verified_at_ms && expires - self.verified_at_ms <= 120_000
+            })
+    }
+
+    /// Whether this claim may be served at the supplied Unix time in milliseconds.
+    #[must_use]
+    pub fn is_live_at(&self, now_ms: u64) -> bool {
+        self.has_bounded_lease()
+            && self.verified_at_ms <= now_ms
+            && self.expires_at_ms.is_some_and(|expires| now_ms < expires)
+    }
 }
 /// Receipt emitted by identifier resolution services.
 #[derive(
@@ -393,11 +413,6 @@ pub struct IdentifierResolutionReceiptPayload {
     pub account_id: AccountId,
 }
 impl IdentifierResolutionReceipt {
-    /// Return the canonical signed payload view of this receipt.
-    #[must_use]
-    pub fn payload(&self) -> IdentifierResolutionReceiptPayload {
-        self.payload.clone()
-    }
     /// Encode the compact V1 bare payload without its signature domain.
     /// Use [`RamLfeAttestationPayload::attestation_message`] for signatures.
     #[must_use]
@@ -669,6 +684,7 @@ mod tests {
             ),
             phone_retail_canonicality: None,
         };
+        assert_eq!(receipt.payload, payload);
         assert_eq!(receipt.payload_bytes(), payload.encode());
         let mut message = b"iroha.identifier.resolution.v1\0".to_vec();
         message.extend(receipt.payload_bytes());
@@ -947,6 +963,38 @@ mod tests {
                 iroha_crypto::Error::BadSignature,
                 "{label} identifier receipt Ed25519 R must fail admission"
             );
+        }
+    }
+    #[test]
+    fn identifier_claim_original_lease_is_bounded_and_exclusive() {
+        let payload = live_identifier_resolution_payload_fixture();
+        let mut claim = IdentifierClaimRecord {
+            policy_id: payload.policy_id,
+            opaque_id: payload.opaque_id,
+            receipt_hash: payload.receipt_hash,
+            phone_retail_nullifier: None,
+            uaid: payload.uaid,
+            account_id: payload.account_id,
+            verified_at_ms: 1,
+            expires_at_ms: Some(120_001),
+        };
+        assert!(claim.has_bounded_lease());
+        assert!(!claim.is_live_at(0));
+        assert!(claim.is_live_at(1));
+        assert!(claim.is_live_at(120_000));
+        assert!(!claim.is_live_at(120_001));
+        for (verified, expiry) in [
+            (0, Some(1)),
+            (10, None),
+            (10, Some(9)),
+            (10, Some(10)),
+            (1, Some(120_002)),
+            (1, Some(u64::MAX)),
+        ] {
+            claim.verified_at_ms = verified;
+            claim.expires_at_ms = expiry;
+            assert!(!claim.has_bounded_lease());
+            assert!(!claim.is_live_at(verified));
         }
     }
     #[test]

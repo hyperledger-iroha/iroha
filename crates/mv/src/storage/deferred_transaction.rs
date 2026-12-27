@@ -164,19 +164,32 @@ impl<'block, 'store, K: Key, V: Value> DeferredTransaction<'block, 'store, K, V>
     /// no edits or rollback owners, but still counts as one applied child.
     #[inline(always)]
     pub fn apply(mut self) {
-        // Empty the slot before handing off its box. In a wide caller,
-        // rustc can then share cleanup paths for the already applied fields.
-        if let Some(journal) = self.journal.take() {
-            return Self::apply_initialized(journal);
-        }
-        let parent = self.parent.expect("original deferred map parent");
-        advance_unopened_checked(
-            parent.failed,
-            &mut parent.failed,
-            &mut parent.applied_transactions,
-        );
+        self.apply_in_place();
     }
 
+    /// Apply this slot exactly once, leaving it empty for aggregate cleanup.
+    ///
+    /// A wide owner can release each child in place without partially moving
+    /// hundreds of fields. If a later child panics, unvisited journals still
+    /// roll back in the owner's original field order. The only operation on
+    /// an applied slot is to drop it.
+    ///
+    /// # Panics
+    /// Panics on a second apply or on the same parent failures as [`Self::apply`].
+    #[inline(always)]
+    pub fn apply_in_place(&mut self) {
+        // Opening a journal takes the parent. Most fields still have that
+        // borrow, so consume it without reading and clearing an empty box.
+        if let Some(parent) = self.parent.take() {
+            advance_unopened_checked(
+                parent.failed,
+                &mut parent.failed,
+                &mut parent.applied_transactions,
+            );
+        } else {
+            Self::apply_initialized(self.journal.take().expect("original deferred map parent"));
+        }
+    }
     #[inline(never)]
     #[expect(
         clippy::boxed_local,
@@ -462,14 +475,55 @@ mod tests {
     }
 
     #[test]
+    fn apply_in_place_consumes_each_slot_once_and_leaves_no_rollback_owner() {
+        let storage = Storage::from_iter([(1_u64, 10_u64)]);
+        let mut block = storage.block();
+        for (index, edit) in [false, true, false].into_iter().enumerate() {
+            let mut child = block.deferred_transaction();
+            if edit {
+                assert_eq!(child.insert(1, 11), Some(10));
+            }
+            child.apply_in_place();
+            assert!(child.parent.is_none() && child.journal.is_none());
+            assert!(catch_unwind(AssertUnwindSafe(|| child.apply_in_place())).is_err());
+            drop(child);
+            assert_eq!(block.write_observation(), (false, index as u64 + 1));
+            assert_eq!(block.get(&1), Some(if index == 0 { &10 } else { &11 }));
+        }
+        assert_eq!(block.revert_map().get(&1), Some(&Some(10)));
+    }
+
+    #[test]
+    fn in_place_count_exhaustion_consumes_both_kinds_of_slot_without_publication() {
+        for edit in [false, true] {
+            let storage = Storage::from_iter([(1_u64, 10_u64)]);
+            let mut block = storage.block();
+            block.applied_transactions = u64::MAX;
+            let mut child = block.deferred_transaction();
+            if edit {
+                assert_eq!(child.insert(1, 11), Some(10));
+            }
+            assert!(catch_unwind(AssertUnwindSafe(|| child.apply_in_place())).is_err());
+            assert!(child.parent.is_none() && child.journal.is_none());
+            drop(child);
+            assert!(block.failed);
+            assert_eq!(block.applied_transactions, u64::MAX);
+            drop(block);
+            assert_eq!(storage.view().get(&1), Some(&10));
+        }
+    }
+
+    #[test]
     fn partial_apply_unwinds_only_the_remaining_deferred_journals() {
-        for initialize_middle in [false, true] {
+        for (in_place, initialize_middle) in
+            [(false, false), (false, true), (true, false), (true, true)]
+        {
             let seed = || Storage::from_iter([(1_u64, 10_u64)]);
             let (a, b, c) = (seed(), seed(), seed());
             let (mut first, mut middle, mut last) = (a.block(), b.block(), c.block());
             middle.applied_transactions = u64::MAX;
 
-            // Match the World caller's partial moves out of a boxed aggregate.
+            // Match the World caller's boxed aggregate and field order.
             let mut slots = Box::new((
                 first.deferred_transaction(),
                 middle.deferred_transaction(),
@@ -481,9 +535,15 @@ mod tests {
             }
             slots.2.insert(1, 12);
             let result = catch_unwind(AssertUnwindSafe(move || {
-                slots.0.apply();
-                slots.1.apply();
-                slots.2.apply();
+                if in_place {
+                    slots.0.apply_in_place();
+                    slots.1.apply_in_place();
+                    slots.2.apply_in_place();
+                } else {
+                    slots.0.apply();
+                    slots.1.apply();
+                    slots.2.apply();
+                }
             }));
 
             assert!(result.is_err());

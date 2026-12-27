@@ -8,6 +8,7 @@ use super::*;
 use iroha::client::Client;
 use iroha_data_model::sumeragi_lanes::SumeragiLaneMerge;
 use iroha_genesis::ValidatedGenesisBundle;
+use iroha_primitives::numeric::Quantity;
 use std::path::PathBuf;
 
 #[path = "catalog_paid_aliases.rs"]
@@ -41,10 +42,55 @@ pub(crate) struct CatalogFixture {
     pub grantee: AccountId,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+// Catalog writes can change the collector's balance. Each restart must
+// preserve exactly the balance at its own last authenticated height.
+#[derive(Debug, PartialEq, Eq)]
+struct CollectorCheckpoint {
+    height: u64,
+    balance: Quantity,
+}
+
+impl CollectorCheckpoint {
+    fn agreed(height: u64, balances: &[Quantity]) -> Result<Self> {
+        ensure!(
+            balances.len() == 4 && balances.iter().all(|value| *value == balances[0]),
+            "four validators disagree on the paid alias collector balance at height {height}"
+        );
+        Ok(Self {
+            height,
+            balance: balances[0].clone(),
+        })
+    }
+
+    fn verify_replay(&self, observed: &Self) -> Result<()> {
+        ensure!(
+            self == observed,
+            "catalog replay changed the collector balance or its height"
+        );
+        Ok(())
+    }
+}
+
+#[test]
+fn paid_collector_replay_requires_four_matching_balances_at_the_same_tip() -> Result<()> {
+    let mut balances: [_; 4] = std::array::from_fn(|_| Quantity::one());
+    let before = CollectorCheckpoint::agreed(17, &balances)?;
+    before.verify_replay(&CollectorCheckpoint::agreed(17, &balances)?)?;
+    let other_height = CollectorCheckpoint::agreed(18, &balances)?;
+    assert!(before.verify_replay(&other_height).is_err());
+    assert!(CollectorCheckpoint::agreed(17, &balances[..3]).is_err());
+    balances[3] = Quantity::zero();
+    assert!(CollectorCheckpoint::agreed(17, &balances).is_err());
+    balances.fill(Quantity::zero());
+    let other_balance = CollectorCheckpoint::agreed(17, &balances)?;
+    assert!(before.verify_replay(&other_balance).is_err());
+    Ok(())
+}
+
 enum Phase {
-    FullReplay,
-    SnapshotReplay,
+    Initial,
+    FullReplay(CollectorCheckpoint),
+    SnapshotReplay(CollectorCheckpoint),
     Complete,
 }
 
@@ -474,7 +520,7 @@ fn catalog_replay_requires_the_exact_next_height_and_incarnation() -> Result<()>
 async fn assert_catalog_and_history(
     scenario: &CatalogScenario,
     permission_present: bool,
-) -> Result<()> {
+) -> Result<CollectorCheckpoint> {
     let CatalogScenario {
         fixture,
         finality,
@@ -486,7 +532,8 @@ async fn assert_catalog_and_history(
         ..
     } = scenario;
     assert_resolution_delegation(fixture).await?;
-    try_join_all(fixture.peers.iter().map(|peer| async move {
+    let tip = scenario.replay_height();
+    let balances = try_join_all(fixture.peers.iter().map(|peer| async move {
         let (status, runtime) = lifecycle_and_runtime(peer).await?;
         ensure!(
             status == *after && runtime.as_ref() == Some(expected_runtime),
@@ -537,11 +584,20 @@ async fn assert_catalog_and_history(
                 previous = Some(*merge);
             }
         }
-        scenario.paid.verify(peer, finality).await?;
-        Ok::<(), eyre::Report>(())
+        let deadline = Instant::now() + FUNCTIONAL_FINALITY_TIMEOUT;
+        ensure!(
+            validator_status_until(&peer.client, deadline).await?.blocks == tip,
+            "paid alias read started at a different height than the certified catalog tip"
+        );
+        let balance = scenario.paid.verify(peer, finality).await?;
+        ensure!(
+            validator_status_until(&peer.client, deadline).await?.blocks == tip,
+            "catalog tip changed during the paid alias read"
+        );
+        Ok::<_, eyre::Report>(balance)
     }))
     .await?;
-    Ok(())
+    CollectorCheckpoint::agreed(tip, &balances)
 }
 
 // Strict startup publishes completion only after checking the replayed State
@@ -815,7 +871,7 @@ impl CatalogScenario {
             "new-lane grant must execute at the first height after activation"
         );
         history.push(granted);
-        let scenario = Self {
+        let mut scenario = Self {
             fixture,
             paid,
             finality,
@@ -824,9 +880,9 @@ impl CatalogScenario {
             runtime,
             history,
             committee,
-            phase: Phase::FullReplay,
+            phase: Phase::Initial,
         };
-        scenario.assert_history(true).await?;
+        scenario.phase = Phase::FullReplay(scenario.assert_history(true).await?);
         Ok(scenario)
     }
 
@@ -839,7 +895,7 @@ impl CatalogScenario {
             .height
     }
 
-    async fn assert_history(&self, permission_present: bool) -> Result<()> {
+    async fn assert_history(&self, permission_present: bool) -> Result<CollectorCheckpoint> {
         assert_catalog_and_history(self, permission_present).await
     }
 
@@ -847,11 +903,10 @@ impl CatalogScenario {
     /// height one and regain admission. The retained verifier caches are reused.
     /// Return the exact Applied height required for signed snapshot recovery.
     pub(crate) async fn after_full_replay(&mut self) -> Result<u64> {
-        ensure!(
-            self.phase == Phase::FullReplay,
-            "catalog full replay phase repeated or out of order"
-        );
-        self.assert_history(true).await?;
+        let Phase::FullReplay(checkpoint) = &self.phase else {
+            return Err(eyre!("catalog full replay phase repeated or out of order"));
+        };
+        checkpoint.verify_replay(&self.assert_history(true).await?)?;
         let revoked = submit_on_route(
             &self.fixture,
             &self.finality,
@@ -872,19 +927,17 @@ impl CatalogScenario {
             "retained replay did not resume new-lane finality"
         );
         self.history.push(revoked);
-        self.assert_history(false).await?;
-        self.phase = Phase::SnapshotReplay;
+        self.phase = Phase::SnapshotReplay(self.assert_history(false).await?);
         Ok(self.replay_height())
     }
 
     /// Call after all four validators have declined the World-only snapshot,
     /// replayed the revocation from signed history and regained admission.
     pub(crate) async fn after_snapshot_replay(&mut self) -> Result<()> {
-        ensure!(
-            self.phase == Phase::SnapshotReplay,
-            "catalog snapshot phase repeated or out of order"
-        );
-        self.assert_history(false).await?;
+        let Phase::SnapshotReplay(checkpoint) = &self.phase else {
+            return Err(eyre!("catalog snapshot phase repeated or out of order"));
+        };
+        checkpoint.verify_replay(&self.assert_history(false).await?)?;
         let resumed = submit_on_route(
             &self.fixture,
             &self.finality,

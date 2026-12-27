@@ -85,10 +85,19 @@ mod tests {
         }
         fn syscall(
             &mut self,
-            _number: u32,
-            _vm: &mut dyn crate::host::SyscallContext,
+            number: u32,
+            vm: &mut dyn crate::host::SyscallContext,
         ) -> Result<u64, VMError> {
             self.calls += 1;
+            match number {
+                crate::syscalls::SYSCALL_GET_MERKLE_COMPACT => {
+                    vm.write_compact_memory_merkle_path()?
+                }
+                crate::syscalls::SYSCALL_GET_REGISTER_MERKLE_COMPACT => {
+                    vm.write_compact_register_merkle_path()?
+                }
+                _ => panic!("unexpected syscall"),
+            };
             panic!("host body unwound")
         }
         fn as_any(&mut self) -> &mut dyn Any {
@@ -193,6 +202,46 @@ mod tests {
     }
 
     #[test]
+    fn compact_append_publishes_one_tracked_write_or_no_bytes_on_refusal() {
+        use crate::{Memory, merkle_utils};
+        let mut vm = IVM::new(100_000);
+        vm.attach_access_logs();
+        for i in 0..3 {
+            vm.memory.store_u8(Memory::OUTPUT_START + i, 7).unwrap();
+        }
+        // One row remains. A multi-store header would consume it and leave
+        // partial bytes on the next allocation refusal.
+        crate::cache_memory::refuse_next_owned_vec_growth_for_test();
+        let path = vm.get_registers_compact_bundle(10, Some(1)).unwrap();
+        let before = vm.read_output_used().to_vec();
+        let gas = vm.remaining_gas();
+        let prior_root = vm.memory.root().unwrap();
+        assert!(matches!(
+            vm.get_memory_compact_bundle(Memory::HEAP_START, Some(1)),
+            Err(VMError::Deferred(
+                crate::error::VmDeferral::ExecutionDeferred(
+                    crate::error::ExecutionDeferral::AllocationUnavailable
+                )
+            ))
+        ));
+        assert_eq!(vm.read_output_used(), before);
+        assert_eq!(vm.memory.root().unwrap(), prior_root);
+        assert!(vm.remaining_gas() < gas);
+        assert_eq!(vm.syscall_reserved_gas(), 0);
+        let writes = vm.memory.try_write_log_snapshot().unwrap();
+        assert_eq!(writes.len(), 4);
+        assert_eq!(writes[3].address(), Memory::OUTPUT_START + 3);
+        assert_eq!(writes[3].bytes(), &before[3..]);
+        let (decoded, len) = merkle_utils::decode_compact_proof_bytes(writes[3].bytes()).unwrap();
+        assert_eq!(decoded, path.to_compact_proof());
+        assert_eq!(&writes[3].bytes()[len..], &path.root);
+        assert!(vm.memory.try_read_log_snapshot().unwrap().is_empty());
+        vm.get_memory_compact_bundle(Memory::HEAP_START, Some(1))
+            .unwrap();
+        assert_eq!(vm.memory.try_write_log_snapshot().unwrap().len(), 5);
+    }
+
+    #[test]
     fn compact_append_requires_room_for_the_whole_proof_and_root() {
         use crate::Memory;
         let mut vm = IVM::new(100_000);
@@ -258,6 +307,7 @@ mod tests {
                 }
             }));
             assert!(panic.is_err());
+            assert_eq!(vm.output_used_len(), 0);
             let host = vm
                 .host_mut_any()
                 .unwrap()

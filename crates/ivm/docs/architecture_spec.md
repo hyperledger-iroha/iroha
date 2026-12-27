@@ -275,7 +275,10 @@ The embedding helpers use the same host permissions, privacy checks and gas
 quotes as the corresponding compact proof syscalls. Their arguments remain
 outside the guest register tree so a proof for r10 through r13 covers the
 original guest values and tags. Each request checks space for the full return
-before writing, then appends the compact proof and its 32-byte root to OUTPUT.
+before invoking the host. The VM stages the typed path until the metered call
+succeeds and appends the proof and its 32-byte root in one tracked OUTPUT
+store. If log storage is refused, the output prefix stays unchanged. The
+returned bundle comes from that same path without rereading guest memory.
 A memory proof covers the image before this append. A zero depth argument
 requests the full path. A shorter path authenticates only its fragment.
 

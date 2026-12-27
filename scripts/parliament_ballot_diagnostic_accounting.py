@@ -52,7 +52,7 @@ MESSAGE_SOURCES = (
     "crates/iroha_data_model/src/governance/types.rs", BALLOT + "policy.rs",
     "crates/iroha_data_model/src/parameter/parliament_lifecycle.rs",
 )
-MESSAGE_REVIEWED = "22fe99fd258235d9d8384814ad493727041cd6703196de9c0d2b806ee56908dd"
+MESSAGE_REVIEWED = "1c3facf1c46d4d26252ea2e84b54ada3352c186256a2134c4a1996a04ef10d70"
 NETWORK_INPUTS = {
     "crates/iroha_data_model/src/id.rs": "a12fbe3a0c552e309eca4823f91b031e757ce547740d193b6adf991e96c66267",
     "crates/iroha_crypto/src/hash.rs": "100cf531cbfe90c172d166f9624f1a59548153fd43f76a87fdd6aceafc7e390e",
@@ -60,7 +60,7 @@ NETWORK_INPUTS = {
 REFUSAL_INPUTS = {
     "crates/norito/src/core/budget_scope.rs": "0528fac469fe968664b9278ab0befad54a5ae396842f95213186093a92f321a0",
     "crates/iroha_parliament_ballot/src/ballot.rs": "0e207b40b1c5cb5d8bdbab599d902ecdc6c42bee9dac582735dba4b129d4bfd6",
-    "scripts/parliament_ballot_workspace_accounting.py": "ca116e2c54f407edb86521285cbd214a8c1b590349fcd28998cbae77883670ce",
+    "scripts/parliament_ballot_workspace_accounting.py": "e573896f5409389d737951dc69134dcc4879b220c3b3ebe56b653cdb6789874f",
 }
 DISPLAY_PACKAGES = {
     "thiserror": "09e52cb86a36cede5cb101bf8908837b3e4c6e5e59fe7fd85c23fb56200d189e",

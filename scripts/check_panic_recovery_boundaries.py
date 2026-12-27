@@ -248,6 +248,7 @@ CORE_RECOVERY_SUPPORT_PATHS = tuple(
         "executor/resource_return_tests.rs",
         "executor/argument_refusal_tests.rs",
         "executor/kotodama_settlement.rs",
+        "executor/private_sponsor_tests.rs",
         "executor/settlement_replay.rs",
         "executor/settlement_replay_tests.rs",
         "executor/root_scope.rs",

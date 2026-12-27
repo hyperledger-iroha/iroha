@@ -18,8 +18,9 @@ def packages(repo):
 
 
 def cargo_events(repo, root, mode):
-    for name in (driver.WORKER, driver.GENERATOR, driver.BALLOT, driver.PROOF, "iroha_zkp_vole", "aes"):
-        example = name in (driver.WORKER, driver.GENERATOR)
+    examples = (driver.WORKER, driver.GENERATOR, driver.REGISTRATION)
+    for name in (*examples, driver.BALLOT, driver.PROOF, "iroha_zkp_vole", "aes"):
+        example = name in examples
         directory = repo / "crates" / (driver.BALLOT if example else name)
         features = ["accel"] if mode == "accel" else []
         if name == "aes":
@@ -32,6 +33,65 @@ def cargo_events(repo, root, mode):
                           "src_path": str(directory / "examples" / (name + ".rs")) if example else str(directory / "src/lib.rs")},
                "executable": str(root / "target/release/examples" / name) if example else None, "fresh": False}
     yield {"reason": "build-finished", "success": True}
+
+
+@pytest.mark.parametrize("tool", [
+    "build-script-main", "build-script-build", "build_script_build-17a5", "rustdoc", "rust-lld", "ld",
+    "clang++-19", "gcc-15.1", "ninja", "leanc", "leanexport", "xcrun", "swift-build", "swift-test", "javac", "kotlinc-jvm",
+    driver.WORKER, driver.GENERATOR, driver.REGISTRATION, "site_counter_test", "release-portable-resource_contract",
+    "deploy-accel-parliament_ballot_qualify",
+])
+def test_driver_also_refuses_isolated_build_children_and_measurement_workers(tmp_path, monkeypatch, tool):
+    def listing(command, *, text):
+        assert command == ["/bin/ps", "-axww", "-o", "comm="] and text
+        return f"/bin/ps\n/unused/private build/{tool}\n"
+
+    monkeypatch.setattr(subprocess, "check_output", listing)
+    monkeypatch.setattr(subprocess, "run", lambda *a, **kw: pytest.fail("unexpected worker launch"))
+    with pytest.raises(ValueError, match="build in progress") as error:
+        driver.run(tmp_path / "test", ["example"])
+    assert tool in str(error.value) and "private build" not in str(error.value)
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_idle_checks_a_fresh_listing_and_requires_exact_tool_names(monkeypatch):
+    listings = iter(["/bin/ps\n/clang/bin/clangd\n/Users/test/rustc-notes\n", "/usr/bin/ld\n", "  \n"])
+    monkeypatch.setattr(subprocess, "check_output", lambda *a, **kw: next(listings))
+    driver.idle()
+    with pytest.raises(ValueError, match="build in progress .*ld"):
+        driver.idle()
+    with pytest.raises(ValueError, match="empty process listing"):
+        driver.idle()
+
+
+@pytest.mark.parametrize("comm", ["(rustc)", "(ld)", "(clang)", "(build-script-main)", "(canonical_registration)"])
+def test_idle_also_refuses_parenthesized_darwin_names(monkeypatch, comm):
+    monkeypatch.setattr(subprocess, "check_output", lambda *a, **kw: f"/bin/ps\n{comm}\n")
+    with pytest.raises(ValueError, match="build in progress") as failure:
+        driver.idle()
+    assert comm[1:-1] in str(failure.value)
+
+
+def test_counter_observer_cannot_override_the_serial_build_environment(tmp_path, monkeypatch):
+    monkeypatch.setattr(driver, "idle", lambda: None)
+    monkeypatch.setenv("RUSTC_WRAPPER", "/unapproved")
+    command, observer, status = driver.ledger.counter_commands(tmp_path, driver.ROOT)["counter-test"]
+
+    def execute(argv, *, env, **kwargs):
+        assert argv == [str(tmp_path / "site_counter_test")]
+        assert env["CARGO_BUILD_JOBS"] == "1" and "RUSTC_WRAPPER" not in env
+        assert {key: env[key] for key in observer} == observer
+        return subprocess.CompletedProcess(argv, status)
+
+    monkeypatch.setattr(subprocess, "run", execute)
+    log = tmp_path / "counter-test"
+    with pytest.raises(ValueError, match="observer environment"):
+        driver.run(log, command, observer={**observer, "CARGO_BUILD_JOBS": "2"})
+    with pytest.raises(ValueError, match="observer environment"):
+        driver.run(log, ["cargo", "build"], observer=observer)
+    assert list(tmp_path.iterdir()) == []
+    driver.run(log, command, observer=observer)
+    assert log.with_suffix(".exit").read_text() == "0\n"
 
 
 def test_busy_host_stops_before_launch_and_command_is_private(tmp_path, monkeypatch):
@@ -78,7 +138,7 @@ def test_cargo_feature_and_artifact_refusals(tmp_path, problem):
     if problem == "wrong_mode":
         rows[-2]["features"] = ["zeroize"]
     elif problem == "extra_features":
-        rows[3]["features"].append("diagnostics")
+        next(row for row in rows if row["target"]["name"] == driver.PROOF)["features"].append("diagnostics")
     elif problem == "unrecorded":
         rows[0]["manifest_path"] = str(driver.ROOT / "crates/other/Cargo.toml")
     elif problem == "duplicate":
@@ -90,7 +150,8 @@ def test_cargo_feature_and_artifact_refusals(tmp_path, problem):
     elif problem == "after_finish":
         rows.append(rows[0])
     elif problem == "external":
-        rows[2]["manifest_path"] = str(tmp_path / "Cargo.toml")
+        row = next(row for row in rows if row["target"]["name"] == driver.BALLOT)
+        row["manifest_path"] = str(tmp_path / "Cargo.toml")
     else:
         rows[-1]["success"] = False
     stream = tmp_path / "cargo"
@@ -107,6 +168,7 @@ def fake_checkout(tmp_path, monkeypatch):
     for relative in {*driver.cold.REQUIRED_SOURCES, "rust-toolchain.toml", ".cargo/config.toml",
                      driver.ledger.WORKER + "/site_counter.c", driver.ledger.WORKER + "/site_counter_test.c",
                      "crates/iroha_parliament_ballot/examples/canonical_resource_fixtures.rs",
+                     "crates/iroha_parliament_ballot/examples/canonical_registration.rs",
                      "crates/iroha_data_model/build.rs", "crates/norito/native/example.c"}:
         source = repo / relative
         source.parent.mkdir(parents=True, exist_ok=True)
@@ -133,7 +195,7 @@ def simulated_build(tmp_path, monkeypatch, change=None):
         elif command[:2] == ["cargo", "build"]:
             mode = "accel" if "--features" in command else "portable"
             data = "".join(json.dumps(item) + "\n" for item in cargo_events(repo, root, mode))
-            for name in (driver.WORKER, driver.GENERATOR):
+            for name in (driver.WORKER, driver.GENERATOR, driver.REGISTRATION):
                 (example / name).write_text(f"{mode} {name}")
             if change == "during":
                 source.write_text("concurrent edit")
@@ -156,7 +218,7 @@ def simulated_build(tmp_path, monkeypatch, change=None):
     return repo, root, calls, source
 
 
-@pytest.mark.parametrize("change", [None, "during", "source", "binary", "generator", "log"])
+@pytest.mark.parametrize("change", [None, "during", "source", "binary", "generator", "registration", "log"])
 def test_mode_order_and_source_correspondence(tmp_path, monkeypatch, change):
     if change == "during":
         with pytest.raises(ValueError, match="during build"):
@@ -168,13 +230,23 @@ def test_mode_order_and_source_correspondence(tmp_path, monkeypatch, change):
         driver.compile_command("accel"), driver.compile_command("portable")]
     assert driver.compile_command("accel") == driver.compile_command("portable") + ["--features", "accel"]
     assert driver.compile_command("portable")[2:4] == ["--jobs", "1"]
+    assert driver.compile_command("portable")[8:] == [
+        "--example", "canonical_resource_probe", "--example", "canonical_resource_fixtures",
+        "--example", "canonical_registration", "--message-format", "json"]
     recorded = driver.bound_inputs(root)
     assert source in recorded and repo / driver.ledger.WORKER / "site_counter.c" in recorded
+    registration = repo / "crates/iroha_parliament_ballot/examples/canonical_registration.rs"
+    assert recorded[registration] == driver.probe.digest(registration.read_bytes())
     for mode in driver.ledger.MODES:
-        assert (root / mode / driver.WORKER).read_text() == mode + " " + driver.WORKER
+        for name in (driver.WORKER, driver.GENERATOR, driver.REGISTRATION):
+            retained = root / mode / name
+            assert retained.read_text() == mode + " " + name
+            assert retained.stat().st_nlink == 1 and retained.stat().st_mode & 0o777 == 0o500
+            assert not retained.samefile(root / "target/release/examples" / name)
     if change:
         file = {"source": source, "binary": root / "accel" / driver.WORKER,
-                "generator": root / "portable" / driver.GENERATOR, "log": root / "build-accel.out"}[change]
+                "generator": root / "portable" / driver.GENERATOR,
+                "registration": root / "portable" / driver.REGISTRATION, "log": root / "build-accel.out"}[change]
         file.chmod(0o600)
         file.write_text("tampered")
         with pytest.raises(ValueError, match="changed"):
@@ -467,6 +539,9 @@ def test_real_build_obligation_replays_both_modes_and_all_raw_logs(evidence):
     for mode in evidence.modes:
         record = mode.json("build-record.json")
         assert facts[mode.name]["worker_sha256"] == driver.probe.digest(mode.worker)
+        registration = mode.directory / "canonical_registration"
+        assert facts[mode.name]["registration_sha256"] == record["registration_sha256"] == originals[registration]
+        assert originals[registration] == driver.probe.digest(registration.read_bytes())
         commands = driver.ledger.build_commands(mode.name)
         assert set(commands) == {"cargo", "rustc", "tree-" + mode.name, "build-" + mode.name}
         expected = {f"{stage}.{suffix}" for stage in commands for suffix in ("command.json", "exit", "out", "err")}
@@ -580,8 +655,71 @@ def test_rehashed_cargo_output_cannot_substitute_an_artifact(evidence, change, e
         driver.ledger.current_executables(evidence)
 
 
+@pytest.mark.parametrize("change,error", [
+    ("missing", "canonical_registration provider"), ("duplicate", "stale or mismatched example"),
+    ("unrequested", "unrequested example"),
+    ("features", "canonical_registration provider"), ("fresh", "stale or mismatched example"),
+    ("source", "stale or mismatched example"), ("output", "stale or mismatched example"),
+    ("kind", "stale or mismatched example"), ("debug", "unexpected example release profile"),
+])
+def test_registration_requires_its_own_fresh_example_event(evidence, change, error):
+    member = "build-accel.out"
+    events = [json.loads(line) for line in (evidence.root / member).read_text().splitlines()]
+    event, = [row for row in events[:-1] if row["target"]["name"] == driver.REGISTRATION]
+    if change == "missing":
+        events.remove(event)
+    elif change == "duplicate":
+        events.insert(0, event)
+    elif change == "unrequested":
+        events.insert(0, {**event, "target": {**event["target"], "name": "unrequested"}})
+    elif change == "features":
+        event["features"] = []
+    elif change == "fresh":
+        event["fresh"] = True
+    elif change == "source":
+        event["target"]["src_path"] = events[0]["target"]["src_path"]
+    elif change == "output":
+        event["executable"] = events[0]["executable"]
+    elif change == "kind":
+        event["target"]["kind"] = ["bin"]
+    else:
+        event["profile"]["debug_assertions"] = True
+    rewrite_transcript(evidence, member, "".join(json.dumps(row) + "\n" for row in events).encode())
+    with pytest.raises(ValueError, match=error):
+        driver.ledger.current_executables(evidence)
+    with pytest.raises(ValueError, match=error):
+        driver.bound_inputs(evidence.root)
+
+
+@pytest.mark.parametrize("change", ["wrong_bytes", "missing_hash", "other_mode", "probe", "generator"])
+def test_registration_cannot_be_replaced_even_with_another_bound_image(evidence, change):
+    mode = evidence.modes[0]
+    path = mode.directory / driver.REGISTRATION
+    record = mode.json("build-record.json")
+    if change == "missing_hash":
+        del record["registration_sha256"]
+        errors = ("unexpected build", "build identity changed")
+    else:
+        path.chmod(0o600)
+        if change == "wrong_bytes":
+            path.write_bytes(b"altered")
+            errors = ("registration changed", "build output changed")
+        else:
+            other = {"other_mode": evidence.modes[1].directory / driver.REGISTRATION,
+                     "probe": mode.directory / driver.WORKER, "generator": mode.directory / driver.GENERATOR}[change]
+            path.write_bytes(other.read_bytes())
+            record["registration_sha256"] = driver.probe.digest(path.read_bytes())
+            errors = ("repeated executable", "repeated executable")
+    (mode.directory / "build-record.json").write_text(json.dumps(record))
+    with pytest.raises(ValueError, match=errors[0]):
+        driver.ledger.current_executables(evidence)
+    with pytest.raises(ValueError, match=errors[1]):
+        driver.bound_inputs(evidence.root)
+
+
 @pytest.mark.parametrize("member", [
     "crates/norito/native/example.c", "crates/iroha_data_model/build.rs",
+    "crates/iroha_parliament_ballot/examples/canonical_registration.rs",
     driver.ledger.WORKER + "/site_counter_test.c", ".cargo/config.toml",
 ])
 def test_rehashed_manifests_must_include_all_local_sources(evidence, member):
@@ -598,7 +736,7 @@ def test_rehashed_manifests_must_include_all_local_sources(evidence, member):
         driver.bound_inputs(evidence.root)
 
 
-@pytest.mark.parametrize("change", ["missing", "linked", "stderr", "compiler", "extra", "qualify"])
+@pytest.mark.parametrize("change", ["missing", "linked", "hardlink", "stderr", "compiler", "extra", "qualify"])
 def test_missing_raw_logs_and_changed_build_record_stay_open(evidence, change):
     log = evidence.root / "build-accel.err"
     if change == "missing":
@@ -606,6 +744,8 @@ def test_missing_raw_logs_and_changed_build_record_stay_open(evidence, change):
     elif change == "linked":
         log.unlink()
         log.symlink_to(evidence.root / "cargo.err")
+    elif change == "hardlink":
+        (evidence.root / "other.log").hardlink_to(log)
     elif change == "stderr":
         log.write_bytes(b"altered")
     else:
@@ -624,12 +764,20 @@ def test_missing_raw_logs_and_changed_build_record_stay_open(evidence, change):
         driver.bound_inputs(evidence.root)
 
 
-@pytest.mark.parametrize("name", ["build-record.json", "features.json", "source.sha256", driver.WORKER, driver.GENERATOR])
-def test_equal_bytes_in_linked_build_member_rejected_before_launch(evidence, name):
+@pytest.mark.parametrize("name", ["build-record.json", "features.json", "source.sha256",
+                                  driver.WORKER, driver.GENERATOR, driver.REGISTRATION])
+@pytest.mark.parametrize("link", ["symbolic", "hard"])
+def test_equal_bytes_in_linked_build_member_rejected_before_launch(evidence, name, link):
     path = evidence.modes[1].directory / name
-    path.symlink_to(path.rename(path.with_name("other")))
+    alias = path.with_name("other")
+    if link == "symbolic":
+        path.symlink_to(path.rename(alias))
+    else:
+        alias.hardlink_to(path)
     with pytest.raises(ValueError, match="linked build member"):
         driver.bound_inputs(evidence.root)
+    with pytest.raises(ValueError, match="linked build member"):
+        driver.ledger.current_executables(evidence)
 
 
 def test_ledger_keeps_both_terms_open_on_one_bad_invocation(evidence):

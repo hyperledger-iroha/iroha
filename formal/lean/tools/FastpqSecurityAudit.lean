@@ -457,3 +457,173 @@ open Fastpq.Security
 #print axioms Observer.Connected.check
 #check Observer.routed
 #print axioms Observer.routed
+
+-- NoritoScope
+#check NoritoScope.atomic_exact
+#print axioms NoritoScope.atomic_exact
+#check NoritoScope.remaining_exact
+#print axioms NoritoScope.remaining_exact
+#check NoritoScope.run_exact
+#print axioms NoritoScope.run_exact
+#check NoritoScope.walk_exact
+#print axioms NoritoScope.walk_exact
+#check NoritoScope.defaults_exact
+#print axioms NoritoScope.defaults_exact
+#check NoritoScope.nested_exact
+#print axioms NoritoScope.nested_exact
+#check NoritoScope.vector_usage
+#print axioms NoritoScope.vector_usage
+#check NoritoScope.element_count
+#print axioms NoritoScope.element_count
+#check NoritoScope.maximum_usage
+#print axioms NoritoScope.maximum_usage
+#check NoritoScope.finish_exact
+#print axioms NoritoScope.finish_exact
+#check NoritoScope.compare_exact
+#print axioms NoritoScope.compare_exact
+#check NoritoScope.canonical
+#print axioms NoritoScope.canonical
+#check NoritoScope.decode_exact
+#print axioms NoritoScope.decode_exact
+#check NoritoScope.budget
+#print axioms NoritoScope.budget
+#check NoritoScope.read_eq
+#print axioms NoritoScope.read_eq
+#check NoritoScope.decision
+#print axioms NoritoScope.decision
+#check NoritoScope.toGame
+#print axioms NoritoScope.toGame
+#check NoritoScope.maximum_threshold
+#print axioms NoritoScope.maximum_threshold
+
+-- StatementBinding
+#check StatementBinding.digest_bytes
+#print axioms StatementBinding.digest_bytes
+#check StatementBinding.statement_eq
+#print axioms StatementBinding.statement_eq
+#check StatementBinding.context_bound
+#print axioms StatementBinding.context_bound
+#check StatementBinding.label_eq
+#print axioms StatementBinding.label_eq
+
+-- StatementVerifier
+#check StatementVerifier.prepared
+#print axioms StatementVerifier.prepared
+#check StatementVerifier.envelope
+#print axioms StatementVerifier.envelope
+#check StatementVerifier.lookup
+#print axioms StatementVerifier.lookup
+#check StatementVerifier.projection
+#print axioms StatementVerifier.projection
+#check StatementVerifier.context_limit
+#print axioms StatementVerifier.context_limit
+#check StatementVerifier.same_source
+#print axioms StatementVerifier.same_source
+#check StatementVerifier.ood
+#print axioms StatementVerifier.ood
+#check StatementVerifier.predicate
+#print axioms StatementVerifier.predicate
+#check StatementVerifier.classical_win
+#print axioms StatementVerifier.classical_win
+#check StatementVerifier.quantum_event
+#print axioms StatementVerifier.quantum_event
+
+-- MirTranslation
+#check MirTranslation.correct
+#print axioms MirTranslation.correct
+#check MirTranslation.execute
+#print axioms MirTranslation.execute
+#check MirTranslation.bound_tree
+#print axioms MirTranslation.bound_tree
+#check MirTranslation.bound_return
+#print axioms MirTranslation.bound_return
+#check MirTranslation.decode_return
+#print axioms MirTranslation.decode_return
+#check MirTranslation.wrappers
+#print axioms MirTranslation.wrappers
+#check MirTranslation.scopes
+#print axioms MirTranslation.scopes
+#check MirTranslation.framing
+#print axioms MirTranslation.framing
+#check MirTranslation.header_exact
+#print axioms MirTranslation.header_exact
+#check MirTranslation.codec_eq
+#print axioms MirTranslation.codec_eq
+#check MirTranslation.decode_frame
+#print axioms MirTranslation.decode_frame
+#check MirTranslation.transcript_inputs
+#print axioms MirTranslation.transcript_inputs
+#check MirTranslation.final_inputs
+#print axioms MirTranslation.final_inputs
+#check MirTranslation.bound_inputs
+#print axioms MirTranslation.bound_inputs
+
+-- Implementation
+#check Implementation.route_eq
+#print axioms Implementation.route_eq
+#check Implementation.root_receipt
+#print axioms Implementation.root_receipt
+#check Implementation.decision_eq
+#print axioms Implementation.decision_eq
+#check Implementation.observe_eq
+#print axioms Implementation.observe_eq
+#check Implementation.correspondence
+#print axioms Implementation.correspondence
+#check Implementation.toGame
+#print axioms Implementation.toGame
+#check Implementation.classical_win
+#print axioms Implementation.classical_win
+#check Implementation.quantum_event
+#print axioms Implementation.quantum_event
+
+-- Coherent
+#check Coherent.linear_matrix
+#print axioms Coherent.linear_matrix
+#check Coherent.commute
+#print axioms Coherent.commute
+#check Coherent.linear_swap
+#print axioms Coherent.linear_swap
+#check Coherent.linear_read
+#print axioms Coherent.linear_read
+#check Coherent.restrict
+#print axioms Coherent.restrict
+#check Coherent.Fits.steps
+#print axioms Coherent.Fits.steps
+#check Coherent.Fits.measure
+#print axioms Coherent.Fits.measure
+#check Coherent.born_event
+#print axioms Coherent.born_event
+#check Coherent.Machine.switched
+#print axioms Coherent.Machine.switched
+#check Coherent.switched_score
+#print axioms Coherent.switched_score
+#check Coherent.simulated_score
+#print axioms Coherent.simulated_score
+#check Coherent.measured_phase
+#print axioms Coherent.measured_phase
+#check Coherent.Verified.consistent
+#print axioms Coherent.Verified.consistent
+#check Coherent.one_request
+#print axioms Coherent.one_request
+#check Coherent.good
+#print axioms Coherent.good
+#check Coherent.sequential
+#print axioms Coherent.sequential
+
+-- Event order, partial debits and canonical frame admission.
+#check NoritoScope.Order.charged
+#print axioms NoritoScope.Order.charged
+#check NoritoScope.Order.refusal
+#print axioms NoritoScope.Order.refusal
+#check NoritoScope.Order.event_exact
+#print axioms NoritoScope.Order.event_exact
+#check NoritoScope.Order.transpose
+#print axioms NoritoScope.Order.transpose
+#check NoritoScope.Order.rotated
+#print axioms NoritoScope.Order.rotated
+#check NoritoScope.Order.typed
+#print axioms NoritoScope.Order.typed
+#check NoritoScope.Order.acceptance
+#print axioms NoritoScope.Order.acceptance
+#check NoritoScope.Order.resumed
+#print axioms NoritoScope.Order.resumed

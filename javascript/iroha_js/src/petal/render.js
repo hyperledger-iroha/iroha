@@ -450,27 +450,25 @@ export function renderPetalSquare(cells, options = {}) {
   return renderRows(cells, options, false);
 }
 
-function circle(x, y, r) {
-  return Object.freeze({ x, y, r });
-}
-
-function finderRing(x, y, distance, radius) {
-  return Array.from({ length: FINDER_PETALS }, (_, i) =>
-    circle(x + distance * PETAL_COS[i], y + distance * PETAL_SIN[i], radius),
-  );
+function finderRing(x, y, distance, r) {
+  return Array.from({ length: FINDER_PETALS }, (_, i) => ({
+    x: x + distance * PETAL_COS[i],
+    y: y + distance * PETAL_SIN[i],
+    r,
+  }));
 }
 
 // Relative to the finder centre, with the five smaller discs on the petal axes.
-const FINDER_ACCENTS = [circle(0, 0, FINDER_CORE), ...finderRing(0, 0, 26, 6)];
+const FINDER_ACCENTS = [{ x: 0, y: 0, r: FINDER_CORE }, ...finderRing(0, 0, 26, 6)];
 
 const FINDER_SHAPES = deepFreeze(
   FINDER_CENTERS.map(([x, y]) => ({
     x,
     y,
-    core: circle(x, y, FINDER_CORE),
+    core: { x, y, r: FINDER_CORE },
     petals: finderRing(x, y, FINDER_PETAL_DISTANCE, FINDER_PETAL_RADIUS),
     notches: finderRing(x, y, FINDER_OUTER, FINDER_NOTCH_RADIUS),
-    accents: FINDER_ACCENTS.map((disc) => circle(x + disc.x, y + disc.y, disc.r)),
+    accents: FINDER_ACCENTS.map((disc) => ({ x: x + disc.x, y: y + disc.y, r: disc.r })),
   })),
 );
 

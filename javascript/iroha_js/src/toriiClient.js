@@ -27940,11 +27940,7 @@ function normalizeConnectAppRecord(payload, context) {
     record.icon_url ?? record.iconUrl,
     `${context}.icon_url`,
   );
-  const namespaceSource = record.namespaces ?? [];
-  const namespaces = parseStringArray(
-    namespaceSource ?? [],
-    `${context}.namespaces`,
-  );
+  const namespaces = parseStringArray(record.namespaces ?? [], `${context}.namespaces`);
   const metadataRaw = record.metadata ?? {};
   const policyRaw = record.policy ?? {};
   const metadata = ToriiClient._requirePlainObject(
@@ -28012,15 +28008,19 @@ function normalizeConnectAppRegistryPage(payload) {
   };
 }
 
+function connectAppFields(entry) {
+  return {
+    app_id: entry.appId,
+    namespaces: [...entry.namespaces],
+    metadata: { ...entry.metadata },
+    policy: { ...entry.policy },
+    ...entry.extra,
+  };
+}
+
 function toConnectAppWritePayload(record, context) {
   const normalized = normalizeConnectAppRecord(record, context);
-  const payload = {
-    app_id: normalized.appId,
-    namespaces: [...normalized.namespaces],
-    metadata: { ...normalized.metadata },
-    policy: { ...normalized.policy },
-    ...normalized.extra,
-  };
+  const payload = connectAppFields(normalized);
   if (normalized.displayName !== null) {
     payload.display_name = normalized.displayName;
   }
@@ -28033,121 +28033,38 @@ function toConnectAppWritePayload(record, context) {
   return payload;
 }
 
+// The order here is also the validation and update payload order.
+const CONNECT_APP_POLICY_FIELDS = objectFreeze([
+  ["relay_enabled", "relayEnabled", optionalBoolean],
+  ["ws_max_sessions", "wsMaxSessions", coerceOptionalInt],
+  ["ws_per_ip_max_sessions", "wsPerIpMaxSessions", coerceOptionalInt],
+  ["ws_rate_per_ip_per_min", "wsRatePerIpPerMin", coerceOptionalInt],
+  ["session_ttl_ms", "sessionTtlMs", coerceOptionalInt],
+  ["frame_max_bytes", "frameMaxBytes", coerceOptionalInt],
+  ["session_buffer_max_bytes", "sessionBufferMaxBytes", coerceOptionalInt],
+  ["ping_interval_ms", "pingIntervalMs", coerceOptionalInt],
+  ["ping_miss_tolerance", "pingMissTolerance", coerceOptionalInt],
+  ["ping_min_interval_ms", "pingMinIntervalMs", coerceOptionalInt],
+]);
+const CONNECT_APP_POLICY_KEYS = new Set(
+  CONNECT_APP_POLICY_FIELDS.flatMap(([wire, property]) => [wire, property]),
+);
+
 function normalizeConnectAppPolicyControls(payload, context) {
   const record = ensureRecord(payload ?? {}, context);
-  const policyPayload =
-    record.policy && typeof record.policy === JS_TYPE_OBJECT ? record.policy : record;
-  const relayEnabled = optionalBoolean(
-    policyPayload.relay_enabled ?? policyPayload.relayEnabled,
-    `${context}.relay_enabled`,
-  );
-  const wsMaxSessions = coerceOptionalInt(
-    policyPayload.ws_max_sessions ?? policyPayload.wsMaxSessions,
-    `${context}.ws_max_sessions`,
-  );
-  const wsPerIpMaxSessions = coerceOptionalInt(
-    policyPayload.ws_per_ip_max_sessions ?? policyPayload.wsPerIpMaxSessions,
-    `${context}.ws_per_ip_max_sessions`,
-  );
-  const wsRatePerIpPerMin = coerceOptionalInt(
-    policyPayload.ws_rate_per_ip_per_min ?? policyPayload.wsRatePerIpPerMin,
-    `${context}.ws_rate_per_ip_per_min`,
-  );
-  const sessionTtlMs = coerceOptionalInt(
-    policyPayload.session_ttl_ms ?? policyPayload.sessionTtlMs,
-    `${context}.session_ttl_ms`,
-  );
-  const frameMaxBytes = coerceOptionalInt(
-    policyPayload.frame_max_bytes ?? policyPayload.frameMaxBytes,
-    `${context}.frame_max_bytes`,
-  );
-  const sessionBufferMaxBytes = coerceOptionalInt(
-    policyPayload.session_buffer_max_bytes ?? policyPayload.sessionBufferMaxBytes,
-    `${context}.session_buffer_max_bytes`,
-  );
-  const pingIntervalMs = coerceOptionalInt(
-    policyPayload.ping_interval_ms ?? policyPayload.pingIntervalMs,
-    `${context}.ping_interval_ms`,
-  );
-  const pingMissTolerance = coerceOptionalInt(
-    policyPayload.ping_miss_tolerance ?? policyPayload.pingMissTolerance,
-    `${context}.ping_miss_tolerance`,
-  );
-  const pingMinIntervalMs = coerceOptionalInt(
-    policyPayload.ping_min_interval_ms ?? policyPayload.pingMinIntervalMs,
-    `${context}.ping_min_interval_ms`,
-  );
-  const recognized = new Set([
-    "relay_enabled",
-    "relayEnabled",
-    "ws_max_sessions",
-    "wsMaxSessions",
-    "ws_per_ip_max_sessions",
-    "wsPerIpMaxSessions",
-    "ws_rate_per_ip_per_min",
-    "wsRatePerIpPerMin",
-    "session_ttl_ms",
-    "sessionTtlMs",
-    "frame_max_bytes",
-    "frameMaxBytes",
-    "session_buffer_max_bytes",
-    "sessionBufferMaxBytes",
-    "ping_interval_ms",
-    "pingIntervalMs",
-    "ping_miss_tolerance",
-    "pingMissTolerance",
-    "ping_min_interval_ms",
-    "pingMinIntervalMs",
-  ]);
-  const extra = extractExtraFields(policyPayload, recognized);
-  return {
-    relayEnabled,
-    wsMaxSessions,
-    wsPerIpMaxSessions,
-    wsRatePerIpPerMin,
-    sessionTtlMs,
-    frameMaxBytes,
-    sessionBufferMaxBytes,
-    pingIntervalMs,
-    pingMissTolerance,
-    pingMinIntervalMs,
-    extra,
-    raw: policyPayload,
-  };
+  const raw = record.policy && typeof record.policy === JS_TYPE_OBJECT ? record.policy : record;
+  const controls = Object.create(null);
+  for (const [wire, property, parse] of CONNECT_APP_POLICY_FIELDS) {
+    controls[property] = parse(raw[wire] ?? raw[property], `${context}.${wire}`);
+  }
+  return { ...controls, extra: extractExtraFields(raw, CONNECT_APP_POLICY_KEYS), raw };
 }
 
 function toConnectAppPolicyPayload(updates, context) {
   const normalized = normalizeConnectAppPolicyControls(updates, context);
   const payload = { ...normalized.extra };
-  if (normalized.relayEnabled !== null) {
-    payload.relay_enabled = normalized.relayEnabled;
-  }
-  if (normalized.wsMaxSessions !== null) {
-    payload.ws_max_sessions = normalized.wsMaxSessions;
-  }
-  if (normalized.wsPerIpMaxSessions !== null) {
-    payload.ws_per_ip_max_sessions = normalized.wsPerIpMaxSessions;
-  }
-  if (normalized.wsRatePerIpPerMin !== null) {
-    payload.ws_rate_per_ip_per_min = normalized.wsRatePerIpPerMin;
-  }
-  if (normalized.sessionTtlMs !== null) {
-    payload.session_ttl_ms = normalized.sessionTtlMs;
-  }
-  if (normalized.frameMaxBytes !== null) {
-    payload.frame_max_bytes = normalized.frameMaxBytes;
-  }
-  if (normalized.sessionBufferMaxBytes !== null) {
-    payload.session_buffer_max_bytes = normalized.sessionBufferMaxBytes;
-  }
-  if (normalized.pingIntervalMs !== null) {
-    payload.ping_interval_ms = normalized.pingIntervalMs;
-  }
-  if (normalized.pingMissTolerance !== null) {
-    payload.ping_miss_tolerance = normalized.pingMissTolerance;
-  }
-  if (normalized.pingMinIntervalMs !== null) {
-    payload.ping_min_interval_ms = normalized.pingMinIntervalMs;
+  for (const [wire, property] of CONNECT_APP_POLICY_FIELDS) {
+    if (normalized[property] !== null) payload[wire] = normalized[property];
   }
   return payload;
 }
@@ -28226,13 +28143,7 @@ function normalizeConnectAdmissionManifestEntry(payload, context) {
 function toConnectAdmissionManifestPayload(input, context) {
   const normalized = normalizeConnectAdmissionManifest(input, context);
   const payload = {
-    entries: normalized.entries.map((entry) => ({
-      app_id: entry.appId,
-      namespaces: [...entry.namespaces],
-      metadata: { ...entry.metadata },
-      policy: { ...entry.policy },
-      ...entry.extra,
-    })),
+    entries: normalized.entries.map(connectAppFields),
     ...normalized.extra,
   };
   if (normalized.version !== null) {
@@ -28249,6 +28160,7 @@ function toConnectAdmissionManifestPayload(input, context) {
 
 function normalizeConnectStatusSnapshot(payload, context) {
   const record = ensureRecord(payload, context);
+  const count = (key) => coerceStatusInt(record[key], `${context}.${key}`);
   const perIpRaw = arrayIsArray(record.per_ip_sessions) ? record.per_ip_sessions : [];
   const perIpSessions = perIpRaw.map((entry, index) =>
     normalizeConnectPerIpSessions(entry, `${context}.per_ip_sessions[${index}]`),
@@ -28262,105 +28174,33 @@ function normalizeConnectStatusSnapshot(payload, context) {
   }
   return {
     enabled: Boolean(record.enabled),
-    sessionsTotal: coerceStatusInt(
-      record.sessions_total,
-      `${context}.sessions_total`,
-    ),
-    sessionsActive: coerceStatusInt(
-      record.sessions_active,
-      `${context}.sessions_active`,
-    ),
+    sessionsTotal: count("sessions_total"),
+    sessionsActive: count("sessions_active"),
     perIpSessions,
-    bufferedSessions: coerceStatusInt(
-      record.buffered_sessions,
-      `${context}.buffered_sessions`,
-    ),
-    totalBufferBytes: coerceStatusInt(
-      record.total_buffer_bytes,
-      `${context}.total_buffer_bytes`,
-    ),
-    dedupeSize: coerceStatusInt(record.dedupe_size, `${context}.dedupe_size`),
+    bufferedSessions: count("buffered_sessions"),
+    totalBufferBytes: count("total_buffer_bytes"),
+    dedupeSize: count("dedupe_size"),
     policy,
-    framesInTotal: coerceStatusInt(
-      record.frames_in_total,
-      `${context}.frames_in_total`,
-    ),
-    framesOutTotal: coerceStatusInt(
-      record.frames_out_total,
-      `${context}.frames_out_total`,
-    ),
-    ciphertextTotal: coerceStatusInt(
-      record.ciphertext_total,
-      `${context}.ciphertext_total`,
-    ),
-    dedupeDropsTotal: coerceStatusInt(
-      record.dedupe_drops_total,
-      `${context}.dedupe_drops_total`,
-    ),
-    bufferDropsTotal: coerceStatusInt(
-      record.buffer_drops_total,
-      `${context}.buffer_drops_total`,
-    ),
-    plaintextControlDropsTotal: coerceStatusInt(
-      record.plaintext_control_drops_total,
-      `${context}.plaintext_control_drops_total`,
-    ),
-    monotonicDropsTotal: coerceStatusInt(
-      record.monotonic_drops_total,
-      `${context}.monotonic_drops_total`,
-    ),
-    sequenceViolationClosesTotal: coerceStatusInt(
-      record.sequence_violation_closes_total,
-      `${context}.sequence_violation_closes_total`,
-    ),
-    roleDirectionMismatchTotal: coerceStatusInt(
-      record.role_direction_mismatch_total,
-      `${context}.role_direction_mismatch_total`,
-    ),
-    pingMissTotal: coerceStatusInt(
-      record.ping_miss_total,
-      `${context}.ping_miss_total`,
-    ),
-    p2pRebroadcastsTotal: coerceStatusInt(
-      record.p2p_rebroadcasts_total,
-      `${context}.p2p_rebroadcasts_total`,
-    ),
-    p2pRebroadcastSkippedTotal: coerceStatusInt(
-      record.p2p_rebroadcast_skipped_total,
-      `${context}.p2p_rebroadcast_skipped_total`,
-    ),
-    p2pAuthFailuresTotal: coerceStatusInt(
-      record.p2p_auth_failures_total,
-      `${context}.p2p_auth_failures_total`,
-    ),
-    p2pTtlDropsTotal: coerceStatusInt(
-      record.p2p_ttl_drops_total,
-      `${context}.p2p_ttl_drops_total`,
-    ),
-    p2pUnknownSessionDropsTotal: coerceStatusInt(
-      record.p2p_unknown_session_drops_total,
-      `${context}.p2p_unknown_session_drops_total`,
-    ),
-    p2pSessionClaimsInTotal: coerceStatusInt(
-      record.p2p_session_claims_in_total,
-      `${context}.p2p_session_claims_in_total`,
-    ),
-    p2pSessionClaimsInstalledTotal: coerceStatusInt(
-      record.p2p_session_claims_installed_total,
-      `${context}.p2p_session_claims_installed_total`,
-    ),
-    p2pSessionClaimConflictsTotal: coerceStatusInt(
-      record.p2p_session_claim_conflicts_total,
-      `${context}.p2p_session_claim_conflicts_total`,
-    ),
-    p2pRoleConsumedTotal: coerceStatusInt(
-      record.p2p_role_consumed_total,
-      `${context}.p2p_role_consumed_total`,
-    ),
-    p2pSessionTerminatedTotal: coerceStatusInt(
-      record.p2p_session_terminated_total,
-      `${context}.p2p_session_terminated_total`,
-    ),
+    framesInTotal: count("frames_in_total"),
+    framesOutTotal: count("frames_out_total"),
+    ciphertextTotal: count("ciphertext_total"),
+    dedupeDropsTotal: count("dedupe_drops_total"),
+    bufferDropsTotal: count("buffer_drops_total"),
+    plaintextControlDropsTotal: count("plaintext_control_drops_total"),
+    monotonicDropsTotal: count("monotonic_drops_total"),
+    sequenceViolationClosesTotal: count("sequence_violation_closes_total"),
+    roleDirectionMismatchTotal: count("role_direction_mismatch_total"),
+    pingMissTotal: count("ping_miss_total"),
+    p2pRebroadcastsTotal: count("p2p_rebroadcasts_total"),
+    p2pRebroadcastSkippedTotal: count("p2p_rebroadcast_skipped_total"),
+    p2pAuthFailuresTotal: count("p2p_auth_failures_total"),
+    p2pTtlDropsTotal: count("p2p_ttl_drops_total"),
+    p2pUnknownSessionDropsTotal: count("p2p_unknown_session_drops_total"),
+    p2pSessionClaimsInTotal: count("p2p_session_claims_in_total"),
+    p2pSessionClaimsInstalledTotal: count("p2p_session_claims_installed_total"),
+    p2pSessionClaimConflictsTotal: count("p2p_session_claim_conflicts_total"),
+    p2pRoleConsumedTotal: count("p2p_role_consumed_total"),
+    p2pSessionTerminatedTotal: count("p2p_session_terminated_total"),
   };
 }
 
@@ -28380,37 +28220,15 @@ function normalizeConnectPerIpSessions(payload, context) {
 
 function normalizeConnectStatusPolicySnapshot(payload, context) {
   const record = ensureRecord(payload, context);
+  const limit = (key) =>
+    ToriiClient._normalizeUnsignedInteger(record[key], `${context}.${key}`, { allowZero: true });
   return {
-    wsMaxSessions: ToriiClient._normalizeUnsignedInteger(
-      record.ws_max_sessions,
-      `${context}.ws_max_sessions`,
-      { allowZero: true },
-    ),
-    wsPerIpMaxSessions: ToriiClient._normalizeUnsignedInteger(
-      record.ws_per_ip_max_sessions,
-      `${context}.ws_per_ip_max_sessions`,
-      { allowZero: true },
-    ),
-    wsRatePerIpPerMin: ToriiClient._normalizeUnsignedInteger(
-      record.ws_rate_per_ip_per_min,
-      `${context}.ws_rate_per_ip_per_min`,
-      { allowZero: true },
-    ),
-    sessionTtlMs: ToriiClient._normalizeUnsignedInteger(
-      record.session_ttl_ms,
-      `${context}.session_ttl_ms`,
-      { allowZero: true },
-    ),
-    frameMaxBytes: ToriiClient._normalizeUnsignedInteger(
-      record.frame_max_bytes,
-      `${context}.frame_max_bytes`,
-      { allowZero: true },
-    ),
-    sessionBufferMaxBytes: ToriiClient._normalizeUnsignedInteger(
-      record.session_buffer_max_bytes,
-      `${context}.session_buffer_max_bytes`,
-      { allowZero: true },
-    ),
+    wsMaxSessions: limit("ws_max_sessions"),
+    wsPerIpMaxSessions: limit("ws_per_ip_max_sessions"),
+    wsRatePerIpPerMin: limit("ws_rate_per_ip_per_min"),
+    sessionTtlMs: limit("session_ttl_ms"),
+    frameMaxBytes: limit("frame_max_bytes"),
+    sessionBufferMaxBytes: limit("session_buffer_max_bytes"),
     relayEnabled: requireBooleanLike(
       record.relay_enabled,
       `${context}.relay_enabled`,
@@ -28427,26 +28245,10 @@ function normalizeConnectStatusPolicySnapshot(payload, context) {
       record.relay_p2p_attached,
       `${context}.relay_p2p_attached`,
     ),
-    p2pTtlHops: ToriiClient._normalizeUnsignedInteger(
-      record.p2p_ttl_hops,
-      `${context}.p2p_ttl_hops`,
-      { allowZero: true },
-    ),
-    heartbeatIntervalMs: ToriiClient._normalizeUnsignedInteger(
-      record.heartbeat_interval_ms,
-      `${context}.heartbeat_interval_ms`,
-      { allowZero: true },
-    ),
-    heartbeatMissTolerance: ToriiClient._normalizeUnsignedInteger(
-      record.heartbeat_miss_tolerance,
-      `${context}.heartbeat_miss_tolerance`,
-      { allowZero: true },
-    ),
-    heartbeatMinIntervalMs: ToriiClient._normalizeUnsignedInteger(
-      record.heartbeat_min_interval_ms,
-      `${context}.heartbeat_min_interval_ms`,
-      { allowZero: true },
-    ),
+    p2pTtlHops: limit("p2p_ttl_hops"),
+    heartbeatIntervalMs: limit("heartbeat_interval_ms"),
+    heartbeatMissTolerance: limit("heartbeat_miss_tolerance"),
+    heartbeatMinIntervalMs: limit("heartbeat_min_interval_ms"),
   };
 }
 

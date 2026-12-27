@@ -73,14 +73,20 @@ def test_supplementary_exports_cover_audit():
     commands = script.replace("\\\n", " ").splitlines()
     calls = [line.split() for line in commands if line.startswith("replay_roots ")]
     assert calls[0] == ["replay_roots", "Verified", '"${roots[@]}"']
-    assert [call[1] for call in calls[1:]] == [
+    assert [call[1] for call in calls[1:-1]] == [
         "Fastpq.Security.TraceAcceptance",
         "Fastpq.Security.RawProjector",
         "Fastpq.Security.CompiledVerifier",
         "Fastpq.Security.ObserverRouting",
+        "Fastpq.Security.Implementation",
+        "Fastpq.Security.NoritoScopeOrder",
     ]
+    combined = CHECK.with_name("CompiledBounds.lean").read_text(encoding="utf-8")
+    bounds = re.findall(r"^#print axioms (CompiledBounds[.][a-z]+)$", combined, re.M)
+    assert bounds == ["CompiledBounds.classical", "CompiledBounds.quantum", "CompiledBounds.coherent"]
+    assert calls[-1] == ["replay_roots", "CompiledBounds", *["Fastpq.Security." + n for n in bounds]]
     audit = (CHECK.parents[1] / "lean/tools/FastpqSecurityAudit.lean").read_text(encoding="utf-8")
     extra = audit.split("-- Acceptance for all allowed callback orders", 1)[1]
     expected = ["Fastpq.Security." + n for n in re.findall(r"^#print axioms ([\w.]+)$", extra, re.M)]
-    assert len(expected) == len(set(expected)) == 32
-    assert [name for call in calls[1:] for name in call[2:]] == expected
+    assert len(expected) == len(set(expected)) == 110
+    assert [name for call in calls[1:-1] for name in call[2:]] == expected

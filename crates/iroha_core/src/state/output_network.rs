@@ -31,6 +31,11 @@ mod axt;
 
 impl StateBlock<'_> {
     pub(super) fn axt_source_receipts_selected(&self) -> Result<bool, &'static str> {
+        // Genesis installs the signed policies required by intermediate keyed
+        // cuts. It has no parent committee and cannot be a certified spend source.
+        if self._curr_block.is_genesis() {
+            return Ok(false);
+        }
         let current = self.world.runtime_selection.get();
         if !crate::runtime::keyed_state::selected(current) {
             return Ok(false);
