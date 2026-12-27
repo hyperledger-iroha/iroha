@@ -2848,6 +2848,9 @@ struct AppState {
     runtime_checkpoint_package: runtime_checkpoint::SharedPackage,
     #[cfg(feature = "app_api")]
     public_dataspace_upstreams: Arc<BTreeMap<DataSpaceId, String>>,
+    /// Pool connections only for public reads in this application instance.
+    #[cfg(feature = "app_api")]
+    public_read_client: tokio::sync::OnceCell<reqwest::Client>,
     #[cfg(feature = "app_api")]
     recipient_lookup: Arc<iroha_config::parameters::actual::ToriiRecipientLookup>,
     #[cfg(feature = "app_api")]
@@ -19701,9 +19704,9 @@ async fn response_to_admitted_torii_proxy_snapshot(
             };
         }
     };
-    let body = match axum::body::to_bytes(body, max_body_bytes).await {
-        Ok(body) => body.to_vec(),
-        Err(_error) => {
+    let body = match collect_torii_proxy_body_bounded(body, max_body_bytes).await {
+        Some(body) => body,
+        None => {
             const DIAGNOSTIC: &str =
                 "proxied response body could not be collected within configured bounds";
             return AdmittedToriiProxySnapshot {
@@ -21025,7 +21028,8 @@ fn torii_external_read_path(request: &ToriiReadProxyRequestV1) -> Result<String,
 }
 #[cfg(feature = "app_api")]
 async fn execute_torii_read_via_public_dataspace_upstream(
-    upstream_url: String,
+    public_read_client: &tokio::sync::OnceCell<reqwest::Client>,
+    upstream_url: &str,
     routing_decision: RoutingDecision,
     request: ToriiReadProxyRequestV1,
     max_response_bytes: usize,
@@ -21048,21 +21052,29 @@ async fn execute_torii_read_via_public_dataspace_upstream(
         url.push_str(query_string);
     }
     let method = torii_read_http_method(request.endpoint);
-    let client = match reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
+    // Only configured destinations reach this pool. Bound idle sockets per
+    // origin and leave the cell empty on failure so a later read can retry.
+    let client = match public_read_client
+        .get_or_try_init(|| async {
+            reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .pool_max_idle_per_host(1)
+                .pool_idle_timeout(DEFAULT_ROUTE_TIMEOUT)
+                .build()
+        })
+        .await
     {
         Ok(client) => client,
         Err(error) => {
             return torii_proxy_error_response(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "route_unavailable",
-                format!("failed to initialize public dataspace HTTP client: {error}"),
+                format!("failed to initialize public data space HTTP client: {error}"),
             );
         }
     };
     let mut builder = client
-        .request(method.clone(), url.clone())
+        .request(method.clone(), url)
         .header(
             axum::http::header::ACCEPT.as_str(),
             torii_proxy_accept_header(request.response_format)
@@ -21085,8 +21097,9 @@ async fn execute_torii_read_via_public_dataspace_upstream(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "route_unavailable",
                 format!(
-                    "public dataspace upstream `{url}` for dataspace {} is unavailable: {error}",
-                    routing_decision.dataspace_id
+                    "public upstream for data space {} is unavailable: {}",
+                    routing_decision.dataspace_id,
+                    error.without_url()
                 ),
             );
         }
@@ -21129,7 +21142,7 @@ async fn execute_torii_read_via_public_dataspace_upstream(
     let body = match read_reqwest_response_body_bounded(
         &mut response,
         max_response_bytes,
-        "public dataspace upstream",
+        "public data space upstream",
     )
     .await
     {
@@ -21143,7 +21156,7 @@ async fn execute_torii_read_via_public_dataspace_upstream(
             let mut response = torii_proxy_error_response(
                 StatusCode::BAD_GATEWAY,
                 code,
-                format!("failed to read public dataspace upstream response from `{url}`: {error}"),
+                format!("failed to read public data space upstream response: {error}"),
             );
             if !public_lane {
                 insert_routing_headers(&mut response, routing_decision, "external");
@@ -21973,7 +21986,6 @@ async fn execute_torii_read_for_route(
         && let Some(upstream_url) = app
             .public_dataspace_upstreams
             .get(&routing_decision.dataspace_id)
-            .cloned()
     {
         if is_public_lane_read(request.endpoint)
             && let Err(error) = check_public_lane_selector(&request, routing_decision)
@@ -21982,6 +21994,7 @@ async fn execute_torii_read_for_route(
             return error.into_response();
         }
         return execute_torii_read_via_public_dataspace_upstream(
+            &app.public_read_client,
             upstream_url,
             routing_decision,
             request,
@@ -43363,6 +43376,8 @@ ingress,
             runtime_checkpoint_package: self.runtime_checkpoint_package.clone(),
             #[cfg(feature = "app_api")]
             public_dataspace_upstreams: self.public_dataspace_upstreams.clone(),
+            #[cfg(feature = "app_api")]
+            public_read_client: tokio::sync::OnceCell::new(),
             #[cfg(feature = "app_api")]
             recipient_lookup: self.recipient_lookup.clone(),
             #[cfg(feature = "app_api")]

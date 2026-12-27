@@ -725,6 +725,7 @@ mod tests {
         fn session(&self) -> Bootstrap {
             self.try_session().unwrap()
         }
+        #[cfg(any(windows, target_os = "linux", target_os = "android"))]
         fn publisher(session: &Bootstrap) -> Publisher {
             let target = iroha_fs::OwnerDirectory::open(session.target.path())
                 .unwrap()
@@ -814,6 +815,7 @@ mod tests {
     }
 
     const CHILD: &str = "IROHA_BOOTSTRAP_FIXTURE_CHILD";
+    #[cfg(any(windows, target_os = "linux", target_os = "android"))]
     const CONFIGURED_CHILD_TEST: &str = "cli::bootstrap::tests::configured_publisher_child";
     const SEALED_CHILD_TEST: &str = "cli::bootstrap::tests::sealed_publisher_child";
 
@@ -863,6 +865,7 @@ mod tests {
         }
     }
 
+    #[cfg(any(windows, target_os = "linux", target_os = "android"))]
     fn child(publisher: &Publisher, mode: &str) -> Command {
         let mut command = publisher.batch.command(0).unwrap();
         command
@@ -874,6 +877,22 @@ mod tests {
         command
     }
 
+    #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
+    #[test]
+    fn unsupported_bootstrap_launch_never_acknowledges_a_publisher() {
+        let fixture = Fixture::new();
+        let mut output = Vec::new();
+        let refusal = run(
+            fixture.arguments(),
+            &mut output,
+            super::super::environment::BuildEnvironment::for_fixture,
+        )
+        .expect_err("bootstrap must require original-descriptor execution");
+        assert_eq!(refusal.error.kind(), io::ErrorKind::Unsupported);
+        assert!(output.is_empty());
+    }
+
+    #[cfg(any(windows, target_os = "linux", target_os = "android"))]
     #[test]
     fn emitted_original_and_immutable_parent_survive_actual_helper_execution() {
         let fixture = Fixture::new();
@@ -898,6 +917,7 @@ mod tests {
         session.boundary().unwrap();
     }
 
+    #[cfg(any(windows, target_os = "linux", target_os = "android"))]
     #[test]
     fn failed_original_helper_never_grants_acknowledgement_or_releases_custody_early() {
         let fixture = Fixture::new();
@@ -908,6 +928,7 @@ mod tests {
         session.boundary().unwrap();
     }
 
+    #[cfg(any(windows, target_os = "linux", target_os = "android"))]
     #[test]
     fn observation_refusal_still_drains_and_observes_the_actual_original_child() {
         let fixture = Fixture::new();

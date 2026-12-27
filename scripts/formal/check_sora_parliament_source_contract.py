@@ -5977,6 +5977,7 @@ def require_queue_signed_proposal_gas(executable: str, queue: str) -> None:
     queue_path = "crates/iroha_core/src/queue.rs"
     signatures = {
         "pub fn requires_transaction_gas_limit(": "pub fn requires_transaction_gas_limit(&self) -> bool",
+        "pub fn explicit_instructions(": "pub fn explicit_instructions(&self) -> impl Iterator<Item = &InstructionBox>",
         "pub const fn parse_transaction_gas_limit(": "pub const fn parse_transaction_gas_limit(fee_payment: &FeePaymentIntent) -> Option<u64>",
         "pub const fn require_transaction_gas_limit(": "pub const fn require_transaction_gas_limit(fee_payment: &FeePaymentIntent,) -> Result<u64, TransactionGasLimitError>",
         "fn signed_executable_proposal_gas_cost(": "fn signed_executable_proposal_gas_cost(signed: &iroha_data_model::transaction::SignedTransaction, zk_gas: &ConfidentialGas,) -> Result<u64, crate::execution_attempt::ExecutionAttemptError<ProposalGasCostError>>",
@@ -6000,6 +6001,23 @@ def require_queue_signed_proposal_gas(executable: str, queue: str) -> None:
                 .any(|item| matches!(item, ExecutableBatchItem::ContractCall(_))),
             Self::ContractCall(_) | Self::Ivm(_) | Self::IvmProved(_) => true,
         }
+    }""", "impl Executable")
+    # The queue borrows the same ordered projection as fee admission. Bind the
+    # iterator as well as its caller so an omitted batch item changes the guard.
+    exact_body(executable, executable_path, "pub fn explicit_instructions(", """{
+        let instructions = match self {
+            Self::Instructions(instructions) => Some(instructions.as_ref()),
+            _ => None,
+        };
+        let batch = match self {
+            Self::Batch(items) => Some(items.as_ref()),
+            _ => None,
+        };
+        instructions.into_iter().flatten()
+            .chain(batch.into_iter().flatten().filter_map(|item| match item {
+                ExecutableBatchItem::Instruction(instruction) => Some(instruction),
+                ExecutableBatchItem::ContractCall(_) => None,
+            }))
     }""", "impl Executable")
     exact_body(executable, executable_path, "pub const fn parse_transaction_gas_limit(", """{
         match fee_payment.gas_limit() {
@@ -6025,14 +6043,12 @@ def require_queue_signed_proposal_gas(executable: str, queue: str) -> None:
                 .map_err(|original| {
                     crate::execution_attempt::ExecutionAttemptError::Deferred(original.into())
                 }),
-            Executable::Batch(items) => {
-                let instructions = items.iter().filter_map(|item| match item {
-                    ExecutableBatchItem::Instruction(instruction) => Some(instruction.clone()),
-                    ExecutableBatchItem::ContractCall(_) => None,
-                }).collect::<Vec<_>>();
-                gas::meter_instructions(&instructions, zk_gas).map_err(|original| {
-                    crate::execution_attempt::ExecutionAttemptError::Deferred(original.into())
-                })
+            Executable::Batch(_) => {
+                gas::meter_instruction_iter(executable.explicit_instructions(), zk_gas).map_err(
+                    |original| {
+                        crate::execution_attempt::ExecutionAttemptError::Deferred(original.into())
+                    },
+                )
             }
             Executable::ContractCall(_) | Executable::Ivm(_) | Executable::IvmProved(_) => {
                 Err(ProposalGasCostError::MissingSignedGasLimit.into())

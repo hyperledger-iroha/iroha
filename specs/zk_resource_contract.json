@@ -32790,7 +32790,8 @@
             {
               "path": "crates/iroha_torii/src/torii_proxy_response_bounds.rs",
               "sites": {
-                ".min(max_body_bytes) .min(16 * 1024)": 1
+                ".min(max_body_bytes) .min(16 * 1024)": 1,
+                "body.capacity().saturating_mul(2).clamp(next_len, ceiling)": 1
               }
             },
             {

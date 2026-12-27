@@ -552,6 +552,86 @@ fn transfer_pricing_draft_selects_one_teu_and_bounds_a_decimal_width_cycle() {
 }
 
 #[test]
+fn transfer_pricing_draft_bounds_a_sponsored_decimal_width_cycle() {
+    let (state, transaction, beneficiary, custody, _, asset, program, _) =
+        sponsored_pipeline_fee_fixture(None);
+    let mut nexus = iroha_config::parameters::actual::Nexus::default();
+    nexus.fees = iroha_config::parameters::defaults::nexus::fees::genesis_policy();
+    nexus.fees.fee_asset_id = asset.clone();
+    nexus.fees.sponsor_vault_custody_account_id = custody;
+    author_component_fee_policy(&state.world, &nexus.fees);
+    let mut block = state.block(BlockHeader::new(nonzero!(10_u64), None, None, 500, 0));
+    let mut tx = block.transaction_for_callback_testing();
+    install_fee_fixture_network_currency(&mut tx, &asset);
+    let world = tx.world();
+    let pipeline = Pipeline::default();
+    let witness = iroha_test_samples::sample_account_witness(&beneficiary);
+    let mut payload = transaction.payload().clone();
+    let draft = |payload: &TransactionPayload| {
+        quote_nexus_fee_admission_draft(
+            world,
+            &nexus,
+            &pipeline,
+            &crate::gas::DEFAULT_ZK_GAS,
+            payload,
+            &witness,
+            500,
+            None,
+            10,
+            Some(DataSpaceId::UNIVERSAL),
+        )
+    };
+    let strict = |payload: &TransactionPayload| {
+        quote_nexus_fee_admission_payload(
+            world,
+            &nexus,
+            &pipeline,
+            &crate::gas::DEFAULT_ZK_GAS,
+            payload,
+            &witness,
+            500,
+            None,
+            10,
+            Some(DataSpaceId::UNIVERSAL),
+        )
+    };
+    // Log length changes both gas and bytes. Metadata changes just the byte
+    // charge. Cross a boundary where the larger fee has a shorter mantissa.
+    for (len, pad) in (1..=5).flat_map(|len| (1..=40).map(move |pad| (len, pad))) {
+        payload.instructions =
+            vec![InstructionBox::from(Log::new(Level::INFO, "x".repeat(len)))].into();
+        payload
+            .metadata
+            .insert("padding".parse().unwrap(), Json::new("p".repeat(pad)));
+        payload.fee_payment = FeePaymentIntent::sponsor(program.clone(), 1, Vec::new(), None);
+        let bounded = draft(&payload).expect("funded sponsored quote");
+        payload.fee_payment = bounded.recommended_intent.clone();
+        let actual = strict(&payload).expect("recommended sponsor intent must pass admission");
+        let cap = &bounded.quote.charges[0].max_bound;
+        if *cap == actual.charges[0].max_bound {
+            continue;
+        }
+        assert!(fee_exceeds_limit(cap, &actual.charges[0].max_bound));
+        assert_eq!(
+            bounded.quote.debit_source,
+            FeeDebitSource::SponsorProgram(program.clone())
+        );
+        assert_eq!(bounded.quote.program_revision, Some(1));
+        assert_eq!(&payload.fee_payment.charge_limits()[0].max_amount, cap);
+        assert_eq!(
+            draft(&payload).unwrap().recommended_intent,
+            payload.fee_payment
+        );
+        payload.fee_payment = fee_intent_with_exact_bounds(&payload.fee_payment, &actual.charges);
+        let refused =
+            crate::execution_attempt::expect_completed_rejection(strict(&payload).unwrap_err());
+        assert_eq!(refused.code(), FeeRejectionCode::SignedLimitExceeded);
+        return;
+    }
+    panic!("expected a sponsored decimal-width cycle");
+}
+
+#[test]
 fn swap_output_keeps_the_real_zero_balance_and_signed_limits() {
     let (world, nexus, pipeline, mut payload) = swap_output::fixture();
     let view = world.view();
@@ -1100,6 +1180,90 @@ fn authority_fee_limits_keep_reserved_xor_out_of_distinct_asset_capacity() {
     let error =
         crate::execution_attempt::expect_completed_rejection(strict(&world, &payload).unwrap_err());
     assert_eq!(error.code(), FeeRejectionCode::AuthorityPayerInsufficient);
+}
+
+#[test]
+fn fee_bound_meters_empty_and_instruction_only_batches() {
+    let witness = AuthorityWitness::try_from_key(ALICE_KEYPAIR.public_key()).unwrap();
+    let gas = &crate::gas::DEFAULT_ZK_GAS;
+    for instructions in [
+        Vec::new(),
+        vec![
+            InstructionBox::from(Log::new(Level::INFO, "first".to_owned())),
+            InstructionBox::from(Log::new(Level::INFO, "second".to_owned())),
+        ],
+    ] {
+        let count = instructions.len();
+        let expected_gas = isi_gas::meter_instructions(&instructions, gas).unwrap();
+        let items = instructions
+            .into_iter()
+            .map(ExecutableBatchItem::Instruction)
+            .collect::<Vec<_>>();
+        let payload = TransactionBuilder::new(
+            executor_test_network_id(b"batch-fee"),
+            ALICE_ID.clone(),
+            FeePaymentIntent::authority(Vec::new(), None),
+        )
+        .with_executable(Executable::Batch(items.into()))
+        .into_payload()
+        .unwrap();
+        let subject = FeeQuoteSubject::Draft {
+            payload: &payload,
+            witness: &witness,
+        };
+        assert_eq!(
+            fee_bound_for_admission_payload(subject, gas).unwrap(),
+            (subject.metered_bytes().unwrap(), count, expected_gas)
+        );
+    }
+}
+
+#[test]
+fn fee_bound_for_mixed_batch_counts_direct_instructions_and_requires_signed_limit() {
+    let network = executor_test_network_id(b"mixed-batch-fee");
+    let call = ContractInvocation {
+        contract_address: ContractAddress::derive(&network, &ALICE_ID, 31, DataSpaceId::UNIVERSAL)
+            .unwrap(),
+        expected_code_hash: Hash::new(b"mixed-batch-fee"),
+        entrypoint: "main".to_owned(),
+        arguments: None,
+    };
+    let items = vec![
+        ExecutableBatchItem::Instruction(Log::new(Level::INFO, "first".to_owned()).into()),
+        ExecutableBatchItem::ContractCall(call),
+        ExecutableBatchItem::Instruction(Log::new(Level::INFO, "second".to_owned()).into()),
+    ];
+    let limit = nonzero!(9_876_u64);
+    let mut payload = TransactionBuilder::new(
+        network,
+        ALICE_ID.clone(),
+        FeePaymentIntent::authority(Vec::new(), Some(limit)),
+    )
+    .with_executable(Executable::Batch(items.into()))
+    .into_payload()
+    .unwrap();
+    let witness = AuthorityWitness::try_from_key(ALICE_KEYPAIR.public_key()).unwrap();
+    let bound = |payload: &TransactionPayload| {
+        fee_bound_for_admission_payload(
+            FeeQuoteSubject::Draft {
+                payload,
+                witness: &witness,
+            },
+            &crate::gas::DEFAULT_ZK_GAS,
+        )
+    };
+    assert_eq!(
+        bound(&payload).unwrap(),
+        (
+            fee_metered_draft_bytes(&payload, &witness).unwrap(),
+            2,
+            limit.get()
+        )
+    );
+    payload.fee_payment = FeePaymentIntent::authority(Vec::new(), None);
+    let error = crate::execution_attempt::expect_completed_rejection(bound(&payload).unwrap_err());
+    assert_eq!(error.code(), FeeRejectionCode::InvalidGasLimit);
+    assert_eq!(error.reason(), "missing gas limit in fee payment intent");
 }
 
 /// The proof uses the committed ZK gas schedule. Both quotes also charge the

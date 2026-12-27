@@ -5341,6 +5341,18 @@ fn fee_bound_for_admission_payload(
             "failed to encode transaction for fee metering: {err}"
         ))
     })?;
+    let declared_gas_limit = || {
+        payload
+            .fee_payment
+            .gas_limit()
+            .map(core::num::NonZeroU64::get)
+            .ok_or_else(|| {
+                NexusFeeAdmissionError::rejected(
+                    FeeRejectionCode::InvalidGasLimit,
+                    "missing gas limit in fee payment intent",
+                )
+            })
+    };
     let (instruction_count, gas_used) = match &payload.instructions {
         Executable::Instructions(instructions) => (
             instructions.len(),
@@ -5348,60 +5360,22 @@ fn fee_bound_for_admission_payload(
                 crate::execution_attempt::ExecutionAttemptError::Deferred(original.into())
             })?,
         ),
-        Executable::ContractCall(_) | Executable::Ivm(_) => {
-            let gas_limit = payload
-                .fee_payment
-                .gas_limit()
-                .map(core::num::NonZeroU64::get)
-                .ok_or_else(|| {
-                    NexusFeeAdmissionError::rejected(
-                        FeeRejectionCode::InvalidGasLimit,
-                        "missing gas limit in fee payment intent",
-                    )
-                })?;
-            (0, gas_limit)
-        }
-        Executable::IvmProved(proved) => {
-            let gas_limit = payload
-                .fee_payment
-                .gas_limit()
-                .map(core::num::NonZeroU64::get)
-                .ok_or_else(|| {
-                    NexusFeeAdmissionError::rejected(
-                        FeeRejectionCode::InvalidGasLimit,
-                        "missing gas limit in fee payment intent",
-                    )
-                })?;
-            (proved.overlay.len(), gas_limit)
-        }
+        Executable::ContractCall(_) | Executable::Ivm(_) => (0, declared_gas_limit()?),
+        Executable::IvmProved(proved) => (proved.overlay.len(), declared_gas_limit()?),
         Executable::Batch(items) => {
-            let instructions: Vec<_> = items
-                .iter()
-                .filter_map(|item| match item {
-                    ExecutableBatchItem::Instruction(instruction) => Some(instruction.clone()),
-                    ExecutableBatchItem::ContractCall(_) => None,
-                })
-                .collect();
-            let contains_contract_call = items
-                .iter()
-                .any(|item| matches!(item, ExecutableBatchItem::ContractCall(_)));
-            let gas_used = if contains_contract_call {
-                payload
-                    .fee_payment
-                    .gas_limit()
-                    .map(core::num::NonZeroU64::get)
-                    .ok_or_else(|| {
-                        NexusFeeAdmissionError::rejected(
-                            FeeRejectionCode::InvalidGasLimit,
-                            "missing gas limit in fee payment intent",
-                        )
-                    })?
+            let instructions = payload.instructions.explicit_instructions();
+            if payload.instructions.requires_transaction_gas_limit() {
+                // A call prices the whole batch at the signed limit. Only direct
+                // instructions contribute to the per-instruction charge.
+                let limit = declared_gas_limit()?;
+                (instructions.count(), limit)
             } else {
-                isi_gas::meter_instructions(&instructions, zk_gas).map_err(|original| {
-                    crate::execution_attempt::ExecutionAttemptError::Deferred(original.into())
-                })?
-            };
-            (instructions.len(), gas_used)
+                let gas =
+                    isi_gas::meter_instruction_iter(instructions, zk_gas).map_err(|original| {
+                        crate::execution_attempt::ExecutionAttemptError::Deferred(original.into())
+                    })?;
+                (items.len(), gas)
+            }
         }
     };
     Ok((tx_bytes_len, instruction_count, gas_used))
@@ -6016,8 +5990,9 @@ fn fee_exempt_admission_quote(payload: &TransactionPayload) -> FeeAdmissionQuote
 /// Discover the charge limits for an unsigned transaction draft.
 ///
 /// Callers may supply empty or stale limits. The limits themselves contribute to the byte fee.
-/// Prefer an exact fixed point. A transfer-equivalent authority quote that cycles between
-/// canonical decimal widths returns a funded upper bound validated on the final payload.
+/// Prefer an exact fixed point. Under transfer-equivalent pricing, a decimal-width
+/// cycle returns an upper bound funded by the selected authority or sponsor and
+/// validated on the final payload.
 /// Sign the returned [`FeePaymentIntent`] unchanged. Exempt payloads canonicalize
 /// directly to empty charge limits. Queue admission intentionally uses the strict quote API.
 /// Supply the original parent's SCCP time separately from the fee observation horizon, as
@@ -6068,8 +6043,7 @@ pub fn quote_nexus_fee_admission_draft(
     let mut candidate = payload.clone();
     // Match the committed rates only. A zero base excludes private roots, and
     // nonzero work pricing excludes a second pipeline-gas component.
-    let transfer_pricing = matches!(candidate.fee_payment, FeePaymentIntent::Authority(_))
-        && fees.base_fee.is_zero()
+    let transfer_pricing = fees.base_fee.is_zero()
         && fees.per_instruction_fee.is_zero()
         && fees.per_byte_fee == transfer_rates::per_byte_fee()
         && fees.per_gas_unit_fee == transfer_rates::per_gas_unit_fee();
@@ -6109,7 +6083,8 @@ pub fn quote_nexus_fee_admission_draft(
         // Removing trailing decimal zeroes can shorten a higher charge's
         // mantissa. Only after a repeated bound proves a cycle, take a
         // descending step whose signed cap was itself checked for funding.
-        // Neither an untrusted input limit nor the seed counts as funded.
+        // Each sponsored bound has also passed the selected revision's rules,
+        // vault and capacity checks. Neither the input nor the seed counts.
         let cycle_cap = match (candidate.fee_payment.charge_limits(), &quote.charges[..]) {
             ([limit], [charge])
                 if transfer_pricing

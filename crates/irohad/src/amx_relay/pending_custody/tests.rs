@@ -1202,6 +1202,8 @@ fn observation_lease_survives_reopen_and_cannot_select_a_foreign_native_owner() 
 #[tokio::test]
 async fn canceled_panicking_native_job_retains_original_observation_until_tls_exit() {
     use std::{cell::RefCell, sync::mpsc, time::Duration};
+    // Bound scheduler delays separately from the ordering assertions below.
+    const WORKER_TIMEOUT: Duration = Duration::from_secs(30);
     struct NativeExit {
         entered: Option<tokio::sync::oneshot::Sender<()>>,
         release: mpsc::Receiver<()>,
@@ -1211,7 +1213,9 @@ async fn canceled_panicking_native_job_retains_original_observation_until_tls_ex
             if let Some(entered) = self.entered.take() {
                 let _ = entered.send(());
             }
-            self.release.recv().unwrap();
+            // If the test unwinds, disconnect also releases the worker. A
+            // second panic in a TLS destructor would abort the entire suite.
+            let _ = self.release.recv();
         }
     }
     thread_local! {
@@ -1242,10 +1246,10 @@ async fn canceled_panicking_native_job_retains_original_observation_until_tls_ex
             panic!("intentional original native-job panic");
         },
     ));
-    tokio::time::timeout(Duration::from_secs(5), exiting)
+    tokio::time::timeout(WORKER_TIMEOUT, exiting)
         .await
-        .unwrap()
-        .unwrap();
+        .expect("native worker did not enter TLS destruction")
+        .expect("native worker exited without signaling TLS destruction");
     task.abort();
     assert!(task.await.unwrap_err().is_cancelled());
     drop(lease);
@@ -1259,13 +1263,10 @@ async fn canceled_panicking_native_job_retains_original_observation_until_tls_ex
         Err(CustodyError::Capacity)
     ));
     release.send(()).unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while owner.native_jobs.available_permits() == 0 {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    let _returned = tokio::time::timeout(WORKER_TIMEOUT, owner.native_jobs.acquire())
+        .await
+        .expect("native worker did not return its permit after TLS destruction")
+        .expect("native worker semaphore closed");
     reopened
         .acquire_observation(key.source_plan, key.instruction, None)
         .unwrap();
