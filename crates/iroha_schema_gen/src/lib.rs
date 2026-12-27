@@ -11,11 +11,24 @@ use iroha_schema::prelude::*;
 use iroha_torii_shared::status::Status;
 
 macro_rules! schema_roots {
-    ($($root:ty),+ $(,)?) => {
+    (permissions { $($permission:ty,)+ } $($root:ty),+ $(,)?) => {
+        /// Build the SDK permission-token descriptors and all their nested types.
+        ///
+        /// This is the permission subset of the static SDK export. A running
+        /// network may select further permission definitions at runtime.
+        pub fn build_permission_schemas() -> MetaMap {
+            fn register<P: iroha_executor_data_model::permission::Permission>(map: &mut MetaMap) {
+                P::update_schema_map(map);
+            }
+            let mut map = MetaMap::new();
+            $(register::<$permission>(&mut map);)+
+            map
+        }
+
         /// Register every root and the nested types described by its schema.
         pub fn build_schemas() -> MetaMap {
             use iroha_data_model::prelude::*;
-            let mut map = MetaMap::new();
+            let mut map = build_permission_schemas();
             $(<$root as IntoSchema>::update_schema_map(&mut map);)+
             map
         }
@@ -24,6 +37,7 @@ macro_rules! schema_roots {
         #[macro_export]
         macro_rules! map_all_schema_types {
             ($callback:ident) => {{
+                $($callback!($permission);)+
                 $($callback!($root);)+
             }}
         }
@@ -31,6 +45,55 @@ macro_rules! schema_roots {
 }
 
 schema_roots! {
+    permissions {
+        iroha_executor_data_model::permission::peer::CanManagePeers,
+        iroha_executor_data_model::permission::domain::CanRegisterDomain,
+        iroha_executor_data_model::permission::domain::CanUnregisterDomain,
+        iroha_executor_data_model::permission::domain::CanModifyDomainMetadata,
+        iroha_executor_data_model::permission::account::CanRegisterAccount,
+        iroha_executor_data_model::permission::account::CanUnregisterAccount,
+        iroha_executor_data_model::permission::account::CanModifyAccountMetadata,
+        iroha_executor_data_model::permission::asset_definition::CanUnregisterAssetDefinition,
+        iroha_executor_data_model::permission::asset_definition::CanModifyAssetDefinitionMetadata,
+        iroha_executor_data_model::permission::asset_definition::CanManageAssetDefinitionConfidentialPolicy,
+        iroha_executor_data_model::permission::asset_definition::CanManageKagemushaWallet,
+        iroha_executor_data_model::permission::asset_definition::CanManageAssetDefinitionAlias,
+        iroha_executor_data_model::permission::asset::CanMintAssetWithDefinition,
+        iroha_executor_data_model::permission::asset::CanBurnAssetWithDefinition,
+        iroha_executor_data_model::permission::asset::CanTransferAssetWithDefinition,
+        iroha_executor_data_model::permission::asset::CanMintAssetToAccount,
+        iroha_executor_data_model::permission::asset::CanBurnAsset,
+        iroha_executor_data_model::permission::asset::CanTransferAsset,
+        iroha_executor_data_model::permission::nft::CanRegisterNft,
+        iroha_executor_data_model::permission::nft::CanUnregisterNft,
+        iroha_executor_data_model::permission::nft::CanTransferNft,
+        iroha_executor_data_model::permission::nft::CanModifyNftMetadata,
+        iroha_executor_data_model::permission::parameter::CanSetParameters,
+        iroha_executor_data_model::permission::parameter::CanSetHijiriParameters,
+        iroha_executor_data_model::permission::role::CanManageRoles,
+        iroha_executor_data_model::permission::trigger::CanRegisterTrigger,
+        iroha_executor_data_model::permission::trigger::CanExecuteTrigger,
+        iroha_executor_data_model::permission::trigger::CanUnregisterTrigger,
+        iroha_executor_data_model::permission::trigger::CanModifyTrigger,
+        iroha_executor_data_model::permission::trigger::CanModifyTriggerMetadata,
+        iroha_executor_data_model::permission::executor::CanUpgradeExecutor,
+        iroha_executor_data_model::permission::smart_contract::CanManageSmartContractCode,
+        iroha_executor_data_model::permission::smart_contract::CanGrantSmartContractCodeManagement,
+        iroha_executor_data_model::permission::sorafs::CanManageSorafsStreamTokenCustody,
+        iroha_executor_data_model::permission::sorafs::CanOperateSorafsStreamToken,
+        iroha_executor_data_model::permission::sorafs::CanCheckSorafsStreamToken,
+        iroha_executor_data_model::permission::sorafs::CanManageSorafsStreamTokenGateway,
+        iroha_executor_data_model::permission::sorafs::CanOperateSorafsStreamTokenGateway,
+        iroha_executor_data_model::permission::sorafs::CanCheckSorafsStreamTokenGateway,
+        iroha_executor_data_model::permission::sorafs::CanManageSorafsTopologyCustody,
+        iroha_executor_data_model::permission::sorafs::CanOperateSorafsTopologyApproval,
+        iroha_executor_data_model::permission::sorafs::CanCheckSorafsTopologyApproval,
+        iroha_executor_data_model::permission::sorafs::CanManageSorafsFinalPromotionCustody,
+        iroha_executor_data_model::permission::sorafs::CanOperateSorafsFinalPromotion,
+        iroha_executor_data_model::permission::sorafs::CanCheckSorafsFinalPromotion,
+        iroha_executor_data_model::permission::sorafs::CanManageSorafsFinalPromotionAccountCustody,
+        iroha_executor_data_model::permission::sorafs::CanCheckSorafsFinalPromotionAccountCustody,
+    }
     Peer,
     SignedTransaction,
     SignedQuery,
@@ -154,40 +217,6 @@ schema_roots! {
     iroha_data_model::kagemusha::KagemushaWalletPayoutRecordV1,
     // Native proof payloads are opaque bytes in the generic envelope.
     iroha_data_model::zk::NativePipaRProofV1,
-    // Default permissions
-    iroha_executor_data_model::permission::peer::CanManagePeers,
-    iroha_executor_data_model::permission::domain::CanRegisterDomain,
-    iroha_executor_data_model::permission::domain::CanUnregisterDomain,
-    iroha_executor_data_model::permission::domain::CanModifyDomainMetadata,
-    iroha_executor_data_model::permission::account::CanRegisterAccount,
-    iroha_executor_data_model::permission::account::CanUnregisterAccount,
-    iroha_executor_data_model::permission::account::CanModifyAccountMetadata,
-    iroha_executor_data_model::permission::asset_definition::CanUnregisterAssetDefinition,
-    iroha_executor_data_model::permission::asset_definition::CanModifyAssetDefinitionMetadata,
-    iroha_executor_data_model::permission::asset_definition::CanManageAssetDefinitionConfidentialPolicy,
-    iroha_executor_data_model::permission::asset_definition::CanManageKagemushaWallet,
-    iroha_executor_data_model::permission::asset_definition::CanManageAssetDefinitionAlias,
-    iroha_executor_data_model::permission::asset::CanMintAssetWithDefinition,
-    iroha_executor_data_model::permission::asset::CanBurnAssetWithDefinition,
-    iroha_executor_data_model::permission::asset::CanTransferAssetWithDefinition,
-    iroha_executor_data_model::permission::asset::CanMintAssetToAccount,
-    iroha_executor_data_model::permission::asset::CanBurnAsset,
-    iroha_executor_data_model::permission::asset::CanTransferAsset,
-    iroha_executor_data_model::permission::nft::CanRegisterNft,
-    iroha_executor_data_model::permission::nft::CanUnregisterNft,
-    iroha_executor_data_model::permission::nft::CanTransferNft,
-    iroha_executor_data_model::permission::nft::CanModifyNftMetadata,
-    iroha_executor_data_model::permission::parameter::CanSetParameters,
-    iroha_executor_data_model::permission::parameter::CanSetHijiriParameters,
-    iroha_executor_data_model::permission::role::CanManageRoles,
-    iroha_executor_data_model::permission::trigger::CanRegisterTrigger,
-    iroha_executor_data_model::permission::trigger::CanExecuteTrigger,
-    iroha_executor_data_model::permission::trigger::CanUnregisterTrigger,
-    iroha_executor_data_model::permission::trigger::CanModifyTrigger,
-    iroha_executor_data_model::permission::trigger::CanModifyTriggerMetadata,
-    iroha_executor_data_model::permission::executor::CanUpgradeExecutor,
-    iroha_executor_data_model::permission::smart_contract::CanManageSmartContractCode,
-    iroha_executor_data_model::permission::smart_contract::CanGrantSmartContractCodeManagement,
     // Native bounded smart-contract artifact upload protocol
     iroha_data_model::isi::smart_contract_code::UploadSmartContractCodeChunk,
     iroha_data_model::isi::smart_contract_code::FinalizeSmartContractCodeUpload,
@@ -227,18 +256,12 @@ schema_roots! {
     // Native provider custody uses opaque framed Manifest policy/enrollment payloads.
     iroha_data_model::isi::sorafs::MutateSorafsStreamTokenCustody,
     iroha_data_model::sorafs::stream_token_custody::StreamTokenCustodyControlRecordV1,
-    iroha_executor_data_model::permission::sorafs::CanManageSorafsStreamTokenCustody,
     // Native operation transitions and retained execution provenance are public V1 DTOs.
     iroha_data_model::isi::sorafs::MutateSorafsStreamTokenAuthority,
     iroha_data_model::sorafs::stream_token_authority::StreamTokenNativeOperationV1,
-    iroha_executor_data_model::permission::sorafs::CanOperateSorafsStreamToken,
-    iroha_executor_data_model::permission::sorafs::CanCheckSorafsStreamToken,
     // Native gateway quota, lease and callback claims; serving proof remains runtime-owned.
     iroha_data_model::isi::sorafs::MutateSorafsStreamTokenGateway,
     iroha_data_model::sorafs::stream_token_gateway::StreamTokenGatewayAdmissionReadbackV1,
-    iroha_executor_data_model::permission::sorafs::CanManageSorafsStreamTokenGateway,
-    iroha_executor_data_model::permission::sorafs::CanOperateSorafsStreamTokenGateway,
-    iroha_executor_data_model::permission::sorafs::CanCheckSorafsStreamTokenGateway,
     // Signed-genesis admission, canonical capacity input and publisher state assertions.
     iroha_data_model::isi::sorafs::InitializeSorafsProviderAdmissionV1,
     iroha_data_model::isi::sorafs::RegisterCapacityDeclaration,
@@ -247,19 +270,11 @@ schema_roots! {
     iroha_data_model::isi::sorafs::MutateSorafsFinalPromotionAuthority,
     // Registered for canonical V1 decoding; Core admission remains closed.
     iroha_data_model::isi::sorafs::MutateSorafsTopologyAuthority,
-    iroha_executor_data_model::permission::sorafs::CanManageSorafsTopologyCustody,
-    iroha_executor_data_model::permission::sorafs::CanOperateSorafsTopologyApproval,
-    iroha_executor_data_model::permission::sorafs::CanCheckSorafsTopologyApproval,
     iroha_data_model::sorafs::final_promotion_authority::FinalPromotionCustodyRecordV1,
     iroha_data_model::sorafs::final_promotion_authority::FinalPromotionOperationRecordV1,
-    iroha_executor_data_model::permission::sorafs::CanManageSorafsFinalPromotionCustody,
-    iroha_executor_data_model::permission::sorafs::CanOperateSorafsFinalPromotion,
-    iroha_executor_data_model::permission::sorafs::CanCheckSorafsFinalPromotion,
     // Distinct account custody reuses opaque canonical Manifest frames.
     iroha_data_model::isi::sorafs::MutateSorafsFinalPromotionAccountCustody,
     iroha_data_model::sorafs::final_promotion_account_custody::FinalPromotionAccountCustodyRecordV1,
-    iroha_executor_data_model::permission::sorafs::CanManageSorafsFinalPromotionAccountCustody,
-    iroha_executor_data_model::permission::sorafs::CanCheckSorafsFinalPromotionAccountCustody,
     // Native bond-servicing kernel instructions (records and events are
     // reachable through query outputs and data events).
     iroha_data_model::isi::bond::BondInstructionBox,
@@ -354,6 +369,20 @@ mod tests {
 
     // Share only the read-only export. Each test builds its expected graph independently.
     static EXPORTED: LazyLock<MetaMap> = LazyLock::new(super::build_schemas);
+
+    #[test]
+    fn permission_export_is_a_closed_subset_of_the_full_schema() {
+        use iroha_executor_data_model::permission::{
+            account::CanModifyAccountMetadata, sorafs::CanCheckSorafsFinalPromotionAccountCustody,
+        };
+
+        let permissions = super::build_permission_schemas();
+        assert_exported(&permissions);
+        assert!(permissions.contains_key::<CanModifyAccountMetadata>());
+        assert!(permissions.contains_key::<CanCheckSorafsFinalPromotionAccountCustody>());
+        assert!(permissions.contains_key::<AccountId>());
+        assert!(!permissions.contains_key::<SignedTransaction>());
+    }
 
     #[track_caller]
     fn assert_exported(expected: &MetaMap) {

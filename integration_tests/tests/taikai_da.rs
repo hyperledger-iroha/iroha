@@ -3,7 +3,7 @@
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use blake3::hash as blake3_hash;
 use eyre::{Result, eyre};
-use integration_tests::sandbox::start_network_async_or_skip;
+use integration_tests::sandbox::{SerializedNetwork, start_network_async_or_skip};
 use iroha_config::parameters::actual::DaReplicationPolicy;
 use iroha_crypto::{Algorithm, ExposedPrivateKey, KeyPair, PublicKey, SignatureOf};
 use iroha_data_model::{
@@ -270,9 +270,16 @@ fn sign_segment(
 #[tokio::test]
 async fn taikai_paid_stream_publication_is_authenticated_and_idempotent() -> Result<()> {
     let builder = streaming_network()?;
-    let Some(network) = start_network_async_or_skip(builder, "taikai_paid_stream").await? else {
+    // Keep the publication poll frame out of synchronous genesis validation.
+    let Some(network) =
+        Box::pin(start_network_async_or_skip(builder, "taikai_paid_stream")).await?
+    else {
         return Ok(());
     };
+    Box::pin(exercise_paid_stream(network)).await
+}
+
+async fn exercise_paid_stream(network: SerializedNetwork) -> Result<()> {
     let (stream, _) = open_stream(&network).await?;
     reject_invalid_metadata(&network, stream).await?;
     let request = build_taikai_request(&network, stream, 0, base_taikai_metadata(0));

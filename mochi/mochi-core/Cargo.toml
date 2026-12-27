@@ -1,5 +1,6 @@
 [package]
 name = "mochi-core"
+repository.workspace = true
 autotests = false
 version = "0.1.0"
 edition = "2024"
@@ -20,18 +21,31 @@ iroha = { workspace = true }
 iroha_deploy = { workspace = true }
 iroha_contract_deploy = { path = "../../crates/iroha_contract_deploy" }
 musubi = { path = "../../crates/musubi" }
-iroha_crypto = { workspace = true, features = ["consensus"], default-features = false }
-iroha_data_model = { workspace = true, features = ["application-model", "http", "transparent_api"], default-features = false }
+iroha_crypto = { workspace = true, features = [
+  "consensus",
+], default-features = false }
+iroha_data_model = { workspace = true, features = [
+  "application-model",
+  "http",
+  "transparent_api",
+], default-features = false }
 iroha_executor_data_model = { workspace = true }
 iroha_primitives = { workspace = true }
 iroha_test_samples = { workspace = true }
 iroha_torii_shared = { workspace = true }
 kotodama_lang = { path = "../../crates/kotodama_lang" }
-norito = { workspace = true, default-features = false, features = ["node-codec"] }
+norito = { workspace = true, default-features = false, features = [
+  "node-codec",
+] }
 thiserror = { workspace = true }
 color-eyre = { workspace = true }
 reqwest = { workspace = true, features = ["rustls", "query"] }
-tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "time"] }
+tokio = { workspace = true, features = [
+  "macros",
+  "rt",
+  "rt-multi-thread",
+  "time",
+] }
 futures = { workspace = true, features = ["std", "async-await"] }
 url = { workspace = true }
 iroha_version = { workspace = true }

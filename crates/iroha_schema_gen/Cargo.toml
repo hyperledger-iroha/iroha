@@ -1,5 +1,7 @@
 [package]
 name = "iroha_schema_gen"
+description = "Iroha schema generation from registered root types"
+repository.workspace = true
 
 edition.workspace = true
 version.workspace = true
@@ -11,11 +13,16 @@ license.workspace = true
 workspace = true
 
 [dependencies]
-iroha_data_model = { workspace = true, features = ["application-model", "http"], default-features = false }
+iroha_data_model = { workspace = true, features = [
+  "application-model",
+  "http",
+], default-features = false }
 iroha_executor_data_model = { workspace = true }
 
 iroha_primitives = { workspace = true }
 iroha_genesis = { workspace = true }
-iroha_crypto = { workspace = true, default-features = false, features = ["node-crypto"] }
+iroha_crypto = { workspace = true, default-features = false, features = [
+  "node-crypto",
+] }
 iroha_schema = { workspace = true }
 iroha_torii_shared = { workspace = true }

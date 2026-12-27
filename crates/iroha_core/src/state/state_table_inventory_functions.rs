@@ -1523,6 +1523,12 @@ pub(super) const STATE_HASH_FUNCTIONS: &[StateHashFunction] = &[
     ),
     function(
         "crates/iroha_core/src/state/keyed_state.rs",
+        "project_receipt_transition",
+        1,
+        UseOwner::Roots(&["keyed_state_root"]),
+    ),
+    function(
+        "crates/iroha_core/src/state/keyed_state.rs",
         "seal_state_transition",
         1,
         UseOwner::Roots(&["keyed_state_root", "world_state_root"]),

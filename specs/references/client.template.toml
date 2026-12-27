@@ -1,31 +1,33 @@
-# SDK-owned client configuration. CLI filesystem settings are documented in
-# crates/iroha_cli/README.md and are not accepted by the reusable SDK loader.
+## SDK client configuration. CLI filesystem settings are documented in
+## crates/iroha_cli/README.md and are not accepted by the reusable SDK loader.
+## Supply the chain, its network identity file, a Torii URL and an account.
+## Use the same one-line identity file as validator `genesis.expected_hash_file`.
 # chain =
-# Select the same canonical one-line identity file used by validator `genesis.expected_hash_file`.
 # network_id_file = "genesis.expected_hash"
-
-## Configure the Torii endpoint via this file. Environment variable overrides exist for developer tooling but are not meant for operator workflows.
 # torii_url = "http://127.0.0.1:8080"
-## Timeout in milliseconds for Torii HTTP requests (status, query, submit, etc.).
-# torii_request_timeout_ms = 30_000
 
-[basic_auth]
+## Torii HTTP requests use the ordinary routing policy by default.
+# http_transport_policy = "ordinary"
+## Timeout in milliseconds. An explicit duration such as "1m 10s" also works.
+# torii_request_timeout_ms = 70_000
+
+## Uncomment the whole section only if the endpoint requires basic authentication.
+# [basic_auth]
 # web_login =
 # password =
 
 [account]
-## Network context is required and has no default. Select a public network profile
-## (`taira` or `minamoto`), or set the I105 chain discriminant of any other network.
-## When both are set they must agree.
+## Network context is required. Choose a public profile (`taira` or `minamoto`)
+## or specify the I105 chain discriminant. If set together they must agree.
 # profile = "taira"
-# chain_discriminant = 753
+# chain_discriminant = 369
 # public_key =
-## Configure exactly one private-key source.
+## Supply exactly one private-key source. To load a key file instead of
+## an inline value, set `private_key_file` to its path.
 # private_key =
-# private_key_file =
 
 [transaction]
 # time_to_live_ms = 100_000
-# status_timeout_ms = 100_000
-## Whether to append a random nonce to every submitted transaction (helps avoid hash clashes in demos/tests).
+# status_timeout_ms = 15_000
+## Add a random nonce to distinguish otherwise identical transactions.
 # nonce = false

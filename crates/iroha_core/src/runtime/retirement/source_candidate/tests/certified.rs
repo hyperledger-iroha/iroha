@@ -343,8 +343,13 @@ fn activate_child_change(chain: &mut CertifiedTestChain, mut change: ChangeSetV1
     );
     let at = next_time(chain);
     let signed = chain.sign(&payer(), [action], at - 1);
-    crate::query::signer_check::native_signed_transaction_frame_attempt_v1(&signed)
-        .expect("each threshold-approved schedule fits the original child relayer limit");
+    // The schedule carries an entire threshold certificate. Check the exact
+    // signed frame against the same ceiling as child_admin::direct::capture_direct.
+    crate::query::signer_check::native_signed_transaction_frame_within_attempt_v1(
+        &signed,
+        child_fixture::MAX_CHILD_ADMIN_CARRIER_BYTES_V1,
+    )
+    .expect("each threshold-approved schedule fits the original child relayer limit");
     assert_eq!(chain.commit_at(at, vec![signed]), [true]);
     let committee: Vec<_> = chain
         .validators()
@@ -513,9 +518,10 @@ fn verify_retirement_contexts(chain: &CertifiedTestChain) {
     let SumeragiRootScope::Dataspace { dataspace_id, .. } = chain.root_scope() else {
         panic!("private root");
     };
-    let mut block = chain
-        .state()
-        .block(chain.committed(chain.height()).block().header());
+    // The callback executes in the next block. Its floor still attests to
+    // the committed tip, which is the keyed predecessor of this proposal.
+    let proposal = chain.proposal(None, Vec::new());
+    let mut block = chain.state().block(proposal.header());
     let mut tx = block.transaction_for_callback_testing();
     tx.current_dataspace_id = Some(dataspace_id);
     tx.world.current_dataspace_id = Some(dataspace_id);
@@ -613,7 +619,7 @@ fn child_retirement_scope_retains_original_authorities() {
             require_refusal(
                 &mut child,
                 ordinary.into(),
-                "no reviewed private-root scope owner",
+                "a history boundary requires keyed State",
             );
             let current =
                 child.state().view().world().runtime_selection().bindings[0].implementation;
@@ -623,12 +629,12 @@ fn child_retirement_scope_retains_original_authorities() {
             .into();
             require_refusal(
                 &mut child,
-                finalize.clone(),
+                finalize,
                 r#"DefinitionInactive { wire_id: "iroha.runtime.retirement.finalize.v1" }"#,
             );
 
-            // The existing ordinary retirement service provides the wire. Its signed
-            // selection still cannot authorize either operation on a private root.
+            // The ordinary lifecycle and retirement services own local history.
+            // Their selection grants neither a keyed boundary nor an exclusion.
             let mut ordinary_service = crate::runtime::draft_addition(
                 child.state().view().world(),
                 child.network_id(),
@@ -643,9 +649,22 @@ fn child_retirement_scope_retains_original_authorities() {
             require_refusal(
                 &mut child,
                 floor.into(),
-                "no reviewed private-root scope owner",
+                "a history boundary requires keyed State",
             );
-            require_refusal(&mut child, finalize, "no reviewed private-root scope owner");
+            // The activation replaces the predecessor implementations. Refuse
+            // retirement of a currently bound definition, not its excluded predecessor.
+            let current =
+                child.state().view().world().runtime_selection().bindings[0].implementation;
+            require_refusal(
+                &mut child,
+                RetireRuntimeDefinitionV1 {
+                    definition: current,
+                }
+                .into(),
+                "no retained governed exclusion",
+            );
+
+            activate_keyed(&mut child, activate_child);
 
             let aliases = reviewed_aliases().1.into_iter().take(1).collect();
             let change = retirement_change(&child, &aliases);
@@ -894,7 +913,6 @@ fn verify_certified_join() {
     let mut config = child_fixture::config_for_root(parent.network_id(), home);
     config.genesis_parameters.push(checkpoint_policy());
     let mut child = CertifiedTestChain::start(config).unwrap();
-    activate_keyed(&mut parent, activate_parent);
     activate_keyed(&mut child, activate_child);
     let mut parent_change = retirement_change(&parent, &aliases);
     let mut child_change = retirement_change(&child, &aliases);
@@ -936,7 +954,10 @@ fn verify_certified_join() {
         ]);
     }
     assert!(aliases.insert(local_id, local).is_none());
+    // Publish the World-only approval fixture before switching the parent
+    // to keyed State, just as in activate_retirement_roots.
     activate_parent(&mut parent, parent_change);
+    activate_keyed(&mut parent, activate_parent);
     activate_child(&mut child, child_change);
     retire(&mut parent, &aliases);
     retire(&mut child, &aliases);

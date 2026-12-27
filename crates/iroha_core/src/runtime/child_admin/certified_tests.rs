@@ -3,6 +3,7 @@
 //! The maintained chain fixture executes real node paths and exact-quorum certificates. It signs
 //! votes with engineering keys in one process; this is not four-peer network qualification.
 
+pub(crate) use super::direct::MAX_CHILD_ADMIN_CARRIER_BYTES_V1;
 use super::*;
 use crate::{
     state::{World, WorldReadOnly as _},

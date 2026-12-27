@@ -1,5 +1,8 @@
 [package]
 name = "fastpq_isi"
+description = "Canonical FASTPQ instruction and proof parameter descriptors"
+license.workspace = true
+repository.workspace = true
 version.workspace = true
 edition = "2024"
 publish = false

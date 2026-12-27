@@ -2605,7 +2605,7 @@ fn migration_and_upgrade_keep_one_original_refusal_until_state_terminal() {
                 .execute_instruction(
                     &mut tx,
                     &ALICE_ID,
-                    &iroha_data_model::isi::Upgrade::new(raw).into(),
+                    &iroha_data_model::isi::Upgrade::executor(raw).into(),
                 )
                 .expect_err("real Upgrade must stop");
         } else {

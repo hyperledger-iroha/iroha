@@ -1,5 +1,6 @@
 [package]
 name = "soranet_incentives"
+repository.workspace = true
 edition.workspace = true
 version.workspace = true
 authors.workspace = true
@@ -16,5 +17,10 @@ iroha_primitives = { workspace = true, features = ["json"] }
 thiserror = { workspace = true }
 
 [dev-dependencies]
-iroha_crypto = { workspace = true, default-features = false, features = ["consensus"] }
-iroha_data_model = { workspace = true, default-features = false, features = ["test-fixtures", "transparent_api"] }
+iroha_crypto = { workspace = true, default-features = false, features = [
+  "consensus",
+] }
+iroha_data_model = { workspace = true, default-features = false, features = [
+  "test-fixtures",
+  "transparent_api",
+] }

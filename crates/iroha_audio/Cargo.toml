@@ -1,5 +1,7 @@
 [package]
 name = "iroha_audio"
+description = "Deterministic audio encoding helpers for Norito streams"
+repository.workspace = true
 edition.workspace = true
 version.workspace = true
 authors.workspace = true

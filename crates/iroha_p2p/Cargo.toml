@@ -1,5 +1,7 @@
 [package]
 name = "iroha_p2p"
+description = "Peer connections and message transport for Iroha nodes"
+repository.workspace = true
 autotests = false
 
 edition.workspace = true
@@ -14,9 +16,13 @@ workspace = true
 
 [dependencies]
 iroha_model_base = { workspace = true }
-norito = { workspace = true, default-features = false, features = ["node-codec"] }
+norito = { workspace = true, default-features = false, features = [
+  "node-codec",
+] }
 iroha_logger = { workspace = true }
-iroha_crypto = { workspace = true, default-features = false, features = ["node-crypto"] }
+iroha_crypto = { workspace = true, default-features = false, features = [
+  "node-crypto",
+] }
 iroha_data_model = { workspace = true, default-features = false }
 iroha_primitives = { workspace = true }
 iroha_config = { workspace = true }
@@ -27,11 +33,11 @@ soranet_pq = { workspace = true }
 
 rand = { workspace = true }
 tokio = { workspace = true, features = [
-    "rt-multi-thread",
-    "macros",
-    "io-util",
-    "net",
-    "time",
+  "rt-multi-thread",
+  "macros",
+  "io-util",
+  "net",
+  "time",
 ] }
 futures = { workspace = true, features = ["alloc"] }
 async-trait = { workspace = true }
@@ -43,7 +49,11 @@ base64 = { workspace = true }
 socket2 = "0.6.3"
 # Authenticated transports. TLS-over-TCP is mandatory in the first release;
 # QUIC is the only optional transport.
-quinn = { workspace = true, optional = true, features = ["bloom", "log", "platform-verifier"] }
+quinn = { workspace = true, optional = true, features = [
+  "bloom",
+  "log",
+  "platform-verifier",
+] }
 rcgen = "0.14.5"
 rustls = { workspace = true }
 tokio-rustls = { workspace = true }

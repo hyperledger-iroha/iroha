@@ -203,7 +203,18 @@ pub(in crate::state) fn capture_keyed_image(
     schema: &SelectedStateSchema,
     base: Option<&KeyedStateTreeV1>,
 ) -> Result<KeyedStateTreeV1, KeyedCaptureError> {
-    capture_image(fields, schema, base, membership::append_executing)
+    capture_execution_image(fields, schema, base, None)
+}
+
+/// An authenticated input may project an intermediate receipt. Only the
+/// strict path without that input can produce the execution seal or publication.
+pub(in crate::state) fn capture_execution_image(
+    fields: &crate::state::StateBlockFields<'_>,
+    schema: &SelectedStateSchema,
+    base: Option<&KeyedStateTreeV1>,
+    genesis: Option<&crate::block::AuthenticatedGenesisTransaction>,
+) -> Result<KeyedStateTreeV1, KeyedCaptureError> {
+    capture_image(fields, schema, base, membership::append_executing, genesis)
 }
 
 /// Capture the actual published State from a pristine ordinary native acquisition.
@@ -212,7 +223,7 @@ pub(in crate::state) fn capture_committed_keyed_image(
     fields: &crate::state::StateBlockFields<'_>,
     schema: &SelectedStateSchema,
 ) -> Result<KeyedStateTreeV1, KeyedCaptureError> {
-    capture_image(fields, schema, None, membership::append_committed)
+    capture_image(fields, schema, None, membership::append_committed, None)
 }
 
 fn capture_image(
@@ -223,6 +234,7 @@ fn capture_image(
         &crate::state::StateBlockFields<'_>,
         &mut Collector,
     ) -> Result<(), CaptureError>,
+    genesis: Option<&crate::block::AuthenticatedGenesisTransaction>,
 ) -> Result<KeyedStateTreeV1, KeyedCaptureError> {
     let executing = match fields.world.publication {
         AggregatePublication::Executing => true,
@@ -249,7 +261,7 @@ fn capture_image(
     output.executing = executing;
     world::append_world(&fields.world, &fields.state_ref.world, &mut output)?;
     cells::append_fields(fields, &mut output)?;
-    policies::append(fields, &mut output)?;
+    policies::append_for(fields, &mut output, genesis)?;
     read_membership(fields, &mut output)?;
     output.require_complete()?;
     if let Some(tree) = predecessor {

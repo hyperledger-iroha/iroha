@@ -233,6 +233,38 @@ struct JsonValueError {
 fn normalize_json_error_message(raw: &str) -> String {
     raw.strip_prefix("JSON error: ").unwrap_or(raw).to_string()
 }
+impl JsonValueError {
+    fn for_value(error: norito::json::Error, value: &norito::json::Value) -> Self {
+        // The bounded public-key decoder deliberately exposes one fixed refusal.
+        // Add spelling hints only at the config boundary. Never retry decoding,
+        // include input text, or replace resource and unsupported-feature errors.
+        let norito::json::Error::Message(ref message) = error else {
+            return Self::from(error);
+        };
+        if message != "invalid public key" {
+            return Self::from(error);
+        }
+        let hint = match value.as_str() {
+            None | Some("") => "Supply a nonempty multihash hex string",
+            Some(key) if key.contains(char::is_whitespace) => "Remove whitespace from the key",
+            Some(key) if key.contains(':') || key.starts_with("0x") || key.starts_with("0X") => {
+                "Use the bare multihash without an algorithm or 0x prefix"
+            }
+            Some(key) if !key.bytes().all(|byte| byte.is_ascii_hexdigit()) => {
+                "Remove non-hexadecimal characters"
+            }
+            Some(key) if !key.len().is_multiple_of(2) => {
+                "The key has an odd number of hexadecimal digits. Copy two digits per byte"
+            }
+            Some(_) => {
+                "Check the algorithm, payload length, lowercase header and uppercase payload"
+            }
+        };
+        Self {
+            message: format!("invalid public key. {hint}"),
+        }
+    }
+}
 impl From<norito::json::Error> for JsonValueError {
     fn from(error: norito::json::Error) -> Self {
         let message = error.to_string();
@@ -586,7 +618,7 @@ impl ConfigReader {
                         value = None;
                         errors.push((
                             source_path.clone(),
-                            Report::new(JsonValueError::from(error)),
+                            Report::new(JsonValueError::for_value(error, &json_value)),
                         ));
                     }
                 }
@@ -886,6 +918,36 @@ mod tests {
         assert!(reader.env.read_env("PATH").is_none());
         reader.into_result().expect("unused reader is valid");
     }
+    #[test]
+    fn public_key_hints_are_local_to_the_fixed_key_refusal() {
+        use norito::json::{Error as JsonError, Value};
+        for (text, reason) in [
+            ("", "nonempty"),
+            ("0xCAFE", "prefix"),
+            ("unknown:CAFE", "prefix"),
+            ("CAFE B", "whitespace"),
+            ("CAFE@B", "non-hexadecimal"),
+            ("CAFE1", "odd number"),
+            ("CAFE", "payload length"),
+        ] {
+            let error = JsonValueError::for_value(
+                JsonError::Message("invalid public key".into()),
+                &Value::String(text.into()),
+            );
+            assert!(error.message.contains(reason));
+            assert!(!error.message.contains("CAFE"));
+        }
+        for error in [
+            JsonError::Message("unrelated".into()),
+            JsonError::UnsupportedFeature("unsupported suite"),
+            JsonError::DecodeResourceLimit,
+        ] {
+            let expected = normalize_json_error_message(&error.to_string());
+            let actual = JsonValueError::for_value(error, &Value::String("CAFE@B".into()));
+            assert_eq!(actual.message, expected);
+        }
+    }
+
     #[test]
     fn parse_diagnostics_do_not_echo_raw_values() {
         const TOML_SENTINEL: &str = "toml-secret-sentinel";

@@ -1421,3 +1421,4 @@ Generate the schema used for code generation in Iroha SDKs
 ###### **Options:**
 
 * `--genesis-out <GENESIS_OUT>` — Optional path to output genesis schema
+* `--permissions-out <PERMISSIONS_OUT>` — Optional path to output the SDK permission token schema and its dependencies

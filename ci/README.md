@@ -75,6 +75,22 @@ Its `irohad/test-network-private-settlement-route-control` feature is compiled s
 `target/ci-binaries/shipping`. Staging preserves both distinct daemon files.
 Cargo's `CARGO_BIN_EXE_*` supplies sibling binaries for other package tests.
 
+The PR runs `iroha_deploy` on three workers for ordinary tests, retained
+body history, and the 64-body expiry campaign. The ordinary worker also
+runs Clippy, builds, docs, integration targets and doctests. When Core is
+selected, the remaining binary-free node packages share a build and run
+as whole native test harnesses. The CLI library receives the verified
+OpenSSH client as a read-only mount in both focused and archived jobs.
+
+The PR splits `integration_tests` across hosted runners with one test thread
+per runner. The `integration` job owns Clippy, build, docs, default test
+compilation, library tests, doctests, the signed policy restart and all test
+targets without dedicated jobs. Only the NPoS target splits by exact test
+name to isolate live rotations, including the two-hour SCCP key change.
+Every selection of this package stages `iroha3d_taira` for its ceremonies.
+Preview a job with
+`python3 scripts/rust_ci.py run --packages integration_tests --checks clippy,build,test,doc --integration-slice ordinary --dry-run`.
+
 Foundation-only source changes retain the affected library and local CLI
 checks, while deferring node-launching packages and the manifest's
 `daemon_packages` owners. This includes changes to `iroha_crypto` and `norito`:

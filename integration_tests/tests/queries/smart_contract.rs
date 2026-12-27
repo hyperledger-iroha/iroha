@@ -4,6 +4,7 @@ mod contract_deployment;
 use eyre::{Result, WrapErr};
 use integration_tests::sandbox;
 use iroha::{client::QueryError, data_model::prelude::*};
+use iroha_data_model::query::QueryRequest;
 use iroha_model_base::metadata::Metadata;
 use iroha_model_base::name::Name;
 use iroha_test_network::*;
@@ -150,7 +151,7 @@ fn smart_contract_query_scenarios() -> Result<()> {
             .try_into_any_norito()?;
         let err = client
             .client()
-            .raw_continue_iterable_query(asset_cursor)
+            .execute_query_request(QueryRequest::Continue(asset_cursor))
             .expect_err("a contract-supplied synthetic cursor must not resume a stored query");
         assert!(
             matches!(&err, QueryError::Http { status, code, .. }

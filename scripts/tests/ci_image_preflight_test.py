@@ -225,7 +225,15 @@ def test_qualified_openssh_is_only_mounted_for_the_cli_package():
     source = (WORKFLOWS / "pr.yml").read_text()
     option = "openssh-client: ${{ contains(format(',{0},', matrix.packages), ',iroha_cli_lib,') }}"
     assert source.count(option) == 1
-    assert option in jobs(source)["rust_affected_swap"]
+    swap = jobs(source)["rust_affected_swap"]
+    assert option in swap and "docker exec -i --user 0" not in swap
+    node = jobs((WORKFLOWS / "rust_node_tests.yml").read_text())
+    assert option.replace("matrix.packages", "inputs.packages") in node["build"]
+    worker = option.replace("matrix.packages", "inputs.packages").replace(
+        "contains(", "matrix.group == 'other' && contains(")
+    assert worker in node["tests"]
+    archive = (ROOT / ".github/actions/start-archived-test-container/action.yml").read_text()
+    assert "openssh-client: ${{ inputs.openssh-client }}" in archive
     action = (ROOT / ".github/actions/start-core-test-container/action.yml").read_text()
     assert "default: 'false'" in action.split("  openssh-client:", 1)[1].split("runs:", 1)[0]
     assert 'if [[ "$OPENSSH_CLIENT" == true ]]; then' in action

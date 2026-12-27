@@ -1,5 +1,8 @@
 [package]
 name = "izanami"
+description = "Local network orchestration and fault injection for Iroha tests"
+license.workspace = true
+repository.workspace = true
 version.workspace = true
 edition = "2024"
 publish = false
@@ -12,8 +15,12 @@ humantime = { workspace = true }
 iroha = { workspace = true }
 iroha_config = { workspace = true }
 iroha_fs = { workspace = true }
-iroha_crypto = { workspace = true, default-features = false, features = ["node-crypto"] }
-iroha_data_model = { workspace = true, default-features = false, features = ["application-model"] }
+iroha_crypto = { workspace = true, default-features = false, features = [
+  "node-crypto",
+] }
+iroha_data_model = { workspace = true, default-features = false, features = [
+  "application-model",
+] }
 iroha_primitives = { workspace = true }
 iroha_test_network = { workspace = true }
 iroha_test_samples = { workspace = true }
@@ -21,9 +28,16 @@ ivm = { workspace = true }
 kotodama_lang = { workspace = true }
 iroha_executor_data_model = { workspace = true }
 iroha_genesis = { workspace = true }
-norito = { workspace = true, default-features = false, features = ["node-codec"] }
+norito = { workspace = true, default-features = false, features = [
+  "node-codec",
+] }
 rand = { workspace = true, features = ["std"] }
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time", "sync"] }
+tokio = { workspace = true, features = [
+  "macros",
+  "rt-multi-thread",
+  "time",
+  "sync",
+] }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true, features = ["fmt", "env-filter"] }
 ratatui = "0.30"

@@ -25,6 +25,14 @@ pub(super) fn append(
     fields: &StateBlockFields<'_>,
     output: &mut Collector,
 ) -> Result<(), CaptureError> {
+    append_for(fields, output, None)
+}
+
+pub(super) fn append_for(
+    fields: &StateBlockFields<'_>,
+    output: &mut Collector,
+    genesis: Option<&crate::block::AuthenticatedGenesisTransaction>,
+) -> Result<(), CaptureError> {
     let runtime = &fields.canonical_runtime;
     let parameters = &fields.world.parameters;
     let mode = parameters.mode();
@@ -40,7 +48,14 @@ pub(super) fn append(
         &fields.state_ref.world.parameters,
         mode,
     )?;
-    if current_parameters.root_fees().is_none()
+    // An AXT receipt brackets one original Network input. Until the signed
+    // fee instruction executes, both parameter versions encode the real None.
+    // The execution seal, publication and replay never carry an input here.
+    if (current_parameters.root_fees().is_none()
+        && !(output.executing
+            && mode == mv::BlockMode::Ordinary
+            && before_parameters.root_fees().is_none()
+            && genesis.is_some_and(|source| source.owns_axt_genesis_receipt(fields))))
         || (fields._curr_block.height().get() > 1 && before_parameters.root_fees().is_none())
     {
         return Err(CaptureError::Changed(

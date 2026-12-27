@@ -20,15 +20,25 @@ swap = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(swap)
 
 
-def test_pr_node_build_reclaims_only_hosted_linux_tools_before_cache_restore():
-    """Keep disk space for all node targets alongside the container and swap."""
-    workflow = (ROOT / ".github/workflows/rust_node_tests.yml").read_text(encoding="utf-8")
-    job = workflow.split("\n  build:\n", 1)[1].split("\n  tests:\n", 1)[0]
+@pytest.mark.parametrize("name,owner,action", [
+    ("rust_node_tests.yml", "build", "start-archived-test-container"),
+    ("pr.yml", "rust_affected_swap", "start-core-test-container"),
+])
+def test_pr_node_build_reclaims_only_hosted_linux_tools_before_cache_restore(name, owner, action):
+    """Keep disk space for both the node archive and the standalone Deploy builds."""
+    workflow = (ROOT / ".github/workflows" / name).read_text(encoding="utf-8")
+    job = re.split(r"(?m)^  [a-z_]+:$", workflow.split(f"\n  {owner}:\n", 1)[1], maxsplit=1)[0]
     steps = re.split(r"(?m)^      - ", job)[1:]
     (reserve,) = (step for step in steps if "sudo rm" in step)
-    assert "matrix.lane" not in reserve
+    if owner == "build":
+        assert "matrix.lane" not in reserve
+        assert workflow.count("sudo rm") == 1
+    else:
+        assert "if: startsWith(matrix.lane, 'node')" in reserve
+        assert "timeout-minutes: ${{ startsWith(matrix.lane, 'node') && 360 || 240 }}" in job
+        assert workflow.count('--deploy-slice "${{ matrix.deploy_slice }}"') == 1
+        assert '--checks clippy,build,test,doc\n          --deploy-slice "${{ matrix.deploy_slice }}"' in job
     assert "runs-on: ubuntu-24.04" in job
-    assert workflow.count("sudo rm") == 1
     assert "RUNNER_ENVIRONMENT: ${{ runner.environment }}" in reserve
     commands = [line.strip() for line in reserve.splitlines()]
     cleanup = commands.index(
@@ -37,7 +47,7 @@ def test_pr_node_build_reclaims_only_hosted_linux_tools_before_cache_restore():
     strict = commands.index("set -euo pipefail")
     assert strict < commands.index('test "$RUNNER_ENVIRONMENT" = github-hosted') < cleanup
     assert strict < commands.index('test "$RUNNER_OS" = Linux') < cleanup
-    assert job.index(reserve) < job.index("Swatinem/rust-cache@") < job.index("start-archived-test-container")
+    assert job.index(reserve) < job.index("Swatinem/rust-cache@") < job.index(action)
 
 
 def test_formal_lean_provisions_both_core_builds_before_cache_restore():

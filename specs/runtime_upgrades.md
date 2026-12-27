@@ -1081,7 +1081,10 @@ verifiers and descriptors stay live.
 The original native-code statement verifier requires receipts for every compiled alias and every
 alias retained in the parent State that shares the module and archived reference-source identity.
 A single retired ID cannot hide a live service-composed alias. The offline source candidate below
-also includes retained child-local aliases. Its certified join fixture publishes a distinct
+also includes retained child-local aliases. It checks every descriptor in the compiled release
+catalog against its immutable identity. The 65,536-row limit applies separately to each root's
+published definitions and to the aliases of each native owner. The full catalog spans all
+compiled services profiles and can contain more entries. The certified join fixture publishes a distinct
 inactive alias only on the child, excludes it by identity on the parent and requires both
 receipts. Parent approval uses a scheduled-record fixture. Current-candidate qualification
 and a real oldest-floor restart after source removal remain open.
@@ -1130,7 +1133,8 @@ rehearsal for the unused account signing-key native owner. The founded child sub
 schedule under its genesis administrator policy to activate `iroha.runtime.child_retirement.v1`.
 The draft includes the retirement service when needed and rebinds the startup-floor and
 finalization instructions together. A restriction on either predecessor prevents rebinding.
-The original instruction bindings continue to refuse private roots. The child floor requires
+The ordinary bindings retain their existing local scope when the child selects the relevant
+services. A history boundary still requires keyed State. The rebound child floor requires
 the signatures of every current validator over the local network and committed block.
 Finalization requires a permanent governed exclusion, a sufficient effective floor, and no
 remaining execution or obligation dependency. The child approves missing descriptors and

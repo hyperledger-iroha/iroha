@@ -80,7 +80,7 @@ pub fn start_chain(
     if let Some(executor) = canonical_executor() {
         config
             .genesis_instructions
-            .push(Upgrade::new(executor).into());
+            .push(Upgrade::executor(executor).into());
     }
     let chain = CertifiedTestChain::start(config).expect("signed benchmark genesis applies");
     {

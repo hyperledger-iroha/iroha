@@ -1,5 +1,6 @@
 [package]
 name = "iroha_adoption_import"
+repository.workspace = true
 autobins = false
 description = "Offline adoption tools for Minamoto claims and Taira history and snapshot verification. Delete each import after adoption."
 publish = false
@@ -17,8 +18,12 @@ workspace = true
 adoption-tools = []
 # Only the offline successor builder links the full native execution engine.
 native-successor = [
-    "adoption-tools", "dep:base64", "dep:iroha_core", "dep:iroha_core_privacy",
-    "dep:ivm_abi", "dep:ivm_artifact_admission",
+  "adoption-tools",
+  "dep:base64",
+  "dep:iroha_core",
+  "dep:iroha_core_privacy",
+  "dep:ivm_abi",
+  "dep:ivm_artifact_admission",
 ]
 
 [[bin]]
@@ -59,12 +64,19 @@ required-features = ["adoption-tools"]
 [dependencies]
 base64 = { workspace = true, features = ["alloc"], optional = true }
 iroha_claim_issuer = { workspace = true }
-iroha_core = { workspace = true, default-features = false, features = ["node", "simd"], optional = true }
+iroha_core = { workspace = true, default-features = false, features = [
+  "node",
+  "simd",
+], optional = true }
 iroha_core_privacy = { workspace = true, default-features = false, optional = true }
 iroha_fs = { workspace = true }
 iroha_model_base = { workspace = true }
-norito = { workspace = true, default-features = false, features = ["base-codec"] }
-iroha_data_model = { workspace = true, default-features = false, features = ["application-model"] }
+norito = { workspace = true, default-features = false, features = [
+  "base-codec",
+] }
+iroha_data_model = { workspace = true, default-features = false, features = [
+  "application-model",
+] }
 iroha_crypto = { workspace = true, default-features = false }
 iroha_primitives = { workspace = true }
 iroha_sccp = { workspace = true }
@@ -77,4 +89,7 @@ thiserror = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
-iroha_data_model = { workspace = true, default-features = false, features = ["application-model", "test-fixtures"] }
+iroha_data_model = { workspace = true, default-features = false, features = [
+  "application-model",
+  "test-fixtures",
+] }

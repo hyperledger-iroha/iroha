@@ -978,6 +978,33 @@ impl Root {
     }
 }
 impl<G> Root<G> {
+    /// Warn about legal local queue settings that can make an intended limit ineffective.
+    ///
+    /// By default the per-user limit is 16,384 of 262,144 entries, transactions live for
+    /// up to a day and a resend waits three one-second gossip periods. A shorter queue
+    /// lifetime can prevent a resend even when immediate forwarding succeeds. Expiration
+    /// sweeps use whole milliseconds, with zero explicitly selecting unthrottled sweeps.
+    /// These diagnostics do not change any settings or transaction admission rules.
+    pub fn queue_warnings(&self) -> impl Iterator<Item = &'static str> {
+        let queue = &self.queue;
+        let gossip = &self.transaction_gossiper;
+        let resend = gossip
+            .gossip_period
+            .checked_mul(gossip.gossip_resend_ticks.get());
+        [
+            (queue.capacity_per_user > queue.capacity).then_some(
+                "queue.capacity_per_user exceeds queue.capacity and cannot be reached",
+            ),
+            resend.is_none_or(|interval| queue.transaction_time_to_live < interval).then_some(
+                "queue.transaction_time_to_live_ms is shorter than network.transaction_gossip_period_ms times network.transaction_gossip_resend_ticks. Transactions may expire before their first resend",
+            ),
+            (!queue.expired_cull_interval.is_zero() && queue.expired_cull_interval.as_millis() == 0)
+                .then_some("queue.expired_cull_interval_ms is below one millisecond. Expiration sweeps will run without throttling"),
+        ]
+        .into_iter()
+        .flatten()
+    }
+
     fn map_genesis<H>(self, transform: impl FnOnce(G) -> H) -> Root<H> {
         let Self {
             common,
