@@ -2185,11 +2185,13 @@ async fn both_public_sequences(
     Ok(())
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn four_peer_fresh_custody_bootstrap_reaches_mandatory_pulse() -> Result<()> {
-    // Tokio polls this future on the ordinary test thread. Keep the nested
-    // setup and recovery futures off the stack across suspension points.
-    Box::pin(run_fresh_custody_bootstrap()).await
+#[test]
+fn four_peer_fresh_custody_bootstrap_reaches_mandatory_pulse() -> Result<()> {
+    iroha_test_network::run_on_network_test_stack(
+        stringify!(four_peer_fresh_custody_bootstrap_reaches_mandatory_pulse),
+        tokio::runtime::Builder::new_multi_thread().worker_threads(4),
+        run_fresh_custody_bootstrap,
+    )
 }
 
 async fn run_fresh_custody_bootstrap() -> Result<()> {
