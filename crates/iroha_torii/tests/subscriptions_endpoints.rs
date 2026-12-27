@@ -629,8 +629,25 @@ fn assert_snapshot_rejected(state: &State, signed: &SignedTransaction) {
     );
 }
 
-#[tokio::test]
-async fn subscription_signed_pause_cannot_overwrite_usage_or_invoice_at_same_revision() {
+#[test]
+fn subscription_signed_pause_cannot_overwrite_usage_or_invoice_at_same_revision() {
+    // Build and poll the subscription fixture on the same larger stack.
+    std::thread::Builder::new()
+        .name("signed-pause".to_owned())
+        .stack_size(32 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("subscription runtime")
+                .block_on(async { Box::pin(check_signed_pause_revision()).await });
+        })
+        .expect("spawn signed-pause fixture")
+        .join()
+        .unwrap_or_else(|failure| std::panic::resume_unwind(failure));
+}
+
+async fn check_signed_pause_revision() {
     for update_invoice in [false, true] {
         let harness = build_subscription_harness(SubscriptionStatus::Active);
         let state = &harness.state;

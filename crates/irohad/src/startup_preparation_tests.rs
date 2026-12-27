@@ -614,6 +614,17 @@ mod startup_preparation_tests {
 
     #[test]
     fn activation_provider_preflight_keeps_original_custody_until_children_exit() {
+        // Preparation and activation share one large debug fixture and current-thread runtime.
+        std::thread::Builder::new()
+            .name("startup-custody".to_owned())
+            .stack_size(32 * 1024 * 1024)
+            .spawn(check_activation_provider_custody)
+            .expect("spawn startup-custody fixture")
+            .join()
+            .unwrap_or_else(|failure| std::panic::resume_unwind(failure));
+    }
+
+    fn check_activation_provider_custody() {
         let _serial = crate::tests::serial_test_guard();
         let _registry = instruction_registry_test_guard();
         iroha_genesis::init_instruction_registry();
