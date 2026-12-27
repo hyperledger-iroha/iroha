@@ -1,3 +1,4 @@
+//! Exercise vector operations with the matching random source.
 #![cfg(feature = "ivm_zk_tests")]
 use halo2curves::{
     bn256::Fr,
@@ -6,7 +7,7 @@ use halo2curves::{
 use ivm::bn254_vec::{
     FieldElem, add, add_scalar, mul, mul_scalar, reduce_wide, sub, sub_scalar, wide_mul,
 };
-use rand_core::OsRng;
+use rand_core_06::OsRng;
 
 fn fr_to_u64(f: Fr) -> u64 {
     let repr = f.to_repr();

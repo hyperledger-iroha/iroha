@@ -1,15 +1,19 @@
+//! Check the burn circuit against the public IVM commitment helpers.
 #![cfg(feature = "ivm_zk_tests")]
 use ivm::{
     halo2::{
         BurnCircuit, BurnPublic, BurnWitness, ECPoint, compute_nullifier, derive_public_key,
         verify_merkle_path,
     },
-    pedersen_commit_truncated, poseidon,
+    pedersen_commit_truncated, poseidon2, poseidon6,
 };
 
 fn poseidon_hash(inputs: &[u64]) -> u64 {
-    if inputs.is_empty() {
-        return 0;
+    match inputs {
+        [] => return 0,
+        [a] => return poseidon2(*a, 0),
+        [a, b] => return poseidon2(*a, *b),
+        _ => {}
     }
 
     let mut idx = 0usize;
@@ -23,7 +27,7 @@ fn poseidon_hash(inputs: &[u64]) -> u64 {
             if take < 6 {
                 state[take] = inputs.len() as u64;
             }
-            acc = poseidon::poseidon6(state);
+            acc = poseidon6(state);
             idx += take;
             first = false;
         } else {
@@ -36,7 +40,7 @@ fn poseidon_hash(inputs: &[u64]) -> u64 {
             if take < 5 {
                 state[take + 1] = (inputs.len() - idx) as u64;
             }
-            acc = poseidon::poseidon6(state);
+            acc = poseidon6(state);
             idx += take;
         }
     }

@@ -1,7 +1,8 @@
+//! Exercise Ed25519 circuit with the matching random source.
 #![cfg(feature = "ivm_zk_tests")]
 use ed25519_dalek::{Signer, SigningKey};
 use ivm::halo2::Ed25519VerifyCircuit;
-use rand_core::OsRng;
+use rand_core_06::OsRng;
 
 #[test]
 fn test_ed25519_circuit_ok() {

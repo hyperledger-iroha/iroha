@@ -6,7 +6,7 @@ use ivm::{
     bn254_vec::{FieldElem, MODULUS, add, add_scalar, mul, mul_scalar, sub, sub_scalar},
     field_dispatch::{self, FieldArithmetic},
 };
-use rand_core::OsRng;
+use rand_core_06::OsRng;
 
 fn lt_modulus(a: &FieldElem) -> bool {
     for i in (0..4).rev() {

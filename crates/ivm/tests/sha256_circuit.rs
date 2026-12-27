@@ -1,6 +1,7 @@
+//! Exercise SHA-256 circuit with the matching random source.
 #![cfg(feature = "ivm_zk_tests")]
 use ivm::halo2::Sha256BlockCircuit;
-use rand_core::{OsRng, RngCore};
+use rand_core_06::{OsRng, RngCore};
 
 fn sha256_compress_ref(state: [u32; 8], block: &[u8; 64]) -> [u32; 8] {
     const K: [u32; 64] = [
