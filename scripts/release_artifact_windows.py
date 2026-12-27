@@ -47,6 +47,7 @@ _set_info = native._function(native.kernel, "SetFileInformationByHandle",
 _FILE_READ_ATTRIBUTES = 0x80
 _FILE_WRITE_ATTRIBUTES = 0x100
 _FILE_EXECUTE = 0x20
+_EXECUTE_RIGHTS = 0x30000000 | _FILE_EXECUTE  # GENERIC_ALL, GENERIC_EXECUTE
 _DELETE = 0x10000
 _WRITE_THROUGH = 0x80000000
 _GENERIC_WRITE = 0x40000000
@@ -84,7 +85,8 @@ def _current_user() -> str:
         native._close(token)
 
 
-def _check_access(snapshot, user: str, *, private: bool = False) -> bool:
+def _check_access(snapshot, user: str, *, private: bool = False,
+                  require_execute: bool = False) -> bool:
     """Reject unsafe grants and report whether any other principal can read."""
     # GetKernelObjectSecurity returns a validated self-relative descriptor.
     descriptor = snapshot[9]
@@ -100,6 +102,7 @@ def _check_access(snapshot, user: str, *, private: bool = False) -> bool:
     count, = struct.unpack_from("<H", descriptor, acl + 4)
     offset = acl + 8
     shared_read = False
+    grants_execute = False
     for _ in range(count):
         kind, flags, size, mask = struct.unpack_from("<BBHI", descriptor, offset)
         if not flags & 8 and kind != 1:  # ignore inherit-only and deny entries
@@ -108,9 +111,16 @@ def _check_access(snapshot, user: str, *, private: bool = False) -> bool:
             principal = _sid(c.addressof(data) + offset + 8)
             if (private or mask & _MUTATION_RIGHTS) and principal not in trusted:
                 raise OSError("release object gives another principal unsafe access")
+            # The same bit means FILE_TRAVERSE on a directory.
+            if not snapshot[7] and mask & _EXECUTE_RIGHTS:
+                if private:
+                    raise PermissionError("private release file grants execution")
+                grants_execute = True
             if principal not in (user, "S-1-3-4") and mask & 0x90000001:
                 shared_read = True
         offset += size
+    if require_execute and not grants_execute:
+        raise PermissionError("release file lacks an execute grant")
     return shared_read
 
 
@@ -178,12 +188,16 @@ def _parents(directory: Path, *, root: Path, publication: bool = False):
 
 @contextmanager
 def _metadata(path: Path, access: int, flags: int = 0):
+    # Only directory opens need backup semantics. A privileged backup open
+    # cannot establish the caller's ordinary file execution rights.
     handle = native._create(str(path), native.READ_CONTROL | _FILE_READ_ATTRIBUTES | access,
                             7, None, native.OPEN_EXISTING,
-                            native.OPEN_REPARSE_POINT | native.BACKUP_SEMANTICS | flags, None)
+                            native.OPEN_REPARSE_POINT | flags, None)
     if handle == native.INVALID_HANDLE:
         raise native._error()
     try:
+        if access & _FILE_EXECUTE:
+            _check_access(native._snapshot(handle), _current_user(), require_execute=True)
         yield handle
     finally:
         native._close(handle)
@@ -297,10 +311,12 @@ def _new_output(path: Path, user: str, mode: int, *, readback: bool = False) -> 
         raise OSError("executable release outputs require both mode 0755 and the .exe suffix")
     # Unlike chmod on Windows, the protected descriptor enforces the requested
     # read and execute access at creation. Only the owner can modify the file.
+    # Deny only FILE_EXECUTE on data, preserving the owner's read/write rights.
+    deny = "" if mode == 0o755 else f"(D;;0x{_FILE_EXECUTE:08x};;;WD)"
     owner = "FA" if mode == 0o755 else "FRFWSDWDWO"
     readers = {0o600: "", 0o644: "(A;;FR;;;WD)", 0o755: "(A;;FRFX;;;WD)"}[mode]
     descriptor = c.c_void_p()
-    if not _descriptor(f"O:{user}D:P(A;;{owner};;;{user}){readers}", 1, c.byref(descriptor), None):
+    if not _descriptor(f"O:{user}D:P{deny}(A;;{owner};;;{user}){readers}", 1, c.byref(descriptor), None):
         raise native._error()
     try:
         attributes = _Attributes(c.sizeof(_Attributes), descriptor, False)
@@ -326,7 +342,7 @@ def _new_output(path: Path, user: str, mode: int, *, readback: bool = False) -> 
 
 def _sync_parent(parent) -> None:
     # Use the same write-through NTFS metadata operation as iroha_fs.
-    with _metadata(parent.path, _FILE_WRITE_ATTRIBUTES, _WRITE_THROUGH) as handle:
+    with _metadata(parent.path, _FILE_WRITE_ATTRIBUTES, native.BACKUP_SEMANTICS | _WRITE_THROUGH) as handle:
         if native._snapshot(handle)[0] != parent.identity:
             raise OSError("release output directory was replaced")
         basic = native._query(handle, 0, native.BasicInfo)

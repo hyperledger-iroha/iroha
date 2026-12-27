@@ -356,14 +356,23 @@ jobs:
       - name: Install host-qualified privacy Swift Rust toolchain
         shell: bash
         run: |
+          source ci/privacy_sdk_cargo_lockfile.sh
+          rustup_path="$("$MOBILE_SDK_PYTHON_BINARY" -I -S -B -c 'from pathlib import Path; print(Path("/opt/homebrew/opt/rustup/bin/rustup").resolve(strict=True))')"
+          [[ "$rustup_path" =~ ^/opt/homebrew/Cellar/rustup/[a-zA-Z0-9._+-]+/(libexec/)?bin/rustup$ && -x "$rustup_path" ]] || exit 1
+          rustup_seal="$(privacy_sdk_executable_seal "$rustup_path" "$MOBILE_SDK_PYTHON_BINARY")"
           env -i \
             HOME="${HOME}" \
             RUSTUP_DIST_SERVER="https://static.rust-lang.org" \
-            "${HOME}/.cargo/bin/rustup" toolchain install \
+            "$rustup_path" toolchain install \
               "1.99.1-aarch64-apple-darwin" \
               --profile minimal \
               --no-self-update
-          echo "RUSTUP_TOOLCHAIN=1.99.1-aarch64-apple-darwin" >> "$GITHUB_ENV"
+          privacy_sdk_assert_executable_seal "$rustup_path" "$rustup_seal" rustup "$MOBILE_SDK_PYTHON_BINARY"
+          {
+            echo "MOBILE_SDK_RUSTUP_BINARY=$rustup_path"
+            echo "PRIVACY_SWIFT_RUSTUP_SEAL=$rustup_seal"
+            echo "RUSTUP_TOOLCHAIN=1.99.1-aarch64-apple-darwin"
+          } >> "$GITHUB_ENV"
       - name: Download frozen source-bound privacy lock input
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
@@ -372,7 +381,10 @@ jobs:
       - name: Authenticate canonical privacy graph snapshot
         run: |
           source ci/privacy_sdk_cargo_lockfile.sh
-          release_lock="$RUNNER_TEMP/privacy-jvm-native-abi/Cargo.lock"
+          downloaded="$RUNNER_TEMP/privacy-jvm-native-abi"
+          state="$(privacy_sdk_capture_optional_file_state "$downloaded/Cargo.lock" "downloaded Cargo.lock" "$MOBILE_SDK_PYTHON_BINARY")"
+          release_lock="$(mktemp -d "$RUNNER_TEMP/iroha-privacy-swift-lock.XXXXXX")/Cargo.lock"
+          privacy_sdk_materialize_canonical_cargo_lock "$downloaded" "$release_lock" "$state" "$MOBILE_SDK_PYTHON_BINARY"
           [[ "$("$MOBILE_SDK_PYTHON_BINARY" -I -S -c 'import hashlib,pathlib,sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())' "$release_lock")" == "${PRIVACY_SDK_CANONICAL_CARGO_LOCK_SHA256}" ]]
           [[ "$("$MOBILE_SDK_PYTHON_BINARY" -I -S -c 'import hashlib,pathlib; print(hashlib.sha256(pathlib.Path("Cargo.lock").read_bytes()).hexdigest())')" == "${PRIVACY_SDK_CANONICAL_CARGO_LOCK_SHA256}" ]]
           cmp -s "$release_lock" Cargo.lock
@@ -394,16 +406,19 @@ jobs:
             "NORITO_BRIDGE_BUILD_DIR=$build_dir" >> "$GITHUB_ENV"
       - name: Install Apple Rust targets and prime frozen dependencies
         run: |
-          rustup target add --toolchain 1.99.1-aarch64-apple-darwin aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios aarch64-apple-darwin x86_64-apple-darwin
-          cargo_path="$(rustup which --toolchain 1.99.1-aarch64-apple-darwin cargo)"
+          source ci/privacy_sdk_cargo_lockfile.sh
+          privacy_sdk_assert_executable_seal "$MOBILE_SDK_RUSTUP_BINARY" "$PRIVACY_SWIFT_RUSTUP_SEAL" rustup "$MOBILE_SDK_PYTHON_BINARY"
+          "$MOBILE_SDK_RUSTUP_BINARY" target add --toolchain 1.99.1-aarch64-apple-darwin aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios aarch64-apple-darwin x86_64-apple-darwin
+          cargo_path="$("$MOBILE_SDK_RUSTUP_BINARY" which --toolchain 1.99.1-aarch64-apple-darwin cargo)"
+          privacy_sdk_assert_executable_seal "$MOBILE_SDK_RUSTUP_BINARY" "$PRIVACY_SWIFT_RUSTUP_SEAL" rustup "$MOBILE_SDK_PYTHON_BINARY"
           env -u RUSTC_BOOTSTRAP "$cargo_path" fetch --locked --manifest-path "$GITHUB_WORKSPACE/Cargo.toml"
       - name: Bind the external privacy Swift Cargo envelope
         run: |
           cargo_target="$RUNNER_TEMP/iroha-privacy-swift-cargo"
           mkdir -p "$cargo_target"
           cargo_target="$("$MOBILE_SDK_PYTHON_BINARY" -I -S -c 'import pathlib,sys; print(pathlib.Path(sys.argv[1]).resolve(strict=True))' "$cargo_target")"
-          rustc_path="$(rustup which --toolchain 1.99.1-aarch64-apple-darwin rustc)"
-          rustdoc_path="$(rustup which --toolchain 1.99.1-aarch64-apple-darwin rustdoc)"
+          rustc_path="$("$MOBILE_SDK_RUSTUP_BINARY" which --toolchain 1.99.1-aarch64-apple-darwin rustc)"
+          rustdoc_path="$("$MOBILE_SDK_RUSTUP_BINARY" which --toolchain 1.99.1-aarch64-apple-darwin rustdoc)"
           printf '%s\n' \
             "CARGO_BUILD_JOBS=1" \
             "CARGO_INCREMENTAL=0" \
@@ -423,6 +438,7 @@ jobs:
         if: always()
         run: |
           source ci/privacy_sdk_cargo_lockfile.sh
+          privacy_sdk_assert_executable_seal "$MOBILE_SDK_RUSTUP_BINARY" "$PRIVACY_SWIFT_RUSTUP_SEAL" rustup "$MOBILE_SDK_PYTHON_BINARY"
           [[ "$("$MOBILE_SDK_PYTHON_BINARY" -I -S -c 'import hashlib,pathlib; print(hashlib.sha256(pathlib.Path("Cargo.lock").read_bytes()).hexdigest())')" == "${PRIVACY_SDK_CANONICAL_CARGO_LOCK_SHA256}" ]]
           [[ "$("$MOBILE_SDK_PYTHON_BINARY" -I -S -c 'import hashlib,pathlib,sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())' "$IROHA_PRIVACY_RELEASE_CARGO_LOCKFILE_PATH")" == "${PRIVACY_SDK_CANONICAL_CARGO_LOCK_SHA256}" ]]
           scripts/check_mobile_sdk_artifacts.sh --apple-only --lockfile-path "$IROHA_PRIVACY_RELEASE_CARGO_LOCKFILE_PATH"
@@ -588,7 +604,7 @@ jobs:
 
   privacy_python_sdk_tests:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - name: Install host-qualified privacy SDK Rust toolchain

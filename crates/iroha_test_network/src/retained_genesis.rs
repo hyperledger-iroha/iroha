@@ -866,6 +866,17 @@ mod tests {
 
     #[test]
     fn retained_final_config_rejects_another_admitted_validator_owner() -> Result<()> {
+        // This fixture holds several complete configurations alongside the
+        // signed inputs. Ordinary-stack genesis is tested in genesis_stack_tests.
+        std::thread::Builder::new()
+            .name("retained-config-owner".into())
+            .stack_size(16 * 1024 * 1024)
+            .spawn(check_retained_config_owner)?
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    }
+
+    fn check_retained_config_owner() -> Result<()> {
         let (generated, originals, owners) = retained_fixture();
         let input = RetainedNetworkGenesis::new(originals, owners)?;
         let retained = input.genesis;

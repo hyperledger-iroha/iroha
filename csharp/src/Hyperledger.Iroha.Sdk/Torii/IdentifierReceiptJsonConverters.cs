@@ -734,6 +734,9 @@ internal sealed class ToriiIdentifierResolveResponseJsonConverter : JsonConverte
 
         var execution = RequireObject(payload, "execution", "identifier receipt.payload.execution");
         ValidateNestedResolvePayload(payload, execution);
+        var mode = ToriiIdentifierJson.RequireRamLfeVerificationMode(
+            RequireExactString(execution, "verification_mode", "identifier receipt.payload.execution.verification_mode"),
+            "identifier receipt.payload.execution.verification_mode");
         var kind = RequireExactString(attestation, "kind", "identifier receipt.attestation.kind");
         var signature = kind switch
         {
@@ -741,6 +744,17 @@ internal sealed class ToriiIdentifierResolveResponseJsonConverter : JsonConverte
             "proof" => ReadProofAttestation(attestation),
             _ => throw new JsonException("identifier receipt.attestation.kind must be signed or proof."),
         };
+
+        if (!string.Equals(kind, mode, StringComparison.Ordinal))
+        {
+            throw new JsonException(
+                "identifier receipt.attestation.kind must match payload.execution.verification_mode.");
+        }
+
+        if (attestation.Count != (kind == "signed" ? 2 : 3))
+        {
+            throw new JsonException("identifier receipt.attestation contains unexpected fields.");
+        }
 
         var signaturePayload = new JsonObject
         {
@@ -803,9 +817,6 @@ internal sealed class ToriiIdentifierResolveResponseJsonConverter : JsonConverte
         _ = ToriiIdentifierJson.RequireRamLfeBackend(
             RequireExactString(execution, "backend", "identifier receipt.payload.execution.backend"),
             "identifier receipt.payload.execution.backend");
-        _ = ToriiIdentifierJson.RequireRamLfeVerificationMode(
-            RequireExactString(execution, "verification_mode", "identifier receipt.payload.execution.verification_mode"),
-            "identifier receipt.payload.execution.verification_mode");
         ValidateOptionalExactString(
             execution,
             "input_ciphertext_hash",

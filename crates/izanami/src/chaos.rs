@@ -2495,10 +2495,6 @@ fn make_network_builder_with_sorafs(
             .write(["network", "max_total_connections"], max_total_connections)
             .write(["sumeragi", "role"], "validator")
             .write(
-                ["sumeragi", "keys", "allowed_algorithms"],
-                TomlValue::Array(vec![TomlValue::String("bls_normal".into())]),
-            )
-            .write(
                 ["nexus", "fusion", "floor_teu"],
                 IZANAMI_NEXUS_FUSION_FLOOR_TEU,
             )
@@ -7518,24 +7514,36 @@ mod tests {
     /// a height has to submit the work for it. Each transaction is applied before the next one is
     /// sent, so no two of them share a block.
     async fn commit_blocks(network: &Network, user: &AccountRecord, blocks: u64) -> Result<()> {
-        let peer = network.peer().clone();
-        let user = user.clone();
-        tokio::task::spawn_blocking(move || {
-            let client = peer.client_for(&user.id, user.key_pair.private_key().clone());
-            for index in 1..=blocks {
-                client
-                    .submit(
-                        Log::new(Level::INFO, format!("izanami test block {index}")),
-                        iroha_data_model::transaction::FeePaymentIntent::authority(
-                            Vec::new(),
-                            None,
-                        ),
-                    )
-                    .wrap_err_with(|| format!("commit test block {index} of {blocks}"))?;
-            }
-            Ok(())
-        })
-        .await?
+        use iroha::client::{AccountTransactionDraft, FeeQuoteRequest};
+
+        let client = network
+            .peer()
+            .client_for(&user.id, user.key_pair.private_key().clone());
+        let account = client.account_client();
+        for index in 1..=blocks {
+            let log = Log::new(Level::INFO, format!("izanami test block {index}"));
+            let mut payload = account.prepare_transaction(AccountTransactionDraft::new(
+                vec![iroha_data_model::isi::InstructionBox::from(log)],
+                iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+                iroha_model_base::metadata::Metadata::default(),
+            ))?;
+            let quote = account
+                .quote_fees(FeeQuoteRequest::AccountSignature { payload: &payload })
+                .await?;
+            color_eyre::eyre::ensure!(
+                payload
+                    .fee_payment
+                    .has_same_payer_and_gas_bound(&quote.intent),
+                "fee quote changed the selected payer or gas bound"
+            );
+            payload.fee_payment = quote.intent;
+            let transaction = account.sign_transaction(payload)?;
+            account
+                .submit_transaction_and_wait(&transaction)
+                .await
+                .wrap_err_with(|| format!("commit test block {index} of {blocks}"))?;
+        }
+        Ok(())
     }
     fn build_test_prepared_network(config: &ChaosConfig) -> Result<Option<Network>> {
         let builder = test_prepared_network_builder(config)?;
