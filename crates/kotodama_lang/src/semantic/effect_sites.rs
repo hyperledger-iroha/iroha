@@ -257,7 +257,7 @@ pub(super) fn permission_failures(
             break;
         }
         if let Some(bound) = func.modifiers.effects {
-            let actual = effects[&func.name];
+            let actual = effects.get_or_init(|| compute_transitive_effects(&summaries))[&func.name];
             let missing: Vec<_> = [
                 (actual.mutates_durable_state && !bound.state, "state"),
                 (actual.writes_ledger && !bound.ledger, "ledger"),

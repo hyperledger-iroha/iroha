@@ -258,10 +258,23 @@ mod tests {
     }
     #[test]
     fn lowered_phases_share_the_immutable_typed_source() {
-        let source = "seiyaku Shared { view fn value() authorize(anyone) -> int { return 7; } }";
-        let parsed = SourcePhase::new(CompilerOptions::c10(), source, Some("shared.ko".to_owned()))
-            .parse()
-            .unwrap();
+        let source = r#"seiyaku Shared {
+            permission Admin;
+            enum Status { Active = 1, Paused = 2 }
+            event Changed { Status status }
+            #[effects(event)]
+            kotoage fn run() authorize(Admin) {
+                emit Changed { status: Status::Active };
+            }
+            view fn value() authorize(anyone) -> int { return 7; }
+        }"#;
+        let parsed = SourcePhase::new(
+            CompilerOptions::default(),
+            source,
+            Some("shared.ko".to_owned()),
+        )
+        .parse()
+        .unwrap();
         let resolved = parsed.resolve().unwrap();
         let typed = resolved.clone().type_effect().unwrap();
         let other = resolved.type_effect().unwrap();
@@ -281,6 +294,10 @@ mod tests {
         };
         let first = compile(lowered);
         let second = compile(other.lower_ir().unwrap());
+        assert_eq!(first.contract_interface, second.contract_interface);
+        assert_eq!(first.contract_interface.permissions.len(), 1);
+        assert_eq!(first.contract_interface.events.len(), 1);
+        assert_eq!(first.contract_interface.enum_types.len(), 1);
         assert_eq!(first.artifact, second.artifact);
         assert_eq!(first.manifest, second.manifest);
         assert_eq!(first.report, second.report);
