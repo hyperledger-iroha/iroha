@@ -29386,6 +29386,18 @@
         }
       },
       {
+        "path": "crates/iroha_torii/src/oracle_pending.rs",
+        "reason": "Torii caps the provider-only Soracles response for one feed and slot at 64 pending windows and 1,024 provider rows across those windows. Exceeding either limit returns oracle_pending_unavailable for the entire read. The route stays closed without a selected clock. Neither cap affects observation submission, aggregation or transaction and block validity.",
+        "symbols": [
+          "MAX_WINDOWS",
+          "MAX_PROVIDER_ROWS"
+        ],
+        "exprs": {
+          "MAX_WINDOWS": "64",
+          "MAX_PROVIDER_ROWS": "1024"
+        }
+      },
+      {
         "path": "crates/iroha_torii/src/routing/asset_movements.rs",
         "reason": "Read-only node-local asset-movement indexing and paging: a request folds at most 64 tail blocks, background progress publishes after 64 folded blocks, retention is at most 500,000 rows and a page examines at most 20,000 rows before ending at a block boundary. A lagging index returns retryable indexing status; evicted history is explicitly not retained. The limits bound this HTTP projection and do not decide validity or change movements executed by the chain.",
         "symbols": [
