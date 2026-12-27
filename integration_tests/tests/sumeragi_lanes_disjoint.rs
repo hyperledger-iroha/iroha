@@ -669,7 +669,8 @@ fn disjoint_original_genesis_funds_both_authorities_under_exact_paid_policy() {
         fees,
         iroha_config::parameters::defaults::nexus::fees::genesis_policy()
     );
-    assert!(!fees.per_instruction_fee.is_zero());
+    assert!(!fees.per_byte_fee.is_zero());
+    assert!(fees.per_instruction_fee.is_zero());
     assert!(!fees.per_gas_unit_fee.is_zero());
     let mut definitions = Vec::new();
     let mut balances = Vec::new();
