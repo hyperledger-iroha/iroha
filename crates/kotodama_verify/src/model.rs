@@ -125,7 +125,7 @@ impl Model {
     /// formulas cannot be evaluated over a finite interpretation and make this fail.
     #[must_use]
     pub fn refutes(&self, arena: &Arena, obligation: &Obligation) -> bool {
-        let mut evaluator = Evaluator { model: self, arena };
+        let mut evaluator = Evaluator::new(self, arena);
         evaluator.admissible()
             && obligation
                 .assumptions
@@ -156,16 +156,28 @@ impl Model {
     /// Value of a polynomial, if the interpretation determines it.
     #[must_use]
     pub fn value(&self, arena: &Arena, poly: &Poly) -> Option<Rational> {
-        Evaluator { model: self, arena }.poly(poly)
+        Evaluator::new(self, arena).poly(poly)
     }
 }
 
 struct Evaluator<'a> {
     model: &'a Model,
     arena: &'a Arena,
+    // Return paths share guards across branches. Visiting every occurrence
+    // recursively can take exponential time in the number of distinct guards.
+    formulas: BTreeMap<FormulaId, Option<bool>>,
 }
 
-impl Evaluator<'_> {
+impl<'a> Evaluator<'a> {
+    /// A formula's interpretation is local to this immutable model and arena.
+    fn new(model: &'a Model, arena: &'a Arena) -> Self {
+        Self {
+            model,
+            arena,
+            formulas: BTreeMap::new(),
+        }
+    }
+
     /// Sorts and nonnegativity.
     fn admissible(&self) -> bool {
         let constants = self
@@ -295,6 +307,15 @@ impl Evaluator<'_> {
     }
 
     fn formula(&mut self, formula: FormulaId) -> Option<bool> {
+        if let Some(result) = self.formulas.get(&formula) {
+            return *result;
+        }
+        let result = self.evaluate_formula(formula);
+        self.formulas.insert(formula, result);
+        result
+    }
+
+    fn evaluate_formula(&mut self, formula: FormulaId) -> Option<bool> {
         match self.arena.formula(formula) {
             FormulaNode::True => Some(true),
             FormulaNode::False => Some(false),
@@ -331,5 +352,53 @@ impl Evaluator<'_> {
             FormulaNode::Iff(a, b) => Some(self.formula(*a)? == self.formula(*b)?),
             FormulaNode::Forall { .. } => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_guards_are_evaluated_once_per_interpretation() {
+        let mut arena = Arena::new();
+        let flag = arena.bool_var("flag");
+        let mut condition = flag;
+        for i in 0..16 {
+            let branch = arena.bool_var(&format!("branch{i}"));
+            let both = arena.and(vec![branch, condition]);
+            let other = arena.not(branch);
+            let either = arena.and(vec![other, condition]);
+            condition = arena.or(vec![both, either]);
+        }
+        let value = arena.ite(condition, Poly::constant(Rational::one()), Poly::zero());
+        let claim = Obligation {
+            assumptions: Vec::new(),
+            goal: condition,
+        };
+        let mut model = Model::default();
+        let mut evaluator = Evaluator::new(&model, &arena);
+        assert_eq!(evaluator.formula(condition), Some(false));
+        assert_eq!(evaluator.formulas.get(&flag), Some(&Some(false)));
+        assert_eq!(evaluator.formulas.len(), 1 + 5 * 16);
+        assert!(model.refutes(&arena, &claim));
+        assert_eq!(model.value(&arena, &value), Some(Rational::zero()));
+        model.booleans.insert(flag, true);
+        assert!(!model.refutes(&arena, &claim));
+        assert_eq!(model.value(&arena, &value), Some(Rational::one()));
+    }
+
+    #[test]
+    fn unknown_guards_stay_unknown() {
+        let mut arena = Arena::new();
+        let bound = arena.bound(Sort::Int);
+        let body = arena.eq_zero(&Poly::term(bound));
+        let quantified = arena.forall(vec![bound], body);
+        let negated = arena.not(quantified);
+        let model = Model::default();
+        let mut evaluator = Evaluator::new(&model, &arena);
+        assert_eq!(evaluator.formula(negated), None);
+        assert_eq!(evaluator.formulas.get(&quantified), Some(&None));
+        assert_eq!(evaluator.formula(quantified), None);
     }
 }

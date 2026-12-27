@@ -9707,9 +9707,7 @@ export class ToriiClient {
         query: url.search.startsWith("?") ? url.search.slice(1) : url.search,
         body: bodyForSigning,
         privateKey: canonicalAuth.privateKey,
-        // Node requests name their single signing key; Torii treats the header
-        // as optional until the account-ID cutover (section 6.3). The browser
-        // client leaves it off until the edge CORS allow-list names it.
+        // Single-key Torii authentication requires the signer's public key.
         includePublicKeyHeader: true,
       });
       for (const [key, value] of objectEntries(canonicalHeaders)) {

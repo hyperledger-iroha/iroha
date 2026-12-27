@@ -208,20 +208,19 @@ fn worker_join_panic_keeps_exact_custody_on_every_close_retry() {
 
 #[test]
 fn concurrent_join_callers_observe_the_same_worker_failure() {
+    const WATCHDOG: Duration = Duration::from_secs(60);
     let (_registry, owner, drops) = local_join_owner();
-    let (entered_send, entered) = mpsc::channel();
     let (release, released) = mpsc::channel();
     owner
         .background
         .start_with(&owner, |_| {
             thread::Builder::new().spawn(move || {
-                entered_send.send(()).unwrap();
-                released.recv_timeout(Duration::from_secs(5)).unwrap();
-                panic!("injected failure after join ownership moved");
+                released.recv_timeout(WATCHDOG).unwrap();
+                // Exercise a failed join without invoking the process-wide panic hook.
+                std::panic::resume_unwind(Box::new("injected failure after join ownership moved"));
             })
         })
         .unwrap();
-    entered.recv_timeout(Duration::from_secs(5)).unwrap();
     let (result_send, result) = mpsc::channel();
     let first = {
         let owner = Arc::clone(&owner);
@@ -232,27 +231,31 @@ fn concurrent_join_callers_observe_the_same_worker_failure() {
     let (joining, timeout) = owner
         .background
         .join_ready
-        .wait_timeout_while(joining, Duration::from_secs(5), |state| {
+        .wait_timeout_while(joining, WATCHDOG, |state| {
             !matches!(state, WorkerJoin::Joining)
         })
         .unwrap();
     assert!(!timeout.timed_out() || matches!(*joining, WorkerJoin::Joining));
     assert!(matches!(*joining, WorkerJoin::Joining));
     drop(joining);
-    let second = {
-        let owner = Arc::clone(&owner);
-        thread::spawn(move || result_send.send(owner.background.join()).unwrap())
-    };
     assert!(matches!(result.try_recv(), Err(mpsc::TryRecvError::Empty)));
     assert_eq!(drops.load(Ordering::SeqCst), 0);
-    release.send(()).unwrap();
+    let second = {
+        let owner = Arc::clone(&owner);
+        thread::spawn(move || {
+            // Hold the mutex across release so the first caller cannot publish
+            // the failure until this caller waits for it.
+            let state = owner.background.join.lock().unwrap();
+            assert!(matches!(*state, WorkerJoin::Joining));
+            release.send(()).unwrap();
+            result_send
+                .send(owner.background.join_locked(state))
+                .unwrap();
+        })
+    };
     for _ in 0..2 {
         assert_eq!(
-            result
-                .recv_timeout(Duration::from_secs(5))
-                .unwrap()
-                .unwrap_err()
-                .status,
+            result.recv_timeout(WATCHDOG).unwrap().unwrap_err().status,
             INTERNAL
         );
     }

@@ -3184,7 +3184,9 @@ requires the immutable genesis-derived `NetworkId` in the client's
 trimmed, case-folded, percent-decoded, or base64-decoded.
 
 Browser wallets that keep private keys sealed can sign the same request through
-an async signer callback:
+an async signer callback. Supply the canonical public key bytes for that
+signer. With Connect, use the `publicKey` and `sign` returned by
+`createConnectCanonicalRequestAuth()` together.
 
 ```js
 import { buildCanonicalJsonRequest } from "@iroha/iroha-js/canonical-request";
@@ -3195,11 +3197,19 @@ const request = await buildCanonicalJsonRequest({
   baseUrl: toriiBaseUrl,
   path: "/v1/aliases/resolve",
   body: { alias: "merchant@banka.paynet" },
+  publicKey: walletSigningPublicKey,
   sign: ({ messageBase64 }) => signWithWalletKey(messageBase64),
 });
 
 const response = await fetch(`${toriiBaseUrl}/v1/aliases/resolve`, request);
 ```
+
+`buildCanonicalJsonRequest` sends the signing key as padded standard base64 in
+`X-Iroha-Public-Key`. With `privateKey` it derives the Ed25519 key locally.
+The header leaves the signed message unchanged. Browser deployments must
+allow `X-Iroha-Public-Key` in CORS preflights. When calling the lower-level
+`buildCanonicalRequestHeaders` directly, set `includePublicKeyHeader: true`
+for Torii single-key requests.
 
 Canonical methods are non-empty ASCII HTTP tokens and signed paths use the
 exact root-relative ASCII wire spelling. The public header builders and the
