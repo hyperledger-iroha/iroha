@@ -70,7 +70,12 @@ fn exact_terminal_abort_suffix_alone_may_be_shared_without_call_or_return() {
         proven(&decoded, &roots),
         BTreeSet::from([8, 12, 16, 20, 24, 28])
     );
-    validate_bytecode_security(&decoded, false, ValidationProfile::Production).unwrap();
+    validate_bytecode_security(
+        &decoded,
+        false,
+        ValidationProfile::Production(ivm_abi::SyscallPolicy::AbiV1),
+    )
+    .unwrap();
     validate_nonrecursive_direct_calls(&decoded, &roots).unwrap();
     for root in roots {
         let reach = reachable_syscalls(&decoded, root, "source").unwrap();
@@ -185,10 +190,14 @@ fn terminal_abort_suffix_does_not_relax_original_direct_recursion_or_unknown_sys
         BTreeSet::from([0])
     );
     assert!(
-        validate_bytecode_security(&unknown, false, ValidationProfile::Production)
-            .unwrap_err()
-            .to_string()
-            .contains("disallowed syscall")
+        validate_bytecode_security(
+            &unknown,
+            false,
+            ValidationProfile::Production(ivm_abi::SyscallPolicy::AbiV1)
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("disallowed syscall")
     );
 }
 
@@ -204,7 +213,12 @@ fn terminal_abort_reachability_keeps_prior_effects_and_stops_before_following_en
         BTreeSet::from([syscalls::SYSCALL_CONTRACT_ABORT])
     );
     validate_view_effects("source", &reach.syscalls).unwrap();
-    validate_bytecode_security(&after, false, ValidationProfile::Production).unwrap();
+    validate_bytecode_security(
+        &after,
+        false,
+        ValidationProfile::Production(ivm_abi::SyscallPolicy::AbiV1),
+    )
+    .unwrap();
     validate_nonrecursive_direct_calls(&after, &BTreeSet::from([0, 4])).unwrap();
     let before = ops(&[write, abort, enc::encode_halt()]);
     let reach = reachable_syscalls(&before, 0, "source").unwrap();
@@ -386,7 +400,7 @@ fn complete_shared_abort_artifact_retains_dispatch_authorization_and_entrypoint_
         &parsed.metadata,
         &interface,
         &decoded,
-        ValidationProfile::Production,
+        ValidationProfile::Production(ivm_abi::SyscallPolicy::AbiV1),
     )
     .unwrap();
     let main = interface
@@ -410,7 +424,7 @@ fn complete_shared_abort_artifact_retains_dispatch_authorization_and_entrypoint_
             &parsed.metadata,
             &unauthenticated,
             &decoded,
-            ValidationProfile::Production,
+            ValidationProfile::Production(ivm_abi::SyscallPolicy::AbiV1),
         )
         .unwrap_err()
         .to_string()
@@ -423,7 +437,7 @@ fn complete_shared_abort_artifact_retains_dispatch_authorization_and_entrypoint_
             &parsed.metadata,
             &view,
             &decoded,
-            ValidationProfile::Production,
+            ValidationProfile::Production(ivm_abi::SyscallPolicy::AbiV1),
         )
         .unwrap_err()
         .to_string()
@@ -439,7 +453,7 @@ fn complete_shared_abort_artifact_retains_dispatch_authorization_and_entrypoint_
             &parsed.metadata,
             &interface,
             &bypass,
-            ValidationProfile::Production,
+            ValidationProfile::Production(ivm_abi::SyscallPolicy::AbiV1),
         )
         .is_err()
     );
@@ -456,7 +470,7 @@ fn complete_shared_abort_artifact_retains_dispatch_authorization_and_entrypoint_
             &parsed.metadata,
             &exported_tail,
             &decoded,
-            ValidationProfile::Production,
+            ValidationProfile::Production(ivm_abi::SyscallPolicy::AbiV1),
         )
         .is_err()
     );

@@ -19,6 +19,27 @@ fn network() -> WalletNetwork {
 }
 
 #[test]
+fn new_faucet_claim_has_time_for_proof_of_work_and_submission() {
+    for (timeout_secs, expected_timeout, expected_lifetime) in
+        [(None, 90, 120), (Some(1), 1, 120), (Some(300), 300, 330)]
+    {
+        let options = FundArgs {
+            operation: OperationArgs {
+                prepare: true,
+                submit: None,
+                resume: None,
+            },
+            timeout_secs,
+            work_timeout_secs: None,
+        }
+        .preparation();
+        assert_eq!(options.timeout_secs, expected_timeout);
+        assert_eq!(options.expires_in_secs, expected_lifetime);
+        assert!(options.request_id.is_none());
+    }
+}
+
+#[test]
 fn wallet_cli_exposes_setup_and_exact_transaction_actions() {
     Cli::command().debug_assert();
     for args in [
@@ -30,6 +51,18 @@ fn wallet_cli_exposes_setup_and_exact_transaction_actions() {
         vec!["wallet", "namespace", "developer.universal"],
         vec!["wallet", "namespace", "--resume", "/runtime/journal"],
         vec!["wallet", "fund", "--prepare"],
+        vec!["wallet", "fund", "--prepare", "--timeout-secs", "300"],
+        vec!["wallet", "fund", "--timeout-secs", "1"],
+        vec!["wallet", "fund", "--work-timeout-secs", "1"],
+        vec![
+            "wallet",
+            "fund",
+            "--prepare",
+            "--work-timeout-secs",
+            "7200",
+            "--timeout-secs",
+            "90",
+        ],
         vec!["wallet", "fund", "--submit", "/runtime/journal"],
         vec!["wallet", "fund", "--resume", "/runtime/journal"],
         vec!["wallet", "send", "--submit", "/runtime/journal"],
@@ -42,6 +75,42 @@ fn wallet_cli_exposes_setup_and_exact_transaction_actions() {
     }
     for args in [
         vec!["wallet", "send"],
+        vec!["wallet", "fund", "--timeout-secs", "0"],
+        vec!["wallet", "fund", "--timeout-secs", "301"],
+        vec!["wallet", "fund", "--work-timeout-secs", "0"],
+        vec!["wallet", "fund", "--work-timeout-secs", "7201"],
+        vec![
+            "wallet",
+            "fund",
+            "--work-timeout-secs",
+            "60",
+            "--resume",
+            "/runtime/journal",
+        ],
+        vec![
+            "wallet",
+            "fund",
+            "--work-timeout-secs",
+            "60",
+            "--submit",
+            "/runtime/journal",
+        ],
+        vec![
+            "wallet",
+            "fund",
+            "--timeout-secs",
+            "60",
+            "--resume",
+            "/runtime/journal",
+        ],
+        vec![
+            "wallet",
+            "fund",
+            "--timeout-secs",
+            "60",
+            "--submit",
+            "/runtime/journal",
+        ],
         vec!["wallet", "import"],
         vec![
             "wallet",

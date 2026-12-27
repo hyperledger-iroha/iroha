@@ -46,6 +46,8 @@ mod native_projection_response;
 mod nft_market;
 mod operator_auth;
 mod operator_signatures;
+#[cfg(feature = "app_api")]
+mod oracle_pending;
 mod percent_encoding;
 pub mod privacy_issuance_api;
 mod private_dataspaces;
@@ -11743,15 +11745,8 @@ async fn handler_oracle_feeds(
     if !allowed {
         check_access(&app, &headers, Some(remote_ip), "v1/soracles/feeds").await?;
     }
-    let feeds = app
-        .state
-        .view()
-        .world()
-        .oracle_feeds()
-        .iter()
-        .map(|(_, feed)| feed.clone())
-        .collect::<Vec<_>>();
-    Ok(JsonBody(feeds).into_response())
+    let view = app.state.query_view();
+    oracle_pending::feed_list(view.world())
 }
 #[cfg(feature = "app_api")]
 #[axum::debug_handler]
@@ -40030,6 +40025,7 @@ impl Torii {
             SORACLES_DEFI_ATTESTATIONS_LATEST_GET => public_get(handler_defi_oracle_attestation_latest);
             SORACLES_FEEDS_GET => public_get(handler_oracle_feeds);
             SORACLES_FEEDS_BY_FEED_ID_HISTORY_GET => public_get(handler_oracle_feed_history);
+            SORACLES_FEEDS_BY_FEED_ID_PENDING_GET => canonical_account_get(oracle_pending::handler, app_state, 0);
         );
         #[cfg(feature = "telemetry")]
         mount_catalog_route_rows!(

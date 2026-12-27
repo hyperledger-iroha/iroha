@@ -1,6 +1,6 @@
 //! Resolution of the IVM execution profile of an artifact, contract or invocation.
 //!
-//! All host profiles share one instruction set, fixed header and gas schedule. A manifest,
+//! All host profiles share one instruction set, fixed header and independently bound metering schedules. A manifest,
 //! artifact, or prepared object identifies the host policy. The execution root selects
 //! named policies, and the ordinary ABI V1 interface is available from genesis.
 //! Governed registration and result services do not change an artifact's profile.
@@ -45,10 +45,12 @@ impl ResolvedIvmProfile {
         static C10_ABI_V1: OnceLock<ResolvedIvmProfile> = OnceLock::new();
         static C10_RUNTIME_LIFECYCLE: OnceLock<ResolvedIvmProfile> = OnceLock::new();
         static C10_GENERIC_CARRIER: OnceLock<ResolvedIvmProfile> = OnceLock::new();
+        static C10_ORACLE: OnceLock<ResolvedIvmProfile> = OnceLock::new();
         let compiled = match id.policy() {
             SyscallPolicy::AbiV1 => &C10_ABI_V1,
             SyscallPolicy::AbiV1RuntimeLifecycle => &C10_RUNTIME_LIFECYCLE,
             SyscallPolicy::AbiV1GenericCarrier => &C10_GENERIC_CARRIER,
+            SyscallPolicy::AbiV1Oracle => &C10_ORACLE,
         };
         *compiled.get_or_init(|| Self::compile(id))
     }
@@ -59,7 +61,14 @@ impl ResolvedIvmProfile {
     }
 
     fn compile(id: IvmProfileId) -> Self {
-        let metering_id: [u8; 32] = ivm::gas::schedule_hash().into();
+        let Some(schedule) = ivm::gas::schedule_hash_for_policy(id.policy()) else {
+            return Self {
+                id,
+                definition_id: DefinitionId([0; 32]),
+                metering_id: [0; 32],
+            };
+        };
+        let metering_id: [u8; 32] = schedule.into();
         let descriptor = DefinitionDescriptorV1::HostProfile(HostProfileDescriptorV1 {
             abi_version: ABI_VERSION,
             abi_hash: id.abi_hash(),
@@ -114,7 +123,7 @@ pub(crate) fn activates(
     id: &DefinitionId,
     profile: ResolvedIvmProfile,
 ) -> bool {
-    if *id != profile.definition_id() {
+    if *id == DefinitionId([0; 32]) || *id != profile.definition_id() {
         return false;
     }
     matches!(
@@ -129,7 +138,9 @@ pub(crate) fn activates(
 pub(crate) fn is_selected(world: &impl WorldReadOnly, profile: ResolvedIvmProfile) -> bool {
     // Only the descriptor instruction execution owner may construct a carrier invocation.
     // Selecting its definition never widens any installed raw, contract or trigger interface.
-    if profile.id() == IvmProfileId::C10_GENERIC_CARRIER {
+    if !IvmProfileId::IMPLEMENTED.contains(&profile.id())
+        || profile.id() == IvmProfileId::C10_GENERIC_CARRIER
+    {
         return false;
     }
     profile.is_implicit()
@@ -195,6 +206,21 @@ mod tests {
 
     fn header(policy: SyscallPolicy) -> Vec<u8> {
         ivm::ProgramMetadata::default().encode_for_profile(IvmProfileId::of_policy(policy))
+    }
+
+    #[test]
+    fn oracle_candidate_is_distinct_and_unavailable_for_execution() {
+        let world = selected_world();
+        let view = world.view();
+        let profile = ResolvedIvmProfile::of_policy(SyscallPolicy::AbiV1Oracle);
+        assert!(!profile.is_implicit());
+        assert_ne!(profile.definition_id(), DefinitionId([0; 32]));
+        assert_ne!(
+            profile.metering_id(),
+            ResolvedIvmProfile::interface_default().metering_id()
+        );
+        assert!(resolve_abi_hash(&view, &profile.abi()).is_none());
+        assert!(resolve_selected(&view, profile.id()).is_none());
     }
 
     #[test]

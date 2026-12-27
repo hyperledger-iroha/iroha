@@ -161,7 +161,9 @@ The inventory checks the archive layout, Nexus configuration templates,
 profile metadata, executable formats and CPU architecture. It records SHA-256
 digests. Each deployment must supply its own signed genesis and expected hash.
 Matching hosts run `iroha3d --version`, `iroha --help`, `kagami --help` and
-`koto --version`.
+`koto --version`. The bundled `koto test` then compiles and runs the
+[two-caller probe](release_artifact_selection.md). Compare the recorded
+`argument_probe_gas` values across matching native inventories.
 Other hosts report `native_probes = not_run_foreign_target`. Use
 `ci/release_bundle_smoke.sh` on a matching host for execution evidence.
 The smoke command fails on a foreign target.

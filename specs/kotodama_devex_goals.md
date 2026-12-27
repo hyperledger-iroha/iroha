@@ -42,8 +42,14 @@ The compiler, language, authority, call, event, lifecycle, SDK surface and
 project-workflow implementation goals are complete against matching component
 and API regressions. JavaScript decodes the exact native state-vector envelope,
 statement-level source maps and structured diagnostic companions; retired shapes
-are rejected. The JavaScript current-compiler fixture is regenerated from
-its exact Rust and JavaScript source closure and passes canonical Rust admission.
+are rejected. [Pull requests](../.github/workflows/pr.yml) and main pushes check
+the candidate lockfile pin and the JavaScript fixture's transitive source
+digest. Review dependency changes before updating the candidate pin in
+`scripts/check_kotodama_perf.py`. Keep the comparison baseline and its lockfile
+fixed. The [Kotodama benchmark job](../.github/workflows/kotodama_perf.yml)
+also verifies the complete fixture with the staged candidate compiler.
+The [Rust admission suite](../crates/ivm_artifact_admission/tests/current_artifact.rs)
+checks the executable policy separately.
 KDX10 tracks the native SDK, four-validator, workspace and release-artifact
 checks in the [G8 qualification checklist](kotodama_ivm_completion.md#g8-release-evidence-still-required).
 Record component results separately from release qualification for the reviewed candidate.

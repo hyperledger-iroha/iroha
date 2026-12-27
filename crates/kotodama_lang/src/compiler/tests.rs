@@ -7582,7 +7582,7 @@ fn specialist_query_keys_normalize_only_byte_arguments() {
         let calls = emitted_syscalls_for(&artifact, host_policy);
         let queries = calls
             .windows(2)
-            .filter(|pair| matches!(pair[1], PARAMETER | INSTANCE | MANIFEST))
+            .filter(|pair| matches!(pair[1], PARAMETER | INSTANCE | MANIFEST | NORMALIZE))
             .map(|pair| (pair[0], pair[1]))
             .collect::<Vec<_>>();
         assert_eq!(
@@ -7590,7 +7590,9 @@ fn specialist_query_keys_normalize_only_byte_arguments() {
             [
                 (PUBLISH, PARAMETER),
                 (PUBLISH, INSTANCE),
+                (PUBLISH, NORMALIZE),
                 (NORMALIZE, INSTANCE),
+                (PUBLISH, NORMALIZE),
                 (NORMALIZE, MANIFEST)
             ]
         );

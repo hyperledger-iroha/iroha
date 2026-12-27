@@ -145,14 +145,34 @@ mod tests {
                 .sumeragi_context
         };
         let recommended = crate::block::consensus::SumeragiGenesisContextParameters::recommended();
-        assert_eq!(context(&default), recommended);
+        // A portable fixture keeps its signed fee schedule even when the
+        // deployment recommendation changes. Check the stored capture too.
+        let signed = decode_framed_signed_block(include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/sumeragi/native-finality/c10-mixed/signed-genesis.nrt"
+        )))
+        .unwrap();
+        let pinned = crate::block::consensus::SumeragiGenesisContextParameters {
+            nexus_amx_context_hash: CAPTURE_NEXUS_AMX_CONTEXT,
+            ..recommended
+        };
         assert_eq!(
-            context(&capture),
-            crate::block::consensus::SumeragiGenesisContextParameters {
-                nexus_amx_context_hash: CAPTURE_NEXUS_AMX_CONTEXT,
-                ..recommended
-            }
+            authenticated_genesis(&signed)
+                .unwrap()
+                .metadata()
+                .sumeragi_context,
+            pinned
         );
+        assert_eq!(context(&default), pinned);
+        assert_eq!(context(&capture), pinned);
+
+        // An explicit genesis context must take precedence over the fixture pin.
+        let extension = NativeFinalityFixture::start_with_genesis_extension(
+            "portable-native-fixture",
+            recommended.nexus_amx_context_hash,
+            Vec::new(),
+        );
+        assert_eq!(context(&extension), recommended);
     }
 
     #[test]

@@ -143,6 +143,30 @@ def test_symbolic_link_lane_is_not_admitted(monkeypatch, recipe):
     assert calls == []
 
 
+@pytest.mark.parametrize("slow", [False, True])
+def test_slow_verify_is_explicit_and_only_reaches_local_tests(monkeypatch, recipe, slow):
+    root, target, config = recipe
+    monkeypatch.setattr(runner, "__file__", str(root / "scripts/test_js_local.py"))
+    monkeypatch.setattr(runner, "selected_tools", lambda *_: config)
+    monkeypatch.setenv("NODE_ENV", "test")
+    monkeypatch.setenv("IROHA_JS_LOCAL_UNIT_SLOW_VERIFY", "1")
+    calls = intercept_steps(monkeypatch, failure="javascript-test.log")
+    args = ["--target-dir", str(target)]
+    if slow:
+        args.append("--slow-verify")
+    assert runner.main(args) == 1
+    assert [name for name, _, _ in calls] == [
+        "native-build.log", "verify-before.log", "javascript-test.log", "verify-after.log",
+    ]
+    assert calls[1][1] == calls[3][1]
+    for name, _, env in calls:
+        if slow and name == "javascript-test.log":
+            assert env["NODE_ENV"] == "test"
+            assert env["IROHA_JS_LOCAL_UNIT_SLOW_VERIFY"] == "1"
+        else:
+            assert "NODE_ENV" not in env and "IROHA_JS_LOCAL_UNIT_SLOW_VERIFY" not in env
+
+
 def test_children_use_fixed_environment_without_inherited_overrides(monkeypatch, recipe):
     for key in ("NODE_OPTIONS", "CARGO_PROFILE_DEV_OPT_LEVEL", "RUSTC_WRAPPER", "GIT_INDEX_FILE", "CARGO_TARGET_DIR"):
         monkeypatch.setenv(key, "inherited override")

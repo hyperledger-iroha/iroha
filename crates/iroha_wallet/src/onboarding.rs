@@ -169,16 +169,25 @@ impl OnboardingService {
         journal: &Path,
     ) -> Result<OperationReport> {
         let _profile = ChainDiscriminantGuard::enter(self.config.account_chain_discriminant);
-        prepare_faucet(
-            &self.config,
-            request,
-            options,
-            journal,
-            MutationBudget {
-                deadline: operation_deadline(options.timeout_secs, self.deadline)?,
-                cancellation: self.cancellation.as_deref(),
-            },
-        )
+        prepare_faucet(self, request, options, journal, None)
+    }
+
+    /// Give puzzle acquisition and local work their own bounded interval.
+    /// The short preparation timeout and signed lifetime start after work.
+    /// An earlier caller deadline and cancellation still cover both phases.
+    ///
+    /// # Errors
+    /// Rejects work budgets outside 1 through 7200 seconds, and returns the
+    /// same validation, policy, journal and deadline errors as `prepare_faucet`.
+    pub fn prepare_faucet_with_work_timeout(
+        &self,
+        request: &FaucetRequest,
+        options: &PreparationOptions,
+        journal: &Path,
+        work_timeout_secs: u64,
+    ) -> Result<OperationReport> {
+        let _profile = ChainDiscriminantGuard::enter(self.config.account_chain_discriminant);
+        prepare_faucet(self, request, options, journal, Some(work_timeout_secs))
     }
     /// Submit a saved onboarding envelope at most once, then wait within the configured timeout.
     /// The runtime token is borrowed and no waiting or recovery step repeats the submission.
@@ -375,15 +384,17 @@ impl PreparationOptions {
             .clone()
             .unwrap_or_else(|| hex::encode(rand::random::<[u8; 32]>()));
         validate_request_id(&request_id).map_err(|error| eyre!(error))?;
+        Ok((request_id, self.expiry(now_ms)?))
+    }
+
+    fn expiry(&self, now_ms: u64) -> Result<u64> {
         if !(1..=3600).contains(&self.expires_in_secs) {
             eyre::bail!("envelope lifetime must be between 1 and 3600 seconds");
         }
-        let expires_at = self
-            .expires_in_secs
+        self.expires_in_secs
             .checked_mul(1000)
             .and_then(|duration| now_ms.checked_add(duration))
-            .ok_or_else(|| eyre!("envelope deadline overflow"))?;
-        Ok((request_id, expires_at))
+            .ok_or_else(|| eyre!("envelope deadline overflow"))
     }
 }
 
@@ -523,13 +534,37 @@ fn prepare_onboarding(
     )
 }
 
+fn faucet_work_deadline(
+    timeout_secs: u64,
+    separate_work_secs: Option<u64>,
+    held: Option<Instant>,
+) -> Result<Instant> {
+    // Validate the short transport timeout before spending any wallet work.
+    let shared = operation_deadline(timeout_secs, held)?;
+    let Some(work_secs) = separate_work_secs else {
+        return Ok(shared);
+    };
+    if !(1..=7200).contains(&work_secs) {
+        eyre::bail!("faucet work timeout must be between 1 and 7200 seconds");
+    }
+    let work = Instant::now()
+        .checked_add(Duration::from_secs(work_secs))
+        .ok_or_else(|| eyre!("faucet work deadline overflow"))?;
+    Ok(held.map_or(work, |outer| work.min(outer)))
+}
+
 fn prepare_faucet(
-    config: &Config,
+    service: &OnboardingService,
     args: &FaucetRequest,
     options: &PreparationOptions,
     path: &Path,
-    budget: MutationBudget<'_>,
+    separate_work_secs: Option<u64>,
 ) -> Result<OperationReport> {
+    let config = &service.config;
+    let mut budget = MutationBudget {
+        deadline: faucet_work_deadline(options.timeout_secs, separate_work_secs, service.deadline)?,
+        cancellation: service.cancellation.as_deref(),
+    };
     budget.ensure_active()?;
     let issuer = args.issuer.clone();
     let issuer_public_key = args.issuer_public_key.clone();
@@ -543,9 +578,12 @@ fn prepare_faucet(
     )?;
     let requested_fee = args.fee_payment.clone();
     requested_fee.validate()?;
-    let (request_id, expires_at) = options.identity(current_unix_ms()?)?;
-    let client = operation_client(config, options.timeout_secs, budget.deadline)?;
-    let deadline = observation_deadline(options.timeout_secs, expires_at)?.min(budget.deadline);
+    let (request_id, mut expires_at) = options.identity(current_unix_ms()?)?;
+    let deadline = if separate_work_secs.is_some() {
+        budget.deadline
+    } else {
+        observation_deadline(options.timeout_secs, expires_at)?.min(budget.deadline)
+    };
     budget.ensure_active()?;
     let claim = solve_account_faucet_claim(
         config.torii_api_url.as_str(),
@@ -555,6 +593,11 @@ fn prepare_faucet(
         deadline,
     )?;
     budget.ensure_active()?;
+    if separate_work_secs.is_some() {
+        budget.deadline = operation_deadline(options.timeout_secs, service.deadline)?;
+        expires_at = options.expiry(current_unix_ms()?)?;
+    }
+    let client = operation_client(config, options.timeout_secs, budget.deadline)?;
     let binding = PreparedOperationBindingV1::faucet(&claim, request_id, expires_at)?;
     budget.ensure_active()?;
     let prepared =

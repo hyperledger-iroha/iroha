@@ -197,10 +197,12 @@ explicit local-unit manifest can be loaded. Loading rechecks current consumed
 inputs and code before making an immutable native snapshot. No test is skipped
 when source, receipt, native or export checks fail.
 
-On an overloaded development host, set `NODE_ENV=test` and
-`IROHA_JS_LOCAL_UNIT_SLOW_VERIFY=1` for an individual test invocation to
-allow up to 900 seconds for the first local-unit verification instead of
-180 seconds. The same verifier must complete and authenticate every input.
+On an overloaded development host, append `--slow-verify` to the
+`npm run test:local -- --target-dir …` command. This gives each test process
+up to 900 seconds for its first local-unit verification. The default is 180
+seconds. For an individual Node test invocation, set `NODE_ENV=test` and
+`IROHA_JS_LOCAL_UNIT_SLOW_VERIFY=1`. The full runner ignores inherited
+overrides. The same verifier must complete and authenticate every input.
 This setting has no effect on installed packages, transaction freshness,
 signing deadlines or the release verifier.
 

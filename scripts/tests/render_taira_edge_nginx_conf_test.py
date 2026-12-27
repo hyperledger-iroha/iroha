@@ -414,6 +414,7 @@ def test_public_torii_cors_matches_runtime_policy_and_browser_sdk_headers() -> N
         "http://127.0.0.1:3000",
         "http://localhost:3000",
         "https://taira-explorer.sora.org",
+        "https://kensetsu.sora.org",
         "https://test.soraswap.org",
         "https://dweb.link",
         "https://ipfs.io",
@@ -452,6 +453,9 @@ def test_public_torii_cors_matches_runtime_policy_and_browser_sdk_headers() -> N
     for rejected_origin in (
         "https://not-allowed.example",
         "https://test.soraswap.org.attacker.example",
+        "https://kensetsu.sora.org.attacker.example",
+        "http://kensetsu.sora.org",
+        "https://kensetsu.sora.org:8443",
         "https://taira-explorer.sora.org.attacker.example",
         "http://test.soraswap.org",
         "http://taira-explorer.sora.org",

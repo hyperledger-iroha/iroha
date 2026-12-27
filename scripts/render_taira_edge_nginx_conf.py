@@ -59,6 +59,7 @@ PUBLIC_TORII_CORS_ORIGINS = [
     "http://127.0.0.1:3000",
     "http://localhost:3000",
     "https://taira-explorer.sora.org",
+    "https://kensetsu.sora.org",
     "https://test.soraswap.org",
     "https://dweb.link",
     "https://ipfs.io",

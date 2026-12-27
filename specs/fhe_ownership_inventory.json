@@ -2372,7 +2372,13 @@
      "callers": {"crates/iroha_fhe/src/bgv/keys/decryption_witness.rs": ["check_bound"]}
     },
     {"path": "crates/iroha_fhe/src/natural.rs", "symbol": "Natural::to_u128", "role": "canonical", "callers_exhaustive": true, "callers": {}},
-    {"path": "crates/iroha_fhe/src/natural.rs", "symbol": "Natural::to_u64", "role": "canonical", "callers_exhaustive": true, "callers": {"crates/iroha_core_zk/src/ram_lfe_proof/decryption.rs": ["OpeningMaterial::equations"]}},
+    {
+     "path": "crates/iroha_fhe/src/natural.rs",
+     "symbol": "Natural::to_u64",
+     "role": "canonical",
+     "callers_exhaustive": true,
+     "callers": {"crates/iroha_core_zk/src/ram_lfe_proof/decryption.rs": ["OpeningMaterial::equations"]}
+    },
     {
      "path": "crates/iroha_fhe/src/natural.rs",
      "symbol": "Natural::words_le",

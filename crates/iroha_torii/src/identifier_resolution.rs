@@ -184,10 +184,9 @@ impl IdentifierResolutionService {
     ) -> Result<IdentifierResolutionReceipt, IdentifierResolutionError> {
         require_supported_program_policy(program_policy)?;
         draft.backend.require_production_support()?;
-        if claim.policy_id != policy.id {
-            return Err(IdentifierResolutionError::IdentifierPolicyMismatch);
-        }
-        if claim.opaque_id != draft.opaque_id
+        let policy_matches = claim.policy_id == policy.id;
+        if !policy_matches
+            || claim.opaque_id != draft.opaque_id
             || claim.receipt_hash != draft.receipt_hash
             || claim.phone_retail_nullifier
                 != draft
@@ -1163,16 +1162,21 @@ mod tests {
                 _ => unreachable!(),
             }
             let result = service.sign_receipt(&policy, &program_policy, &draft, &changed);
-            if matches!(field, "policy" | "opaque" | "receipt" | "nullifier") {
-                assert!(
+            match field {
+                "policy" | "opaque" | "receipt" | "nullifier" => assert!(
                     matches!(
                         result,
                         Err(IdentifierResolutionError::IdentifierPolicyMismatch)
                     ),
                     "{field}"
-                );
-            } else {
-                assert!(result.is_err(), "{field}");
+                ),
+                _ => assert!(
+                    matches!(
+                        result,
+                        Err(IdentifierResolutionError::InvalidOutputOpening(_))
+                    ),
+                    "{field}"
+                ),
             }
         }
         let mut forged = draft.clone();

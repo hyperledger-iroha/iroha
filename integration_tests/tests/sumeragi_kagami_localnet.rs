@@ -22,6 +22,9 @@ use tempfile::TempDir;
 use tokio::time::sleep;
 use zeroize::Zeroizing;
 const LOCALNET_PEERS: u16 = 4;
+// The debug generator executes genesis and validates all four peer configs.
+// Budget that work separately from each live-network readiness check.
+const GENERATION_TIMEOUT: Duration = Duration::from_mins(10);
 const READY_TIMEOUT: Duration = Duration::from_secs(180);
 const READY_POLL: Duration = Duration::from_millis(200);
 const LOCALNET_BLOCK_CADENCE_MS: u64 = 2_000;
@@ -317,11 +320,9 @@ fn generate_localnet(
         .arg(block_cadence)
         .arg("--out-dir")
         .arg(out_dir);
-    // Generation executes genesis and validates every peer config. Give that
-    // work the same budget as startup while honoring a process timeout override.
     let timeout = integration_tests::timeouts::read_env_duration(
         test_process::PROCESS_TIMEOUT_ENV,
-        READY_TIMEOUT,
+        GENERATION_TIMEOUT,
     );
     let output =
         test_process::output_with_timeout(command, timeout).wrap_err("run kagami localnet")?;

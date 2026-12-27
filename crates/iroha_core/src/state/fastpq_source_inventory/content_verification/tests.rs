@@ -142,6 +142,8 @@ fn first_drain_reuses_only_the_original_unchanged_unmetered_recorder() {
                             norito::core::EncodeWorkRefusal::Source
                         ))
                     ));
+                    exec_witness::finish_cached_exec_witness_capture()
+                        .expect("refused drain clears and deactivates the recorder");
                 }
                 _ => unreachable!(),
             }

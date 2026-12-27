@@ -491,7 +491,19 @@ mod tests {
             sumeragi_finality::authenticated_genesis,
         };
         let fixture = selective_finality_fixture();
-        let current = NativeFinalityFixture::start_at(fixture.chain_id(), 1000);
+        let original = NativeFinalityFixture::start_at(fixture.chain_id(), 1000);
+        let recommended = SumeragiGenesisContextParameters::recommended();
+        let current = NativeFinalityFixture::start_with_genesis_extension(
+            fixture.chain_id(),
+            recommended.nexus_amx_context_hash,
+            Vec::new(),
+        );
+        // Compare the signed contexts at the same time so that the timestamp
+        // alone cannot account for different network IDs.
+        let same_time = NativeFinalityFixture::start_capture_at(
+            fixture.chain_id(),
+            current.genesis().header().creation_time_ms,
+        );
         let context = |fixture: &NativeFinalityFixture| {
             authenticated_genesis(fixture.genesis())
                 .unwrap()
@@ -499,10 +511,10 @@ mod tests {
                 .sumeragi_context
         };
         assert_eq!(fixture.genesis().header().creation_time_ms, 1000);
-        assert_eq!(
-            context(&current),
-            SumeragiGenesisContextParameters::recommended()
-        );
+        assert_eq!(fixture.genesis(), original.genesis());
+        assert_eq!(context(&fixture), context(&same_time));
+        assert_eq!(context(&current), recommended);
+        assert_ne!(same_time.network_id(), current.network_id());
         assert_ne!(
             context(&fixture).nexus_amx_context_hash,
             context(&current).nexus_amx_context_hash

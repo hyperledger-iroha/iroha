@@ -130,6 +130,60 @@ def check_koto_probe(lines: list[str], version: str) -> None:
         raise ValueError("koto --version disagrees with the bundle version, compiler or IVM ABI")
 
 
+def probe_koto_arguments(compiler: Path) -> dict[str, int]:
+    """Compile and execute two callers of the same private function on the native host."""
+    # In this declaration order a literal from zero() used to replace the
+    # argument supplied to any(). Both compilers report the same version.
+    with tempfile.TemporaryDirectory(prefix="koto-arguments-") as temporary:
+        root = Path(temporary)
+        (root / "chain.ko").write_text("""seiyaku Chain {
+    view fn zero() authorize(anyone) -> quantity { return outer(0); }
+    fn outer(quantity _ x) -> quantity { return inner(x) + inner(x); }
+    fn inner(quantity _ x) -> quantity { return x + 1; }
+    view fn any(quantity x) authorize(anyone) -> quantity { return outer(x); }
+}
+""", encoding="utf-8")
+        (root / "chain.test.ko").write_text("""module ChainTest {
+    koto_test { target: "chain.ko" }
+    fixture world { actor("alice"); caller("alice"); }
+    #[test(fixture = "world")]
+    fn independent_arguments() {
+        test::assert_eq(actual: test::invoke_kotoage(kotoage: "zero", arguments: {}), expected: 2);
+        test::assert_eq(actual: test::invoke_kotoage(kotoage: "any", arguments: { x: 40 }), expected: 82);
+    }
+}
+""", encoding="utf-8")
+        result = subprocess.run(
+            [str(compiler), "test", "chain.test.ko", "--format", "json"],
+            cwd=root, capture_output=True, check=True, timeout=30,
+        )
+    return check_koto_arguments(result.stdout)
+
+
+def check_koto_arguments(payload: bytes) -> dict[str, int]:
+    """Require a single passing test and reconcile the gas charged to each call."""
+    try:
+        report = contract.load_json_object(payload, "koto test")
+        # Reject non-finite values even in the timing fields we do not retain.
+        contract.canonical_json_bytes(report)
+    except (ValueError, contract.ReleaseArtifactError) as exc:
+        raise ValueError(f"koto test returned invalid JSON: {exc}") from exc
+    error = "koto test did not demonstrate independent arguments for both callers"
+    if (report.get("seiyaku") != "Chain"
+            or report.get("target") != "chain.ko"
+            or type(report.get("passed")) is not int or report["passed"] != 1
+            or type(report.get("failed")) is not int or report["failed"] != 0):
+        raise ValueError(error)
+    match report.get("tests"):
+        case [{"name": "independent_arguments", "file": "chain.test.ko",
+               "passed": True, "failure": None, "gas": total,
+               "calls": [{"kotoage": "zero", "gas": zero}, {"kotoage": "any", "gas": any_gas}]}]:
+            if (all(type(gas) is int and 0 < gas < 2**64 for gas in (zero, any_gas, total))
+                    and total == zero + any_gas):
+                return {"zero": zero, "any": any_gas}
+    raise ValueError(error)
+
+
 def inspect(bundle: Path, directory: Path, *, zstd: str, version: str | None, smoke: bool) -> dict:
     modes = unpack(bundle, directory, zstd)
     with (directory / "PROFILE.toml").open("rb") as stream:
@@ -188,6 +242,7 @@ def inspect(bundle: Path, directory: Path, *, zstd: str, version: str | None, sm
                     lines = process.stdout.splitlines()
                     check_koto_probe(lines, meta["version"])
                     info["command_output"] = lines
+                    info["argument_probe_gas"] = probe_koto_arguments(path)
                 else:
                     output = process.stdout.strip() or process.stderr.strip()
                     info["command_output"] = output.splitlines()[:3]

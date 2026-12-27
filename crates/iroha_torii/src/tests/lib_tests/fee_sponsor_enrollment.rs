@@ -116,29 +116,22 @@ async fn fee_enrollment_point_read_observes_native_revocation_and_exact_registra
             transaction.apply();
             block.commit_world_overlay_for_testing().unwrap();
         }
-        // Enrollment opens both views for this beneficiary and program only.
-        // The registrar can read enrollment records, but neither program view.
+        // Beneficiary access to both views follows the exact enrollment.
+        // An unenrolled sponsor can inspect only the program lifecycle.
         {
             let world = app.state.world_view();
             for read in [
                 FeeSponsorProgramRead::Lifecycle,
                 FeeSponsorProgramRead::Effective,
             ] {
+                let can_read = |caller, id| {
+                    can_read_private_fee_sponsor_program(&world, caller, id, read).unwrap()
+                };
+                assert_eq!(can_read(&beneficiary, &program), enrolled);
+                assert!(!can_read(&beneficiary, &unrelated));
+                assert!(!can_read(&registrar, &program));
                 assert_eq!(
-                    can_read_private_fee_sponsor_program(&world, &beneficiary, &program, read)
-                        .unwrap(),
-                    enrolled
-                );
-                assert!(
-                    !can_read_private_fee_sponsor_program(&world, &beneficiary, &unrelated, read)
-                        .unwrap()
-                );
-                assert!(
-                    !can_read_private_fee_sponsor_program(&world, &registrar, &program, read)
-                        .unwrap()
-                );
-                assert_eq!(
-                    can_read_private_fee_sponsor_program(&world, &sponsor, &program, read).unwrap(),
+                    can_read(&sponsor, &program),
                     read == FeeSponsorProgramRead::Lifecycle
                 );
             }
