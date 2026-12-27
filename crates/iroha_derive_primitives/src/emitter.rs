@@ -1,20 +1,29 @@
 //! A wrapper type around [`manyhow::Emitter`] that provides a more ergonomic API.
 use manyhow::ToTokensError;
-use proc_macro2::TokenStream;
+use proc_macro2::{Group, Literal, TokenStream, TokenTree};
 /// A wrapper type around [`manyhow::Emitter`] that provides a more ergonomic API.
 ///
 /// This type accumulates errors during parsing and code generation. Call one of the
 /// `finish*` methods before dropping to avoid a panic.
 pub struct Emitter {
     inner: manyhow::Emitter,
+    prefix: &'static str,
     bomb: DropBomb,
 }
 impl Emitter {
     /// Creates a new emitter. Must be consumed before dropping or it will panic.
     #[must_use]
     pub fn new() -> Self {
+        Self::with_prefix("")
+    }
+
+    /// Prepend a macro name or other context to each emitted diagnostic.
+    /// The prefix is used verbatim, including any trailing separator.
+    #[must_use]
+    pub fn with_prefix(prefix: &'static str) -> Self {
         Self {
             inner: manyhow::Emitter::new(),
+            prefix,
             bomb: DropBomb::new("Emitter dropped without consuming accumulated errors"),
         }
     }
@@ -47,8 +56,13 @@ impl Emitter {
         self.inner.into_result()
     }
     fn finish_to_token_stream(self, tokens: &mut TokenStream) {
+        let prefix = self.prefix;
         if let Err(error) = self.finish() {
-            error.to_tokens(tokens);
+            if prefix.is_empty() {
+                error.to_tokens(tokens);
+            } else {
+                tokens.extend(prefixed_diagnostics(error.to_token_stream(), prefix));
+            }
         }
     }
     /// Consume the emitter, convert all errors into a token stream.
@@ -60,6 +74,34 @@ impl Emitter {
         self.finish_to_token_stream(&mut tokens);
         tokens
     }
+}
+
+// manyhow and syn both render diagnostics as a sequence of compile_error!
+// invocations. Keep the original paths and spans, including multi-span errors.
+// Only inspect diagnostic tokens, never the macro's successful expansion.
+fn prefixed_diagnostics(errors: TokenStream, prefix: &str) -> TokenStream {
+    let mut compile_error = false;
+    let mut bang = false;
+    errors
+        .into_iter()
+        .map(|token| {
+            let is_message = bang;
+            bang = compile_error && matches!(&token, TokenTree::Punct(p) if p.as_char() == '!');
+            compile_error = matches!(&token, TokenTree::Ident(i) if i == "compile_error");
+            if is_message
+                && let TokenTree::Group(group) = &token
+                && let Ok(message) = syn::parse2::<syn::LitStr>(group.stream())
+            {
+                let mut literal = Literal::string(&format!("{prefix}{}", message.value()));
+                literal.set_span(message.span());
+                let mut argument =
+                    Group::new(group.delimiter(), TokenTree::Literal(literal).into());
+                argument.set_span(group.span());
+                return TokenTree::Group(argument);
+            }
+            token
+        })
+        .collect()
 }
 
 impl Default for Emitter {
@@ -112,6 +154,50 @@ impl Drop for DropBomb {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prefixes_each_diagnostic_but_preserves_other_tokens() {
+        let mut emitter = Emitter::with_prefix("[example]: ");
+        manyhow::emit!(emitter, "first");
+        let mut errors = syn::Error::new(proc_macro2::Span::call_site(), "second");
+        errors.combine(syn::Error::new(proc_macro2::Span::call_site(), "third"));
+        assert_eq!(emitter.handle::<_, u8>(Err(errors)), None);
+        let original = quote::quote! { compile_error!("user"); };
+        let rendered = emitter
+            .finish_token_stream_with(original.clone())
+            .to_string();
+        assert!(rendered.starts_with(&original.to_string()));
+        for message in ["first", "second", "third"] {
+            assert!(
+                rendered.contains(&format!("[example]: {message}")),
+                "{rendered}"
+            );
+        }
+        assert_eq!(rendered.matches("[example]").count(), 3);
+    }
+
+    #[test]
+    fn preserves_unrecognized_diagnostic_tokens_and_escaped_strings() {
+        let input = quote::quote! {
+            other!("untouched");
+            compile_error!(concat!("unknown", "shape"));
+            compile_error! { "escaped \"quote\"\n" }
+        };
+        let expected = quote::quote! {
+            other!("untouched");
+            compile_error!(concat!("unknown", "shape"));
+            compile_error! { "derive: escaped \"quote\"\n" }
+        };
+        assert_eq!(
+            prefixed_diagnostics(input, "derive: ").to_string(),
+            expected.to_string()
+        );
+        assert!(
+            Emitter::with_prefix("derive: ")
+                .finish_token_stream()
+                .is_empty()
+        );
+    }
 
     #[test]
     #[should_panic(expected = "Emitter dropped without consuming accumulated errors")]

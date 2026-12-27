@@ -1,5 +1,7 @@
 [package]
 name = "iroha_js_host"
+description = "Native Rust bindings for the Iroha JavaScript SDK"
+repository.workspace = true
 
 edition.workspace = true
 version.workspace = true

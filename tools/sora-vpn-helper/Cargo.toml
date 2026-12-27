@@ -1,5 +1,8 @@
 [package]
 name = "sora-vpn-helper"
+description = "Client session management for the SoraNet VPN"
+license.workspace = true
+repository.workspace = true
 version = "0.0.0"
 edition = "2024"
 publish = false

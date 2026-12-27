@@ -1,5 +1,7 @@
 [package]
 name = "iroha_crypto"
+description = "Cryptographic keys, signatures and hashing for Iroha"
+repository.workspace = true
 autobins = false
 autotests = false
 

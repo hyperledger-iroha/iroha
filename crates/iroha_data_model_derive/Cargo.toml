@@ -1,5 +1,7 @@
 [package]
 name = "iroha_data_model_derive"
+description = "Procedural macros for the Iroha data model"
+repository.workspace = true
 autotests = false
 
 edition.workspace = true

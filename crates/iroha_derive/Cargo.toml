@@ -1,5 +1,7 @@
 [package]
 name = "iroha_derive"
+description = "Configuration, conversion and telemetry macros for Iroha"
+repository.workspace = true
 autotests = false
 
 edition.workspace = true

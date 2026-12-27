@@ -503,23 +503,25 @@ impl<'a> Desk<'a> {
         let (before, plan) = self.observe(&payer).await?;
         let height = self.ledger.height().await?;
         let signed = self.sign(payment, plan, assessment).await?;
-        let limits = signed.fee_payment_intent().charge_limits().to_vec();
+        let mut uncovered = signed.fee_payment_intent().charge_limits().to_vec();
+        let nexus = uncovered
+            .iter()
+            .position(|limit| {
+                limit.kind == iroha::data_model::transaction::FeeChargeKind::Nexus
+                    && limit.asset_definition_id == self.binding.xor_asset_id
+            })
+            .ok_or_else(|| eyre!("the quoted payment signs no Nexus XOR limit"))?;
+        // Zero is not signable. One micro-XOR is a valid cap below this
+        // payment's inclusion fee, so Torii must decide the refusal.
+        let cap: Quantity = "0.000001".parse()?;
         ensure!(
-            limits.iter().any(|limit| {
-                limit.asset_definition_id == self.binding.xor_asset_id
-                    && !limit.max_amount.is_zero()
-            }),
-            "the quoted payment signs no XOR limit"
+            uncovered[nexus].max_amount > cap,
+            "the quoted fee must exceed the smallest positive XOR limit"
         );
         let signer = client(self.ledger.network, payment.role)?;
-        let mut unfunded = limits.clone();
-        let mut uncovered = limits;
-        for limit in &mut unfunded {
-            limit.max_amount = Quantity::zero();
-        }
-        for limit in &mut uncovered {
-            limit.asset_definition_id = self.binding.ds_asset_id.clone();
-        }
+        let mut unfunded = uncovered.clone();
+        unfunded[nexus].max_amount = cap;
+        uncovered[nexus].asset_definition_id = self.binding.ds_asset_id.clone();
         for (code, altered) in [
             (FeeRejectionCode::SignedLimitExceeded, unfunded),
             (FeeRejectionCode::FeeAssetNotCovered, uncovered),
@@ -531,7 +533,7 @@ impl<'a> Desk<'a> {
             committee_staking_gas::refuse_fee(
                 &self.ledger.network.validators()[0],
                 &refused,
-                &[code, FeeRejectionCode::InvalidFeeIntent],
+                &[code],
             )
             .await?;
         }

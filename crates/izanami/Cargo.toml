@@ -1,5 +1,8 @@
 [package]
 name = "izanami"
+description = "Local network orchestration and fault injection for Iroha tests"
+license.workspace = true
+repository.workspace = true
 version.workspace = true
 edition = "2024"
 publish = false

@@ -1,5 +1,7 @@
 [package]
 name = "soranet_pq"
+description = "Post-quantum handshake primitives for SoraNet"
+repository.workspace = true
 autotests = false
 build = false
 

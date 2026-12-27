@@ -1121,7 +1121,7 @@ fn complete_network_rejection<
     // Confidential work survives every completed attempt. Actual gas/fee
     // eligibility is decided from the real rejection, never its bounded row.
     let used_gas = work.gas;
-    // Reserved controller record gas follows the accountability of the work it belongs to.
+    // A funded rejection can retain a controller record even with zero VM work.
     let record_gas = work.controller_record_gas;
     work.gas = 0;
     work.controller_record_gas = 0;
@@ -1225,8 +1225,12 @@ fn complete_network_rejection<
     let actual = lifecycle::empty(actual, lifecycle_enabled);
     let row = reservation.finish_network_rejection(actual)?;
     // No charge becomes real before its exact receipt-bearing terminal fits.
-    if let Some(fee) = funded_fee {
-        fee.apply()?;
+    let applied_fee = funded_fee.map(OutputTransaction::apply).transpose()?;
+    // A VM can exhaust its limit before paying for the first opcode.
+    // Positive work already accounted for the controller above. With no
+    // work gas, only the funded rejection keeps the first-use record.
+    if used_gas == 0 && applied_fee.is_some() {
+        state.gas_used_in_block = state.gas_used_in_block.saturating_add(record_gas);
     }
     Ok(row)
 }

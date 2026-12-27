@@ -1,5 +1,6 @@
 [package]
 name = "iroha_mobile_payment"
+repository.workspace = true
 description = "Bounded native payment sessions, receipt custody and recovery for mobile adapters"
 publish = false
 edition.workspace = true

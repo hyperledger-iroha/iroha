@@ -15,7 +15,6 @@ documentation.workspace = true
 license.workspace = true
 keywords.workspace = true
 categories.workspace = true
-build = "../../build-support/script.rs"
 
 [lints]
 workspace = true

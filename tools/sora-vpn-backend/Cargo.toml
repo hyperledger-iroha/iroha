@@ -1,5 +1,8 @@
 [package]
 name = "sora-vpn-backend"
+description = "SoraNet VPN relay exit service"
+license.workspace = true
+repository.workspace = true
 version = "0.0.0"
 edition = "2024"
 publish = false

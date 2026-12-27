@@ -1,5 +1,7 @@
 [package]
 name = "iroha_executor_data_model"
+description = "Executor permissions and model types for Iroha"
+repository.workspace = true
 
 edition.workspace = true
 version.workspace = true

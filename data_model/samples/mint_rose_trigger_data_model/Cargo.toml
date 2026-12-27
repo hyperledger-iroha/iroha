@@ -1,5 +1,7 @@
 [package]
 name = "mint_rose_trigger_data_model"
+description = "Argument types for the mint rose trigger example"
+repository.workspace = true
 
 edition.workspace = true
 version.workspace = true

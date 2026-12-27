@@ -858,6 +858,8 @@ fn genesis() -> Result<NetworkBuilder> {
         epoch_length_blocks: NonZeroU64::new(EPOCH).expect("nonzero epoch"),
         max_validators: 4,
         min_self_bond: 1_000_u64.into(),
+        evidence_horizon_blocks: EPOCH * 2,
+        slashing_delay_blocks: SLASHING_DELAY,
         ..SumeragiNposParameters::default()
     };
     npos.validate().map_err(|error| eyre!(error))?;

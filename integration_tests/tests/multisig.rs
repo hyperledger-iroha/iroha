@@ -68,7 +68,7 @@ fn upgrade_executor(client: &Client) -> Result<()> {
     let bytecode = iroha::data_model::transaction::executable::IvmBytecode::from_compiled(
         CANONICAL_EXECUTOR.to_vec(),
     );
-    let upgrade_executor = Upgrade::new(Executor::new(bytecode));
+    let upgrade_executor = Upgrade::executor(Executor::new(bytecode));
     client
         .submit(
             upgrade_executor,

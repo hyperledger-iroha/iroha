@@ -1,5 +1,7 @@
 [package]
 name = "iroha_data_model"
+description = "Iroha ledger transactions, instructions, events and queries"
+repository.workspace = true
 autotests = false
 autobins = false
 

@@ -1,5 +1,8 @@
 [package]
 name = "norito_codegen_exporter"
+description = "Norito instruction metadata and fixture exporter"
+license.workspace = true
+repository.workspace = true
 autobins = false
 version = "0.1.0"
 edition = "2024"

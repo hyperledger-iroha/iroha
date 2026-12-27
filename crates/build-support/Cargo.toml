@@ -1,5 +1,7 @@
 [package]
 name = "build-support"
+description = "Build metadata utilities for the Iroha workspace"
+repository.workspace = true
 autobins = false
 edition.workspace = true
 version.workspace = true

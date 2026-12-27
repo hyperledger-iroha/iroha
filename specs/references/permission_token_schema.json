@@ -1,0 +1,449 @@
+{
+  "AccountId": {
+    "Vec": "u8"
+  },
+  "Array<u8, 16>": {
+    "Array": {
+      "len": 16,
+      "type": "u8"
+    }
+  },
+  "Array<u8, 32>": {
+    "Array": {
+      "len": 32,
+      "type": "u8"
+    }
+  },
+  "AssetBalanceScope": {
+    "Enum": [
+      {
+        "discriminant": 0,
+        "tag": "Global"
+      },
+      {
+        "discriminant": 1,
+        "tag": "Dataspace",
+        "type": "DataSpaceId"
+      }
+    ]
+  },
+  "AssetDefinitionAlias": "String",
+  "AssetDefinitionAliasPermissionScope": {
+    "Enum": [
+      {
+        "discriminant": 0,
+        "tag": "domain",
+        "type": "DomainId"
+      },
+      {
+        "discriminant": 1,
+        "tag": "dataspace",
+        "type": "DataSpaceId"
+      },
+      {
+        "discriminant": 2,
+        "tag": "alias",
+        "type": "ResolvedAssetDefinitionAliasV1"
+      }
+    ]
+  },
+  "AssetDefinitionId": {
+    "Struct": [
+      {
+        "name": "aid_bytes",
+        "type": "Array<u8, 16>"
+      }
+    ]
+  },
+  "AssetId": {
+    "Struct": [
+      {
+        "name": "account",
+        "type": "AccountId"
+      },
+      {
+        "name": "definition",
+        "type": "AssetDefinitionId"
+      },
+      {
+        "name": "scope",
+        "type": "AssetBalanceScope"
+      }
+    ]
+  },
+  "CanBurnAsset": {
+    "Struct": [
+      {
+        "name": "asset",
+        "type": "AssetId"
+      }
+    ]
+  },
+  "CanBurnAssetWithDefinition": {
+    "Struct": [
+      {
+        "name": "asset_definition",
+        "type": "AssetDefinitionId"
+      }
+    ]
+  },
+  "CanCheckSorafsFinalPromotion": {
+    "Struct": [
+      {
+        "name": "deployment_id",
+        "type": "String"
+      }
+    ]
+  },
+  "CanCheckSorafsFinalPromotionAccountCustody": {
+    "Struct": [
+      {
+        "name": "deployment_id",
+        "type": "String"
+      }
+    ]
+  },
+  "CanCheckSorafsStreamToken": {
+    "Struct": [
+      {
+        "name": "provider_id",
+        "type": "ProviderId"
+      }
+    ]
+  },
+  "CanCheckSorafsStreamTokenGateway": {
+    "Struct": [
+      {
+        "name": "gateway_id",
+        "type": "Array<u8, 32>"
+      }
+    ]
+  },
+  "CanCheckSorafsTopologyApproval": {
+    "Struct": [
+      {
+        "name": "deployment_id",
+        "type": "String"
+      }
+    ]
+  },
+  "CanExecuteTrigger": {
+    "Struct": [
+      {
+        "name": "trigger",
+        "type": "TriggerId"
+      }
+    ]
+  },
+  "CanGrantSmartContractCodeManagement": null,
+  "CanManageAssetDefinitionAlias": {
+    "Struct": [
+      {
+        "name": "scope",
+        "type": "AssetDefinitionAliasPermissionScope"
+      }
+    ]
+  },
+  "CanManageAssetDefinitionConfidentialPolicy": {
+    "Struct": [
+      {
+        "name": "asset_definition",
+        "type": "AssetDefinitionId"
+      }
+    ]
+  },
+  "CanManageKagemushaWallet": {
+    "Struct": [
+      {
+        "name": "asset_definition",
+        "type": "AssetDefinitionId"
+      }
+    ]
+  },
+  "CanManagePeers": null,
+  "CanManageRoles": null,
+  "CanManageSmartContractCode": null,
+  "CanManageSorafsFinalPromotionAccountCustody": {
+    "Struct": [
+      {
+        "name": "deployment_id",
+        "type": "String"
+      }
+    ]
+  },
+  "CanManageSorafsFinalPromotionCustody": {
+    "Struct": [
+      {
+        "name": "deployment_id",
+        "type": "String"
+      }
+    ]
+  },
+  "CanManageSorafsStreamTokenCustody": {
+    "Struct": [
+      {
+        "name": "provider_id",
+        "type": "ProviderId"
+      }
+    ]
+  },
+  "CanManageSorafsStreamTokenGateway": null,
+  "CanManageSorafsTopologyCustody": {
+    "Struct": [
+      {
+        "name": "deployment_id",
+        "type": "String"
+      }
+    ]
+  },
+  "CanMintAssetToAccount": {
+    "Struct": [
+      {
+        "name": "asset_definition",
+        "type": "AssetDefinitionId"
+      },
+      {
+        "name": "account",
+        "type": "AccountId"
+      }
+    ]
+  },
+  "CanMintAssetWithDefinition": {
+    "Struct": [
+      {
+        "name": "asset_definition",
+        "type": "AssetDefinitionId"
+      }
+    ]
+  },
+  "CanModifyAccountMetadata": {
+    "Struct": [
+      {
+        "name": "account",
+        "type": "AccountId"
+      }
+    ]
+  },
+  "CanModifyAssetDefinitionMetadata": {
+    "Struct": [
+      {
+        "name": "asset_definition",
+        "type": "AssetDefinitionId"
+      }
+    ]
+  },
+  "CanModifyDomainMetadata": {
+    "Struct": [
+      {
+        "name": "domain",
+        "type": "DomainId"
+      }
+    ]
+  },
+  "CanModifyNftMetadata": {
+    "Struct": [
+      {
+        "name": "nft",
+        "type": "NftId"
+      }
+    ]
+  },
+  "CanModifyTrigger": {
+    "Struct": [
+      {
+        "name": "trigger",
+        "type": "TriggerId"
+      }
+    ]
+  },
+  "CanModifyTriggerMetadata": {
+    "Struct": [
+      {
+        "name": "trigger",
+        "type": "TriggerId"
+      }
+    ]
+  },
+  "CanOperateSorafsFinalPromotion": {
+    "Struct": [
+      {
+        "name": "deployment_id",
+        "type": "String"
+      }
+    ]
+  },
+  "CanOperateSorafsStreamToken": {
+    "Struct": [
+      {
+        "name": "provider_id",
+        "type": "ProviderId"
+      }
+    ]
+  },
+  "CanOperateSorafsStreamTokenGateway": {
+    "Struct": [
+      {
+        "name": "gateway_id",
+        "type": "Array<u8, 32>"
+      }
+    ]
+  },
+  "CanOperateSorafsTopologyApproval": {
+    "Struct": [
+      {
+        "name": "deployment_id",
+        "type": "String"
+      }
+    ]
+  },
+  "CanRegisterAccount": {
+    "Struct": [
+      {
+        "name": "domain",
+        "type": "DomainId"
+      }
+    ]
+  },
+  "CanRegisterDomain": null,
+  "CanRegisterNft": {
+    "Struct": [
+      {
+        "name": "domain",
+        "type": "DomainId"
+      }
+    ]
+  },
+  "CanRegisterTrigger": {
+    "Struct": [
+      {
+        "name": "authority",
+        "type": "AccountId"
+      }
+    ]
+  },
+  "CanSetHijiriParameters": null,
+  "CanSetParameters": null,
+  "CanTransferAsset": {
+    "Struct": [
+      {
+        "name": "asset",
+        "type": "AssetId"
+      }
+    ]
+  },
+  "CanTransferAssetWithDefinition": {
+    "Struct": [
+      {
+        "name": "asset_definition",
+        "type": "AssetDefinitionId"
+      }
+    ]
+  },
+  "CanTransferNft": {
+    "Struct": [
+      {
+        "name": "nft",
+        "type": "NftId"
+      }
+    ]
+  },
+  "CanUnregisterAccount": {
+    "Struct": [
+      {
+        "name": "account",
+        "type": "AccountId"
+      }
+    ]
+  },
+  "CanUnregisterAssetDefinition": {
+    "Struct": [
+      {
+        "name": "asset_definition",
+        "type": "AssetDefinitionId"
+      }
+    ]
+  },
+  "CanUnregisterDomain": {
+    "Struct": [
+      {
+        "name": "domain",
+        "type": "DomainId"
+      }
+    ]
+  },
+  "CanUnregisterNft": {
+    "Struct": [
+      {
+        "name": "nft",
+        "type": "NftId"
+      }
+    ]
+  },
+  "CanUnregisterTrigger": {
+    "Struct": [
+      {
+        "name": "trigger",
+        "type": "TriggerId"
+      }
+    ]
+  },
+  "CanUpgradeExecutor": null,
+  "DataSpaceId": "u64",
+  "DomainId": {
+    "Struct": [
+      {
+        "name": "name",
+        "type": "Name"
+      },
+      {
+        "name": "dataspace",
+        "type": "Name"
+      }
+    ]
+  },
+  "Name": "String",
+  "NftId": {
+    "Struct": [
+      {
+        "name": "domain",
+        "type": "DomainId"
+      },
+      {
+        "name": "name",
+        "type": "Name"
+      }
+    ]
+  },
+  "ProviderId": "Array<u8, 32>",
+  "ResolvedAssetDefinitionAliasV1": {
+    "Struct": [
+      {
+        "name": "canonical_name",
+        "type": "AssetDefinitionAlias"
+      },
+      {
+        "name": "dataspace_id",
+        "type": "DataSpaceId"
+      },
+      {
+        "name": "asset_definition_id",
+        "type": "AssetDefinitionId"
+      }
+    ]
+  },
+  "String": "String",
+  "TriggerId": {
+    "Struct": [
+      {
+        "name": "name",
+        "type": "Name"
+      }
+    ]
+  },
+  "u64": {
+    "Int": "FixedWidth"
+  },
+  "u8": {
+    "Int": "FixedWidth"
+  }
+}

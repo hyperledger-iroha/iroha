@@ -90,6 +90,9 @@ fn decoder_refusal(record: bool) {
     let pool = AllocationBudget::new(
         iroha_config::parameters::defaults::pipeline::IVM_EXECUTION_MAX_BYTES,
     );
+    // Both measurements must reuse the same release catalog. Its first
+    // construction decodes definitions that later World constructors share.
+    crate::runtime::release_catalog().expect("release catalog");
     // The retained default parameter graph is decoded before Kaigi metadata.
     // Admit that same constructor prefix, then refuse the original Kaigi decode.
     let prefix_measurement = norito::core::DecodeBudgetContext::new(limits(usize::MAX));
@@ -120,7 +123,7 @@ fn decoder_refusal(record: bool) {
     let demand = usize::try_from(measurement.consumed_allocated_bytes()).unwrap();
     assert!(
         demand > prefix_demand,
-        "Kaigi decoding must add original demand"
+        "Kaigi decoding must add original demand ({demand} vs prefix {prefix_demand})"
     );
     drop(measured);
     reclaim(&pool, 0);

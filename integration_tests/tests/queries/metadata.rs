@@ -1,7 +1,7 @@
-//! Account collection metadata, exact account reads and missing-key predicates.
+//! Account metadata, exact account reads and compound server-side predicates.
 use integration_tests::sandbox;
 use iroha::{
-    collections::{Collection, ListQuery, field},
+    collections::{Collection, FilterExpr, ListQuery, field},
     data_model::prelude::*,
 };
 use iroha_executor_data_model::permission::account::CanRegisterAccount;
@@ -148,19 +148,38 @@ fn find_accounts_with_asset() {
             .query_single(FindAccountById::new(BOB_ID.clone()))?;
         assert_eq!(bob.id(), &*BOB_ID);
         assert_eq!(bob.metadata().get(&another_key), Some(&"value".into()));
-        // The server evaluates the missing-key predicate across the complete
-        // account collection: Alice must not match, while Bob must match once.
-        let accounts = test_client
-            .list(
+        // Send the complete predicate to Torii in the signed request. One row per
+        // page exercises cursor continuation for the union. Sorting retains any
+        // duplicates, which would be hidden by collecting into a set.
+        let matching_ids = |filter: FilterExpr| -> eyre::Result<Vec<AccountId>> {
+            let mut ids = Vec::new();
+            for row in test_client.list(
                 Collection::Accounts,
-                ListQuery::new()
-                    .limit(64)
-                    .filter(field("metadata.another_key").eq("value")),
-            )
-            .map(|row| norito::json::from_value::<AccountMetadata>(row?).map_err(Into::into))
-            .collect::<eyre::Result<Vec<_>>>()?;
-        assert_eq!(accounts.len(), 1);
-        assert_eq!(accounts[0].id, *BOB_ID);
+                ListQuery::new().limit(1).filter(filter),
+            ) {
+                ids.push(norito::json::from_value::<AccountMetadata>(row?)?.id);
+            }
+            ids.sort();
+            Ok(ids)
+        };
+        let primary = field("metadata.key");
+        let secondary = field("metadata.another_key");
+        assert_eq!(matching_ids(secondary.eq("value"))?, [BOB_ID.clone()]);
+        assert_eq!(
+            matching_ids(primary.eq("value") & secondary.is_null())?,
+            [ALICE_ID.clone()]
+        );
+        assert!(matching_ids(primary.eq("value") & secondary.eq("value"))?.is_empty());
+        let mut both = [ALICE_ID.clone(), BOB_ID.clone()];
+        both.sort();
+        assert_eq!(
+            matching_ids(primary.eq("value") | secondary.eq("value"))?,
+            both
+        );
+        assert_eq!(
+            matching_ids((primary.eq("value") | secondary.eq("value")) & secondary.exists())?,
+            [BOB_ID.clone()]
+        );
         Ok(())
     })();
     let _ = sandbox::handle_result(result, stringify!(find_accounts_with_asset_metadata)).unwrap();

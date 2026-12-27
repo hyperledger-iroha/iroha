@@ -1,5 +1,7 @@
 [package]
 name = "iroha_logger"
+description = "Logging and tracing for Iroha"
+repository.workspace = true
 
 edition.workspace = true
 version.workspace = true

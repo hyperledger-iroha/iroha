@@ -199,10 +199,11 @@ fn metered_charge(
             Err(TransactionRejectionReason::Validation(ValidationFail::IvmFault(fault)))
                 if fault.kind == IvmFaultKindV1::OutOfGas
         ));
-        let charged = result.nexus_fee_receipt().unwrap().schedule.gas_used;
+        // One unit cannot pay the first opcode. The only gas in this block
+        // must be the first-use controller retained by fee settlement.
         let record = alice_controller_record_gas(before);
-        assert!(charged > gas_limit);
-        assert!(charged.checked_sub(record).unwrap() <= gas_limit);
+        assert!(record > gas_limit);
+        assert_eq!(block_gas, record);
     }
     Quantity::from(1 + block_gas)
 }
@@ -259,6 +260,8 @@ fn settle(selector: &str, sponsor_revision: Option<u64>, gas_limit: u64, expecte
         assert_eq!(actual.payer, None);
         assert_eq!(actual.charge, Quantity::zero());
         assert_eq!(actual.unused_limit, maximum);
+        assert_eq!(block.gas_used_in_block, 0);
+        assert!(block.world.account_controller(&ALICE_ID).is_none());
     } else {
         let payer = if sponsor_revision.is_some() {
             before

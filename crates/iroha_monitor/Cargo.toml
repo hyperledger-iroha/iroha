@@ -1,5 +1,7 @@
 [package]
 name = "iroha_monitor"
+description = "Terminal monitor for Iroha network metrics"
+repository.workspace = true
 autotests = false
 edition.workspace = true
 version.workspace = true

@@ -56,6 +56,50 @@ pub(super) struct OtherDomains {
 pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
     OtherDomains {
         usage: Use::Name,
+        reason: "Runtime module names for nomination weighting, the second TON testnet verifier, Inrou advertisement retention and commission-only staking terms.",
+        literals: &[
+            r"iroha.npos.election.v1",
+            r"iroha.sccp.light_client.ton-testnet.v2",
+            r"iroha.soracloud.inrou_watermarks.v1",
+            r"iroha.staking.commission.v1",
+        ],
+    },
+    OtherDomains {
+        usage: Use::Name,
+        reason: "The governed layout candidate names its migration implementation, module and successor trigger projection. The implementation closure binds the source and destination definition IDs.",
+        literals: &[
+            r"compact-v1-root-bound-copy-mirror-drain",
+            r"iroha.runtime.governed_layouts.v1",
+            r"iroha:state:trigger-data-action:expanded-network:v1",
+        ],
+    },
+    OtherDomains {
+        usage: Use::Name,
+        reason: "Successor instruction wire IDs for the governed layout candidate's settlement, trigger, SCCP and SoraCloud interfaces.",
+        literals: &[
+            r"iroha.private_settlement.certified.finalize_atomic_private_settlement.v1",
+            r"iroha.private_settlement.certified.register_atomic_private_settlement_prepare.v1",
+            r"iroha.register.scoped_filters.v1",
+            r"iroha.sccp.expanded.advance_sccp_light_client.v1",
+            r"iroha.sccp.expanded.create_parliament_governance_attempt.v1",
+            r"iroha.sccp.expanded.endorse_sccp_fast_pause.v1",
+            r"iroha.sccp.expanded.propose_sccp_route_governance.v1",
+            r"iroha.sccp.expanded.prove_sccp_forged_mint.v1",
+            r"iroha.sccp.expanded.record_sccp_message.v1",
+            r"iroha.sccp.expanded.register_smart_contract_code.v1",
+            r"iroha.sccp.expanded.report_sccp_light_client_equivocation.v1",
+            r"iroha.sccp.expanded.settle_sccp.v1",
+            r"iroha.sccp.expanded.submit_sccp_inbound_message.v1",
+            r"iroha.sccp.expanded.submit_sccp_outbound_void.v1",
+            r"iroha.soracloud.observed.advance_soracloud_rollout.v1",
+            r"iroha.soracloud.observed.clear_soracloud_inrou_replica_runtime_state.v1",
+            r"iroha.soracloud.observed.rollback_soracloud_service.v1",
+            r"iroha.soracloud.observed.set_soracloud_inrou_replica_runtime_state.v1",
+            r"iroha.soracloud.observed.withdraw_soracloud_inrou_host.v1",
+        ],
+    },
+    OtherDomains {
+        usage: Use::Name,
         reason: "Canonical codec name for a definition-owned carrier table and the immutable names of its selected kernel, host, commitment profile and catalog services.",
         literals: &[
             r"carrier:compact-v1:",
@@ -758,6 +802,16 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
         usage: Use::Record,
         reason: "Signing context for the Taira chain identifier and one canonical monetary migration plan carrying independently computed source and target roots.",
         literals: &[r"iroha:taira:monetary-migration:attest:v1\0"],
+    },
+    OtherDomains {
+        usage: Use::Record,
+        reason: "Binds the immutable sender, payload, execution position and block anchor of Taira's one migrated outbound SCCP transfer. Its current status is checked separately.",
+        literals: &[r"iroha:taira:outbound-owner:v1\0"],
+    },
+    OtherDomains {
+        usage: Use::Record,
+        reason: "Signing preimage of one proposed Taira runtime migration certificate. The source snapshot and successor certifications require separate verification.",
+        literals: &[r"iroha:taira:runtime-migration-authorization:v1\0"],
     },
     OtherDomains {
         usage: Use::Name,

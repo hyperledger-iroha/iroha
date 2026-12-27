@@ -1,5 +1,8 @@
 [package]
 name = "xtask"
+description = "Development and release tasks for the Iroha workspace"
+license.workspace = true
+repository.workspace = true
 autobins = false
 autotests = false
 version = "0.1.0"

@@ -1,5 +1,7 @@
 [package]
 name = "iroha_genesis"
+description = "Genesis block construction and validation for Iroha"
+repository.workspace = true
 autobins = false
 
 edition.workspace = true

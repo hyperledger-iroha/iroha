@@ -1,5 +1,7 @@
 [package]
 name = "zk_ace_prover"
+description = "Transaction construction for the experimental ZK-ACE prover"
+repository.workspace = true
 edition.workspace = true
 version.workspace = true
 authors.workspace = true

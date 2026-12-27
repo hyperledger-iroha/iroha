@@ -1,4 +1,6 @@
 [package]
+# Cargo creates these files when packaging a crate.
+exclude = ["/Cargo.toml.orig", "/.cargo_vcs_info.json"]
 edition = "2021"
 name = "concread"
 version = "0.5.10"

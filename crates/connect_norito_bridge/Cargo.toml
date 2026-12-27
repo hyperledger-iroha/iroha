@@ -1,5 +1,8 @@
 [package]
 name = "connect_norito_bridge"
+description = "Native Norito and Connect bindings for Iroha mobile SDKs"
+license.workspace = true
+repository.workspace = true
 autobins = false
 version.workspace = true
 edition = "2024"

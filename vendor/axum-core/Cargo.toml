@@ -10,6 +10,8 @@
 # See Cargo.toml.orig for the original contents.
 
 [package]
+# Cargo creates these files when packaging a crate.
+exclude = ["/Cargo.toml.orig", "/.cargo_vcs_info.json"]
 edition = "2021"
 rust-version = "1.78"
 name = "axum-core"

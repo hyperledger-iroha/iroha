@@ -1,5 +1,6 @@
 [package]
 name = "iroha_payment"
+repository.workspace = true
 version.workspace = true
 edition.workspace = true
 authors.workspace = true

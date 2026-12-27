@@ -1,5 +1,7 @@
 [package]
 name = "iroha_futures"
+description = "Asynchronous utilities and instrumentation for Iroha"
+repository.workspace = true
 
 edition.workspace = true
 version.workspace = true

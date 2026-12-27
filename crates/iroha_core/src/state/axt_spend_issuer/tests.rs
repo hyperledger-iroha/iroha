@@ -76,6 +76,11 @@ fn fixture() -> Fixture {
     )
     .build(&issuer_account);
     let mut world = World::with([], [account], [definition]);
+    world
+        .set_parameter_for_testing(crate::sumeragi::lanes::routing::test_support::metadata(
+            iroha_data_model::block::consensus::SumeragiRootScope::Global,
+        ))
+        .expect("commit the issuer's global artifact scope");
     world.record_account_controllers_for_tests([AccountController::single(
         issuer.public_key().clone(),
     )]);

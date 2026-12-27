@@ -1,5 +1,7 @@
 [package]
 name = "iroha_swarm"
+description = "Docker Compose configuration generator for Iroha"
+repository.workspace = true
 
 edition.workspace = true
 version.workspace = true

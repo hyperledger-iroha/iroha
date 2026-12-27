@@ -1,5 +1,7 @@
 [package]
 name = "norito"
+description = "Deterministic binary and JSON serialization for Iroha"
+repository.workspace = true
 autobins = false
 autotests = false
 edition.workspace = true

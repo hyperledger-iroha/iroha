@@ -54,9 +54,10 @@ fn with_asset_snapshot<T>(
 
 #[test]
 fn snapshot_visit_moves_the_response_once_and_releases_before_retry() {
-    let (chain, _) = asset_chain();
-    // Keep unrelated generation retirement out of the exact refund assertions.
+    // Pin before the fixture commits retire generations. A later pin cannot
+    // prevent an already retired generation from refunding the measured pool.
     let _epoch = crossbeam_epoch::pin();
+    let (chain, _) = asset_chain();
     let state = chain.state();
     let tip = chain.committed(chain.height());
     let execution = state.ivm_execution_budget();
@@ -625,8 +626,8 @@ fn asset_chain_founded_with(
 
 #[test]
 fn snapshot_separates_original_world_pool_from_request_and_response_capacity() {
-    let (chain, asset) = asset_chain();
     let _epoch = crossbeam_epoch::pin();
+    let (chain, asset) = asset_chain();
     let state = chain.state();
     let tip = chain.committed(chain.height());
     let execution = state.ivm_execution_budget();
@@ -696,9 +697,9 @@ fn snapshot_preserves_original_world_capacity_release_and_exact_retry() {
     use mv::storage::AdmittedStorageError;
     use std::task::{Context, Waker};
 
-    let (chain, asset) = asset_chain();
     // Keep EBR retirement from changing the actual occupied source during this probe.
     let _epoch = crossbeam_epoch::pin();
+    let (chain, asset) = asset_chain();
     let state = chain.state();
     let tip = chain.committed(chain.height());
     let expected_root = state.verify_world_state_accumulator().unwrap();

@@ -63,6 +63,13 @@ sourceSets.test {
     java.srcDir("src/sorafsJavaTest/java")
 }
 
+// Kotlin and Java manifest consumers also read the shared shape and nominal error vectors.
+val contractInputs = files(
+    rootProject.layout.projectDirectory.dir("../fixtures/kotodama").asFileTree.matching { include("*.json") },
+    rootProject.layout.projectDirectory.file("../fixtures/zk/signed_attachments_v1/vectors.json"),
+    rootProject.layout.projectDirectory.file("../crates/iroha_data_model/src/isi/registry/wire_ids.rs"),
+)
+
 // Java consumers are compiled against JDK 8 APIs, just like the Kotlin API.
 tasks.withType<JavaCompile>().configureEach {
     options.release.set(8)
@@ -142,11 +149,7 @@ tasks.test {
     inputs.file(rootProject.layout.projectDirectory.dir("..").file("fixtures/soracloud/identifier_owner_execute_v1.json"))
     inputs.file(rootProject.layout.projectDirectory.dir("..").file("fixtures/soracloud/identifier_receipt_vectors_v1.json"))
     inputs.dir(rootProject.layout.projectDirectory.dir("..").dir("fixtures/petal"))
-    inputs.file(
-        rootProject.layout.projectDirectory
-            .dir("..")
-            .file("fixtures/kotodama/entrypoint_argument_record_v1.json"),
-    )
+    inputs.files(contractInputs).withPropertyName("contractInputs")
     inputs.file(rootProject.layout.projectDirectory.dir("..").file("fixtures/zk/verifying_key_record_v1.json"))
     inputs.file(
         rootProject.layout.projectDirectory
@@ -199,6 +202,52 @@ tasks.test {
     inputs.files(hostNativeDir.resolve(System.mapLibraryName("connect_norito_bridge")))
         .withPropertyName("hostNativeBridge")
     systemProperty("java.library.path", hostNativeDir.absolutePath)
+}
+
+// Exercise the installed local Maven artifact without the project's production class directories.
+// Publishing is a separate, explicit step. A pre-existing unrelated JAR cannot qualify.
+tasks.register<Test>("verifyKotodamaJar") {
+    group = "verification"
+    description = "Run the Kotlin and Java Kotodama contract consumers against the installed core-jvm JAR."
+    mustRunAfter("publishReleasePublicationToMobileSdkRepository")
+    val sdkVersion = project.version.toString()
+    val installed = mobileSdkRepoDir.map {
+        File(it, "org/hyperledger/iroha/sdk/core-jvm/$sdkVersion/core-jvm-$sdkVersion.jar")
+    }
+    val built = tasks.jar.flatMap { it.archiveFile }
+    val tests = sourceSets.test.get()
+    val ordinary = tasks.test.get()
+    val consumers = listOf(
+        "KotodamaCallTableTest",
+        "ContractManifestTest",
+        "ContractManifestJavaConsumerTest",
+        "HttpClientTransportTest.contractCallBoundaryConsumesSharedRustArgumentRecordFixture",
+        "HttpClientTransportTest.contractCallPreservesUnitAndNestedOptionTags",
+    )
+    inputs.file(installed)
+    inputs.file(built)
+    inputs.files(contractInputs)
+    testClassesDirs = tests.output.classesDirs
+    classpath = files(installed) + tests.output + configurations.testRuntimeClasspath.get()
+    systemProperty("java.library.path", ordinary.systemProperties.getValue("java.library.path"))
+    enableAssertions = true
+    useJUnitPlatform()
+    filter {
+        consumers.forEach { includeTestsMatching("org.hyperledger.iroha.sdk.client.$it") }
+        includeTestsMatching("org.hyperledger.iroha.sdk.tx.SignedAttachmentVectorsTest")
+        isFailOnNoMatchingTests = true
+    }
+    outputs.upToDateWhen { false }
+    outputs.doNotCacheIf("Run the installed JVM consumers on this host") { true }
+    doFirst {
+        check(installed.get().readBytes().contentEquals(built.get().asFile.readBytes())) {
+            "Installed core-jvm JAR differs from this build"
+        }
+        // Regression guard against a green cached ordinary test after a shared vector changes.
+        check(ordinary.inputs.files.files.containsAll(contractInputs.files)) {
+            "The ordinary JVM tests must track the shared contract fixtures and Rust wire IDs"
+        }
+    }
 }
 
 // Ordinary native parity may use CPU fallback. It cannot satisfy device evidence.

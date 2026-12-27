@@ -1,5 +1,8 @@
 [package]
 name = "fastpq_prover"
+description = "FASTPQ proof generation and verification for Iroha"
+license.workspace = true
+repository.workspace = true
 autobins = false
 autotests = false
 version.workspace = true

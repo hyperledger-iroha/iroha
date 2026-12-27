@@ -1,5 +1,7 @@
 [package]
 name = "norito_derive"
+description = "Serialization derive macros for Norito"
+repository.workspace = true
 autotests = false
 edition.workspace = true
 version.workspace = true

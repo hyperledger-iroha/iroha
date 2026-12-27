@@ -64,7 +64,10 @@ It cannot attest arbitrary durable state, predict inclusion or establish finalit
 a contract, seed the existing deployment and funds, sign the invocation and seal actual
 Network output. They compare a per-gas charge to the single-input block's own gas
 counter on success, a second transfer failing after the first, and exhaustion of
-a one-unit VM limit. They cover a receiver paying fees, a sponsored success and
+a one-unit VM limit. When that limit cannot pay for the first opcode, the
+charged rejection counts exactly the retained first-use controller record.
+An uncharged admission refusal leaves both the record and its gas absent.
+The tests cover a receiver paying fees, a sponsored success and
 rejection, a stale revision and mismatched evidence.
 Run `cargo test -p iroha_core --lib -- kotodama_settlement` with the repository toolchain.
 

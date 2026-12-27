@@ -1,5 +1,7 @@
 [package]
 name = "iroha_sccp"
+description = "SORA Cross-Chain Protocol primitives for Iroha"
+repository.workspace = true
 edition.workspace = true
 version.workspace = true
 authors.workspace = true

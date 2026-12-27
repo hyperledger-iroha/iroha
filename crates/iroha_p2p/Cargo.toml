@@ -1,5 +1,7 @@
 [package]
 name = "iroha_p2p"
+description = "Peer connections and message transport for Iroha nodes"
+repository.workspace = true
 autotests = false
 
 edition.workspace = true

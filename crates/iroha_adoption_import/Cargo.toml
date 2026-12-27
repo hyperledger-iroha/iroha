@@ -1,5 +1,6 @@
 [package]
 name = "iroha_adoption_import"
+repository.workspace = true
 autobins = false
 description = "Offline adoption tools for Minamoto claims and Taira history and snapshot verification. Delete each import after adoption."
 publish = false

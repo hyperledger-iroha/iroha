@@ -1,5 +1,6 @@
 [package]
 name = "iroha_claim_issuer"
+repository.workspace = true
 description = "Minamoto XOR claim issuance from an approved frozen inventory and certified ledger history"
 publish = false
 

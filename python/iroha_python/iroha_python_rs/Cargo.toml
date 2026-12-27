@@ -1,5 +1,8 @@
 [package]
 name = "iroha_python_rs"
+description = "Native bindings for the Iroha Python SDK"
+license.workspace = true
+repository.workspace = true
 version = "0.0.1"
 edition = "2024"
 

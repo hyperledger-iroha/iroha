@@ -2854,6 +2854,7 @@ async fn prepare_dynamic_counter_call(
     address: &ContractAddress,
     entrypoint: &str,
     delta: i64,
+    creation_time_ms: u64,
 ) -> Result<iroha::client::PreparedTransactionPayload> {
     use base64::Engine as _;
 
@@ -2869,7 +2870,7 @@ async fn prepare_dynamic_counter_call(
             entrypoint,
             Some(&payload),
             None,
-            None,
+            Some(creation_time_ms),
             None,
             &FeePaymentIntent::authority(Vec::new(), NonZeroU64::new(100_000)),
             &intent,
@@ -2893,6 +2894,12 @@ async fn prepare_dynamic_counter_call(
 
 #[tokio::test]
 async fn dynamic_and_helper_hidden_contract_writes_serialize_on_four_peers() -> Result<()> {
+    use futures_util::future::{join_all, try_join_all};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    // Allow the two signed calls to reach all proposers before their common
+    // creation floor. This parameter belongs to this fixture's signed genesis.
+    const DRIFT_MS: u64 = 10_000;
     let register_permission: Permission = CanManageSmartContractCode.into();
     let alice_enact_permission: Permission = CanEnactGovernance.into();
     let bob_enact_permission: Permission = CanEnactGovernance.into();
@@ -2900,6 +2907,9 @@ async fn dynamic_and_helper_hidden_contract_writes_serialize_on_four_peers() -> 
         .with_peers(4)
         .with_auto_populated_trusted_peers()
         .with_block_cadence(Duration::from_secs(4))
+        .with_genesis_instruction(SetParameter::new(Parameter::Sumeragi(
+            SumeragiParameter::MaxClockDriftMs(DRIFT_MS),
+        )))
         .with_config_layer(|layer| {
             layer
                 .write(["pipeline", "parallel_overlay"], true)
@@ -2966,32 +2976,60 @@ async fn dynamic_and_helper_hidden_contract_writes_serialize_on_four_peers() -> 
     for peer in network.peers() {
         wait_for_contract_applied_height(peer, deploy_height, network.sync_timeout()).await?;
     }
-    // Prepare at separate peers, then send both independently signed transactions
-    // together so network round trips for the quotes cannot split the writes.
+    // A transport batch alone cannot guarantee joint proposal eligibility.
+    // Probe capabilities first, then request both verified drafts for the
+    // same future instant (Sumeragi CT3) and deliver the pair to every voter.
+    let voters: Vec<_> = network
+        .validators()
+        .iter()
+        .map(|peer| peer.client())
+        .collect();
+    assert_eq!(voters.len(), 4);
+    try_join_all(
+        voters
+            .iter()
+            .map(|voter| voter.client().refresh_capabilities()),
+    )
+    .await?;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH)?;
+    let due = u64::try_from(now.as_millis())?
+        .checked_add(DRIFT_MS * 3 / 4)
+        .ok_or_else(|| eyre!("dynamic counter creation time overflow"))?;
     let (alice, bob) = tokio::try_join!(
         prepare_dynamic_counter_call(
             &alice_client,
             &artifact,
             &contract_address,
             "bump_direct",
-            3
+            3,
+            due
         ),
         prepare_dynamic_counter_call(
             &bob_client,
             &artifact,
             &contract_address,
             "bump_via_helper",
-            5
+            5,
+            due
         ),
     )?;
     let hashes = [alice.hash(), bob.hash()];
-    let admitted = alice_client
-        .account_client()
-        .submit_prepared_transaction_payload_batch(&[alice, bob])
-        .await?;
-    assert_eq!(
-        admitted, hashes,
-        "batch changed signed transaction identities"
+    let pair = [alice, bob];
+    let replies = join_all(voters.iter().map(|voter| {
+        voter
+            .account_client()
+            .submit_prepared_transaction_payload_batch(&pair)
+    }))
+    .await;
+    for (index, reply) in replies.into_iter().enumerate() {
+        assert_eq!(
+            reply?, hashes,
+            "validator {index} changed transaction identities"
+        );
+    }
+    eyre::ensure!(
+        SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() < u128::from(due),
+        "joint admission did not finish before the signed creation floor"
     );
     let (alice_block_height, bob_block_height) = tokio::try_join!(
         wait_for_tx_applied(
@@ -3012,6 +3050,10 @@ async fn dynamic_and_helper_hidden_contract_writes_serialize_on_four_peers() -> 
         "concurrent conflicting calls must be observed in the same committed block"
     );
     network.ensure_blocks(alice_block_height).await?;
+    for hash in hashes {
+        verify_contract_finality_everywhere(&network, alice_block_height, Some(hash.into()))
+            .await?;
+    }
     let mut peer_values = Vec::with_capacity(network.peers().len());
     for peer in network.peers() {
         // Read each counter once after that peer has applied the shared block.

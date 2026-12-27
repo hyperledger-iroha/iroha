@@ -8,6 +8,8 @@ use iroha_config::parameters::{
     defaults,
 };
 use iroha_core::{
+    executor::Executor,
+    oracle::ObservationWindowKey,
     smartcontracts::Execute as _,
     smartcontracts::{ValidQuery, ValidSingularQuery},
     state::{State, StateBlock, StateTransaction, World, WorldReadOnly},
@@ -546,6 +548,118 @@ fn oracle_register_requires_typed_permission_and_accepts_role_permission() {
     sb.commit_world_overlay_for_testing()
         .expect("commit role-authorized registration");
     assert!(state.view().world().oracle_feeds().get(&feed_id).is_some());
+}
+fn initial_oracle_state(registrar: &AccountId, provider: &AccountId) -> State {
+    let domain =
+        Domain::new(DomainId::try_new("validators", "universal").expect("domain")).build(registrar);
+    let accounts = [registrar, provider].map(|id| Account::new(id.clone()).build(id));
+    let mut world = World::with([domain], accounts, []);
+    grant_permission(
+        &mut world,
+        registrar,
+        oracle_permission::CanRegisterOracleFeed,
+    );
+    let mut state = oracle_state(world);
+    state.set_oracle(oracle_config());
+    state
+}
+fn assert_oracle_handler_rejection(result: Result<(), ValidationFail>, expected: &str) {
+    let error = result.expect_err("oracle handler should reject");
+    let ValidationFail::InstructionFailed(error) = error else {
+        panic!("instruction did not reach the oracle handler: {error:?}");
+    };
+    assert_rejects_with(Err(error), expected);
+}
+#[test]
+fn initial_executor_requires_the_feed_registration_permission() {
+    let (registrar, _) = iroha_test_samples::gen_account_in("validators");
+    let (provider, _) = iroha_test_samples::gen_account_in("validators");
+    let state = initial_oracle_state(&registrar, &provider);
+    let mut sb = state.block(header(&state, 1));
+    let mut stx = invocation(&mut sb);
+    let feed_id: FeedId = "initial_oracle".parse().expect("feed id");
+    let registration = RegisterOracleFeed {
+        feed: feed_config(feed_id.clone(), vec![provider.clone()]),
+    }
+    .into();
+    assert_oracle_handler_rejection(
+        Executor::Initial.execute_instruction(&mut stx, &provider, &registration),
+        "does not have `CanRegisterOracleFeed`",
+    );
+    assert!(stx.world().oracle_feeds().get(&feed_id).is_none());
+    Executor::Initial
+        .execute_instruction(&mut stx, &registrar, &registration)
+        .expect("the registration permission alone authorizes registration");
+    assert!(stx.world().oracle_feeds().get(&feed_id).is_some());
+}
+#[test]
+fn initial_executor_checks_oracle_providers_and_rejects_aggregation() {
+    let (registrar, registrar_signer) = iroha_test_samples::gen_account_in("validators");
+    let (provider, signer) = iroha_test_samples::gen_account_in("validators");
+    let state = initial_oracle_state(&registrar, &provider);
+    let mut sb = state.block(header(&state, 1));
+    let mut stx = invocation(&mut sb);
+    let feed_id: FeedId = "initial_oracle".parse().expect("feed id");
+    let registration = RegisterOracleFeed {
+        feed: feed_config(feed_id.clone(), vec![provider.clone()]),
+    }
+    .into();
+    Executor::Initial
+        .execute_instruction(&mut stx, &registrar, &registration)
+        .expect("register feed");
+    let request = Hash::new(b"initial-oracle");
+    let valid = observation(provider.clone(), &signer, &feed_id, 1, request, 42);
+    let outsider = observation(
+        registrar.clone(),
+        &registrar_signer,
+        &feed_id,
+        1,
+        request,
+        42,
+    );
+    let mut tampered = valid.clone();
+    tampered.body.outcome = ObservationOutcome::Value(ObservationValue::new(43, 5));
+    for (authority, observation, expected) in [
+        (&registrar, valid.clone(), "is not the observation provider"),
+        (&registrar, outsider, "is not part of feed"),
+        (&provider, tampered, "invalid observation signature"),
+    ] {
+        let submit = SubmitOracleObservation { observation }.into();
+        assert_oracle_handler_rejection(
+            Executor::Initial.execute_instruction(&mut stx, authority, &submit),
+            expected,
+        );
+    }
+    let key = ObservationWindowKey::new(feed_id.clone(), FeedConfigVersion(1), 1, request);
+    assert!(stx.world().oracle_observations().get(&key).is_none());
+    let submit = SubmitOracleObservation {
+        observation: valid.clone(),
+    }
+    .into();
+    Executor::Initial
+        .execute_instruction(&mut stx, &provider, &submit)
+        .expect("a signed observation from the listed provider needs no operator permissions");
+    let aggregate = AggregateOracleFeed {
+        feed_id,
+        slot: 1,
+        request_hash: request,
+        evidence_hashes: Vec::new(),
+    }
+    .into();
+    let error = Executor::Initial
+        .execute_instruction(&mut stx, &provider, &aggregate)
+        .expect_err("aggregation is not an admitted feed input");
+    assert!(
+        matches!(&error, ValidationFail::NotPermitted(reason)
+            if reason.contains("does not admit unclassified native instruction")),
+        "{error:?}"
+    );
+    let window = stx
+        .world()
+        .oracle_observations()
+        .get(&key)
+        .expect("buffered observation");
+    assert_eq!(window.observations.get(&provider), Some(&valid));
 }
 #[test]
 fn oracle_instruction_box_dispatch_covers_operator_surface() {

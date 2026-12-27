@@ -7298,7 +7298,7 @@ mod executor {
                     let instruction = read_cli_file_bounded(&args.path, "executor IVM bytecode")
                         .map(IvmBytecode::from_compiled)
                         .map(Executor::new)
-                        .map(iroha::data_model::isi::Upgrade::new)
+                        .map(iroha::data_model::isi::Upgrade::executor)
                         .wrap_err("Failed to read IVM bytecode from the file")?;
                     context.finish_unconfirmed([instruction])
                 }

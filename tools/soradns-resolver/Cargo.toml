@@ -1,5 +1,7 @@
 [package]
 name = "soradns-resolver"
+description = "SoraDNS resolver and proof bundle processing"
+repository.workspace = true
 autobins = false
 version = "0.1.0"
 edition = "2024"

@@ -1,5 +1,6 @@
 [package]
 name = "mochi-core"
+repository.workspace = true
 autotests = false
 version = "0.1.0"
 edition = "2024"

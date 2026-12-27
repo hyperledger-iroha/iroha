@@ -1401,6 +1401,29 @@ const ROOTS: &[Root] = &[
         ],
     },
     Root {
+        id: "taira_multisig_reservation_inventory",
+        class: RootClass::LocalBindingDigest,
+        carrier: "Core's pinned Taira checkpoint reservation inventory",
+        keyed: false,
+        scope: "the original and mapped occurrence IDs and instruction hashes of all 87 reserved multisig proposals in world.smart_contract_state",
+        construction: "domain-separated SHA-256 of each fixed-width triple in original ID order, after checking the paired rows and their canonical bytes",
+        witnesses: "none for State: the verifier checks the complete reservation namespace",
+        owner: "Taira checkpoint import and multisig snapshot restoration",
+        disposition: "kept to check the imported reservations against independent replay. The authenticated World root binds each row and the digest grants no proposal or checkpoint authority.",
+        defect: None,
+        domains: &[r"iroha:taira:multisig-reservations:v1\0"],
+        evidence: &[
+            (
+                "crates/iroha_core/src/smartcontracts/isi/multisig/reservations.rs",
+                "fn verify_inventory<'a>(",
+            ),
+            (
+                "crates/iroha_core/src/smartcontracts/isi/multisig/reservations.rs",
+                "pub(crate) fn validate_reservation_history(",
+            ),
+        ],
+    },
+    Root {
         id: "runtime_checkpoint_transfer_inventory",
         class: RootClass::LocalBindingDigest,
         carrier: "the checkpoint transport package descriptor and pinned artifact/range requests",
@@ -2097,7 +2120,7 @@ const CONSTRUCTION_USES: &[ConstructionUse] = &[
     },
     ConstructionUse {
         path: "crates/iroha_data_model/src/block/mod.rs",
-        uses: &[("MerkleTree", 3)],
+        uses: &[("MerkleTree", 4)],
         owner: UseOwner::Other(
             Use::BlockContent,
             "Merkle trees of a block's transaction entrypoints and results: block content bound by the header and by R's input and output commitments",
@@ -2117,6 +2140,14 @@ const CONSTRUCTION_USES: &[ConstructionUse] = &[
         owner: UseOwner::Other(
             Use::BlockContent,
             "Builds the block's execution output tree in row order and checks it against serial construction",
+        ),
+    },
+    ConstructionUse {
+        path: "crates/iroha_data_model/src/block/output_staging.rs",
+        uses: &[("MerkleTree", 1)],
+        owner: UseOwner::Other(
+            Use::BlockContent,
+            "Borrows the execution output tree from BlockResult when encoding staged rows in the signed block",
         ),
     },
     ConstructionUse {
@@ -11073,7 +11104,13 @@ fn runtime_checkpoint_and_retirement_domains_keep_exact_owners() {
                 r"iroha/game-reserved-transfer/v1",
                 r"iroha:runtime:native-game-capture:v1:source-intent-destination-reservation-export-import-ack-preexport-certified-cancel",
                 r"iroha:runtime:retirement:v1:published-history-code-needed-highwater-permanent-exclusion-effective-floor-empty-live-closure-retained-readers",
+                r"iroha:taira:outbound-owner:v1\0",
+                r"iroha:taira:runtime-migration-authorization:v1\0",
             ],
+        ),
+        (
+            DomainOwner::Root("taira_multisig_reservation_inventory"),
+            &[r"iroha:taira:multisig-reservations:v1\0"],
         ),
         (
             DomainOwner::Root("runtime_checkpoint_transfer_inventory"),

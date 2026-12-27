@@ -1,5 +1,7 @@
 [package]
 name = "iroha_test_network"
+description = "Local Iroha peer orchestration for integration tests"
+repository.workspace = true
 
 edition.workspace = true
 version.workspace = true

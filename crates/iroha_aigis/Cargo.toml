@@ -1,5 +1,6 @@
 [package]
 name = "iroha_aigis"
+repository.workspace = true
 description = "Portable Aigis-Sig2 signatures with PQMagic's SM3 transcript"
 edition.workspace = true
 version.workspace = true

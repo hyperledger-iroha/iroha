@@ -1,5 +1,8 @@
 [package]
 name = "kotlin-fixture-gen"
+description = "Norito fixture generator for Kotlin SDK tests"
+license.workspace = true
+repository.workspace = true
 autobins = false
 version = "0.1.0"
 edition = "2024"

@@ -1,5 +1,6 @@
 [package]
 name = "mochi-integration"
+repository.workspace = true
 autobins = false
 autotests = false
 version = "0.1.0"

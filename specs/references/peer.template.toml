@@ -1,34 +1,41 @@
-## For the full reference, see the configuration docs under specs/references
+## Selected peer settings. The configuration reference is in specs/references/configuration.md.
+## Fill empty assignments with deployment values. Single-comment assignments with
+## values show defaults. Double comments give explanations and optional overrides.
 
 ## You can use another TOML file to extend from.
 ## For a single file extension:
 
-# extends = "./base.toml"
+## extends = "./base.toml"
 
 ## Or, for a chain of extensions:
 
-# extends = ["base-1.toml", "base-2.toml"]
+## extends = ["base-1.toml", "base-2.toml"]
 
 # chain =
 # public_key =
 # private_key =
-# soranet_transport_public_key = "ed0120..." # dedicated Ed25519 SoraNet transport identity; derived from the private key when omitted
-# soranet_transport_private_key = "802620..." # required matching transport private key; keep distinct from node and streaming identities
+## Use a dedicated Ed25519 identity for SoraNet transport. Its public key can
+## be derived from the private key. Keep this key pair distinct from the node
+## and streaming identities.
+# soranet_transport_public_key =
+# soranet_transport_private_key =
 # chain_discriminant = 0x02F1              # I105 prefix / chain discriminant; override for dev/test networks.
 
 telemetry_profile = "operator"  # {disabled, operator, extended, developer, full}
 
-# trusted_peers = [
-#   # Use a single validator suite across the roster. Stock requires ML-DSA-65.
-#   # Supply a matching PoP entry below for every validator.
-#   # "bls0120...@127.0.0.1:1337",
-# ]
+## trusted_peers = [
+##   # Use a single validator suite across the roster. Stock requires ML-DSA-65.
+##   # Supply a matching PoP entry below for every validator.
+##   # "bls0120...@127.0.0.1:1337",
+## ]
 
-## Proofs of possession for `trusted_peers`. Required for every validator.
-## Hex strings may be prefixed with 0x or raw hex.
-# [[trusted_peers_pop]]
-# public_key = "bls0120..."
-# pop_hex = "0x..."
+# trusted_peers_pop =
+
+## Supply one proof of possession per validator in the array above. Each
+## entry contains a public key and a proof in hex. Example table syntax follows.
+## [[trusted_peers_pop]]
+## public_key = "bls0120..."
+## pop_hex = "0x..."
 
 [genesis]
 # The manifest referenced here carries parameter families such as transaction.max_signatures,
@@ -53,11 +60,11 @@ expected_hash_file = "genesis.expected_hash"
 # transaction_gossip_period_ms = 1_000  # positive millisecond interval (zero uses 100 ms)
 # transaction_gossip_resend_ticks = 3   # resend after N gossip periods
 # transaction_gossip_size = 500 # Maximum transactions sent or accepted in one gossip batch (canonical ceiling: 512).
-# transaction_gossip_public_target_cap = 16        # public-lane fanout cap (null = broadcast)
-# transaction_gossip_restricted_target_cap = null  # restricted-lane fanout cap (null = full commit topology)
+# transaction_gossip_public_target_cap = 16        # public data space fanout cap
+## Omit transaction_gossip_restricted_target_cap to reach the full commit topology.
 # transaction_gossip_public_target_reshuffle_ms = 1_000     # public target reshuffle cadence (clamped to >= 100ms)
 # transaction_gossip_restricted_target_reshuffle_ms = 1_000 # restricted target reshuffle cadence (clamped to >= 100ms)
-# idle_timeout_ms = 300_000  # clamped to >= 100ms
+# idle_timeout_ms = "5min"  # clamped to >= 100ms
 # preauth_timeout_ms = 30_000 # total deadline for an accepted transport to authenticate; clamped to >= 100ms
 # preauth_max_connections_per_ip = 8 # concurrent accepted-but-unauthenticated transports per source IP
 # reply_writer_flush_timeout_ms = 30_000 # exact-reply base writer deadline; clamped to >= 100ms
@@ -83,7 +90,7 @@ expected_hash_file = "genesis.expected_hash"
 # consensus_ingress_rate_per_sec = 300
 # consensus_ingress_burst = 300
 # consensus_ingress_bytes_per_sec = 67_108_864
-# consensus_ingress_bytes_burst = 134_217_728
+# consensus_ingress_bytes_burst = 67_108_864 # inherits the per-second rate when omitted
 # Revision-4 Proposal (including its manifest), Vote/QC/timeout, PayloadChunk,
 # body/certificate recovery, and global threshold-beacon partial signatures use the critical policy;
 # CertifiedBodyResponse and BlockSync traffic use the bulk policy. These local
@@ -91,7 +98,7 @@ expected_hash_file = "genesis.expected_hash"
 # consensus_ingress_critical_rate_per_sec = 300
 # consensus_ingress_critical_burst = 300
 # consensus_ingress_critical_bytes_per_sec = 134_217_728
-# consensus_ingress_critical_bytes_burst = 268_435_456
+# consensus_ingress_critical_bytes_burst = 134_217_728 # inherits the critical per-second rate
 # consensus_ingress_penalty_threshold = 32
 # consensus_ingress_penalty_window_ms = 5000
 # consensus_ingress_penalty_cooldown_ms = 10000
@@ -107,28 +114,28 @@ expected_hash_file = "genesis.expected_hash"
 ## have no mutable local switches.
 [sumeragi]
 # role = "validator"
-# role = "observer" # sync-only; omit to use the validator default
+## role = "observer" # sync-only; omit to use the validator default
 ## Credential-free global beacon share signer binding.
-# global_beacon_partial_signer_provider_handle = "signer://..."
-# global_beacon_partial_signer_provider_revision = 1
-# global_beacon_partial_signer_provider_policy_digest_hex = "..."
+## global_beacon_partial_signer_provider_handle = "signer://..."
+## global_beacon_partial_signer_provider_revision = 1
+## global_beacon_partial_signer_provider_policy_digest_hex = "..."
 ## Sumeragi core local-parameter overrides (`specs/sumeragi.md` §12.4). Each key is
 ## optional: an unset value takes the §9.3 default for the committee size (the second
 ## value applies from 10 members on). The node validates the complete set at startup (§9.4).
-# view_timeout_base_ms = 2000      # 3000
-# view_timeout_max_ms = 30000
-# start_level_cap = 4
-# start_level_decay_after = 8
-# rebroadcast_interval_ms = 500    # 1000
-# status_keepalive_ms = 5000
-# build_timeout_ms = 200
-# fetch_retry_ms = 250             # 500
-# sync_batch = 64
-# sync_retry_ms = 1000
+## view_timeout_base_ms = 2000      # 3000
+## view_timeout_max_ms = 30000
+## start_level_cap = 4
+## start_level_decay_after = 8
+## rebroadcast_interval_ms = 500    # 1000
+## status_keepalive_ms = 5000
+## build_timeout_ms = 200
+## fetch_retry_ms = 250             # 500
+## sync_batch = 64
+## sync_retry_ms = 1000
 ## At least the committed max_block_bytes + FRAME_OVERHEAD (264224), and with FRAME_OVERHEAD
 ## added at most the chain frame limit: both are 17041440 at the 16 MiB payload default.
-# sync_max_bytes = 17041440
-# max_observers = 64
+## sync_max_bytes = 17041440
+## max_observers = 64
 ## Safety records and key installation log (§7.4). Records must stay outside
 ## `kura.store_dir` and out of backups; the log must be outside `records_dir`.
 ## Defaults are siblings of the Kura store directory.
@@ -146,27 +153,27 @@ expected_hash_file = "genesis.expected_hash"
 
 [torii]
 # address =
-# max_content_len = 64_000_000
-# receipt_public_key = "secp256k1..."  # optional; otherwise derives a stable domain-separated signer from the node identity
-# receipt_private_key = "802620..." # optional; must be set alongside receipt_public_key
+# max_content_len = "64MB"  # decimal megabytes
+## receipt_public_key = "secp256k1..."  # optional; otherwise derives a stable domain-separated signer from the node identity
+## receipt_private_key = "802620..." # optional; must be set alongside receipt_public_key
 # query_idle_time_ms = 10_000
 # query_store_capacity = 128
 # query_store_capacity_per_user = 128
 # ws_message_timeout_ms = 10_000
-# api_high_load_tx_threshold = 16384           # queued txs that activate high-load API policy
-# api_high_load_stream_threshold = 16384       # reject new SSE/WS stream admissions at this load
-# api_high_load_subscription_threshold = 16384 # override the subscription-WS admission threshold
+## api_high_load_tx_threshold = 16384           # queued txs that activate high-load API policy
+## api_high_load_stream_threshold = 16384       # reject new SSE/WS stream admissions at this load
+## api_high_load_subscription_threshold = 16384 # override the subscription-WS admission threshold
 
 [torii.peer_geo]
 # enabled = false
-# endpoint = "https://geo.example/api" # Required HTTPS ip-api compatible endpoint when peer geo lookups are enabled.
+## endpoint = "https://geo.example/api" # Required HTTPS ip-api compatible endpoint when peer geo lookups are enabled.
 
 [torii.operator_auth]
 # enabled = false
 # require_mtls = false
 # tokens = [] # Unique 32..=256-byte visible-ASCII x-iroha-operator-token values; required until the first credential exists.
-# rate_per_minute = 30
-# burst = 10
+# rate_per_minute = 60_000_000
+# burst = 10_000_000
 # ephemeral_state_capacity = 4096 # Each of challenges, sessions, and lockout identities; maximum 65536.
 # credential_capacity = 64 # Maximum persisted WebAuthn credentials; maximum 1024.
 # lockout_failures = 5
@@ -175,9 +182,9 @@ expected_hash_file = "genesis.expected_hash"
 
 [torii.operator_auth.webauthn]
 # enabled = true
-# rp_id = "example.com"
+## rp_id = "example.com"
 # rp_name = "Iroha Operator"
-# origins = ["https://example.com"]
+## origins = ["https://example.com"]
 # user_id = "operator"
 # user_name = "operator"
 # user_display_name = "Iroha Operator"
@@ -226,7 +233,7 @@ expected_hash_file = "genesis.expected_hash"
 
 ## Signerless anonymous ballots (Parliament) have their own queue partition. These bounds are
 ## local back-pressure only and are separate from `capacity` and `max_retained_bytes` above.
-# [queue.anonymous_ballots]
+[queue.anonymous_ballots]
 # pending_limit = 1024                 # verified ballots kept resident
 # max_retained_bytes = 335_544_320     # retained memory budget of resident ballots (320 MiB)
 # verifier_concurrency = 2             # ballot proofs verified at once
@@ -244,39 +251,40 @@ expected_hash_file = "genesis.expected_hash"
 # retry_max_attempts = 3
 # retry_tick_ms = 5
 
-[governance]
+[gov]
 # Allowed JDG attestation signature schemes.
 # jdg_signature_schemes = ["simple_threshold"] # or "bls_normal_aggregate"
 
 [snapshot]
 # mode = "read_write"
-# create_every_ms = 60_000
+# create_every_ms = "10min"
 # store_dir = "./storage/snapshot"
 
-[telemetry]
+## Uncomment the telemetry section only when supplying its WebSocket URL.
+## [telemetry]
 # `telemetry_profile = "disabled"` is the sole telemetry kill switch.
-# url =
-# min_retry_period_ms = 1_000
-# max_retry_delay_exponent = 4
+## url =
+## min_retry_period_ms = 1_000
+## max_retry_delay_exponent = 4
 
 [dev_telemetry]
 ## A path to a file with JSON logs
-# out_file = "./dev_telemetry.json"
+## out_file = "./dev_telemetry.json"
 
 [streaming]
-# Optionally override the Ed25519 identity used for streaming control-plane signatures.
-# identity_public_key = "ed0120..."
-# identity_private_key = "802620..."
+## Supply a dedicated Ed25519 identity for streaming control-plane signatures.
+# identity_public_key =
+# identity_private_key =
 #
 # Kyber HPKE support (both must be provided together, hex without 0x prefix).
-# kyber_public_key  = ""
-# kyber_secret_key  = ""
+## kyber_public_key  = ""
+## kyber_secret_key  = ""
 #
 # Directory for encrypted streaming session snapshots.
 # session_store_dir = "./storage/streaming"
 #
 # Capability mask advertised during QUIC negotiation (bit-or of supported features).
-# feature_bits = 0b11
+# feature_bits = 0
 
 [crypto]
 # Local generation defaults and implementation choices; no admission authority.
@@ -295,13 +303,13 @@ expected_hash_file = "genesis.expected_hash"
 # enable_simd = true   # Allow SIMD/NEON/AVX; set false to force scalar execution for deterministic parity runs
 # enable_cuda = true   # Use CUDA backend when compiled and available
 # enable_metal = true  # Use Metal backend on macOS when available
-# max_gpus = 2         # Optional IVM selection cap; omit for available devices, 0 opts out
+## max_gpus = 2         # Optional IVM selection cap; omit for available devices, 0 opts out
 # merkle_min_leaves_gpu = 8192  # Minimum leaves to offload Merkle leaf hashing to GPU
-# merkle_min_leaves_metal = 8192 # Optional Metal threshold; omission inherits, zero is literal
-# merkle_min_leaves_cuda = 8192  # Optional CUDA threshold; omission inherits, zero is literal
-# prefer_cpu_sha2_max_leaves_aarch64 = 32768 # Omission inherits; zero is literal
-# prefer_cpu_sha2_max_leaves_x86 = 32768 # Omission inherits; zero is literal
-# [accel.resource_limits]
+## merkle_min_leaves_metal = 8192 # Optional Metal threshold; omission inherits, zero is literal
+## merkle_min_leaves_cuda = 8192  # Optional CUDA threshold; omission inherits, zero is literal
+## prefer_cpu_sha2_max_leaves_aarch64 = 32768 # Omission inherits; zero is literal
+## prefer_cpu_sha2_max_leaves_x86 = 32768 # Omission inherits; zero is literal
+[accel.resource_limits]
 # host_bytes = 268435456
 # pinned_bytes = 268435456
 # device_bytes = 1073741824

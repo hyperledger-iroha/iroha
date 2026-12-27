@@ -1,4 +1,4 @@
-error: unexpected token; expected `default`, `env`, or `nested`
+error: [derive(ReadConfig)]: unexpected token; expected `default`, `env`, or `nested`
  --> tests/config_base_ui_fail/invalid_attrs_commas.rs:4:14
   |
 4 |     #[config(,,,)]

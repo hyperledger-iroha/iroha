@@ -1,5 +1,7 @@
 [package]
 name = "iroha_config_base"
+description = "Configuration reading, source tracking and validation for Iroha"
+repository.workspace = true
 
 edition.workspace = true
 version.workspace = true

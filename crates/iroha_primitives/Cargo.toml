@@ -1,5 +1,7 @@
 [package]
 name = "iroha_primitives"
+description = "Shared numeric, time and data primitives for Iroha"
+repository.workspace = true
 autotests = false
 
 edition.workspace = true

@@ -1,5 +1,6 @@
 [package]
 name = "iroha_kagami"     # Translates to teacher, the exemplar, the looking glass.
+repository.workspace = true
 autobins = false
 
 edition.workspace = true

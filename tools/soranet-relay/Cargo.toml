@@ -1,5 +1,8 @@
 [package]
 name = "soranet-relay"
+description = "SoraNet relay daemon and supporting tools"
+license.workspace = true
+repository.workspace = true
 autobins = false
 autotests = false
 version = "0.0.0"

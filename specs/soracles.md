@@ -199,6 +199,14 @@ guards, and report/outcome generation.
 
 ## On-Chain Operations
 
+After genesis the Initial executor admits `RegisterOracleFeed` and
+`SubmitOracleObservation`. Core requires the registration permission and
+verifies that each observation is signed by its listed provider and submitted
+under that provider's authority. Only observations matching the active
+validation-fee policy can serve as its reference prices. Other oracle
+instructions, including manual aggregation, remain closed under the Initial
+executor.
+
 Oracle management is permissioned with typed tokens under
 `iroha_executor_data_model::permission::oracle`:
 

@@ -1,5 +1,7 @@
 [package]
 name = "soranet-puzzle-service"
+description = "Puzzle issuance service for SoraNet relays"
+repository.workspace = true
 version = "0.1.0"
 edition = "2024"
 authors = ["Hyperledger Iroha Contributors"]

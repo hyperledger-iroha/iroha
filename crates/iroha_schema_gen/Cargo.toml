@@ -1,5 +1,7 @@
 [package]
 name = "iroha_schema_gen"
+description = "Iroha schema generation from registered root types"
+repository.workspace = true
 
 edition.workspace = true
 version.workspace = true

@@ -1,5 +1,7 @@
 [package]
 name = "iroha_schema"
+description = "Rust type descriptions and references for Iroha schema generation"
+repository.workspace = true
 autotests = false
 
 edition.workspace = true

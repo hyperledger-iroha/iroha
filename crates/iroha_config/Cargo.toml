@@ -1,5 +1,7 @@
 [package]
 name = "iroha_config"
+description = "Iroha node configuration and validation"
+repository.workspace = true
 autotests = false
 
 edition.workspace = true

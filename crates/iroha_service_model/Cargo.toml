@@ -1,5 +1,6 @@
 [package]
 name = "iroha_service_model"
+repository.workspace = true
 edition.workspace = true
 version.workspace = true
 authors.workspace = true
