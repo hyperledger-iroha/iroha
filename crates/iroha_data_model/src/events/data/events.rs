@@ -336,10 +336,10 @@ pub mod confidential {
     /// Prelude exports for confidential events.
     #[allow(unused_imports)]
     pub mod prelude {
-        pub use super::{
-            ConfidentialEvent, ConfidentialEventSet, ConfidentialShielded, ConfidentialTransferred,
-            ConfidentialUnshielded,
+        pub use super::model::{
+            ConfidentialShielded, ConfidentialTransferred, ConfidentialUnshielded,
         };
+        pub use super::{ConfidentialEvent, ConfidentialEventSet};
     }
 
     impl ConfidentialEventSet {
@@ -2530,8 +2530,9 @@ mod tests {
 
 #[allow(unused_imports)]
 pub mod prelude {
+    pub use super::model::{DataEvent, MetadataChanged};
     pub use super::{
-        DataEvent, HasOrigin, MetadataChanged,
+        HasOrigin,
         account::{
             AccountControllerReplaced, AccountCreated, AccountEvent, AccountEventSet,
             AccountPermissionChanged, AccountRecoveryApproved, AccountRecoveryCancelled,

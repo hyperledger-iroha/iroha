@@ -1763,15 +1763,15 @@ fn governance_matches(
 
 pub mod prelude {
     #[cfg(feature = "governance")]
-    pub use super::GovernanceEventFilter;
-    pub use super::{
-        AccountEventFilter, AssetDefinitionEventFilter, AssetEventFilter, BridgeEventFilter,
-        ConfidentialEventFilter, ConfigurationEventFilter, DataEventFilter, DomainEventFilter,
-        EscrowEventFilter, ExecutorEventFilter, NftEventFilter, OfflineNoteEventFilter,
-        OracleEventFilter, PeerEventFilter, ProofEventFilter, RoleEventFilter, RwaEventFilter,
-        SocialEventFilter, SoradnsDirectoryEventFilter, SorafsGatewayEventFilter,
+    pub use super::model::GovernanceEventFilter;
+    pub use super::model::{
+        AccountEventFilter, AssetDefinitionEventFilter, AssetEventFilter, ConfidentialEventFilter,
+        ConfigurationEventFilter, DataEventFilter, DomainEventFilter, EscrowEventFilter,
+        ExecutorEventFilter, NftEventFilter, PeerEventFilter, ProofEventFilter, RoleEventFilter,
+        RwaEventFilter, SocialEventFilter, SoradnsDirectoryEventFilter, SorafsGatewayEventFilter,
         TriggerEventFilter, VerifyingKeyEventFilter,
     };
+    pub use super::{BridgeEventFilter, OfflineNoteEventFilter, OracleEventFilter};
 }
 #[cfg(test)]
 #[cfg(feature = "transparent_api")]

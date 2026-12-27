@@ -2995,12 +2995,7 @@ pub mod error {
 /// The prelude re-exports most commonly used traits, structs and macros from this crate.
 pub mod prelude {
     pub use super::{
-        AggregateOracleFeed, Burn, BurnBox, CustomInstruction, ExecuteTrigger, Grant, GrantBox,
-        Instruction, InstructionBox, Log, Mint, MintBox, ProposeOracleChange, Register,
-        RegisterBox, RegisterOracleFeed, RemoveKeyValue, RemoveKeyValueBox, Revoke, RevokeBox,
-        RollbackOracleChange, SetKeyValue, SetKeyValueBox, SetParameter, SubmitOracleObservation,
-        Transfer, TransferAssetBatch, TransferAssetBatchEntry, TransferBox, Unregister,
-        UnregisterBox, Upgrade, VoteOracleChangeStage,
+        GrantBox, Instruction, InstructionBox, RemoveKeyValueBox, RevokeBox, SetKeyValueBox,
         account_alias_lease::{AcquireAccountAliasLease, RenewAccountAliasLease},
         account_recovery::{
             ApproveAccountRecovery, CancelAccountRecovery, ClearAccountRecoveryPolicy,
@@ -3033,10 +3028,16 @@ pub mod prelude {
             ActivateIdentifierPolicy, ClaimIdentifier, RegisterIdentifierPolicy, RevokeIdentifier,
         },
         ministry::SubmitAgendaProposal,
+        mint_burn::{Burn, BurnBox, Mint, MintBox},
         nexus::{RegisterVerifiedLaneRelay, SetLaneRelayEmergencyValidators},
+        oracle::{
+            AggregateOracleFeed, ProposeOracleChange, RegisterOracleFeed, RollbackOracleChange,
+            SubmitOracleObservation, VoteOracleChangeStage,
+        },
         ram_lfe::{
             ActivateRamLfeProgramPolicy, DeactivateRamLfeProgramPolicy, RegisterRamLfeProgramPolicy,
         },
+        register::{Register, RegisterBox, Unregister, UnregisterBox},
         repo::{RepoInstructionBox, RepoIsi, ReverseRepoIsi},
         rwa::{
             ForceTransferRwa, FreezeRwa, HoldRwa, MergeRwas, RedeemRwa, RegisterRwa, ReleaseRwa,
@@ -3074,6 +3075,11 @@ pub mod prelude {
             RevokeSpaceDirectoryManifest,
         },
         staking::{ActivatePublicLaneValidator, ExitPublicLaneValidator},
+        transfer::{Transfer, TransferAssetBatch, TransferAssetBatchEntry, TransferBox},
+        transparent::{
+            CustomInstruction, ExecuteTrigger, Grant, Log, RemoveKeyValue, Revoke, SetKeyValue,
+            SetParameter, Upgrade,
+        },
     };
 }
 
