@@ -487,11 +487,21 @@ mod tests {
     #[test]
     fn the_finality_capture_keeps_its_signed_genesis_time_and_context() {
         use iroha_data_model::{
-            block::consensus::SumeragiGenesisContextParameters,
-            sumeragi_finality::authenticated_genesis,
+            block::decode_framed_signed_block, sumeragi_finality::authenticated_genesis,
         };
+
         let fixture = selective_finality_fixture();
-        let current = NativeFinalityFixture::start_at(fixture.chain_id(), 1000);
+        let portable = NativeFinalityFixture::start_at(fixture.chain_id(), 1000);
+        // Both builders use the fee context committed by the signed portable capture.
+        let signed = decode_framed_signed_block(include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/sumeragi/native-finality/c10-mixed/signed-genesis.nrt"
+        )))
+        .unwrap();
+        let expected = authenticated_genesis(&signed)
+            .unwrap()
+            .metadata()
+            .sumeragi_context;
         let context = |fixture: &NativeFinalityFixture| {
             authenticated_genesis(fixture.genesis())
                 .unwrap()
@@ -499,15 +509,23 @@ mod tests {
                 .sumeragi_context
         };
         assert_eq!(fixture.genesis().header().creation_time_ms, 1000);
-        assert_eq!(
-            context(&current),
-            SumeragiGenesisContextParameters::recommended()
+        assert_eq!(context(&fixture), expected);
+        assert_eq!(context(&portable), expected);
+        assert_eq!(fixture.network_id(), portable.network_id());
+
+        // The extension builder starts at 1 ms. Hold time and chain label fixed
+        // so the distinct network ID checks the context change alone.
+        let original = NativeFinalityFixture::start_capture_at(fixture.chain_id(), 1);
+        let mut changed = expected;
+        changed.nexus_amx_context_hash[0] ^= 1;
+        let alternate = NativeFinalityFixture::start_with_genesis_extension(
+            fixture.chain_id(),
+            changed.nexus_amx_context_hash,
+            Vec::new(),
         );
-        assert_ne!(
-            context(&fixture).nexus_amx_context_hash,
-            context(&current).nexus_amx_context_hash
-        );
-        assert_ne!(fixture.network_id(), current.network_id());
+        assert_eq!(context(&original), expected);
+        assert_eq!(context(&alternate), changed);
+        assert_ne!(original.network_id(), alternate.network_id());
     }
 
     #[test]
