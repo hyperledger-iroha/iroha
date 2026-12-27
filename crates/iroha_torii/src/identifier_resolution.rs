@@ -184,7 +184,8 @@ impl IdentifierResolutionService {
     ) -> Result<IdentifierResolutionReceipt, IdentifierResolutionError> {
         require_supported_program_policy(program_policy)?;
         draft.backend.require_production_support()?;
-        if claim.policy_id != policy.id
+        let policy_mismatch = claim.policy_id != policy.id;
+        if policy_mismatch
             || claim.opaque_id != draft.opaque_id
             || claim.receipt_hash != draft.receipt_hash
             || claim.phone_retail_nullifier

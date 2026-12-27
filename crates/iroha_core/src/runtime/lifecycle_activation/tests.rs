@@ -207,6 +207,7 @@ fn delayed_lifecycle_lineage_and_fingerprint_survive_certified_replay() {
         selection: second.change_set.successor,
         active: true,
         activation: Some((first_id, NonZeroU64::new(4).unwrap())),
+        foundation: None,
     };
     let genesis = consensus_configuration_fingerprint(chain.committed(1).block()).unwrap();
     let fingerprint = configuration_fingerprint(genesis, &expected);
@@ -372,6 +373,7 @@ fn fingerprint_binds_genesis_selection_and_original_boundary() {
         selection: release_catalog().unwrap().lifecycle_id,
         active: true,
         activation: Some((ChangeSetId([1; 32]), std::num::NonZeroU64::new(3).unwrap())),
+        foundation: None,
     };
     let original = configuration_fingerprint(genesis, &policy);
     assert_ne!(
@@ -723,6 +725,18 @@ fn activate(
     let mut block = world.block();
     let published = super::super::change_set::PublishedDefinitions(&block.runtime_definitions);
     let change = match module {
+        Some("iroha.ironwood.v1") => {
+            crate::runtime::ironwood::activation_change_set(network, height, [0x62; 32]).unwrap()
+        }
+        Some("trigger_lifecycle") => from_selection(
+            catalog.clone(),
+            &selection,
+            &published,
+            network,
+            height,
+            [0x63; 32],
+        )
+        .unwrap(),
         Some(module) => catalog
             .activation(module, &selection, &published, network, height, [0x61; 32])
             .unwrap(),
@@ -872,7 +886,7 @@ fn foundation_custom_value_never_substitutes_for_governed_provenance() {
         parameter::{CustomParameter, Parameter},
     };
     let catalog = release_catalog().unwrap();
-    assert_eq!(catalog.global_foundations().len(), 8);
+    assert_eq!(catalog.global_foundations().len(), 9);
     let network = NetworkId::from_genesis_hash(iroha_crypto::HashOf::from_untyped_unchecked(
         iroha_crypto::Hash::new(b"ordinary global custom parameter"),
     ));
@@ -904,7 +918,8 @@ fn foundation_custom_value_never_substitutes_for_governed_provenance() {
         // Exercise the same selected closure through a retained activation edge. A copied
         // parameter, even an exact one, must never let a foreign activation pass as genesis.
         let mut height = 2;
-        if crate::runtime::keyed_state::selected(&recipe.selection) {
+        if crate::runtime::keyed_state::selected(&recipe.selection) && !recipe.local_time_ironwood()
+        {
             for _ in 0..2 {
                 height += 1;
                 activate(&world, catalog, network, None, height);
@@ -917,6 +932,17 @@ fn foundation_custom_value_never_substitutes_for_governed_provenance() {
                 assert!(!owns_global_foundation(&world.view(), other.parameter.id()));
             }
         }
+        if recipe.local_time_ironwood() {
+            // A live cutover replaces the original storage grammar before adopting keyed State.
+            for _ in 0..2 {
+                height += 1;
+                activate(&world, catalog, network, None, height);
+            }
+            let policy = committed_policy(&world.view(), network, height).unwrap();
+            assert_eq!(policy.foundation, None);
+            assert_eq!(policy.activation_height(), Some(4));
+            assert!(policy.activation.is_some());
+        }
         assert_eq!(world.view().runtime_selection(), &recipe.selection);
         assert_eq!(
             committed_policy(&world.view(), network, height)
@@ -926,6 +952,52 @@ fn foundation_custom_value_never_substitutes_for_governed_provenance() {
         );
         assert!(committed_policy(&world.view(), network, 2).is_err());
     }
+}
+
+#[test]
+fn signed_local_time_ironwood_starts_at_the_first_ordinary_block() {
+    use iroha_data_model::parameter::Parameter;
+    use iroha_model_base::chain::ChainId;
+    let (marker, selection) = crate::runtime::catalog::local_time_ironwood_genesis_v1().unwrap();
+    let mut config = TestChainConfig::new(World::new(), 1_000);
+    config.chain_id = ChainId::from("00000000-0000-0000-0000-000000000000");
+    config.genesis_parameters.push(Parameter::Custom(marker));
+    let mut chain = CertifiedTestChain::start(config).unwrap();
+    let check = |chain: &CertifiedTestChain, active| {
+        let view = chain.state().view();
+        assert_eq!(view.world().runtime_selection(), selection);
+        assert!(crate::runtime::ironwood::enabled(selection));
+        assert!(crate::runtime::keyed_state::selected(selection));
+        let policy = view.lifecycle_activation_policy().unwrap();
+        assert_eq!(policy.activation, None);
+        assert_eq!(policy.foundation, Some(selection.id().unwrap()));
+        assert_eq!(policy.activation_height(), Some(2));
+        assert_eq!(policy.active, active);
+        view.lifecycle_consensus_config_fingerprint().unwrap()
+    };
+    let fingerprint = check(&chain, false);
+    let genesis = chain.committed(1);
+    assert!(!genesis.block().execution_outputs().is_empty());
+    assert!(
+        genesis
+            .block()
+            .execution_outputs()
+            .iter()
+            .all(|row| row.trigger_lifecycle().is_none())
+    );
+    let root = chain.state().verify_replayed_state_commitment().unwrap();
+    chain.commit_at(2_000, vec![]);
+    let first = chain.committed(2);
+    assert_eq!(first.commitment().execution.parent_world_state_root, root);
+    assert!(!first.block().execution_outputs().is_empty());
+    assert!(
+        first
+            .block()
+            .execution_outputs()
+            .iter()
+            .all(|row| row.trigger_lifecycle().is_some())
+    );
+    assert_eq!(fingerprint, check(&chain, true));
 }
 
 #[test]

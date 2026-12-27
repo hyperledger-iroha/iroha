@@ -189,6 +189,11 @@ pub fn relay(index: usize) -> KeyPair {
     key(0x91 + u8::try_from(index).expect("fixture root index fits one byte"))
 }
 
+/// Independent, bank-local Settle and Global handoff key. It has no debit grant.
+pub fn recovery(index: usize) -> KeyPair {
+    key(0xA1 + u8::try_from(index).expect("fixture root index fits one byte"))
+}
+
 /// Bind the public key, account and signature of each private proof reader to
 /// the exact request. The listener credential is attached independently by the root.
 pub(super) fn signed_proof_request(
@@ -349,18 +354,37 @@ pub fn service_admin_role() -> iroha_data_model::role::RoleId {
 #[derive(Clone, Copy)]
 pub enum BankFeeProfile {
     Metered,
+    /// Commit only enough for one metered Prepare in the primary account.
+    ExactPrepare,
+    /// Rotation test provisions the two accounts in separate paid transactions.
     UnfundedRelay,
 }
 
 impl BankFeeProfile {
+    pub fn primary_funding(self) -> u32 {
+        match self {
+            Self::Metered => 1_000_000,
+            // Signed base 1 + one instruction 1 + 128 units of native gas.
+            // The fee audit checks the exact burn and absence of a residual asset.
+            Self::ExactPrepare => 130,
+            Self::UnfundedRelay => 0,
+        }
+    }
+
+    pub fn recovery_funding(self) -> u32 {
+        match self {
+            Self::Metered | Self::ExactPrepare => 10_000,
+            Self::UnfundedRelay => 0,
+        }
+    }
+
     fn relay_registration(self, key: &KeyPair) -> NewAccount {
         let registration = Account::new(account(key));
         match self {
             Self::Metered => registration,
-            // The rotation fixture funds exactly one native Prepare after its
-            // first dispatch. Record the public controller at registration so
-            // that first signature needs no additional controller-write gas.
-            Self::UnfundedRelay => registration
+            // Record the public controller for exact funding. The first
+            // signature must not charge for an additional controller write.
+            Self::ExactPrepare | Self::UnfundedRelay => registration
                 .with_controller(Some(AccountController::single(key.public_key().clone()))),
         }
     }
@@ -378,6 +402,17 @@ fn exact_fee_relay_registers_its_controller_before_the_first_prepare() {
         Some(&AccountController::single(key.public_key().clone()))
     );
     assert_eq!(metered.controller(), None);
+    assert_eq!(
+        BankFeeProfile::ExactPrepare
+            .relay_registration(&key)
+            .controller(),
+        exact.controller()
+    );
+    assert_eq!(BankFeeProfile::ExactPrepare.primary_funding(), 130);
+    assert!(BankFeeProfile::ExactPrepare.recovery_funding() > 130);
+    assert_eq!(BankFeeProfile::UnfundedRelay.recovery_funding(), 0);
+    assert_ne!(account(&key), account(&recovery(2)));
+    assert_ne!(account(&recovery(1)), account(&recovery(2)));
 }
 
 pub struct Root {
@@ -387,6 +422,7 @@ pub struct Root {
     pub genesis_wire: Vec<u8>,
     pub instance: [u8; 32],
     pub index: usize,
+    pub fees: BankFeeProfile,
     pub relay_layer: Table,
     api_token: iroha::secrecy::SecretString,
     clients: std::collections::BTreeMap<AccountId, iroha::blocking::Client>,
@@ -441,13 +477,27 @@ impl Root {
             )
             .into(),
         ];
-        for owner in [account(&genesis_key(index)), account(&relay(index))] {
-            if matches!(fees, BankFeeProfile::UnfundedRelay) && owner == account(&relay(index)) {
+        if bank.is_some() {
+            instructions.push(Register::account(fees.relay_registration(&recovery(index))).into());
+        }
+        for (owner, amount) in [
+            (account(&genesis_key(index)), 1_000_000_u32),
+            (account(&relay(index)), fees.primary_funding()),
+            (
+                account(&recovery(index)),
+                if bank.is_some() {
+                    fees.recovery_funding()
+                } else {
+                    0
+                },
+            ),
+        ] {
+            if amount == 0 {
                 continue;
             }
             instructions.push(
                 Mint::asset_quantity(
-                    1_000_000_u32,
+                    amount,
                     AssetId::with_scope(fee_asset(), owner, balance_scope),
                 )
                 .into(),
@@ -650,13 +700,14 @@ impl Root {
                 }
             })
             .build();
-        Self::from_network(index, network, ConsensusMode::Permissioned, api_token)
+        Self::from_network(index, network, ConsensusMode::Permissioned, api_token, fees)
     }
     pub fn from_network(
         index: usize,
         network: Network,
         mode: ConsensusMode,
         api_token: iroha::secrecy::SecretString,
+        fees: BankFeeProfile,
     ) -> Result<Self> {
         let scope = iroha_genesis::signed_genesis_consensus_metadata(&network.genesis().0)?
             .sumeragi_context
@@ -687,6 +738,7 @@ impl Root {
             .0;
         let clients = [genesis_key(index), relay(index), payer(0), payer(1)]
             .into_iter()
+            .chain(matches!(scope, SumeragiRootScope::Dataspace { .. }).then(|| recovery(index)))
             .map(|key| {
                 (
                     account(&key),
@@ -696,6 +748,7 @@ impl Root {
             .collect();
         Ok(Self {
             clients,
+            fees,
             api_token,
             network,
             scope,
@@ -1183,16 +1236,21 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-pub fn route_with_ttl(root: &Root, directory: &Path, ttl_ms: i64) -> Result<Table> {
-    let signer = relay(root.index);
-    let key_path = directory.join(format!("relay-{}.key", root.index));
+fn write_relay_account(
+    root: &Root,
+    directory: &Path,
+    ttl_ms: i64,
+    role: &str,
+    signer: &KeyPair,
+) -> Result<std::path::PathBuf> {
+    let key_path = directory.join(format!("{role}-{}.key", root.index));
     write_private(
         &key_path,
         iroha_crypto::ExposedPrivateKey(signer.private_key().clone())
             .to_string()
             .as_bytes(),
     )?;
-    let account_path = directory.join(format!("relay-{}.toml", root.index));
+    let account_path = directory.join(format!("{role}-{}.toml", root.index));
     let account_config = Table::new()
         .write("api_token", root.api_token.expose_secret())
         .write("chain", root.network.chain_id().to_string())
@@ -1211,6 +1269,12 @@ pub fn route_with_ttl(root: &Root, directory: &Path, ttl_ms: i64) -> Result<Tabl
         .write(["transaction", "status_timeout_ms"], 120_000_i64)
         .write("torii_request_timeout_ms", 60_000_i64);
     write_private(&account_path, toml::to_string(&account_config)?.as_bytes())?;
+    Ok(account_path)
+}
+
+pub fn route_with_ttl(root: &Root, directory: &Path, ttl_ms: i64) -> Result<Table> {
+    let signer = relay(root.index);
+    let account_path = write_relay_account(root, directory, ttl_ms, "relay", &signer)?;
     let genesis_path = directory.join(format!("root-{}.nrt", root.index));
     write_private(&genesis_path, &root.genesis_wire)?;
     let mut route = Table::new()
@@ -1234,6 +1298,16 @@ pub fn route_with_ttl(root: &Root, directory: &Path, ttl_ms: i64) -> Result<Tabl
             root.pins.genesis_public_key.to_string(),
         )
         .write("fee_payment_json", norito::json::to_json(&fee_intent())?);
+    if matches!(root.scope, SumeragiRootScope::Dataspace { .. }) {
+        let signer = recovery(root.index);
+        let path = write_relay_account(root, directory, ttl_ms, "recovery", &signer)?;
+        route = route
+            .write("recovery_authority", account(&signer).to_string())
+            .write(
+                "recovery_account_config",
+                path.to_string_lossy().into_owned(),
+            );
+    }
     route = route.write("scope_json", norito::json::to_json(&root.scope)?);
     Ok(route)
 }

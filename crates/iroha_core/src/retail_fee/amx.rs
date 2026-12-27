@@ -187,7 +187,7 @@ fn disjoint_from_private_sponsor_custody(
     leg: &AmxTransferLegV1,
     treasury: Option<&AccountId>,
 ) -> bool {
-    if !crate::executor::private_sponsorship_enabled(world) {
+    if !crate::runtime::catalog::private_sponsorship::custody_protected(world) {
         return true;
     }
     let Some(fees) = world.parameters().root_fees() else {

@@ -435,10 +435,12 @@ def native_checks():
     for label, module, method in [
         ("parliament", "catalog::parliament_runtime_enactment", "check_transition"),
         ("consent", "deferred_consent", "check_transition"),
-        ("privateSponsorship", "catalog::private_sponsorship", "check_transition"),
-        ("padding", "catalog::private_settlement_padding", "check_transition"),
     ]:
         check(label, f"let Err(reason) = super::{module}::{method}(&*wtx, &current, &applied.selection $(,)?)", f"n .{label}")
+    check("privateSponsorship", """let Err(reason) = super::catalog::private_sponsorship::check_governed_transition(
+        &*wtx, &current, &applied.selection, record.change_set.effective_height)""", "n .privateSponsorship")
+    check("padding", """let Err(reason) = super::catalog::private_settlement_padding::check_transition(
+        &*wtx, &current, &applied.selection $(,)?)""", "n .padding")
     # The complete enclosing rule pins the index writes to the activated branch.
     # These writes are outside the projection of the definition store.
     parts.append("""replication_index = match super::sorafs_reliability::check_transition(

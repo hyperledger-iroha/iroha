@@ -1307,6 +1307,9 @@ pub(crate) fn execute_borrowed_instruction(
         state_transaction,
     )
     .map_err(|error| Error::from(error.to_string()))?;
+    // Only the first admitted native invocation can be the signed bootstrap.
+    // Drop its scope before the handler can dispatch any additional work.
+    state_transaction.private_sponsor_registration = None;
     iroha_logger::debug!(isi=%instruction, "Executing");
     if let Some(result) = native_handler(implementation, instruction)
         .and_then(|handler| handler(instruction, authority, state_transaction))

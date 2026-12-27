@@ -1,7 +1,7 @@
 //! Four real validators govern a signed child foundation and recover its authority on restart.
 //!
-//! This exercises one independently signed child root. The parent identity is an explicit
-//! fixture pin; this scenario makes no claim about parent registration or anchoring that child.
+//! Standalone journeys pin a fixture parent. The joint sponsorship journey binds its
+//! signed child to a second four-validator Global root and verifies its record proofs.
 //! Every live transition uses paid ordinary transactions and native consensus; no selection,
 //! administrator state, certificate result or support record is injected after genesis.
 //! Qualification requires `IROHA_TEST_REQUIRE_NETWORK=1`; an ordinary developer sandbox skip
@@ -63,6 +63,9 @@ use crate::governed_activation::harness;
 mod listener_credential;
 #[path = "support/multisig_activation.rs"]
 mod multisig_activation;
+
+#[path = "support/private_fee_sponsor.rs"]
+mod private_fee_sponsor;
 
 const LABEL: &str = "child-runtime-admin";
 const HEIGHT_TIMEOUT: Duration = Duration::from_secs(240);
@@ -135,6 +138,10 @@ fn foundation() -> Result<SelectionId> {
 }
 
 fn builder() -> Result<NetworkBuilder> {
+    child_builder(false, parent())
+}
+
+fn child_builder(sponsorship: bool, parent_network_id: NetworkId) -> Result<NetworkBuilder> {
     let key = KeyPair::from_seed(vec![0x61; 32], Algorithm::Ed25519);
     let owner = AccountId::new(key.public_key().clone());
     let chain: ChainId = LABEL.into();
@@ -144,13 +151,17 @@ fn builder() -> Result<NetworkBuilder> {
         iroha_genesis::default_staking_policy(fee_asset.clone(), owner.clone(), owner.clone());
     let mut context = SumeragiGenesisContextParameters::recommended();
     context.root_scope = SumeragiRootScope::Dataspace {
-        parent_network_id: parent(),
+        parent_network_id,
         dataspace_id: home(),
     };
     let mut parameters = vec![
         Parameter::Custom(
             ChildRuntimeFoundationV1 {
-                selection: foundation()?,
+                selection: if sponsorship {
+                    iroha_core::runtime::guarded_child_foundation_selection_id()?
+                } else {
+                    foundation()?
+                },
                 policy: policy(),
             }
             .to_custom_parameter()?,
@@ -159,7 +170,11 @@ fn builder() -> Result<NetworkBuilder> {
             RootFeePolicy {
                 fee_asset_id: fee_asset.clone(),
                 fee_sink_account_id: owner.clone(),
-                sponsor_vault_custody_account_id: owner.clone(),
+                sponsor_vault_custody_account_id: if sponsorship {
+                    private_fee_sponsor::custody()
+                } else {
+                    owner.clone()
+                },
                 successful_claim_fee_exempt_authorities: Default::default(),
                 base_fee: Quantity::one(),
                 per_byte_fee: Quantity::zero(),
@@ -211,6 +226,19 @@ fn builder() -> Result<NetworkBuilder> {
         )
         .into(),
     ];
+    if sponsorship {
+        instructions.push(Register::account(Account::new(private_fee_sponsor::custody())).into());
+        instructions.push(
+            Register::account(
+                Account::new(iroha_test_samples::BOB_ID.clone()).with_controller(Some(
+                    iroha_data_model::account::AccountController::single(
+                        iroha_test_samples::BOB_KEYPAIR.public_key().clone(),
+                    ),
+                )),
+            )
+            .into(),
+        );
+    }
     for account in [owner, ALICE_ID.clone()] {
         instructions.push(
             Mint::asset_quantity(
@@ -341,19 +369,19 @@ fn reject(client: &Client, instruction: impl Into<InstructionBox>, reason: &str)
     Ok(())
 }
 
-fn identity(network: &Network) -> Result<ChildRootIdentityV1> {
+fn identity(network: &Network, parent_network_id: NetworkId) -> Result<ChildRootIdentityV1> {
     let metadata = iroha_genesis::signed_genesis_consensus_metadata(&network.genesis().0)?;
     let scope = metadata.sumeragi_context.root_scope;
     ensure!(
         scope
             == SumeragiRootScope::Dataspace {
-                parent_network_id: parent(),
+                parent_network_id,
                 dataspace_id: home()
             }
     );
     Ok(ChildRootIdentityV1 {
         network: network.network_id(),
-        parent_network: parent(),
+        parent_network: parent_network_id,
         dataspace: home(),
         instance: scope
             .instance_id(
@@ -372,9 +400,20 @@ fn certificate(
     action: ChildRuntimeAdminActionV1,
     signatures: usize,
 ) -> Result<AuthorizeChildRuntimeActionV1> {
+    certificate_for_parent(network, parent(), policy, nonce, action, signatures)
+}
+
+fn certificate_for_parent(
+    network: &Network,
+    parent_network_id: NetworkId,
+    policy: &ChildRuntimeAdminPolicyV1,
+    nonce: u64,
+    action: ChildRuntimeAdminActionV1,
+    signatures: usize,
+) -> Result<AuthorizeChildRuntimeActionV1> {
     let height = harness::tip(&network.client())?;
     let plan = ChildRuntimeAdminPlanV1 {
-        root: identity(network)?,
+        root: identity(network, parent_network_id)?,
         policy_id: policy.id()?,
         policy_revision: policy.revision,
         nonce,
@@ -392,19 +431,28 @@ fn certificate(
 }
 
 fn draft(network: &Network, module: &str, height: u64, marker: u8) -> Result<ChangeSetV1> {
+    draft_with_qualification(network, module, height, [marker; 32])
+}
+
+fn draft_with_qualification(
+    network: &Network,
+    module: &str,
+    height: u64,
+    qualification: [u8; 32],
+) -> Result<ChangeSetV1> {
     let mut agreed = None;
     for peer in network.validators() {
         let response = peer.client().client().post_runtime_draft_upgrade_json(
             module,
             height,
-            &hex::encode([marker; 32]),
+            &hex::encode(qualification),
         )?;
         let change: ChangeSetV1 = json::from_value(response["change_set"].clone())?;
         ensure!(
             change.network == network.network_id()
                 && change.root == RootScopeV1::DataSpace(home())
                 && change.effective_height == height
-                && change.qualification == [marker; 32]
+                && change.qualification == qualification
         );
         ensure!(response["id_hex"].as_str() == Some(hex::encode(change.id()?.0).as_str()));
         ensure!(change.predecessor.to_string() == harness::runtime_view(peer)?.selection_id_hex);
@@ -485,6 +533,22 @@ fn support(
     Ok(())
 }
 
+fn child_verifier(network: &Network) -> Result<SumeragiFinalityVerifier> {
+    let genesis = network.genesis().0;
+    let validators = iroha_genesis::signed_genesis_validator_pops(&genesis)?
+        .into_iter()
+        .map(|(public_key, proof_of_possession)| FinalityValidator {
+            public_key,
+            proof_of_possession,
+        })
+        .collect();
+    Ok(SumeragiFinalityVerifier::new(
+        &genesis,
+        network.chain_id().as_ref(),
+        validators,
+    )?)
+}
+
 fn verify_history(network: &Network, through: u64) -> Result<Hash> {
     verify_history_with_tip(network, through, |_| Ok(()))
 }
@@ -494,16 +558,7 @@ fn verify_history_with_tip(
     through: u64,
     check: impl Fn(&VerifiedSumeragiBlock) -> Result<()>,
 ) -> Result<Hash> {
-    let genesis = network.genesis().0;
-    let validators = iroha_genesis::signed_genesis_validator_pops(&genesis)?
-        .into_iter()
-        .map(|(public_key, proof_of_possession)| FinalityValidator {
-            public_key,
-            proof_of_possession,
-        })
-        .collect();
-    let original =
-        SumeragiFinalityVerifier::new(&genesis, network.chain_id().as_ref(), validators)?;
+    let original = child_verifier(network)?;
     let mut common = None;
     for peer in network.validators() {
         let mut verifier = original.clone();

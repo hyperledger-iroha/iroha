@@ -318,7 +318,7 @@ pub fn write_account(
     world: &mut WorldTransaction<'_, '_>,
     record: &RetailFeeAccountStateV1,
 ) -> Result<(), InstructionExecutionError> {
-    if crate::executor::private_sponsorship_enabled(world)
+    if crate::runtime::catalog::private_sponsorship::custody_protected(world)
         && world
             .parameters()
             .root_fees()

@@ -87,11 +87,10 @@ Qualify the single committed `root_fees_v1` policy across Global and independent
 data space roots. Required evidence includes signed H1 missing/duplicate rejection,
 identical payment outcomes under different local settings, predecessor rates for
 the entire update block, immutable post-H1 currency/sponsor custody, authenticated
-fee receipts and final-tip replay. Qualify private sponsor activation on a signed
-four-validator child, scoped funding, rejection burns, revocation, budget rollover
-and restart, plus AMX recovery with exhausted Prepare funds and a separate signer.
-Rebuild generated profiles, schema and SDK
-fixtures through their canonical owners before accepting the combined candidate.
+fee receipts and final-tip replay. Repeat the [private sponsorship gate](specs/nexus_fee_model.md#four-validator-qualification)
+and [AMX recovery with exhausted Prepare funds](integration_tests/README.md#autonomous-two-bank-amx-acceptance)
+on the combined release candidate. Rebuild generated profiles, schema and SDK
+fixtures through their canonical owners before accepting that candidate.
 
 Native payments do not wait for general proofs of arbitrary IVM invocations.
 An authenticated Global Begin is a request, not authority to debit a private bank

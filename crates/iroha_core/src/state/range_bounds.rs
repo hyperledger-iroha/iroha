@@ -389,6 +389,52 @@ impl<K, M> AsPairIndex<K, M> for (K, M) {
         }
     }
 }
+// These canonical sponsor keys already sort by prefix then member.
+// Borrow that ordering instead of scanning an entire World or duplicating rows.
+macro_rules! sponsor_prefix {
+    ($row:ty, $prefix:ty, $key:ident, $member:ty, $value:ident) => {
+        impl AsPairIndex<$prefix, $member> for $row {
+            fn as_pair_key(&self) -> PairIndexKey<'_, $prefix, $member> {
+                PairIndexKey {
+                    key: &self.$key,
+                    member: MinMaxExt::Value(&self.$value),
+                }
+            }
+        }
+        impl<'a> core::borrow::Borrow<dyn AsPairIndex<$prefix, $member> + 'a> for $row {
+            fn borrow(&self) -> &(dyn AsPairIndex<$prefix, $member> + 'a) {
+                self
+            }
+        }
+    };
+}
+sponsor_prefix!(
+    FeeSponsorEnrollmentKey,
+    FeeSponsorProgramId,
+    program_id,
+    AccountId,
+    beneficiary
+);
+sponsor_prefix!(
+    FeeSponsorVaultKey,
+    FeeSponsorProgramId,
+    program_id,
+    AssetDefinitionId,
+    asset_definition_id
+);
+sponsor_prefix!(FeeSponsorProgramId, AccountId, sponsor, Name, name);
+
+/// Membership lookup is independent of the number of other programs and enrollments.
+pub(crate) fn has_sponsor_enrollment(
+    world: &impl WorldReadOnly,
+    program: &FeeSponsorProgramId,
+) -> bool {
+    world
+        .fee_sponsor_enrollments()
+        .range::<dyn AsPairIndex<FeeSponsorProgramId, AccountId>>(PairIndexBounds::new(program))
+        .next()
+        .is_some()
+}
 impl<K, M> AsPairIndex<K, M> for PairIndexKey<'_, K, M> {
     fn as_pair_key(&self) -> PairIndexKey<'_, K, M> {
         PairIndexKey {

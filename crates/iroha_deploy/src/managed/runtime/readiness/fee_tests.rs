@@ -122,7 +122,7 @@ fn fee_policy_or_peer_identity_substitution_refuses_despite_unchanged_expected_h
             .unwrap();
         let signed = iroha_data_model::block::decode_framed_signed_block(&signed_bytes).unwrap();
         let fees = iroha_genesis::signed_genesis_root_fee_policy(&signed).unwrap();
-        assert!(fees.per_instruction_fee > Quantity::zero());
+        assert!(fees.per_gas_unit_fee > Quantity::zero());
         assert_eq!(original_config.genesis.expected_hash, selected.genesis_hash);
         let original_policy = crate::localnet::service_authorities::configured_execution_policy(
             &original_config,
@@ -130,7 +130,7 @@ fn fee_policy_or_peer_identity_substitution_refuses_despite_unchanged_expected_h
         )
         .unwrap();
         let mut changed_fees = fees.clone();
-        changed_fees.per_instruction_fee = Quantity::zero();
+        changed_fees.per_gas_unit_fee = Quantity::zero();
         assert_ne!(changed_fees, fees);
         assert_ne!(
             crate::localnet::service_authorities::configured_execution_policy(

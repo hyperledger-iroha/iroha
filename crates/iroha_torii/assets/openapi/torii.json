@@ -11887,6 +11887,40 @@
         ],
         "type": "object"
       },
+      "EffectiveFeeSponsorProgram": {
+        "additionalProperties": false,
+        "description": "An observation for explicit revision confirmation by an enrolled private beneficiary. A fresh quote still checks eligibility, operations and local capacity.",
+        "properties": {
+          "dataspace_id": {
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "next_block_height": {
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 2,
+            "type": "integer"
+          },
+          "program_id": {
+            "$ref": "#/components/schemas/FeeSponsorProgramId"
+          },
+          "program_revision": {
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "dataspace_id",
+          "program_id",
+          "program_revision",
+          "next_block_height"
+        ],
+        "type": "object"
+      },
       "ErrorDetails": {
         "additionalProperties": false,
         "properties": {
@@ -13246,6 +13280,7 @@
       },
       "FeeQuoteCapacity": {
         "additionalProperties": false,
+        "description": "For an accepted private sponsor quote, vault_balance and each remaining limit equal the quoted Nexus amount and reserve_floor is zero. These fields show coverage of this draft only. Global quotes report actual capacities.",
         "properties": {
           "asset_definition_id": {
             "type": "string"
@@ -32744,6 +32779,23 @@
         ],
         "type": "object"
       },
+      "NativeFeeSponsorBeneficiaryLimitV1": {
+        "additionalProperties": false,
+        "description": "A revision-wide tighter fee currency limit for an exact enrolled beneficiary. This selector alone never authorizes an operation.",
+        "properties": {
+          "beneficiary": {
+            "$ref": "#/components/schemas/CanonicalAccountId"
+          },
+          "per_epoch": {
+            "$ref": "#/components/schemas/Quantity"
+          }
+        },
+        "required": [
+          "beneficiary",
+          "per_epoch"
+        ],
+        "type": "object"
+      },
       "NativeFeeSponsorBlockBudgetWindowV1": {
         "additionalProperties": false,
         "properties": {
@@ -32984,6 +33036,31 @@
         },
         "required": [
           "wire_id"
+        ],
+        "type": "object"
+      },
+      "NativeFeeSponsorPrivatePaymentSelectorV1": {
+        "additionalProperties": false,
+        "description": "A single local transfer or direct atomic payment to this exact recipient, bounded by the inclusive principal maximum.",
+        "properties": {
+          "asset_definition_id": {
+            "$ref": "#/components/schemas/RetailFeeCanonicalAssetDefinitionIdV1"
+          },
+          "max_amount": {
+            "$ref": "#/components/schemas/Quantity"
+          },
+          "recipient": {
+            "$ref": "#/components/schemas/CanonicalAccountId"
+          },
+          "wire_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "wire_id",
+          "asset_definition_id",
+          "recipient",
+          "max_amount"
         ],
         "type": "object"
       },
@@ -33272,6 +33349,40 @@
               },
               "value": {
                 "$ref": "#/components/schemas/NativeFeeSponsorContractSelectorV1"
+              }
+            },
+            "required": [
+              "kind",
+              "value"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "const": "private_payment",
+                "type": "string"
+              },
+              "value": {
+                "$ref": "#/components/schemas/NativeFeeSponsorPrivatePaymentSelectorV1"
+              }
+            },
+            "required": [
+              "kind",
+              "value"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "const": "beneficiary_limit",
+                "type": "string"
+              },
+              "value": {
+                "$ref": "#/components/schemas/NativeFeeSponsorBeneficiaryLimitV1"
               }
             },
             "required": [
@@ -85448,7 +85559,7 @@
     },
     "/v1/fee-sponsor-programs/by-id": {
       "post": {
-        "description": "Account-signed lookup for one canonical sponsor/program identifier. The response exposes the program lifecycle and revision pointers without compatibility policy fields.",
+        "description": "Account-signed lookup of the committed lifecycle for one exact sponsor/program ID. A private root requires the registered sponsor, its manager or an enrolled beneficiary. Access is checked before existence. Use /v1/fee-sponsor-programs/effective to check an enrolled private wallet’s revision for the next block. Private roots additionally require the listener owner token.",
         "operationId": "feeSponsorProgramById",
         "parameters": [
           {
@@ -85594,6 +85705,26 @@
               }
             }
           },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Private program lookup refused (fee_sponsor_program_not_authorized).",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
+          },
           "404": {
             "content": {
               "application/json": {
@@ -85603,6 +85734,46 @@
               }
             },
             "description": "The exact sponsor program is absent.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Read or authentication capacity is exhausted. Retry within the operation deadline with fresh request authentication.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "The executing root scope could not be verified.",
             "headers": {
               "Cache-Control": {
                 "description": "Authenticated responses which must never be retained.",
@@ -85640,9 +85811,263 @@
         "x-iroha-tool-effect": "read"
       }
     },
+    "/v1/fee-sponsor-programs/effective": {
+      "post": {
+        "description": "Use a canonical account signature and one exact sponsor/program ID on the intended private root. Only a registered, enrolled beneficiary may read this projection. It includes safe activations due at the next block height. Check the data space, program and revision before quoting. No transaction is signed or submitted and no budget is reserved. Private roots additionally require the listener owner token.",
+        "operationId": "feeSponsorProgramEffective",
+        "parameters": [
+          {
+            "description": "Authorizing canonical account. Required with the signature/timestamp/nonce proof set; optional when X-Iroha-Witness identifies the subject account.",
+            "in": "header",
+            "name": "X-Iroha-Account",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Base64 signature over the canonical method, path, sorted query, body hash, timestamp, and nonce. Must be supplied together with X-Iroha-Account, X-Iroha-Timestamp-Ms, X-Iroha-Nonce, and X-Iroha-Public-Key; mutually exclusive with X-Iroha-Witness.",
+            "in": "header",
+            "name": "X-Iroha-Signature",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Unix timestamp in milliseconds bound into X-Iroha-Signature. Required for signature authentication and mutually exclusive with X-Iroha-Witness.",
+            "in": "header",
+            "name": "X-Iroha-Timestamp-Ms",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Fresh caller-chosen nonce bound into X-Iroha-Signature. Required for signature authentication and mutually exclusive with X-Iroha-Witness.",
+            "in": "header",
+            "name": "X-Iroha-Nonce",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Base64 canonical Norito multisig witness. This is an alternative to the signature/timestamp/nonce/public-key proof set and may identify its subject when X-Iroha-Account is omitted.",
+            "in": "header",
+            "name": "X-Iroha-Witness",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Canonical padded-base64 public-key bytes of the signer, without an algorithm tag. Required with X-Iroha-Signature; Torii refuses the request unless it is the key that authenticates X-Iroha-Account. Mutually exclusive with X-Iroha-Witness.",
+            "in": "header",
+            "name": "X-Iroha-Public-Key",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FeeSponsorProgramByIdRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EffectiveFeeSponsorProgram"
+                }
+              }
+            },
+            "description": "Successful response",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Malformed or noncanonical sponsor-program identifier.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Canonical request signing is required.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              },
+              "WWW-Authenticate": {
+                "description": "Canonical request-signature authentication challenge.",
+                "schema": {
+                  "const": "Signature",
+                  "type": "string"
+                }
+              },
+              "x-iroha-reject-code": {
+                "description": "Stable code returned when canonical request authentication is required for an exact sponsor-program lookup.",
+                "schema": {
+                  "enum": [
+                    "fee_sponsor_program_signature_required"
+                  ],
+                  "example": "fee_sponsor_program_signature_required",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "The request targets Global or the signer lacks an exact private enrollment (fee_sponsor_program_not_authorized).",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "The program or root has no usable private revision at this height (fee_sponsor_program_unavailable).",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Read or authentication capacity is exhausted. Retry within the operation deadline with fresh request authentication.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "The root, candidate height or program configuration cannot be verified.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "IrohaCanonicalAccount": [],
+            "IrohaCanonicalNonce": [],
+            "IrohaCanonicalPublicKey": [],
+            "IrohaCanonicalSignature": [],
+            "IrohaCanonicalTimestampMs": []
+          },
+          {
+            "IrohaCanonicalWitness": []
+          }
+        ],
+        "summary": "Observe an enrolled private beneficiary’s next-block sponsor revision.",
+        "tags": [
+          "Nexus"
+        ],
+        "x-iroha-route-auth": {
+          "admission": "authenticated_account",
+          "authentication": "canonical_account_signature",
+          "schemaVersion": 1,
+          "stableRouteId": "fee_sponsor_program.effective"
+        },
+        "x-iroha-tool-effect": "read"
+      }
+    },
     "/v1/fees/quote": {
       "post": {
-        "description": "Evaluates an unsigned TransactionPayload and its authority_witness at a committed ledger observation. Per-byte charges include the payload frame and the bare Norito witness. Empty or stale charge limits are replaced by Core's deterministic fixed-point limits; payer selection, sponsor program, revision, and gas bound are preserved. The returned intent must be inserted into the otherwise unchanged payload before signing.",
+        "description": "Evaluates a draft TransactionPayload and its authority_witness at a committed observation. The signer and witness must bind the draft authority. Per-byte charges include the payload frame and bare Norito witness. Only charge limits are replaced. Private sponsorship requires explicit enrollment and covers a single local Nexus charge. Private capacity fields show only coverage of this amount. Insert the accepted intent into the unchanged payload before signing. For private capacity denials, program_transaction_limit_exceeded covers all limits and vault availability without identifying which bound failed. Private roots additionally require the listener owner token.",
         "operationId": "quoteFees",
         "parameters": [
           {
@@ -85788,6 +86213,26 @@
               }
             }
           },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "The request failed canonical account or replay checks.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
+          },
           "422": {
             "content": {
               "application/json": {
@@ -85797,6 +86242,26 @@
               }
             },
             "description": "The payload or selected payer is not admissible; details.fee contains the stable rejection.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Read or authentication capacity is exhausted. Retry within the operation deadline with fresh request authentication.",
             "headers": {
               "Cache-Control": {
                 "description": "Authenticated responses which must never be retained.",

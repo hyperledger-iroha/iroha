@@ -178,10 +178,7 @@ fn fee_sponsor_revision_activation_materializes_at_scheduled_block_height() {
             FeeSponsorProgramRevisionKey::new(program_id.clone(), 1),
             revision,
         );
-        transaction
-            .world
-            .fee_sponsor_programs
-            .insert(program_id.clone(), program);
+        transaction.world.store_fee_sponsor_program(program);
         transaction.apply();
     }
     first_block
@@ -236,10 +233,7 @@ fn fee_sponsor_revision_activation_waits_for_old_lease_to_drain() {
                 revision,
             );
         }
-        transaction
-            .world
-            .fee_sponsor_programs
-            .insert(program_id.clone(), program);
+        transaction.world.store_fee_sponsor_program(program);
         insert_fee_sponsor_activation_lease(
             &mut transaction.world,
             fee_sponsor_activation_lease(program_id.clone(), 1, 3),
@@ -290,4 +284,74 @@ fn fee_sponsor_activation_account(seed: &[u8]) -> iroha_data_model::account::Acc
             .public_key()
             .clone(),
     )
+}
+
+#[test]
+fn fee_sponsor_activation_index_rebuild_keeps_both_schedule_cuts() {
+    use iroha_data_model::nexus::FeeSponsorProgramActivation;
+    let sponsor = fee_sponsor_activation_account(b"fee-sponsor-index-cut");
+    let id = FeeSponsorProgramId::new(sponsor.clone(), "index".parse().unwrap());
+    let mut program = FeeSponsorProgram::new(id.clone(), sponsor);
+    program.staged_revision = Some(1);
+    let rows = Storage::default();
+    for height in [8, 12] {
+        let mut block = rows.block();
+        program.scheduled_activation = Some(FeeSponsorProgramActivation {
+            revision: 1,
+            activate_at_height: height,
+        });
+        block.insert(id.clone(), program.clone());
+        block.commit();
+    }
+    let index = fee_sponsor_activation_index_storage(&rows);
+    {
+        let now = index.view();
+        assert_eq!(now.get(&(12, id.clone())), Some(&()));
+        assert_eq!(now.get(&(8, id.clone())), None);
+    }
+    let previous = index.block_and_revert();
+    assert_eq!(previous.get(&(12, id.clone())), None);
+    assert_eq!(previous.get(&(8, id)), Some(&()));
+}
+
+#[test]
+fn private_fee_sponsor_due_request_lapses_without_reopening_a_paused_program() {
+    use iroha_data_model::nexus::FeeSponsorProgramActivation;
+    use iroha_test_samples::ALICE_ID;
+
+    let (state, _, _) = crate::executor::root_fees::private_sponsor_fixture();
+    let id = FeeSponsorProgramId::new(ALICE_ID.clone(), "lapse".parse().unwrap());
+    let mut program = FeeSponsorProgram::new(id.clone(), ALICE_ID.clone());
+    program.lifecycle = FeeSponsorProgramLifecycle::Paused;
+    program.active_revision = Some(1);
+    program.staged_revision = Some(2);
+    program.scheduled_activation = Some(FeeSponsorProgramActivation {
+        revision: 2,
+        activate_at_height: 2,
+    });
+    // A future request can lose its last enrollment before its height.
+    let mut prior = state.world.block();
+    prior
+        .fee_sponsor_programs
+        .insert(id.clone(), program.clone());
+    prior
+        .fee_sponsor_activation_index
+        .insert((2, id.clone()), ());
+    prior.commit();
+    let block = state.block(BlockHeader::new(
+        NonZeroU64::new(2).unwrap(),
+        None,
+        None,
+        1,
+        0,
+    ));
+    program.scheduled_activation = None;
+    assert_eq!(block.world.fee_sponsor_programs.get(&id), Some(&program));
+    assert!(
+        block
+            .world
+            .fee_sponsor_activation_index
+            .get(&(2, id))
+            .is_none()
+    );
 }

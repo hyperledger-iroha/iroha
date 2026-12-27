@@ -105,7 +105,7 @@ pub async fn audit(root: &Root, height: u64, deadline: tokio::time::Instant) -> 
                 account(&genesis_key(root.index)),
                 Quantity::from(1_000_000_u32),
             ),
-            (account(&relay(root.index)), Quantity::from(1_000_000_u32)),
+            (account(&relay(root.index)), Quantity::from(root.fees.primary_funding())),
         ]);
         let initial_supply = if root.index == 0 {
             // The one real H2 bootstrap transfer establishes the successor needed
@@ -114,10 +114,11 @@ pub async fn audit(root: &Root, height: u64, deadline: tokio::time::Instant) -> 
             balances.insert(account(&relay(0)), Quantity::from(1_000_001_u32));
             2_000_000_u32
         } else {
+            balances.insert(account(&recovery(root.index)), Quantity::from(root.fees.recovery_funding()));
             for bank in 0..2 {
                 balances.insert(account(&payer(bank)), Quantity::from(1_000_000_u32));
             }
-            4_000_000_u32
+            3_000_000_u32 + root.fees.primary_funding() + root.fees.recovery_funding()
         };
         let mut burned = Quantity::zero();
         let mut tip = None;
@@ -154,9 +155,11 @@ pub async fn audit(root: &Root, height: u64, deadline: tokio::time::Instant) -> 
                     {
                         for instruction in instructions {
                             if let Some(prepare) = instruction.as_any().downcast_ref::<PrepareAmxV1>() {
+                                ensure!(signed.authority() == &account(&relay(root.index)));
                                 ensure!(prepared.is_none(), "duplicate successful bank Prepare");
                                 prepared = Some(prepare.transaction.id()?);
                             } else if let Some(settle) = instruction.as_any().downcast_ref::<SettleAmxV1>() {
+                                ensure!(signed.authority() == &account(&recovery(root.index)));
                                 ensure!(settled.is_none(), "duplicate successful bank Settle");
                                 let AmxRecordV1::Decision(decision) = &settle.decision.record else {
                                     return Err(eyre!("bank settlement has no Decision"));
@@ -184,6 +187,11 @@ pub async fn audit(root: &Root, height: u64, deadline: tokio::time::Instant) -> 
                     let FeeDebitSource::Account(owner) = &fee.debit_source else {
                         return Err(eyre!("fixture unexpectedly charged a sponsor vault"));
                     };
+                    if root.index != 0 && owner == &account(&recovery(root.index)) {
+                        ensure!(matches!(signed.instructions(), Executable::Instructions(isi)
+                            if isi.len() == 1 && isi[0].as_any().is::<SettleAmxV1>()),
+                            "the private recovery balance must pay only for settlement in this campaign");
+                    }
                     let balance = balances
                         .get_mut(owner)
                         .ok_or_else(|| eyre!("fee receipt debits an unseeded fixture account"))?;
@@ -220,6 +228,16 @@ pub async fn audit(root: &Root, height: u64, deadline: tokio::time::Instant) -> 
             AssetBalanceScope::Dataspace(DATASPACES[root.index - 1])
         };
         let mut accounts = Vec::new();
+        if matches!(root.fees, BankFeeProfile::ExactPrepare) {
+            let remaining = &balances[&account(&recovery(root.index))];
+            ensure!(
+                prepared.is_some() && settled.is_some()
+                    && balances[&account(&relay(root.index))].is_zero()
+                    && !remaining.is_zero()
+                    && remaining < &Quantity::from(root.fees.recovery_funding()),
+                "settlement must spend the independent recovery balance after Prepare exhausts its own"
+            );
+        }
         for (owner, amount) in balances {
             let asset = AssetId::with_scope(fee_asset(), owner, scope);
             if amount.is_zero() {

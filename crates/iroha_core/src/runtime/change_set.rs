@@ -875,7 +875,7 @@ pub fn activate_due(
                         iroha_logger::warn!(change_set = %id, %reason, "change set lapses");
                         return false;
                     }
-                    if let Err(reason) = super::catalog::private_sponsorship::check_transition(&*wtx, &current, &applied.selection) {
+                    if let Err(reason) = super::catalog::private_sponsorship::check_governed_transition(&*wtx, &current, &applied.selection, record.change_set.effective_height) {
                         iroha_logger::warn!(change_set = %id, %reason, "change set lapses");
                         return false;
                     }
@@ -1140,9 +1140,12 @@ pub fn lapse_reason(
     {
         return Some(reason);
     }
-    if let Err(reason) =
-        super::catalog::private_sponsorship::check_transition(wtx, &current, &applied.selection)
-    {
+    if let Err(reason) = super::catalog::private_sponsorship::check_governed_transition(
+        wtx,
+        &current,
+        &applied.selection,
+        record.change_set.effective_height,
+    ) {
         return Some(reason.to_string());
     }
     if let Err(reason) = super::catalog::private_settlement_padding::check_transition(

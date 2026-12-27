@@ -380,7 +380,7 @@ impl GenesisRuntimeFoundation {
         let (selection, definitions, authority) = match &self.recipe {
             Recipe::Child(recipe) => {
                 let (selection, definitions) = catalog
-                    .child_foundation()
+                    .signed_child_foundation(recipe.selection)
                     .map_err(|error| invalid(error.to_string()))?;
                 let authority = ChildRuntimeAdminStateV1 {
                     root: self.root(state)?,
@@ -392,6 +392,13 @@ impl GenesisRuntimeFoundation {
             }
             Recipe::Global(_) => {
                 let foundation = compiled_foundation(&self.parameter).map_err(invalid)?;
+                if foundation.local_time_ironwood()
+                    && state.chain_id.as_str() != "00000000-0000-0000-0000-000000000000"
+                {
+                    return Err(invalid(
+                        "the local Time and Ironwood foundation requires the disposable chain identifier",
+                    ));
+                }
                 if self.scope != SumeragiRootScope::Global {
                     return Err(invalid("a global foundation has another scope"));
                 }
@@ -442,6 +449,8 @@ impl GenesisRuntimeFoundation {
                 "executed genesis changed its signed runtime foundation",
             ));
         }
+        crate::runtime::catalog::private_sponsorship::check_foundation(&state.world)
+            .map_err(|error| invalid(error.to_string()))?;
         Ok(())
     }
 }

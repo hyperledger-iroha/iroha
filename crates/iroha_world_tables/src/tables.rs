@@ -306,6 +306,7 @@ world_tables! {
         account_scope_accounts: (((DataSpaceId, AccountAliasDomain), AccountId), ()),
         account_scope_account_counts: ((DataSpaceId, AccountAliasDomain), u64),
         opaque_uaids: (OpaqueAccountId, UniversalAccountId),
+        fee_sponsor_activation_index: ((u64, FeeSponsorProgramId), ()),
         asset_definition_aliases: (AssetDefinitionAlias, AssetDefinitionId),
         contract_aliases: (ContractAlias, ContractAddress),
         asset_definition_domains: (AssetDefinitionId, DomainId),
