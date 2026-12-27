@@ -568,10 +568,11 @@ mod tests {
     #[test]
     fn key_text_errors_explain_the_format_without_echoing_any_input() {
         type Decoder = fn(&str) -> Result<(Algorithm, Vec<u8>), ParseError>;
-        for (header, decode) in [
-            ("ed0120", decode_public_key_str as Decoder),
-            ("802620", decode_private_key_str as Decoder),
-        ] {
+        let decoders: [(&str, Decoder); 2] = [
+            ("ed0120", decode_public_key_str),
+            ("802620", decode_private_key_str),
+        ];
+        for (header, decode) in decoders {
             for (input, reason) in [
                 ("sensitive-prefix:00".to_owned(), "algorithm prefix"),
                 (format!("{header}CAFEBABE1"), "odd number"),
