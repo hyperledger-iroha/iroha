@@ -15,19 +15,26 @@ def selectors(graph, index, count):
     # Package order spreads the larger node and Torii binaries across runners.
     roots = [graph["units"][i] for i in graph["roots"]]
     tests = []
+    examples = set()
     for unit in roots:
         if unit["mode"] != "test":
             continue
         target = unit["target"]
         if target["kind"] == ["test"]:
             tests.append((unit["pkg_id"], target["name"]))
-        elif target["kind"] not in (["bin"], ["lib"], ["proc-macro"], ["example"]):
+        elif target["kind"] == ["example"]:
+            examples.add(target["name"])
+        elif target["kind"] not in (["bin"], ["lib"], ["proc-macro"]):
             raise ValueError(f"unexpected test target {target['name']}")
     names = list(dict.fromkeys(name for _, name in sorted(tests)))
     if len(names) < count - 1:
         raise ValueError("empty integration shard")
     if index == 0:
-        return ["--lib", "--bins", "--examples"]
+        # --examples turns every compile-only example into a test harness.
+        args = ["--lib", "--bins"]
+        for name in sorted(examples):
+            args.extend(["--example", name])
+        return args
     # Cargo selects every default member with the given target name.
     return [arg for name in names[index - 1 :: count - 1] for arg in ("--test", name)]
 

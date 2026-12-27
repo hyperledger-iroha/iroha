@@ -24,10 +24,18 @@ def graph():
 
 def test_selectors_cover_all_enabled_roots_once():
     g = graph()
-    assert shard.selectors(g, 0, 3) == ["--lib", "--bins", "--examples"]
+    assert shard.selectors(g, 0, 3) == ["--lib", "--bins"]
     assert shard.selectors(g, 1, 3) == ["--test", "alpha", "--test", "beta"]
     g["roots"].reverse()
     assert shard.selectors(g, 2, 3) == ["--test", "common"]
+
+
+def test_only_opted_in_examples_become_test_harnesses():
+    g = graph()
+    for mode, name in [("build", "ordinary"), ("test", "opted_in")]:
+        g["roots"].append(len(g["units"]))
+        g["units"].append({"mode": mode, "target": {"kind": ["example"], "name": name}})
+    assert shard.selectors(g, 0, 3) == ["--lib", "--bins", "--example", "opted_in"]
 
 
 @pytest.mark.parametrize("index,count", [(-1, 2), (2, 2), (0, 1), (3, 5)])

@@ -216,6 +216,14 @@ jobs:
         run: |
           echo "shard_count=${{ strategy.job-total }}" >> "$GITHUB_OUTPUT"
           python3 ci/coverage_shard.py "${{ matrix.shard }}" "${{ strategy.job-total }}"
+      - name: Compile examples as ordinary binaries
+        if: matrix.shard == 0
+        run: |
+          # Match cargo test's compile-only example roots and reuse its instrumented dependencies.
+          export CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target/llvm-cov-target"
+          coverage_env=$(cargo llvm-cov show-env --locked --branch --sh)
+          eval "$coverage_env"
+          mold --run cargo build --locked --profile test --examples
       - name: Test documentation
         if: matrix.shard == 0
         env:
