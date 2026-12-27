@@ -1656,10 +1656,21 @@ mod tests {
         );
         let mut invalid = revision.clone();
         invalid.rules[0].selectors.clear();
-        assert!(matches!(
+        assert_eq!(
             invalid.validate(),
-            Err(FeeSponsorProgramRevisionError::EmptyRuleSelectors(_))
+            Err(FeeSponsorProgramRevisionError::NoAllowRule)
+        );
+        // Keep a valid allow rule so the revision passes the signed intent check.
+        let mut invalid = revision.clone();
+        let empty_id: Name = "empty".parse().expect("valid rule name");
+        invalid.rules.push(FeeSponsorRule::new(
+            empty_id.clone(),
+            FeeSponsorRuleEffect::Allow,
         ));
+        assert_eq!(
+            invalid.validate(),
+            Err(FeeSponsorProgramRevisionError::EmptyRuleSelectors(empty_id))
+        );
         let mut invalid = revision.clone();
         let duplicate = invalid.rules[0].selectors[0].clone();
         invalid.rules[0].selectors.push(duplicate);

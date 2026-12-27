@@ -2523,7 +2523,7 @@
   "crates/iroha_core/src/state.rs::pub(crate) fn direct_execution_identity(": "ece770cc1d06c723eb4c157681499c15fd48e577f725236cd7b0b8a4405038a0",
   "crates/iroha_core/src/state.rs::pub(crate) fn execute_called_trigger(": "eb3297a99ca388e66ddc887c8534d5675d6657b685122114542d705de90e4a9a",
   "crates/iroha_core/src/state.rs::pub(crate) fn expire_space_directory_manifest_record(": "6fc72b4f5d2dcae41dbc2c1ac5e25996284abd1d1410841c9ee44be0540eea82",
-  "crates/iroha_core/src/state.rs::pub(crate) fn fee_sponsor_activation_index_storage(": "5fdbc1809fbc742164b59f6d33949989239a8bbbdee86dedd696eb582b9dce90",
+  "crates/iroha_core/src/state.rs::pub(crate) fn fee_sponsor_activation_index_storage(": "d59f06e8574c373c65196ebdf225fce5b3444935c4eea666e822ad14a6e8e8df",
   "crates/iroha_core/src/state.rs::pub(crate) fn fee_sponsor_revision_safe_activation_height(": "641e870990056a41619b4661d1df619c459aace20cd18f88c583a7a5cb065f0e",
   "crates/iroha_core/src/state.rs::pub(crate) fn governance_ballot_selector(": "6defd72655125a0ada2209f044dbbbb599aac1a3b27d419cb500ced8b5da8e94",
   "crates/iroha_core/src/state.rs::pub(crate) fn insert_account_alias_binding(": "70c89aff5ccb7565998b7ac446ca3b7c7db14094fa634ef39004f737f730e6b7",

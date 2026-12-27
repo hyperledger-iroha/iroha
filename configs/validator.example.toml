@@ -8,7 +8,9 @@ data_dir = "./node"
 chain = "REPLACE_WITH_CHAIN_ID"
 public_key = "REPLACE_WITH_VALIDATOR_PUBLIC_KEY"
 trusted_peers = ["REPLACE_WITH_SEED_PEER"]
-trusted_peers_pop = [{ public_key = "REPLACE_WITH_SEED_PUBLIC_KEY", pop_hex = "REPLACE_WITH_SEED_POP" }]
+trusted_peers_pop = [
+  { public_key = "REPLACE_WITH_SEED_PUBLIC_KEY", pop_hex = "REPLACE_WITH_SEED_POP" },
+]
 
 # role defaults to validator; use observer or lane_validator when appropriate.
 # The profile owns the network prefix, policy, limits, and storage layout.
