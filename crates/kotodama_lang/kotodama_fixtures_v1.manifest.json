@@ -4474,6 +4474,7 @@
         "source_string_pointer_encoding_keeps_hex_prefix_literal",
         "state_codegen_rejects_legacy_name_literal_carrier",
         "entry_spills_use_stack_frame",
+        "query_get_loads_literal_keys_before_publication",
         "specialist_query_keys_normalize_only_byte_arguments",
         "json_string_and_bool_getters_emit_their_registry_syscalls",
         "ledger_builtin_codegen_emits_exactly_the_registry_operation_syscalls",
@@ -4525,7 +4526,7 @@
         "compile_report_sidecars_are_hash_bound_and_preserve_locations",
         "legacy_source_facade_cannot_bypass_canonical_resolution_audits"
       ],
-      "test_names_sha256": "55a84121444d0321ec43812f8ab26623f56a9ea7b39f9575a25328dea3095326"
+      "test_names_sha256": "8f9b8897e0e822c6327ca10599a54576364596f5d3edc41e8f74f85b881d999e"
     },
     {
       "external_fixtures": [],
@@ -4952,5 +4953,5 @@
       "test_names_sha256": "b623a86168b79418dc14db26aaea48ff37cc5da9d87c54e52e46e1752e5dae24"
     }
   ],
-  "test_inventory_sha256": "d3051c7adf73db9b77d48b47c1f24d35c9dcd7f978bc025681ab27377490b671"
+  "test_inventory_sha256": "1e8cbe815570ec7c6e344621688207be48819c98f0b6e5471cf8d49ce9d8246b"
 }
