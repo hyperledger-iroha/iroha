@@ -815,7 +815,11 @@ def test_native_release_jobs_build_and_require_the_bridge() -> None:
     assert "swift test --filter SorafsReferenceValidatorsTests" in parity_runner
     apple_env = parity.split("  sdk-parity:\n", 1)[1].split("    steps:\n", 1)[0]
     for name in ("MOBILE_SDK_WALLET_RUNTIME_AUTHORITY", "MOBILE_SDK_WALLET_RUNTIME_TRUST_ED25519_HEX"):
-        binding = "      " + name + ": ${{ vars." + name + " }}"
+        testnet = name.replace("SDK_WALLET", "SDK_TESTNET_WALLET")
+        binding = (
+            "      " + name + ": ${{ vars[github.event_name == 'pull_request' && '"
+            + testnet + "' || '" + name + "'] }}"
+        )
         assert binding in apple_env.splitlines()
         assert binding in mobile.splitlines()
     assert "name: Build exact-ABI NoritoBridge XCFramework" in parity
