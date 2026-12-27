@@ -20595,19 +20595,16 @@ pub(crate) fn fee_sponsor_activation_index_storage(
 ) -> Storage<(u64, FeeSponsorProgramId), ()> {
     fn schedules(
         programs: &impl StorageReadOnly<FeeSponsorProgramId, FeeSponsorProgram>,
-    ) -> BTreeMap<(u64, FeeSponsorProgramId), ()> {
-        programs
-            .iter()
-            .filter_map(|(id, program)| {
-                program
-                    .scheduled_activation
-                    .map(|a| ((a.activate_at_height, id.clone()), ()))
-            })
-            .collect()
+    ) -> impl Iterator<Item = ((u64, FeeSponsorProgramId), ())> {
+        programs.iter().filter_map(|(id, program)| {
+            program
+                .scheduled_activation
+                .map(|a| ((a.activate_at_height, id.clone()), ()))
+        })
     }
     rebuild_derived_storage_with_previous(
-        schedules(&programs.view()),
-        schedules(&programs.block_and_revert()),
+        schedules(&programs.view()).collect(),
+        schedules(&programs.block_and_revert()).collect(),
     )
 }
 

@@ -120,15 +120,11 @@ impl NativeFixture {
         );
         assert_eq!(chain.network_id(), authority.config.network_id);
         assert_eq!(chain.state().chain_id_ref(), &authority.config.chain);
+        let signed_fees = iroha_genesis::signed_genesis_root_fee_policy(chain.genesis()).unwrap();
+        assert_eq!(chain.state().view().nexus().fees, signed_fees);
         assert!(
-            !chain
-                .state()
-                .view()
-                .nexus()
-                .fees
-                .per_instruction_fee
-                .is_zero(),
-            "retain the actual charged generated policy"
+            !signed_fees.per_byte_fee.is_zero() && !signed_fees.per_gas_unit_fee.is_zero(),
+            "generated transactions must pay for both bytes and execution gas"
         );
         Self {
             chain,

@@ -250,6 +250,7 @@ CORE_RECOVERY_SUPPORT_PATHS = tuple(
         "executor/kotodama_settlement.rs",
         "executor/settlement_replay.rs",
         "executor/settlement_replay_tests.rs",
+        "executor/swap_output.rs",
         "executor/root_scope.rs",
         "executor/root_scope/tests.rs",
         "executor_fastpq_rejection_tail.rs",
