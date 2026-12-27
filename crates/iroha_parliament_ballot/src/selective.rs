@@ -126,7 +126,6 @@ mod tests {
             GovernanceBlockStartOutputV1, GovernanceOutputAnchorV1, NullifierV1,
         },
         sumeragi_finality::{SumeragiCommitCertificateV1, SumeragiCommitVerifierV1},
-        testing::native_finality::NativeFinalityFixture,
     };
 
     use super::*;
@@ -154,7 +153,7 @@ mod tests {
 
     #[test]
     fn verified_ballot_joins_its_certified_output_after_the_governance_prelude() {
-        let mut fixture = NativeFinalityFixture::start_at("parliament-selective", 1000);
+        let mut fixture = crate::test_support::selective_finality_fixture();
         let (context, envelope) = crate::test_support::signed_fixture_ballot(fixture.network_id());
         let header = fixture.next_header();
         let mut builder = BlockBuilder::new(header);
