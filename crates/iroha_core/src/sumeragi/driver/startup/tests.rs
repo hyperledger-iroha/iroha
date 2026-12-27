@@ -719,6 +719,58 @@ fn pending_startup_refuses_foreign_instance_and_resource_pool_before_activation(
     }
 }
 
+std::thread_local! {
+    static FINISH_AFTER_EMPTY: Cell<Option<mpsc::SyncSender<()>>> = const { Cell::new(None) };
+}
+
+/// Release the prepared worker only after this poll has seen an empty result.
+pub(super) fn after_empty_startup_poll(pending: &PendingDriver) {
+    if let Some(release) = FINISH_AFTER_EMPTY.take() {
+        release.send(()).unwrap();
+        assert!(startup_observed(
+            || pending.original_joiner_finished_for_test()
+        ));
+    }
+}
+
+#[test]
+fn pending_startup_preserves_refusal_when_joiner_finishes_after_empty_poll() {
+    let Fixture {
+        driver,
+        start,
+        owners,
+    } = fixture(Arc::new(SystemClock::new()));
+    let (release, wait) = mpsc::sync_channel(1);
+    let mut pending = PendingDriver::spawn(
+        Hash32([248; 32]),
+        &owners.budget,
+        DriverConfig::default().backoff,
+        move |_| {
+            wait.recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            Ok(Some(DriverPreparation::new(
+                driver,
+                DriverConfig::default(),
+                start,
+            )))
+        },
+    )
+    .unwrap();
+    FINISH_AFTER_EMPTY.set(Some(release));
+    let empty = pending.poll();
+    let refused = pending.poll();
+    let terminal = pending.poll();
+    drop(pending);
+    owners.assert_released();
+    assert!(
+        matches!(empty, StartupPoll::Pending)
+            && matches!(refused, StartupPoll::Refused(DriverError::StartupIdentity)),
+        "a late startup refusal must remain observable after an empty poll"
+    );
+    assert!(matches!(terminal, StartupPoll::Failed));
+    assert_eq!(*owners.observer.finished.lock(), 0);
+}
+
 #[test]
 fn pending_startup_reenters_original_gate_after_activation_wait() {
     let Fixture {
