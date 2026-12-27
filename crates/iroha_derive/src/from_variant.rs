@@ -127,6 +127,7 @@ fn generate_try_from(
 
 pub fn impl_from_variant(input: DeriveInput) -> syn::Result<TokenStream> {
     let DeriveInput {
+        attrs,
         ident,
         generics,
         data,
@@ -141,6 +142,7 @@ pub fn impl_from_variant(input: DeriveInput) -> syn::Result<TokenStream> {
 
     let infallible = data.variants.len() == 1;
     let mut errors = None;
+    reject_conversion_attrs(&attrs, "the enum", &mut errors);
     let mut implementations = TokenStream::new();
 
     for variant in data.variants {
@@ -211,6 +213,22 @@ mod tests {
         );
         assert!(ConversionOptions::parse(&duplicate.attrs).is_err());
         assert!(ConversionOptions::parse(&with_arguments.attrs).is_err());
+    }
+
+    #[test]
+    fn derive_reports_both_misplaced_enum_attributes() {
+        let input: DeriveInput = parse_quote! {
+            #[doc = "Unrelated attributes are allowed."]
+            #[skip_from]
+            #[skip_try_from]
+            enum Example { Value(u32) }
+        };
+        let errors = impl_from_variant(input).expect_err("enum-level attributes must be rejected");
+        let messages: Vec<_> = errors.into_iter().map(|error| error.to_string()).collect();
+        assert_eq!(messages.len(), 2);
+        assert!(messages[0].contains("#[skip_from]"));
+        assert!(messages[1].contains("#[skip_try_from]"));
+        assert!(messages.iter().all(|message| message.contains("the enum")));
     }
 
     #[test]

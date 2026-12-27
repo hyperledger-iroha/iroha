@@ -81,7 +81,7 @@ pub fn instruction(attr: TokenStream, input: TokenStream) -> Result<TokenStream>
     Ok(expanded)
 }
 #[doc = include_str!("lib_docs/id_eq_ord_hash.md")]
-#[proc_macro_derive(IdEqOrdHash, attributes(id, opaque))]
+#[proc_macro_derive(IdEqOrdHash, attributes(id))]
 pub fn id_eq_ord_hash(input: MacroTokenStream) -> MacroTokenStream {
     let mut emitter = Emitter::new();
     let Some(input) = emitter.handle(syn::parse(input)) else {
