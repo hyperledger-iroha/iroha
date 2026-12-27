@@ -4263,6 +4263,8 @@
         "unknown_state_path_call_before_literal_keeps_helper_hints_conservative",
         "unknown_ledger_argument_before_literal_keeps_helper_hints_conservative",
         "dynamic_account_before_authority_keeps_helper_hints_conservative",
+        "an_authority_hint_does_not_outlive_the_caller_that_justified_it",
+        "declaration_order_does_not_change_the_code_of_a_shared_chain",
         "encode_addi_rejects_out_of_range_immediate",
         "parallel_abi_moves_preserve_cycles_and_are_deterministic",
         "private_numeric_valcom_staging_preserves_cross_aliased_operands",
@@ -4526,7 +4528,7 @@
         "compile_report_sidecars_are_hash_bound_and_preserve_locations",
         "legacy_source_facade_cannot_bypass_canonical_resolution_audits"
       ],
-      "test_names_sha256": "8f9b8897e0e822c6327ca10599a54576364596f5d3edc41e8f74f85b881d999e"
+      "test_names_sha256": "4978f31dd3787e3e021ae82761f53dcf9b2c5e44c3244591d008316859b318ac"
     },
     {
       "external_fixtures": [],
@@ -4953,5 +4955,5 @@
       "test_names_sha256": "b623a86168b79418dc14db26aaea48ff37cc5da9d87c54e52e46e1752e5dae24"
     }
   ],
-  "test_inventory_sha256": "1e8cbe815570ec7c6e344621688207be48819c98f0b6e5471cf8d49ce9d8246b"
+  "test_inventory_sha256": "38f597004465c9a9e06b25edcb285755db0787af841311e9b77cfa9ae65392a2"
 }

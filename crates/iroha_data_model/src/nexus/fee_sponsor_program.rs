@@ -1720,16 +1720,21 @@ mod tests {
             invalid.validate(),
             Err(FeeSponsorProgramRevisionError::NoAllowRule)
         );
-        // A valid grant cannot mask an empty rule in the same revision.
-        invalid.rules[0].effect = FeeSponsorRuleEffect::Allow;
-        invalid.rules[0].id = "empty_rule".parse().expect("valid rule name");
-        invalid.rules.push(revision.rules[0].clone());
-        assert_eq!(
-            invalid.validate(),
-            Err(FeeSponsorProgramRevisionError::EmptyRuleSelectors(
-                invalid.rules[0].id.clone()
-            ))
-        );
+        // A valid grant must not mask a different empty rule in either order.
+        let empty_id: Name = "empty".parse().expect("valid rule name");
+        for index in [0, 1] {
+            let mut invalid = revision.clone();
+            invalid.rules.insert(
+                index,
+                FeeSponsorRule::new(empty_id.clone(), FeeSponsorRuleEffect::Allow),
+            );
+            assert_eq!(
+                invalid.validate(),
+                Err(FeeSponsorProgramRevisionError::EmptyRuleSelectors(
+                    empty_id.clone()
+                ))
+            );
+        }
         let mut invalid = revision.clone();
         let duplicate = invalid.rules[0].selectors[0].clone();
         invalid.rules[0].selectors.push(duplicate);
