@@ -24,7 +24,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from collections import defaultdict, deque
+from collections import Counter, defaultdict, deque
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
@@ -165,35 +165,37 @@ class LaneManifest:
         }
 
 
+def _job(lane: str, packages: Sequence[str], **options: Any) -> dict[str, Any]:
+    """Format a selected group of packages for a GitHub Actions matrix."""
+    return {"lane": lane, "packages": ",".join(packages), "package_count": len(packages), **options}
+
+
 def _binary_free_jobs(
-    rows: list[dict[str, Any]], *, hosted_tests: bool = False,
+    lanes: Mapping[str, Sequence[str]], *, hosted_tests: bool = False,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], str]:
-    """Preserve the selected feature groups while assigning their hosted runners."""
+    """Route hosted jobs after binary routing, preserving isolated compile ownership."""
     standard, swap = [], []
     node_packages = ""
-    for row in rows:
-        packages = row["packages"].split(",")
-        if hosted_tests and row["lane"] == "node":
-            # Deploy's long expiry campaign needs its own runners even when Core
-            # is selected. Archive the remaining node group together exactly once.
-            if "iroha_deploy" in packages:
-                swap.extend(
-                    {"lane": lane, "packages": "iroha_deploy", "package_count": 1,
-                     "compile_unit_budget": False, "deploy_slice": part}
-                    for part, lane in DEPLOY_SLICES.items()
-                )
-                packages.remove("iroha_deploy")
-                if not packages:
-                    continue
-                row = {**row, "packages": ",".join(packages), "package_count": len(packages)}
-            if "iroha_core" in packages:
-                node_packages = row["packages"]
-                continue
-        if row["lane"] != "execution":
-            if "iroha_core" in packages or (row["lane"] == "node" and "iroha_cli_lib" in packages):
-                swap.append({**row, "compile_unit_budget": False})
+    for lane, packages in lanes.items():
+        node = hosted_tests and lane == "node"
+        if node and "iroha_deploy" in packages:
+            swap.extend(
+                _job(name, ("iroha_deploy",), compile_unit_budget=False, deploy_slice=part)
+                for part, name in DEPLOY_SLICES.items()
+            )
+            packages = [name for name in packages if name != "iroha_deploy"]
+        if not packages:
+            continue
+        if node and "iroha_core" in packages:
+            # After splitting Deploy, archive the remaining node group exactly once.
+            node_packages = ",".join(packages)
+            continue
+        if lane != "execution":
+            # The CLI library's offline OpenSSH probe uses the host-provisioned container.
+            if "iroha_core" in packages or (lane == "node" and "iroha_cli_lib" in packages):
+                swap.append(_job(lane, packages, compile_unit_budget=False))
             else:
-                standard.append(row)
+                standard.append(_job(lane, packages))
             continue
         groups: dict[str, list[str]] = {}
         for package in packages:
@@ -204,11 +206,8 @@ def _binary_free_jobs(
         # If that owner is absent, one of the selected jobs still enforces the guard.
         budget_job = "execution-model" if "execution-model" in groups else next(iter(groups))
         for job, members in groups.items():
-            swap.append({
-                "lane": "execution-privacy" if "iroha_core_privacy" in members else job,
-                "packages": ",".join(members), "package_count": len(members),
-                "compile_unit_budget": job == budget_job,
-            })
+            name = "execution-privacy" if "iroha_core_privacy" in members else job
+            swap.append(_job(name, members, compile_unit_budget=job == budget_job))
     return standard, swap, node_packages
 
 
@@ -238,36 +237,24 @@ class Classification:
     def as_dict(self) -> dict[str, Any]:
         """Return a deterministic JSON-compatible representation."""
 
-        include = [
-            {
-                "lane": lane,
-                "packages": ",".join(packages),
-                "package_count": len(packages),
-            }
-            for lane, packages in self.lane_packages.items()
-        ]
-        matrices: dict[str, list[dict[str, Any]]] = {"binary_free": [], "binary": []}
+        binary_free: dict[str, list[str]] = defaultdict(list)
+        binary = []
         for lane, packages in self.lane_packages.items():
-            for kind, requires_binaries in (("binary_free", False), ("binary", True)):
-                selected = tuple(
-                    package for package in packages
-                    if bool(self.package_binaries.get(package)) == requires_binaries
-                )
-                if requires_binaries and "integration_tests" in selected:
-                    if lane != "integration" or selected != ("integration_tests",):
-                        raise ClassificationError("expected a dedicated integration_tests network owner")
-                    matrices[kind].extend(
-                        {"lane": lane if part == "ordinary" else f"{lane}-{part.replace('_', '-')}",
-                         "packages": "integration_tests", "package_count": 1, "integration_slice": part}
-                        for part in INTEGRATION_SLICES
-                    )
-                elif selected:
-                    matrices[kind].append({
-                        "lane": lane,
-                        "packages": ",".join(selected),
-                        "package_count": len(selected),
-                    })
-        standard, swap, node_packages = _binary_free_jobs(matrices["binary_free"], hosted_tests=True)
+            network = []
+            for package in packages:
+                if self.package_binaries.get(package):
+                    network.append(package)
+                else:
+                    binary_free[lane].append(package)
+            if "integration_tests" in network:
+                if lane != "integration" or network != ["integration_tests"]:
+                    raise ClassificationError("expected a dedicated integration_tests network owner")
+                for part in INTEGRATION_SLICES:
+                    name = lane if part == "ordinary" else f"{lane}-{part.replace('_', '-')}"
+                    binary.append(_job(name, network, integration_slice=part))
+            elif network:
+                binary.append(_job(lane, network))
+        standard, swap, node_packages = _binary_free_jobs(binary_free, hosted_tests=True)
         privacy = [row for row in swap if row["lane"] == "execution-privacy"]
         swap = [row for row in swap if row["lane"] != "execution-privacy"]
         return {
@@ -281,12 +268,12 @@ class Classification:
             "changed_packages": list(self.changed_packages),
             "impacted_packages": list(self.impacted_packages),
             "lanes": [
-                {"name": item["lane"], "packages": item["packages"].split(",")}
-                for item in include
+                {"name": lane, "packages": list(packages)}
+                for lane, packages in self.lane_packages.items()
             ],
-            "matrix": {"include": include},
-            "binary_free_matrix": {"include": matrices["binary_free"]},
-            "binary_matrix": {"include": matrices["binary"]},
+            "matrix": {"include": [_job(lane, names) for lane, names in self.lane_packages.items()]},
+            "binary_free_matrix": {"include": [_job(lane, names) for lane, names in binary_free.items()]},
+            "binary_matrix": {"include": binary},
             "standard_matrix": {"include": standard},
             "swap_matrix": {"include": swap},
             "has_standard_rust": bool(standard),
@@ -296,8 +283,8 @@ class Classification:
             "has_privacy_rust": bool(privacy),
             "privacy_packages": privacy[0]["packages"] if privacy else "",
             "privacy_compile_unit_budget": any(row["compile_unit_budget"] for row in privacy),
-            "has_binary_free_rust": bool(matrices["binary_free"]),
-            "has_binary_rust": bool(matrices["binary"]),
+            "has_binary_free_rust": bool(binary_free),
+            "has_binary_rust": bool(binary),
             "has_binaries": bool(self.binaries),
             "binaries": list(self.binaries),
             "consumers": self.consumers,
@@ -542,17 +529,11 @@ def validate_manifest(
 ) -> None:
     """Require exact, unique coverage of every current workspace package."""
 
-    configured = [
-        package
-        for lane_packages in manifest.lanes.values()
-        for package in lane_packages
-    ]
-    duplicates = sorted(
-        package for package in set(configured) if configured.count(package) > 1
-    )
+    configured = Counter(package for members in manifest.lanes.values() for package in members)
+    duplicates = sorted(package for package, count in configured.items() if count > 1)
     workspace_names = set(packages)
-    missing = sorted(workspace_names - set(configured))
-    stale = sorted(set(configured) - workspace_names)
+    missing = sorted(workspace_names - configured.keys())
+    stale = sorted(configured.keys() - workspace_names)
     errors = []
     if duplicates:
         errors.append(f"packages assigned to multiple lanes: {duplicates}")
@@ -727,12 +708,11 @@ def classify_paths(
     if full:
         seed_packages = set(packages)
     impacted = impacted_packages(seed_packages, metadata, packages)
-    package_lane = manifest.package_lane
     # Ordinary foundation-only changes retain every binary-free reverse
     # dependant, while node-launching checks belong to the explicit full tier.
     # A mixed source change or a direct consumer input still selects its checks.
-    foundation_only = not full and bool(seed_packages) and all(
-        package_lane[package] == "foundation" for package in seed_packages
+    foundation_only = (
+        not full and bool(seed_packages) and seed_packages.issubset(manifest.lanes.get("foundation", ()))
     )
     deferred_packages = impacted.intersection(
         set(manifest.package_binaries).union(manifest.daemon_packages)
@@ -744,13 +724,9 @@ def classify_paths(
             "package-triggered network checks require ci/full or mixed source changes"
         )
     lane_packages = {
-        lane: tuple(
-            sorted(
-                package for package in selected_packages if package_lane[package] == lane
-            )
-        )
-        for lane in manifest.lanes
-        if any(package_lane[package] == lane for package in selected_packages)
+        lane: tuple(sorted(affected))
+        for lane, members in manifest.lanes.items()
+        if (affected := selected_packages.intersection(members))
     }
     package_binaries = {
         package: manifest.package_binaries[package]
@@ -1105,12 +1081,8 @@ def isolated_test_matrix(
     manifest = load_lane_manifest(manifest_path)
     validate_manifest(manifest, packages)
     # No test executable runs, so even the network suites need no daemon artifacts.
-    rows = [
-        {"lane": lane, "packages": ",".join(names), "package_count": len(names)}
-        for lane, names in manifest.lanes.items() if names
-    ]
     # Isolated compilation builds no shared test archive. Keep the full node group on swap.
-    standard, swap, _ = _binary_free_jobs(rows)
+    standard, swap, _ = _binary_free_jobs(manifest.lanes)
     return {"standard": {"include": standard}, "swap": {"include": swap}}
 
 
@@ -1297,7 +1269,7 @@ def run_checks(
             raise ClassificationError("\n".join(failures))
 
 
-def _write_json(path: Path, result: Classification) -> None:
+def _write_json(path: Path, rendered: str) -> None:
     """Write deterministic classifier JSON atomically."""
 
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -1308,32 +1280,28 @@ def _write_json(path: Path, result: Classification) -> None:
         prefix=f".{path.name}.",
         delete=False,
     ) as handle:
-        json.dump(result.as_dict(), handle, indent=2, sort_keys=True)
-        handle.write("\n")
+        print(rendered, file=handle)
         temporary = Path(handle.name)
     temporary.replace(path)
 
 
-def _write_github_output(path: Path, result: Classification) -> None:
+def _write_github_output(path: Path, document: dict[str, Any]) -> None:
     """Append compact values consumed by the PR workflow."""
 
-    document = result.as_dict()
+    fields = (
+        "has_rust", "full", "matrix", "package_count",
+        "has_binary_free_rust", "has_standard_rust", "has_swap_rust", "has_node_rust", "has_privacy_rust",
+        "privacy_compile_unit_budget", "has_binary_rust", "has_binaries",
+        "binary_free_matrix", "standard_matrix", "swap_matrix", "binary_matrix",
+    )
     with path.open("a", encoding="utf-8") as handle:
-        handle.write(
-            f"has_rust={'true' if result.has_rust else 'false'}\n"
-            f"full={'true' if result.full else 'false'}\n"
-            f"matrix={json.dumps(document['matrix'], separators=(',', ':'))}\n"
-            f"package_count={len(result.impacted_packages)}\n"
-        )
-        for key in ("has_binary_free_rust", "has_standard_rust", "has_swap_rust", "has_node_rust", "has_privacy_rust",
-                    "privacy_compile_unit_budget", "has_binary_rust", "has_binaries"):
-            handle.write(f"{key}={str(document[key]).lower()}\n")
-        for key in ("binary_free_matrix", "standard_matrix", "swap_matrix", "binary_matrix"):
-            handle.write(f"{key}={json.dumps(document[key], separators=(',', ':'))}\n")
+        for key in fields:
+            value = len(document["impacted_packages"]) if key == "package_count" else document[key]
+            handle.write(f"{key}={json.dumps(value, separators=(',', ':'))}\n")
         handle.write(f"node_packages={document['node_packages']}\n")
         handle.write(f"privacy_packages={document['privacy_packages']}\n")
-        handle.write(f"binaries={','.join(result.binaries)}\n")
-        for name, selected in result.consumers.items():
+        handle.write(f"binaries={','.join(document['binaries'])}\n")
+        for name, selected in document["consumers"].items():
             handle.write(f"run_{name}={str(selected).lower()}\n")
 
 
@@ -1540,13 +1508,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                 f"across {len(manifest.lanes)} lanes."
             )
         elif args.command == "classify":
-            result = _classification_from_args(args)
-            document = result.as_dict()
-            print(json.dumps(document, indent=2, sort_keys=True))
+            document = _classification_from_args(args).as_dict()
+            rendered = json.dumps(document, indent=2, sort_keys=True)
+            print(rendered)
             if args.json_out:
-                _write_json(Path(args.json_out), result)
+                _write_json(Path(args.json_out), rendered)
             if args.github_output:
-                _write_github_output(Path(args.github_output), result)
+                _write_github_output(Path(args.github_output), document)
         elif args.command == "run":
             run_checks(
                 () if args.workspace else _parse_packages(args.packages),

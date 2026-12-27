@@ -427,10 +427,10 @@ be tested rather than assuming a type alias or reducing bytes. Circuit adapters
 must consume the same parameter source, with no independent generator choice.
 
 Application developers use the typed program builder, a generated `ProgramKey`,
-one policy builder and typed encrypted input/output owners. Replace the generic
-`EvalResponse` surface/doc claiming every backend returns plaintext: programmed
-execution returns a typed ciphertext output, and authenticated opening returns
-a separate typed plaintext result. The policy builder
+one policy builder and typed encrypted input/output owners. The current generic
+`EvalResponse` holds a PRF digest or a diagnostic BFV ciphertext frame. The
+replacement API must separate typed encrypted output from authenticated
+plaintext opening. The policy builder
 computes every context, program commitment and descriptor internally. Remove
 the standalone unkeyed `HiddenRamFheProgram::digest` path on adoption. A purpose
 verifier consumes policy plus receipt and returns typed signed/execution

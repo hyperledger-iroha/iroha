@@ -101,6 +101,20 @@ def test_isolated_matrix_covers_every_workspace_member_once() -> None:
     }
 
 
+def test_isolated_matrix_preserves_manifest_order_and_skips_empty_lanes(tmp_path: Path, monkeypatch) -> None:
+    """Compilation keeps the manifest order even when a hosted run splits a lane."""
+    metadata = json.dumps(_metadata(tmp_path))
+    lanes = {"empty": (), "services": ("node", "base", "integration")}
+    manifest = replace(_manifest_with_binaries(), lanes=lanes)
+    monkeypatch.setattr(rust_ci, "load_lane_manifest", lambda path: manifest)
+    monkeypatch.setattr(rust_ci, "_run", lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, metadata))
+    result = rust_ci.isolated_test_matrix(root=tmp_path)
+    assert result["standard"]["include"] == [
+        {"lane": "services", "packages": "node,base,integration", "package_count": 3},
+    ]
+    assert result["swap"]["include"] == []
+
+
 def test_isolated_tests_detect_missing_feature_hidden_by_sibling(
     tmp_path: Path, capfd, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -606,28 +620,34 @@ def test_cargo_command_rejects_untrusted_package_text() -> None:
         rust_ci.commands_for_checks(("base;touch-output",), ("test",))
 
 
-def test_github_output_is_compact_and_machine_readable(tmp_path: Path) -> None:
-    """The workflow output contains a valid dynamic matrix on one line."""
+def test_github_output_is_compact_and_machine_readable(tmp_path: Path, monkeypatch, capsys) -> None:
+    """The CLI emits the same matrices to stdout, the JSON file, and GitHub Actions."""
 
     result = rust_ci.classify_paths(
         ["crates/node/src/lib.rs"],
         metadata=_metadata(tmp_path),
-        manifest=_manifest(),
+        manifest=_manifest_with_binaries(),
         root=tmp_path,
     )
+    monkeypatch.setattr(rust_ci, "_classification_from_args", lambda args: result)
     output = tmp_path / "github-output"
-    rust_ci._write_github_output(output, result)
+    report = tmp_path / "result.json"
+    assert rust_ci.main(["classify", "--json-out", str(report), "--github-output", str(output)]) == 0
+    assert report.read_text() == capsys.readouterr().out
+    document = json.loads(report.read_text())
     values = dict(
         line.split("=", 1)
         for line in output.read_text(encoding="utf-8").splitlines()
     )
     assert values["has_rust"] == "true"
     assert values["full"] == "false"
-    matrix = json.loads(values["matrix"])
-    assert [entry["lane"] for entry in matrix["include"]] == [
-        "node",
-        "integration",
-    ]
+    assert values["package_count"] == "2"
+    assert values["run_consistency"] == "true"
+    assert values["binaries"] == "iroha,iroha3d,kagami"
+    for key in ("matrix", "binary_matrix", "binary_free_matrix", "standard_matrix", "swap_matrix"):
+        assert " " not in values[key]
+        assert json.loads(values[key]) == document[key]
+    assert [entry["lane"] for entry in document["matrix"]["include"]] == ["node", "integration"]
 
 
 def _manifest_with_binaries() -> Any:
@@ -714,7 +734,7 @@ def test_non_rust_inputs_select_only_their_binary_consumer(
         {consumer} if consumer else set()
     )
     output = tmp_path / "outputs"
-    rust_ci._write_github_output(output, result)
+    rust_ci._write_github_output(output, result.as_dict())
     values = dict(line.split("=", 1) for line in output.read_text().splitlines())
     assert values["has_binary_free_rust"] == values["has_binary_rust"] == "false"
     assert values["has_binaries"] == str(bool(binaries)).lower()
@@ -1585,7 +1605,7 @@ def test_hosted_deploy_partitions_keep_single_node_owner(full: bool) -> None:
     assert doc["matrix"] == doc["binary_free_matrix"] == {"include": [
         {"lane": "node", "packages": ",".join(packages), "package_count": len(packages)}
     ]}
-    standard, swap, archived = rust_ci._binary_free_jobs(doc["matrix"]["include"])
+    standard, swap, archived = rust_ci._binary_free_jobs(result.lane_packages)
     assert not archived and len(standard + swap) == 1
     assert (standard + swap)[0]["packages"] == ",".join(packages)
     assert doc["has_swap_rust"] and not doc["has_standard_rust"]
@@ -2169,7 +2189,7 @@ def test_node_routes_core_or_the_required_cli_host(packages, pool, tmp_path) -> 
         [row] = result[f"{pool}_matrix"]["include"]
         assert row["lane"] == "node" and row["packages"] == ",".join(packages)
     output = tmp_path / "output"
-    rust_ci._write_github_output(output, selection)
+    rust_ci._write_github_output(output, result)
     fields = dict(line.split("=", 1) for line in output.read_text().splitlines())
     assert fields["has_node_rust"] == str(pool == "node").lower()
     assert fields["node_packages"] == result["node_packages"]

@@ -413,6 +413,29 @@ class KotodamaPerfGateTests(unittest.TestCase):
         self.assertIn("resolve_function_signatures", interface)
         self.assertNotIn(".type_effect()", interface)
 
+    def test_timed_iterator_ignores_nested_and_quoted_separators(self) -> None:
+        body = '|x| { let y = f(x, [1, 2]); g(y, br##"),]"##) }'
+        setup = '|| (r#"a,b)"#, /* a /* ) */ , */ vec![1, 2])'
+        call = f"b.iter_batched({setup}, {body}, BatchSize::SmallInput,)"
+        self.assertEqual(PERF._criterion_timed_closure(call, "base", "test"), body)
+        with self.assertRaisesRegex(PERF.GateError, "timed closure is missing"):
+            PERF._criterion_timed_closure(f"b.iter_batched({setup})", "base", "test")
+        # An invalid later argument must fail even when the timed closure is complete.
+        with self.assertRaisesRegex(PERF.GateError, "mismatched delimiters"):
+            PERF._criterion_timed_closure("b.iter(|| run(), [1})", "base", "test")
+
+    def test_statement_ends_only_on_an_unquoted_top_level_semicolon(self) -> None:
+        marker = "let values = "
+        statement = marker + 'map(|x| { let y = ";"; // );\n f(y, x) });'
+        self.assertEqual(
+            PERF._rust_statement_from_marker(statement + " x;", marker, "base", "test"),
+            " ".join(statement.split()),
+        )
+        with self.assertRaisesRegex(PERF.GateError, "statement is unterminated"):
+            PERF._rust_statement_from_marker(statement[:-1], marker, "base", "test")
+        with self.assertRaisesRegex(PERF.GateError, "statement is malformed"):
+            PERF._rust_statement_from_marker(marker + "f([);", marker, "base", "test")
+
     def test_all_comparable_workload_classes_reject_timed_body_drift(self) -> None:
         def mutate_after(
             source: str, anchor: str, old: str, new: str

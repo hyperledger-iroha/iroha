@@ -223,6 +223,47 @@ struct AtomicWriteOptions {
     temporary_attempts: u32,
 }
 
+impl platform::Directory {
+    const TEMPORARY_ATTEMPTS: u32 = 128;
+
+    fn write_atomic(
+        &self,
+        name: &OsStr,
+        bytes: &[u8],
+        mode: PublishMode,
+        private_destination: bool,
+    ) -> io::Result<()> {
+        self.write_atomic_observed(
+            name,
+            bytes,
+            mode,
+            private_destination,
+            Self::TEMPORARY_ATTEMPTS,
+            &mut |_, _| Ok(()),
+        )
+    }
+
+    fn write_atomic_from_staging(
+        &self,
+        staging: &Self,
+        name: &OsStr,
+        bytes: &[u8],
+        mode: PublishMode,
+    ) -> io::Result<()> {
+        self.write_atomic_from_staging_observed(
+            staging,
+            name,
+            bytes,
+            mode,
+            AtomicWriteOptions {
+                private_destination: true,
+                temporary_attempts: Self::TEMPORARY_ATTEMPTS,
+            },
+            &mut |_, _| Ok(()),
+        )
+    }
+}
+
 /// Stable kernel identity of an opened file, independent of its pathname.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FileIdentity {

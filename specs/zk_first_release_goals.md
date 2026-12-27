@@ -985,7 +985,7 @@ defines the three classes, query limits, commitments and cleartext reference.
 RNS-BGV evaluators consume the normal forms. The experimental
 [affine proof stream](ram_lfe_execution_proof.md#private-affine-projections)
 links a committed tape to the broadcast schedule, single-key decryption and
-identifier. The full stream exceeds 10 TB before framing. Authenticated
+identifier. The 370 proofs total 4.60 GB before framing and commitments. Authenticated
 inputs and keys, circuit privacy, bounded and refresh proofs, usable proof
 sizes and independent qualification remain open under the
 [replacement contract](ram_lfe_encryption_replacement.md).

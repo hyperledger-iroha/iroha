@@ -1081,7 +1081,9 @@ Each series reports the observation count, sum and nearest-rank p50 and
 p95. The Global and lane series pool peer observations separately. Row
 acquisition starts at the first admitted row observed for that process,
 acquisition, instance, height, block and availability digest within one
-boot. Both endpoints must fall in the interval. Build attempts are grouped
+boot. Both endpoints must fall in the interval. If a later safety record
+repeats a proposal or vote first observed before launch, the repeated
+statement cannot supply a new timing boundary. Build attempts are grouped
 by outcome and are independent of applied blocks. These diagnostics are
 outside the settlement ledger and do not affect either scaling verdict.
 Missing or malformed logs, a boot log over 64 MiB or more than 50,000

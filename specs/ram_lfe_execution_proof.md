@@ -8,7 +8,8 @@ lowering has a cleartext definition and an affine RNS-BGV evaluator under a
 fixed padded 64-output arithmetic schedule with public noise planning. The
 [experimental affine verifier](#private-affine-projections) links the hidden
 program to the output ciphertext and [single-key opening](#experimental-affine-identifier-derivation).
-The full stream exceeds 10 TB per claim and has no end-to-end qualification.
+A claim requires 370 proofs totaling 4.60 GB before framing and commitments.
+The randomized checks and VOLE backend remain experimental.
 Circuit privacy and authenticated inputs and keys remain open. One generic nonlinear
 evaluator implements the fixed bounded and Refresh-class arithmetic schedules;
 their committed normalization/execution proofs and production qualification
@@ -201,16 +202,11 @@ consumer inventory, with every importer and every SDK file, is the
 C.1. Its own checker, `scripts/check_fhe_ownership_map.py`, compares it with
 the source.
 
-No existing compiled relation supplies the missing semantics. Retired IVM
-binding-only relations did not establish execution and provide no substitute for
-the hidden-program relation. The BFV full-bootstrap verifier
-requires full execution material, while its public-padding-only verifier rejects.
-The proof engine of the execution relation is not selected. The delivery plan
-builds the relation on its shared proof backend (tasks B.1 to B.3), and task R.3
-selects the construction with it ([open question 1](#open-construction-questions)).
-The existing Halo2 IPA engine is one candidate and not a decision. Proving the
-current arithmetic does not establish the separate BFV encryption or bootstrap
-security claims documented in the crypto module.
+The experimental affine relation uses the extended FAEST-256f VOLE
+backend. No proof engine is selected for production. The BFV full-bootstrap
+verifier requires full execution material and its public-padding-only verifier
+rejects. Arithmetic correctness alone cannot establish encryption security
+or circuit privacy.
 
 ## Canonical V1 contract
 
@@ -1385,17 +1381,50 @@ requires a fresh level 5 input shape. It switches to level 1 and reproduces
 the 64 masked broadcasts with seven Galois steps per input slot. The packed
 routing plan cannot substitute for this schedule.
 
-For each component, retained prime and coefficient, four consecutive
+The [challenge generator](../crates/iroha_core_zk/src/ram_lfe_proof/batch.rs)
+binds the receipt and all 65 ordered column commitments. For each of two
+retained primes and six rounds it derives independent dense rows for
+components zero and one. The verifier projects both components of the
+claimed output and adds the two inner products in the prime field. For
+each public broadcast it multiplies each row by the corresponding
+broadcast polynomial evaluated at the inverse indeterminate, then adds the
+two results. This is the transpose of negacyclic convolution. Only the 128
+positions at stride 256 multiply hidden plaintext coefficients. The offset
+uses the row for component zero.
+
+Four consecutive
 [product proofs](../crates/iroha_core_zk/src/ram_lfe_proof/execution/link.rs)
-accumulate the negacyclic products of 16 public broadcasts and their hidden
-columns. Each block binds the same offset column. Only the last block of
-component zero adds the offset at stride 256. The public endpoints are zero
-and the exact output word. Salted commitments link intermediate residues.
-The 1,008-byte statement binds the receipt, word and block address, 17
-column commitments and both endpoints. Verification requires all 65
-projections followed by every block of all 131,072 output words. Input
-validity, evaluation key generation and circuit privacy remain separate
-R.11 obligations.
+each open 16 packed columns and the offset. Only the last adds the offset.
+Salted commitments link intermediate residues from zero to the projected
+output. The 1,056-byte statement binds the receipt, challenge digest, a
+48-byte address (little-endian u64 prime, round byte, block byte, zero
+padding), 17 column commitments and both endpoints. All 65 projections
+precede the 48 products in prime, round and block order. Input validity,
+evaluation key generation and circuit privacy remain R.11 obligations.
+
+#### Challenge derivation for both streams
+
+All labels are ASCII prefixed by `iroha.ram_lfe.v1.`. The SHA3-384 input is
+`batch_commitments`, the length-prefixed relation label and statement,
+the count and all ordered 48-byte commitments. Lengths in bytes and counts
+are little-endian u64 values. The `affine_product_batch` statement is the
+receipt commitment. The `affine_decryption_batch` statement concatenates
+the opening and packed plaintext commitments.
+
+Each SHAKE256 input is `batch_weights`, that digest, prime and zero-based
+round as little-endian u64 values, a role byte and the degree as a
+little-endian u64. Roles 0 and 1 select the two ciphertext components in
+execution, or key and phase equations in decryption. Read little-endian
+u64 words, discard words below `2^64 mod q` and reduce the rest modulo
+the prime `q`. Reject if twice the degree plus 32 words do not suffice.
+
+For a fixed nonzero residual in one prime field, a uniform independent
+row has zero inner product with probability `1/q`. Conditioning on all
+but one weight with a nonzero coefficient leaves exactly one accepted
+value. Six independent rows give `q^-6` for that fixed residual. This
+calculation assumes fixed openings and uniform challenges. It does not
+qualify the Fiat–Shamir composition, adaptive queries, hiding or the
+underlying proof system.
 
 ### Experimental affine identifier derivation
 
@@ -1412,15 +1441,29 @@ At the ciphertext level it checks the centered phase bound, the decryption
 equation at every retained prime and every decoded plaintext coefficient.
 Only the dedicated prover owner can supply the private witness to the
 [decryption circuit](../crates/iroha_core_zk/src/ram_lfe_proof/decryption/relation.rs).
-For each of 32,768 coefficients, the verifier requires six public-key rows
-for `b + a*s = 257e` and two ciphertext rows for `c0 + c1*s = phase` in the
-negacyclic ring. A salted commitment binds the ternary secret across all
-rows. Another binds the index, signed error and centered phase across the
-eight limbs of each coefficient. Rows enforce the public error and planned
-phase bounds, exclude negative zero, and check reduction modulo 257 against
-the same packed commitment used by the identifier circuit. All off-stride
-coefficients must decode to zero. The 240-byte statement binds the opening,
-packed plaintext, both witness commitments and the index, prime and role.
+Before deriving any row, the opener commits to 256 ordered blocks of 128
+coefficients. Each SHA3-384 input contains the prefixed `decryption.block`
+label, little-endian u64 block index, an independent nonzero 32-byte salt
+and 128 records. Each nine-byte record has mutually exclusive positive and
+negative ternary indicators in bits 0 and 1, a signed six-bit key error,
+and a signed 64-bit centered phase. The pinned plan bounds the absolute
+error by 21 and the absolute phase by 4,666,572,550,426,329,344. The
+encoder checks both phase limbs before narrowing. Every block checks the
+signed bounds and reduces each phase modulo 257 by alternating the signs
+of its little-endian bytes, treating the top byte as signed. Stride
+positions must equal the corresponding committed packed coefficient.
+All other positions must decode to zero.
+
+For each of six primes and six rounds, project `b + a*s - 257e`. At
+the two retained primes add an independent projection of
+`c0 + c1*s - phase`. The same records supply all equations. The verifier
+transposes the public masks and includes the public constants exactly once.
+The 36 running sums are reduced after each block. SHA3-384 over the prefixed
+`decryption.carry` label, 32-byte salt and 36 canonical little-endian u64
+residues links successive blocks. The prover randomizes intermediate salts.
+The first and last images use zero salt and zero residues. Each 288-byte
+statement binds the challenge digest, little-endian u64 block index padded
+to 48 bytes, record commitment, packed commitment and both carry images.
 
 The [derivation prover](../crates/iroha_core_zk/src/ram_lfe_proof.rs) checks the
 original request, beneficiary, identifier replay domain, exclusive expiry and
@@ -1458,9 +1501,9 @@ is 48 bytes. The opening commitment binds the receipt and its policy. The
 
 `OpeningContext::verify_execution_and_opening` checks both ordered streams
 under the same authority, receipt, key and output frame. The local opener
-emits an `OpeningPart::Derivation` header before the first `OpeningPart::Row`.
+emits an `OpeningPart::Derivation` header before the first `OpeningPart::Block`.
 The verifier checks the header before reading execution proofs and consumes
-each decryption row once. It returns the identifier only after both exact
+each decryption block once. It returns the identifier only after both exact
 streams end. Missing, repeated or misplaced headers invalidate the stream.
 The prover still requires a local evaluator result. A standalone remote
 opener needs authenticated delivery of that result. The
@@ -1470,20 +1513,28 @@ fixes the following sizes. Emitted constraints exclude Booleanity.
 | Relation | Proofs | Witness bits per proof | Emitted constraints per proof | Bytes per proof |
 | --- | ---: | ---: | ---: | ---: |
 | Projection | 65 | 3,226,448 | 3,237,204 | 13,321,406 |
-| Encrypted product | 524,288 | 2,831,232 | 2,831,183 | 11,691,140 |
-| Key and decryption | 262,144 | 3,931,648 | 3,896,949 | 16,230,356 |
+| Encrypted product | 48 | 1,814,736 | 1,814,687 | 7,498,094 |
+| Key and decryption | 256 | 3,189,328 | 3,179,209 | 13,168,286 |
 | Identifier | 1 | 357,872 | 358,450 | 1,488,530 |
 
-One claim requires 10,385,082,231,504 proof bytes before framing and
-commitments. This is a codec calculation. The
-[full-degree test](../crates/iroha_core_zk/src/ram_lfe_proof/affine_test.rs)
-checks all 131,072 ciphertext words by signed integer arithmetic, verifies
-all four block proofs of one word and all eight limb proofs of one opening
-coefficient, and checks rejection when both producers stop early. The
-opt-in `complete_affine_claim_stream` test connects both producers to the
-public verifier through synchronous channels and requires all 786,498
-proofs. It avoids persistent storage but still requires the full proving
-and verification work. No complete run has been qualified.
+One claim requires 4,598,369,648 proof bytes before framing and
+commitments. The [full-degree tests](../crates/iroha_core_zk/src/ram_lfe_proof/affine_test.rs)
+compare the full ciphertext against independent integer arithmetic, check
+the projection chains, exercise real product and decryption proofs and
+reject incomplete streams. The opt-in `complete_affine_claim_stream`
+test connects both producers to the public verifier through synchronous
+channels, counts every proof and byte by relation and checks the derived
+identifier. Each stage processes at most four proof jobs at once.
+Run the complete stream from the workspace root with
+
+```sh
+cargo test --locked -p iroha_core_zk -p iroha_zkp_vole --features iroha_zkp_vole/accel \
+  --config profile.test.package.iroha_fhe.opt-level=3 \
+  --config profile.test.package.iroha_zkp_vole.opt-level=3 \
+  --config profile.test.package.iroha_core_zk.opt-level=2 \
+  --config profile.test.package.iroha_parliament_ballot_proof.opt-level=3 \
+  --lib complete_affine_claim_stream -- --ignored --nocapture
+```
 
 All four relations exceed the
 [backend's published hash ranges](../crates/iroha_zkp_vole/src/params.rs).
@@ -1592,7 +1643,7 @@ These are not decided by this contract. Each names its owner in the
    requires worst-case noise/work, authenticated ciphertext/key/proof sizes,
    full-size encrypted execution, execution proofs and circuit privacy.
 6. **Opening and PRF (R.8).** The [experimental affine derivation](#experimental-affine-identifier-derivation)
-   binds the single-key decryption rows to the committed 64 slots and identifier.
+   binds the single-key decryption blocks to the committed 64 slots and identifier.
    The production key profile, proof volume, identifier carrier, opening
    expiry rule and ledger verification remain open.
    `RamLfeOrderedOutputV1::from_bgv_plaintext` also accepts threshold-decrypted

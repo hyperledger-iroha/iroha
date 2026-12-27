@@ -69,30 +69,16 @@ const ONLY_WHITESPACE = /^\p{White_Space}*$/u;
 // In Unicode mode a valid surrogate pair is a single non-surrogate code point.
 const LONE_SURROGATE = /[\ud800-\udfff]/u;
 
-/** A structural problem in a filter tree (Rust `FilterError`). */
-class FilterTreeError extends Error {}
-
 function malformed(location, reason) {
-  return new FilterTreeError(location ? `${reason} (at \`${location}\`)` : reason);
-}
-
-function invalidField(field, reason) {
-  return new FilterTreeError(`invalid field \`${field}\`: ${reason}`);
+  return new ListQueryError("filter", location ? `${reason} (at \`${location}\`)` : reason);
 }
 
 function invalidOperand(field, reason) {
-  return new FilterTreeError(`invalid operand for \`${field}\`: ${reason}`);
+  return new ListQueryError("filter", `invalid operand for \`${field}\`: ${reason}`);
 }
 
 function limitExceeded(limit, max) {
-  return new FilterTreeError(`filter exceeds the ${limit} limit of ${max}`);
-}
-
-function asFilterError(error) {
-  if (error instanceof FilterTreeError) {
-    return new ListQueryError("filter", error.message);
-  }
-  return error;
+  return new ListQueryError("filter", `filter exceeds the ${limit} limit of ${max}`);
 }
 
 function utf8Width(codePoint) {
@@ -439,11 +425,7 @@ export class Filter {
    * @throws {ListQueryError} with code `invalid_filter`
    */
   validate() {
-    try {
-      validateTree(this);
-    } catch (error) {
-      throw asFilterError(error);
-    }
+    validateTree(this);
     return this;
   }
 
@@ -477,12 +459,7 @@ export class Filter {
    * @throws {ListQueryError} with code `invalid_filter`
    */
   static fromJSON(value) {
-    try {
-      const budget = { nodes: 0, membership: 0 };
-      return filterFromJson(value, 0, budget, []);
-    } catch (error) {
-      throw asFilterError(error);
-    }
+    return filterFromJson(value, 0, { nodes: 0, membership: 0 }, "");
   }
 }
 
@@ -545,53 +522,42 @@ function checkMembership(budget, field, values) {
 
 function checkFieldInTree(field) {
   const problem = fieldPathProblem(field);
-  if (problem !== null) throw invalidField(field, problem);
+  if (problem !== null) throw new ListQueryError("filter", `invalid field \`${field}\`: ${problem}`);
 }
 
-function checkScalarOperand(field, value) {
-  if (isStructuredLiteral(value) && !field.startsWith("metadata.")) {
-    throw invalidOperand(field, "comparison literals must be strings, numbers, booleans or null");
-  }
-}
-
-function checkRangeOperand(field, value) {
-  if (!(isNumericLiteral(value) || typeof value === "string")) {
+function checkComparison(op, field, value) {
+  checkFieldInTree(field);
+  if (op === "eq" || op === "ne") {
+    if (isStructuredLiteral(value) && !field.startsWith("metadata.")) {
+      throw invalidOperand(field, "comparison literals must be strings, numbers, booleans or null");
+    }
+  } else if (!isNumericLiteral(value) && typeof value !== "string") {
     throw invalidOperand(field, "range comparisons need a number, decimal or string literal");
   }
 }
 
 function validateNode(filter, depth, budget) {
   enterBudget(budget, depth);
-  switch (filter.op) {
+  const { op, args } = filter;
+  switch (op) {
     case "and":
     case "or":
-      if (filter.args.length === 0) {
-        throw malformed("", `\`${filter.op}\` needs at least one operand`);
+      if (args.length === 0) {
+        throw malformed("", `\`${op}\` needs at least one operand`);
       }
-      for (const nested of filter.args) validateNode(nested, depth + 1, budget);
+      for (const nested of args) validateNode(nested, depth + 1, budget);
       return;
     case "not":
-      validateNode(filter.args[0], depth + 1, budget);
-      return;
-    case "eq":
-    case "ne":
-      checkFieldInTree(filter.args[0]);
-      checkScalarOperand(filter.args[0], filter.args[1]);
-      return;
-    case "lt":
-    case "lte":
-    case "gt":
-    case "gte":
-      checkFieldInTree(filter.args[0]);
-      checkRangeOperand(filter.args[0], filter.args[1]);
+      validateNode(args[0], depth + 1, budget);
       return;
     case "in":
     case "nin":
-      checkFieldInTree(filter.args[0]);
-      checkMembership(budget, filter.args[0], filter.args[1]);
+      checkFieldInTree(args[0]);
+      checkMembership(budget, args[0], args[1]);
       return;
     default:
-      checkFieldInTree(filter.args[0]);
+      if (Object.hasOwn(COMPARISON_SYMBOLS, op)) checkComparison(op, args[0], args[1]);
+      else checkFieldInTree(args[0]);
   }
 }
 
@@ -601,25 +567,9 @@ function validateTree(filter) {
 
 // --- JSON form decoding (Rust `FilterExpr::from_json_value`) -----------------
 
-function renderLocation(location) {
-  let out = "";
-  for (const segment of location) {
-    if (typeof segment === "number") {
-      out += `[${segment}]`;
-    } else {
-      if (out) out += ".";
-      out += segment;
-    }
-  }
-  return out;
-}
-
 function jsonLiteral(value, field) {
   if (value === undefined) {
     throw invalidOperand(field, "literals must be JSON values");
-  }
-  if (typeof value === "number" && !Number.isSafeInteger(value)) {
-    throw invalidOperand(field, literalProblemNumber(value));
   }
   return normalizeLiteral(value, field);
 }
@@ -628,42 +578,42 @@ function filterFromJson(value, depth, budget, location) {
   enterBudget(budget, depth);
   if (!isPlainRecord(value)) {
     throw malformed(
-      renderLocation(location),
+      location,
       "a filter node must be an object such as {\"op\": \"eq\", \"args\": [\"field\", value]}",
     );
   }
   if (!Object.prototype.hasOwnProperty.call(value, "op")) {
-    throw malformed(renderLocation(location), "a filter node needs an `op` member");
+    throw malformed(location, "a filter node needs an `op` member");
   }
   const op = value.op;
   if (typeof op !== "string") {
-    throw malformed(renderLocation(location), "`op` must be a string");
+    throw malformed(location, "`op` must be a string");
   }
   const unknown = Object.keys(value)
     .filter((key) => key !== "op" && key !== "args")
     .sort(compareCodePoints);
   if (unknown.length > 0) {
     throw malformed(
-      renderLocation(location),
+      location,
       `unknown member \`${unknown[0]}\`; a filter node has only \`op\` and \`args\``,
     );
   }
   const args = Object.prototype.hasOwnProperty.call(value, "args") ? value.args : null;
-  const here = [...location, "args"];
+  const here = location ? `${location}.args` : "args";
   switch (op) {
     case "and":
     case "or": {
       if (!Array.isArray(args)) {
-        throw malformed(renderLocation(here), `\`${op}\` takes an array of filter nodes`);
+        throw malformed(here, `\`${op}\` takes an array of filter nodes`);
       }
       if (args.length === 0) {
-        throw malformed(renderLocation(here), `\`${op}\` needs at least one operand`);
+        throw malformed(here, `\`${op}\` needs at least one operand`);
       }
       if (args.length > FILTER_MAX_NODES - budget.nodes) {
         throw limitExceeded("node count", FILTER_MAX_NODES);
       }
       const operands = args.map((nested, index) =>
-        filterFromJson(nested, depth + 1, budget, [...here, index]),
+        filterFromJson(nested, depth + 1, budget, `${here}[${index}]`),
       );
       // A one-operand `and`/`or` is its operand: the text form cannot spell
       // it, and both forms must decode to the same tree.
@@ -671,9 +621,9 @@ function filterFromJson(value, depth, budget, location) {
     }
     case "not": {
       if (!Array.isArray(args) || args.length !== 1) {
-        throw malformed(renderLocation(here), "`not` takes an array with exactly one filter node");
+        throw malformed(here, "`not` takes an array with exactly one filter node");
       }
-      return makeFilter("not", [filterFromJson(args[0], depth + 1, budget, [...here, 0])]);
+      return makeFilter("not", [filterFromJson(args[0], depth + 1, budget, `${here}[0]`)]);
     }
     case "eq":
     case "ne":
@@ -682,15 +632,15 @@ function filterFromJson(value, depth, budget, location) {
     case "gt":
     case "gte": {
       const [field, operand] = binaryArgs(args, op, here);
-      const leaf = makeFilter(op, [field, jsonLiteral(operand, field)]);
-      validateNode(leaf, 0, { nodes: 0, membership: 0 });
-      return leaf;
+      const literal = jsonLiteral(operand, field);
+      checkComparison(op, field, literal);
+      return makeFilter(op, [field, literal]);
     }
     case "in":
     case "nin": {
       const [field, operand] = binaryArgs(args, op, here);
       if (!Array.isArray(operand)) {
-        throw malformed(renderLocation(here), `\`${op}\` takes ["field", [value, ...]]`);
+        throw malformed(here, `\`${op}\` takes ["field", [value, ...]]`);
       }
       checkFieldInTree(field);
       const values = Object.freeze(operand.map((entry) => jsonLiteral(entry, field)));
@@ -700,17 +650,17 @@ function filterFromJson(value, depth, budget, location) {
     case "exists":
     case "is_null": {
       if (!Array.isArray(args) || args.length !== 1) {
-        throw malformed(renderLocation(here), `\`${op}\` takes ["field"]`);
+        throw malformed(here, `\`${op}\` takes ["field"]`);
       }
       if (typeof args[0] !== "string") {
-        throw malformed(renderLocation(here), "the field must be a string");
+        throw malformed(here, "the field must be a string");
       }
       checkFieldInTree(args[0]);
       return makeFilter(op, [args[0]]);
     }
     default:
       throw malformed(
-        renderLocation(location),
+        location,
         `unknown operator \`${op}\`; expected one of: ${OPERATOR_NAMES}`,
       );
   }
@@ -719,11 +669,11 @@ function filterFromJson(value, depth, budget, location) {
 function binaryArgs(args, op, location) {
   if (Array.isArray(args) && args.length === 2) {
     if (typeof args[0] !== "string") {
-      throw malformed(renderLocation(location), "the first argument must be the field name");
+      throw malformed(location, "the first argument must be the field name");
     }
     return args;
   }
-  throw malformed(renderLocation(location), `\`${op}\` takes ["field", value]`);
+  throw malformed(location, `\`${op}\` takes ["field", value]`);
 }
 
 // --- canonical text rendering (Rust `Display for FilterExpr`) -----------------
@@ -787,23 +737,12 @@ function membershipLeaf(op, path, values) {
   if (values === null || typeof values !== "object" || typeof values[Symbol.iterator] !== "function") {
     throw new ListQueryError("filter", `\`${op}\` takes an iterable of literals`);
   }
-  let literals;
-  try {
-    literals = Object.freeze(Array.from(values, (value) => normalizeLiteral(value, path)));
-  } catch (error) {
-    throw asFilterError(error);
-  }
+  const literals = Object.freeze(Array.from(values, (value) => normalizeLiteral(value, path)));
   return makeFilter(op, [path, literals]).validate();
 }
 
 function comparisonLeaf(op, path, value) {
-  let literal;
-  try {
-    literal = normalizeLiteral(value, path);
-  } catch (error) {
-    throw asFilterError(error);
-  }
-  return makeFilter(op, [path, literal]).validate();
+  return makeFilter(op, [path, normalizeLiteral(value, path)]).validate();
 }
 
 /** A field awaiting an operator; see `field()`. Reusable and immutable. */
@@ -1503,8 +1442,8 @@ function parseFilterText(text) {
   try {
     validateTree(expression);
   } catch (error) {
-    if (error instanceof FilterTreeError) {
-      throw syntaxError("filter", text, 0, error.message, false);
+    if (error instanceof ListQueryError) {
+      throw syntaxError("filter", text, 0, error.reason, false);
     }
     throw error;
   }

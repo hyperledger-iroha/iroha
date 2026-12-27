@@ -22,7 +22,7 @@ import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Mapping, Sequence
+from typing import Iterator, Mapping, Sequence
 
 
 MAX_REGRESSION = 0.05
@@ -647,7 +647,8 @@ def write_evidence_report(
 
 
 _OPEN_DELIMITERS = {"(": ")", "[": "]", "{": "}"}
-_CLOSE_DELIMITERS = {value: key for key, value in _OPEN_DELIMITERS.items()}
+_CLOSE_DELIMITERS = frozenset(_OPEN_DELIMITERS.values())
+_RAW_STRING_OPEN = re.compile(r'b?r(#*)"')
 
 
 def _skip_rust_non_code(text: str, index: int) -> int | None:
@@ -672,19 +673,9 @@ def _skip_rust_non_code(text: str, index: int) -> int | None:
                 cursor += 1
         return len(text)
 
-    raw_prefix = None
-    for prefix in ("br", "r"):
-        if text.startswith(prefix, index):
-            cursor = index + len(prefix)
-            while cursor < len(text) and text[cursor] == "#":
-                cursor += 1
-            if cursor < len(text) and text[cursor] == '"':
-                raw_prefix = text[index:cursor]
-                break
-    if raw_prefix is not None:
-        hashes = raw_prefix.count("#")
-        terminator = '"' + ("#" * hashes)
-        end = text.find(terminator, index + len(raw_prefix) + 1)
+    if raw := _RAW_STRING_OPEN.match(text, index):
+        terminator = '"' + raw[1]
+        end = text.find(terminator, raw.end())
         return len(text) if end < 0 else end + len(terminator)
 
     if text[index] not in {'"', "'"}:
@@ -701,16 +692,12 @@ def _skip_rust_non_code(text: str, index: int) -> int | None:
     return len(text)
 
 
-def _matching_rust_delimiter(
-    text: str, open_index: int, revision: str, context: str
-) -> int:
-    """Find a balanced Rust delimiter while ignoring comments and literals."""
+def _rust_punctuation(
+    text: str, cursor: int, malformed: str
+) -> Iterator[tuple[int, str, int]]:
+    """Yield separators and closing delimiters with their remaining nesting depth."""
 
-    opener = text[open_index]
-    if opener not in _OPEN_DELIMITERS:
-        raise GateError(f"{revision} {context} has no opening delimiter")
-    stack = [_OPEN_DELIMITERS[opener]]
-    cursor = open_index + 1
+    stack: list[str] = []
     while cursor < len(text):
         skipped = _skip_rust_non_code(text, cursor)
         if skipped is not None:
@@ -721,42 +708,35 @@ def _matching_rust_delimiter(
             stack.append(_OPEN_DELIMITERS[char])
         elif char in _CLOSE_DELIMITERS:
             if not stack or char != stack.pop():
-                raise GateError(f"{revision} {context} has mismatched delimiters")
-            if not stack:
-                return cursor
+                raise GateError(malformed)
+            yield cursor, char, len(stack)
+        elif char in ",;":
+            yield cursor, char, len(stack)
         cursor += 1
+
+
+def _rust_group_boundaries(
+    text: str, open_index: int, revision: str, context: str
+) -> list[int]:
+    """Locate the opener, outer commas and closer in one balanced group."""
+
+    if text[open_index] not in _OPEN_DELIMITERS:
+        raise GateError(f"{revision} {context} has no opening delimiter")
+    boundaries = [open_index]
+    malformed = f"{revision} {context} has mismatched delimiters"
+    for index, char, depth in _rust_punctuation(text, open_index, malformed):
+        if depth == 0:
+            boundaries.append(index)
+            return boundaries
+        if depth == 1 and char == ",":
+            boundaries.append(index)
     raise GateError(f"{revision} {context} has an unterminated delimiter")
 
 
-def _top_level_rust_arguments(
-    text: str, open_index: int, close_index: int, revision: str, context: str
-) -> list[str]:
-    """Split one Rust call's arguments without parsing nested expressions."""
-
-    starts = [open_index + 1]
-    stack: list[str] = []
-    cursor = open_index + 1
-    while cursor < close_index:
-        skipped = _skip_rust_non_code(text, cursor)
-        if skipped is not None:
-            cursor = skipped
-            continue
-        char = text[cursor]
-        if char in _OPEN_DELIMITERS:
-            stack.append(_OPEN_DELIMITERS[char])
-        elif char in _CLOSE_DELIMITERS:
-            if not stack or char != stack.pop():
-                raise GateError(f"{revision} {context} has mismatched arguments")
-        elif char == "," and not stack:
-            starts.append(cursor + 1)
-        cursor += 1
-    if stack:
-        raise GateError(f"{revision} {context} has unterminated arguments")
-
-    boundaries = [start - 1 for start in starts[1:]] + [close_index]
-    if len(starts) != len(boundaries):
-        raise GateError(f"{revision} {context} has inconsistent argument boundaries")
-    return [text[start:end].strip() for start, end in zip(starts, boundaries)]
+def _matching_rust_delimiter(
+    text: str, open_index: int, revision: str, context: str
+) -> int:
+    return _rust_group_boundaries(text, open_index, revision, context)[-1]
 
 
 def _rust_function_from_marker(
@@ -784,22 +764,10 @@ def _rust_statement_from_marker(
     if text.count(marker) != 1:
         raise GateError(f"{revision} {context} statement must be declared exactly once")
     start = text.index(marker)
-    stack: list[str] = []
-    cursor = start
-    while cursor < len(text):
-        skipped = _skip_rust_non_code(text, cursor)
-        if skipped is not None:
-            cursor = skipped
-            continue
-        char = text[cursor]
-        if char in _OPEN_DELIMITERS:
-            stack.append(_OPEN_DELIMITERS[char])
-        elif char in _CLOSE_DELIMITERS:
-            if not stack or char != stack.pop():
-                raise GateError(f"{revision} {context} statement is malformed")
-        elif char == ";" and not stack:
-            return " ".join(text[start : cursor + 1].split())
-        cursor += 1
+    malformed = f"{revision} {context} statement is malformed"
+    for index, char, depth in _rust_punctuation(text, start, malformed):
+        if depth == 0 and char == ";":
+            return " ".join(text[start : index + 1].split())
     raise GateError(f"{revision} {context} statement is unterminated")
 
 
@@ -831,21 +799,14 @@ def _criterion_timed_closure(invocation: str, revision: str, context: str) -> st
         raise GateError(f"{revision} {context} has no Criterion timed iterator")
     if invocation.count(marker) != 1:
         raise GateError(f"{revision} {context} timed iterator must be unique")
-    call_start = invocation.index(marker)
-    call_open = call_start + len(marker) - 1
-    call_close = _matching_rust_delimiter(
+    call_open = invocation.index(marker) + len(marker) - 1
+    boundaries = _rust_group_boundaries(
         invocation, call_open, revision, f"{context} timed iterator"
     )
-    arguments = _top_level_rust_arguments(
-        invocation,
-        call_open,
-        call_close,
-        revision,
-        f"{context} timed iterator",
-    )
-    if argument_index >= len(arguments):
+    if argument_index + 1 >= len(boundaries):
         raise GateError(f"{revision} {context} timed closure is missing")
-    return " ".join(arguments[argument_index].split())
+    start, end = boundaries[argument_index : argument_index + 2]
+    return " ".join(invocation[start + 1 : end].split())
 
 
 def _canonicalize_comparable_timed_body(
@@ -960,35 +921,18 @@ def _benchmark_timed_bodies_from_text(text: str, revision: str) -> dict[str, str
             name, body, revision
         )
 
-    decimal_anchor = text.index(f'"{DECIMAL_ROUND_BENCHMARKS[0]}"')
-    decimal_invocation = _criterion_invocation(
-        text,
-        "c.bench_function(name,",
-        revision,
-        "rounded Decimal",
-        decimal_anchor,
-    )
-    decimal_body = _criterion_timed_closure(
-        decimal_invocation, revision, "rounded Decimal"
-    )
-    for name in DECIMAL_ROUND_BENCHMARKS:
-        binding = _quoted_identity_binding(text, name, revision)
-        bodies[name] = f"{binding} => {decimal_body}"
-
-    quantity_anchor = text.index(f'"{QUANTITY_ROUND_BENCHMARKS[0]}"')
-    quantity_invocation = _criterion_invocation(
-        text,
-        "c.bench_function(name,",
-        revision,
-        "rounded Quantity",
-        quantity_anchor,
-    )
-    quantity_body = _criterion_timed_closure(
-        quantity_invocation, revision, "rounded Quantity"
-    )
-    for name in QUANTITY_ROUND_BENCHMARKS:
-        binding = _quoted_identity_binding(text, name, revision)
-        bodies[name] = f"{binding} => {quantity_body}"
+    for names, context in (
+        (DECIMAL_ROUND_BENCHMARKS, "rounded Decimal"),
+        (QUANTITY_ROUND_BENCHMARKS, "rounded Quantity"),
+    ):
+        anchor = text.index(f'"{names[0]}"')
+        invocation = _criterion_invocation(
+            text, "c.bench_function(name,", revision, context, anchor
+        )
+        body = _criterion_timed_closure(invocation, revision, context)
+        for name in names:
+            binding = _quoted_identity_binding(text, name, revision)
+            bodies[name] = f"{binding} => {body}"
 
     bodies.update(_typed_query_bodies(text, revision))
 

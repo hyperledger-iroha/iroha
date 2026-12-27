@@ -31,8 +31,34 @@ for the projected return and the privacy bound for a measured circuit.
 [Linked.lean](Linked.lean) specializes them to the loaded AIR program,
 the verifier's return payload and the generated observer operations.
 The soundness theorems take a successful `ConcreteAir.load` as input.
-They count a win when `RustLib.committed` returns a row root and receipt
-and the submitted statement fails `ConcreteAir.Pointwise`.
+They count a win when the model returns a root and an oracle receipt
+for a statement that fails `ConcreteAir.Pointwise`. The receipt records
+proof data. The native success payload holds the root and work counters.
+
+[Machine.lean](Machine.lean) proves the same classical and quantum
+bounds for `Codegen.accepts` on the recovered `Link.program`. A submission
+can choose new caller limits after adaptive reads. The callback body
+uses the typed verifier. Both games retain the AIR load hypothesis.
+
+[Authorized.lean](Authorized.lean) uses the effect entry at a caller-supplied
+load offset. A win requires both the independent transfer check and verifier
+acceptance without a corresponding authorized witness. `Authorized.subset`
+reduces that event to a `Machine` win for the same oracle answers. The proof
+lifts inclusion through each adaptive read and the copied-log measurement.
+The probabilities are joint bounds. Conditioning on admission could change
+the denominator.
+
+[Authenticated.lean](Authenticated.lean) adds the canonical signed payment,
+uncached Ed25519 check, captured block, archive and selected segment.
+[Payment](../lean/Fastpq/Security/Payment.lean) supplies the nine-field reader,
+typed writer, frame charge and unsigned replay parser. General text validation,
+signature verification and ledger state remain inputs.
+`Authenticated.resource_event` equates the loaded effect event with a serial
+decision that visits the groups and siblings before committing each round.
+`Authenticated.subset` projects a win to the same machine experiment.
+This bounds accepting a false AIR statement under the extra checks.
+It gives no probability bound for signature forgery or incorrect
+external state.
 
 | Theorem in `Fastpq.Security.Linked` | Result at the q77 query budget of $2^{40}$ |
 | --- | --- |
@@ -40,10 +66,13 @@ and the submitted statement fails `ConcreteAir.Pointwise`.
 | `quantum` | The win probability is at most $2^{-114}$ in the copied-log experiment. |
 | `coherent` | For $m$ adaptive requests, the absolute difference between the real and simulated history scores is at most $\min(1,m2^{-72})$. |
 
-The script prints theorem types and audits their axioms. Its final
-exports cover the supporting results imported by
-[MirChecked](../lean/Fastpq/Security/MirChecked.lean) and the three
-`Linked` theorems. [check_export.py](check_export.py) checks each name
+The script prints theorem types and audits their axioms. Its exports
+include the supporting results from [ExecutionPath](../lean/Fastpq/Security/ExecutionPath.lean),
+[AdmittedGame](../lean/Fastpq/Security/AdmittedGame.lean),
+[NativeAdmission](../lean/Fastpq/Security/NativeAdmission.lean) and
+[Payment](../lean/Fastpq/Security/Payment.lean), together
+with the `CompiledBounds`, `Linked`, `Machine`, `Authorized` and
+`Authenticated` results. [check_export.py](check_export.py) checks each name
 component and permits only `propext`, `Classical.choice` and `Quot.sound`.
 For each export, `leanchecker --from-export` replays the proofs and
 their dependencies in a fresh kernel.
@@ -105,16 +134,33 @@ equates satisfiability with zero residues on the base-field subgroup
 for a trace of 301 columns. The [AIR replay](../../scripts/formal/fastpq_concrete_air_replay.py)
 compares the Rust graph, mask pool and term order, then compares every
 register and hash slot on three inputs. The caller supplies the
-authenticated public source. Identifying the loaded constraints with
-the intended hash and ledger rules remains a separate obligation.
+authenticated public source. [LedgerExecution](../lean/Fastpq/Security/LedgerExecution.lean)
+extracts the physical rows and connects both paths to the ordered balance
+writes for a supplied prepared pair.
+[TransferPolicy](../lean/Fastpq/Security/TransferPolicy.lean) proves that
+the same satisfiable AIR statement is compatible with opposite permission
+decisions. [TransferAdmission](../lean/Fastpq/Security/TransferAdmission.lean)
+checks permission, bytes, paths and ordered balances independently for an
+ordinary transfer. The caller supplies authenticated state, key allocation
+and a leaf function. The registered instruction model is checked separately
+in [Lean 4.30](../lean/tools/FastpqTransferBridge.lean).
 
-The [AArch64 image comparison](../../scripts/formal/fastpq_native.py)
-uses an unlinked arm64 Mach-O object or a single-object library archive.
-The [native proof](../lean/Fastpq/Security/NativeReturn.lean) covers
-payload accounting, limit construction and return through the selected
-wrappers. It assumes the modeled ABI, live disjoint buffers and normal
-callee returns. The capture of the compiler output, call-site semantics,
-target layout and native execution beyond these routines remain trusted.
+The [arm64 checks](../lean/README.md#fastpq-and-native-amx-safety-and-liveness)
+read the object and compare a Mach-O validation bundle with the linked
+capture. [Linker](../lean/Fastpq/Security/Linker.lean) reconstructs the
+460 words through the first returns of 16 routines. It resolves 37 calls
+to local symbols and named import stubs. [ExecutionPath](../lean/Fastpq/Security/ExecutionPath.lean)
+connects the linked wrappers to the MIR decision and gives the extra
+conditions for actual vector capacity. The results rely on the capture,
+the target layout, live disjoint buffers, the modeled ABI and synchronous
+normal returns. They leave general compiler and linker correctness,
+dynamic resolution and the remaining native routines open.
+[NativeLoading](../lean/Fastpq/Security/NativeLoading.lean) checks the
+pointer cells and binding records for all imported calls, through the
+binder request or the supplied destination. [AuthenticatedExecution](../lean/Fastpq/Security/AuthenticatedExecution.lean)
+assumes consensus finality, a preverified original, inner field encoders,
+ledger projections and cryptographic primitives. The subproofs compare
+the bytes passed to those functions.
 
 ## Observer requirements
 

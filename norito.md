@@ -407,11 +407,14 @@ Encoders never trust a declared length and never retain a second copy of the
 encoded payload. How a length-delimited field obtains its length depends on the
 destination:
 
-- Growable byte buffers and fixed scratch use the same rule for a child
-  without a recorded length. Reserve eight bytes for a fixed prefix or one
-  for a compact prefix, serialize the child once, then fill in the number
-  of bytes written. A compact length of 128 or more requires one shift of
-  the child body. If the wider prefix cannot fit in scratch, the entire
+- Growable byte buffers and fixed scratch serialize an unmeasured child
+  once, then fill in the number of bytes written. They reserve eight bytes
+  for a fixed prefix and normally one for a compact prefix. A preallocated
+  frame can reserve three bytes for up to 16 leading compact prefixes when
+  at least 16,387 bytes remain. This avoids moving bodies from 16 KiB through
+  2 MiB minus one byte, and limits extra work for sequences of small fields.
+  If the actual width differs, the encoder shifts the body once to fit the
+  canonical prefix. If the wider prefix cannot fit in scratch, the entire
   staged field is discarded, even if the serializer ignores the error.
   For a fixed outer prefix, `encode_canonical_with_prefix` reserves room for
   that prefix and the Norito header before serializing. Kura's signed block

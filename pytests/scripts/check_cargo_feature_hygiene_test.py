@@ -97,6 +97,46 @@ def _guarded_errors(package: str, document: dict) -> list[str]:
     return FEATURE_HYGIENE._check_expected_features(document, _manifest_path(package))
 
 
+@pytest.mark.parametrize(
+    "package,label,requirements",
+    [
+        ("iroha_data_model", "model JSON", FEATURE_HYGIENE.MANDATORY_MODEL_JSON_DEPENDENCIES),
+        ("iroha_cli_lib", "CLI runtime", FEATURE_HYGIENE.MANDATORY_CLI_RUNTIME_DEPENDENCIES),
+    ],
+)
+def test_mandatory_dependencies_reject_malformed_feature_lists(package, label, requirements) -> None:
+    document = _guarded_document(package)
+    for name, required in requirements.items():
+        document["dependencies"][name]["features"] = [*required, 1]
+    assert _guarded_errors(package, document) == [
+        f"{_manifest_path(package)}: mandatory {label} dependency `{name}` must "
+        f"select {list(required)!r} unconditionally"
+        for name, required in requirements.items()
+    ]
+
+
+def test_feature_violations_keep_category_then_feature_order(monkeypatch) -> None:
+    features = {"default": ["shared"], "shared": [], "z": [], "a": []}
+    document = {"package": {"name": "sample"}, "features": features}
+    pins = {"default": ("shared",), "shared": ()}
+    monkeypatch.setitem(FEATURE_HYGIENE.EXPECTED_FEATURES, "sample", pins)
+    monkeypatch.setitem(FEATURE_HYGIENE.CONTEXTUAL_SHIPPING_FEATURES, "sample", ("shared",))
+    monkeypatch.setitem(FEATURE_HYGIENE.EXPLICIT_OPT_IN_FEATURES, "sample", ("shared",))
+    errors = FEATURE_HYGIENE._check_expected_features(document, Path("Cargo.toml"))
+    unclassified = (
+        "is unclassified; add it to the portable default closure, "
+        "contextual shipping inventory, or explicit opt-in inventory"
+    )
+    assert errors == [
+        f"Cargo.toml: Cargo feature `a` {unclassified}",
+        f"Cargo.toml: Cargo feature `z` {unclassified}",
+        "Cargo.toml: feature `shared` is classified as both contextual shipping and explicit opt-in",
+        "Cargo.toml: contextual shipping feature `shared` is reachable from local `default`",
+        "Cargo.toml: explicit opt-in feature `shared` is reachable from `default`",
+        "Cargo.toml: default-reachable feature `shared` lacks an exact portable feature pin",
+    ]
+
+
 def test_model_json_dependencies_are_unconditional_and_reject_owner_removal() -> None:
     document = _guarded_document("iroha_data_model")
     assert _guarded_errors("iroha_data_model", document) == []

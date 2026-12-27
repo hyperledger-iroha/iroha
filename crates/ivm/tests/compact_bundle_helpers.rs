@@ -62,7 +62,7 @@ fn registers_compact_bundle_roundtrip() {
     assert_eq!(bundle.root, *root.as_ref());
     assert_eq!(cp2.depth(), cp.depth());
     assert_eq!(cp2.dirs(), cp.dirs());
-    // The uncapped 8-level register proof has a fixed, authenticated count.
+    assert_eq!(usize::from(bundle.depth), ivm::REGISTER_MERKLE_PATH_DEPTH);
     use iroha_crypto::{Hash, HashOf, MerkleTreeCommitment};
     use sha2::Digest as _;
     use std::num::NonZeroU64;

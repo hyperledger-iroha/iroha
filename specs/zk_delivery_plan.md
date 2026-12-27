@@ -141,9 +141,10 @@ VOLE-in-the-head is a further distinct mathematical family with exactly one reus
 owner crate, `crates/iroha_zkp_vole`. Its experimental consumers are the
 Parliament ballot relations, [RAM-LFE affine execution](ram_lfe_execution_proof.md#private-affine-projections)
 and [single-key decryption and identifier derivation](ram_lfe_execution_proof.md#experimental-affine-identifier-derivation).
-The four affine relations exceed the reviewed hash ranges. The full stream
-requires over 10 TB before framing. Backend qualification and practical
-end-to-end verification remain open.
+The experimental verifier checks a complete claim of 370 proofs totaling
+4.60 GB before framing and commitments. All four relations exceed the
+reviewed hash ranges. Production qualification and practical resource
+limits remain open.
 
 Shared checked derivations include work-security, FRI and commitment error, including
 missing fold/rate checks. Algebraic error sums do not establish Fiat–Shamir or hiding.

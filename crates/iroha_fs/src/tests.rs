@@ -1971,6 +1971,37 @@ fn separate_staging_publication_preserves_original_bytes_and_syncs_both_namespac
 }
 
 #[test]
+fn private_replacement_requires_a_private_destination_in_both_staging_modes() {
+    let (_temporary, destination) = store();
+    let staging = destination.create_child("staging").unwrap();
+    let lock = staging.create_lock("lock").unwrap();
+    lock.try_lock().unwrap();
+    let file = destination.path().join("record");
+    destination
+        .write_atomic("record", b"original", PublishMode::CreateNew)
+        .unwrap();
+    grant_fixture_public_read(&file);
+
+    assert!(
+        destination
+            .write_atomic("record", b"same", PublishMode::Replace)
+            .is_err()
+    );
+    assert!(
+        destination
+            .write_atomic_from_staging(&staging, "record", b"separate", PublishMode::Replace)
+            .is_err()
+    );
+    assert_eq!(fs::read(&file).unwrap(), b"original");
+    assert_eq!(staging.entries(1).unwrap(), ["lock"]);
+    OwnerDirectory::open(destination.path())
+        .unwrap()
+        .write_atomic("record", b"owned", PublishMode::Replace)
+        .unwrap();
+    assert_eq!(fs::read(file).unwrap(), b"owned");
+}
+
+#[test]
 fn separate_staging_native_failures_preserve_exact_publication_and_cleanup_boundaries() {
     for failure in 0..8 {
         let (_temporary, parent) = store();

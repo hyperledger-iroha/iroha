@@ -138,10 +138,11 @@ fn wait_closed(
     destination: &str,
     original: Option<&File>,
     deadline: std::time::Instant,
+    mut now: impl FnMut() -> std::time::Instant,
 ) -> Result<TransactionOperationV1> {
     loop {
         ensure!(
-            std::time::Instant::now() < deadline,
+            now() < deadline,
             "original Prepare journal or native checkpoint did not close"
         );
         let after = operation(dir, id, destination)?;
@@ -149,13 +150,17 @@ fn wait_closed(
             Some(file) => file.metadata()?.nlink() == 0,
             None => true,
         };
+        // Reading and decoding the journal and checking the old inode are
+        // part of the fee-drain budget, even on the last successful poll.
+        let observed = now();
+        ensure!(
+            observed < deadline,
+            "original Prepare journal or native checkpoint observation missed the deadline"
+        );
         if after.state == State::Finalized && retired {
             return Ok(after);
         }
-        std::thread::sleep(
-            Duration::from_millis(200)
-                .min(deadline.saturating_duration_since(std::time::Instant::now())),
-        );
+        std::thread::sleep(Duration::from_millis(200).min(deadline - observed));
     }
 }
 
@@ -175,7 +180,8 @@ fn recover(exchange: &Exchange, daemon: &Path, index: u8, state: State) -> Resul
         peer.shutdown().await;
         let mut events = peer.events();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
-        tokio::time::timeout_at(deadline, async {
+        let mut last_event = None;
+        let exit = tokio::time::timeout_at(deadline, async {
             peer.restart_with_amx_crash_daemon(
                 global
                     .network
@@ -188,7 +194,9 @@ fn recover(exchange: &Exchange, daemon: &Path, index: u8, state: State) -> Resul
             )
             .await?;
             loop {
-                match events.recv().await? {
+                let event = events.recv().await?;
+                last_event = Some(event);
+                match event {
                     PeerLifecycleEvent::Terminated { status } => {
                         ensure!(
                             status.code() == Some(71),
@@ -201,7 +209,12 @@ fn recover(exchange: &Exchange, daemon: &Path, index: u8, state: State) -> Resul
                 }
             }
         })
-        .await?
+        .await;
+        exit.map_err(|error| {
+            eyre!(
+                "probe {index} did not report exit 71 by the publication deadline (last event {last_event:?}): {error}"
+            )
+        })?
     })?;
 
     let bytes = iroha_fs::read_private(receipt, 64)?;
@@ -237,7 +250,14 @@ fn recover(exchange: &Exchange, daemon: &Path, index: u8, state: State) -> Resul
     let deadline = std::time::Instant::now() + Duration::from_secs(120);
     let heights = exchange.quiescent_fee_heights()?;
     let prepared = settled.preparations[0].ok_or_else(|| eyre!("missing funded Prepare"))?;
-    let after = wait_closed(&dir, id, &destination.to_string(), saved.as_ref(), deadline)?;
+    let after = wait_closed(
+        &dir,
+        id,
+        &destination.to_string(),
+        saved.as_ref(),
+        deadline,
+        std::time::Instant::now,
+    )?;
     check_original(&before, &after, prepared)?;
     if let Some(sent) = sent {
         ensure!(
@@ -363,11 +383,25 @@ fn finalized_journal_must_retire_original_even_if_the_name_is_reused() -> Result
             "bank",
             Some(&original),
             std::time::Instant::now() + budget,
+            std::time::Instant::now,
         )
     };
     assert!(wait(Duration::from_millis(10)).is_err());
     dir.remove_private(name)?;
     dir.write_atomic(name, b"reopened", iroha_fs::PublishMode::CreateNew)?;
+    // A correct finalized journal and retired inode cannot turn a late
+    // observation into success. Advance exactly to the limit during the read.
+    let start = std::time::Instant::now();
+    let deadline = start + Duration::from_secs(2);
+    let mut first = Some(start);
+    let late = wait_closed(root.path(), &id, "bank", Some(&original), deadline, || {
+        first.take().unwrap_or(deadline)
+    });
+    assert!(late.is_err_and(|error| {
+        error
+            .to_string()
+            .contains("observation missed the deadline")
+    }));
     assert_eq!(wait(Duration::from_secs(2))?.state, State::Finalized);
     Ok(())
 }

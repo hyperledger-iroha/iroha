@@ -226,10 +226,19 @@ endpoints. A child with the same implementations owns no global marker. -/
 theorem receipt_ownership :
     let signed : Root := ⟨false, fun i => [7, 8].contains i, []⟩
     let partialRoot : Root := ⟨false, fun i => [7].contains i, []⟩
-    let later := adopt partialRoot ⟨9, 10, [8]⟩
+    let later := adopt partialRoot ⟨10, 11, [8]⟩
     (recipes.filter (owns recipes 0 signed)).map Recipe.name =
         ["runtime_axt_source_receipts_foundation_v1"] ∧
       recipes.filter (owns recipes 0 partialRoot) = [] ∧
+      recipes.filter (owns recipes 0 later) = [] ∧
+      recipes.filter (owns recipes 0 { signed with child := true }) = [] := by decide
+
+/-- Only original publication on a global root owns the disposable Ironwood marker. -/
+theorem ironwood_ownership :
+    let signed : Root := ⟨false, fun i => [9].contains i, []⟩
+    let later := adopt ⟨false, fun _ => false, []⟩ ⟨0, 9, [9]⟩
+    (recipes.filter (owns recipes 0 signed)).map Recipe.name =
+        ["runtime_local_time_ironwood_foundation_v1"] ∧
       recipes.filter (owns recipes 0 later) = [] ∧
       recipes.filter (owns recipes 0 { signed with child := true }) = [] := by decide
 
