@@ -21,7 +21,7 @@
 # soranet_transport_private_key =
 # chain_discriminant = 0x02F1              # I105 prefix / chain discriminant; override for dev/test networks.
 
-telemetry_profile = "operator"  # {disabled, operator, extended, developer, full}
+telemetry_profile = "operator" # {disabled, operator, extended, developer, full}
 
 ## trusted_peers = [
 ##   # Use a single validator suite across the roster. Stock requires ML-DSA-65.

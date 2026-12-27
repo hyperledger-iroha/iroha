@@ -674,7 +674,7 @@ async fn happy_eyeballs_parallel_dials() {
         ShutdownSignal::new(),
     )
     .await;
-    let (_n2, _) = match started2 {
+    let (network2, _) = match started2 {
         Ok(ok) => ok,
         Err(e) => panic!("Failed happy_eyeballs_parallel_dials: cannot start listener: {e:?}"),
     };
@@ -690,10 +690,15 @@ async fn happy_eyeballs_parallel_dials() {
         ShutdownSignal::new(),
     )
     .await;
-    let (mut network1, _) = match started1 {
+    let (network1, _) = match started1 {
         Ok(ok) => ok,
         Err(e) => panic!("Failed happy_eyeballs_parallel_dials: cannot start dialer: {e:?}"),
     };
+    // Admit the dialer without giving the listener an address to dial back.
+    // Otherwise the dialer can briefly report success before the listener
+    // rejects the connection as an untrusted observer.
+    let peer1 = Peer::new(address1, key_pair1.public_key().clone());
+    network2.update_topology(UpdateTopology(HashSet::from([peer1.id().clone()])));
     let peer2 = Peer::new(address2.clone(), key_pair2.public_key().clone());
     network1.update_topology(UpdateTopology([peer2.id().clone()].into_iter().collect()));
     let blackhole_listener = match tokio::net::TcpListener::bind("127.0.0.1:0").await {
@@ -728,13 +733,10 @@ async fn happy_eyeballs_parallel_dials() {
     // Expect a quick connect well before the 5s dial timeout that would gate a
     // serial implementation.
     tokio::time::timeout(Duration::from_secs(2), async {
-        let mut n = network1
-            .wait_online_peers_update(std::collections::HashSet::len)
-            .await
-            .expect("online peers channel closed");
-        while n < 1 {
-            n = network1
-                .wait_online_peers_update(std::collections::HashSet::len)
+        for (network, expected) in [(&network1, peer2.id()), (&network2, peer1.id())] {
+            network
+                .online_peers_receiver()
+                .wait_for(|peers| peers.iter().any(|peer| peer.id() == expected))
                 .await
                 .expect("online peers channel closed");
         }
@@ -743,6 +745,7 @@ async fn happy_eyeballs_parallel_dials() {
     .expect("expected fast connect despite a stalled alternative address");
     blackhole_task.abort();
     assert_eq!(network1.online_peers(std::collections::HashSet::len), 1);
+    assert_eq!(network2.online_peers(std::collections::HashSet::len), 1);
 }
 /// Ensure low-priority per-topic substreams avoid starvation of one topic by another.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

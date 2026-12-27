@@ -1046,6 +1046,20 @@ impl<T> MerkleTree<T> {
         }
         Ok((self.hash_scheme.wire_id(), leaves))
     }
+    /// Borrow the bare Norito payload for repeated passes over one immutable tree.
+    ///
+    /// The view keeps the original leaves borrowed after validating all cached
+    /// parents once. Each pass still uses the ordinary tuple and sequence codecs.
+    ///
+    /// # Errors
+    /// Returns the original wire validation error for an invalid layout, leaf
+    /// count or cached parent.
+    #[doc(hidden)]
+    pub fn checked_wire_payload(
+        &self,
+    ) -> Result<impl norito::core::SerializePayload + '_, MerkleError> {
+        self.serialized_view()
+    }
     /// Validate every original cached parent and borrow the exact canonical
     /// leaves. No leaf vector, queue or replacement graph is constructed.
     fn serialized_view(&self) -> Result<(u8, BorrowedMerkleLeaves<'_, T>), MerkleError> {

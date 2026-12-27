@@ -2337,10 +2337,11 @@ fn assert_submission_error_contains(error: &eyre::Report, expected: &str, stage:
     );
 }
 
-#[tokio::test]
-async fn contract_owner_lifecycle_cas_and_transfer_converge_on_four_peers() -> Result<()> {
+// Return the builder before native genesis validation needs the test stack.
+#[inline(never)]
+fn contract_owner_lifecycle_builder() -> NetworkBuilder {
     let register_permission: Permission = CanManageSmartContractCode.into();
-    let builder = NetworkBuilder::new()
+    NetworkBuilder::new()
         .with_peers(4)
         .with_auto_populated_trusted_peers()
         .with_block_cadence(Duration::from_secs(4))
@@ -2354,12 +2355,21 @@ async fn contract_owner_lifecycle_cas_and_transfer_converge_on_four_peers() -> R
                 "owner_lifecycle_four_peer",
             )),
             iroha_test_samples::ALICE_ID.clone(),
-        ));
+        ))
+}
+
+#[tokio::test]
+async fn contract_owner_lifecycle_cas_and_transfer_converge_on_four_peers() -> Result<()> {
+    let builder = contract_owner_lifecycle_builder();
     let context = stringify!(contract_owner_lifecycle_cas_and_transfer_converge_on_four_peers);
-    let network = sandbox::start_network_async_or_skip(builder, context).await?;
+    let network = Box::pin(sandbox::start_network_async_or_skip(builder, context)).await?;
     let Some(network) = sandbox::enforce_network_start_requirement(network, context)? else {
         return Ok(());
     };
+    Box::pin(exercise_contract_owner_lifecycle(network)).await
+}
+
+async fn exercise_contract_owner_lifecycle(network: sandbox::SerializedNetwork) -> Result<()> {
     assert_eq!(network.peers().len(), 4, "test requires four voting peers");
     let handshake = signed_consensus_handshake(&network)?;
     handshake

@@ -7,13 +7,14 @@ use iroha_data_model::{
     account::{AccountId, address::ChainDiscriminantGuard},
     block::{SignedBlock, consensus::SumeragiGenesisContextParameters},
     parameter::{Parameter, system::SumeragiConsensusMode},
-    sccp::escrow::sccp_taira_xor_asset_definition_id,
 };
 use iroha_model_base::peer::PeerId;
 use iroha_primitives::numeric::NumericSpec;
 use std::{num::NonZeroU64, path::PathBuf};
 
-use crate::taira::parliament_seating::{civic_genesis_instructions, fixture_ballot_custody};
+use crate::taira::parliament_seating::{
+    BallotCustody, CANONICAL_TAIRA_PROFILE, civic_genesis_instructions, fixture_ballot_custody,
+};
 
 // These fixed test-network pins are shared by every consumer of this executed fixture.
 const CHAIN_ID: &str = "fc56984b-2be7-431d-840e-21514d1883f0";
@@ -57,7 +58,7 @@ impl Fixture {
         static FIXTURE: std::sync::OnceLock<Fixture> = std::sync::OnceLock::new();
         FIXTURE
             .get_or_init(|| {
-                let governance = seated_governance();
+                let governance = seated_governance(None);
                 Self::build_with_governance(
                     20,
                     Vec::new(),
@@ -78,18 +79,13 @@ impl Fixture {
                 let recipe =
                     iroha_core::runtime::catalog::sccp_citizen_referenda_genesis_parameter_v1()
                         .expect("compiled recipe");
-                let [(_, ballot_escrow), (_, slash_receiver)] = fixture_ballot_custody();
+                let custody = fixture_ballot_custody();
                 let court = AccountId::new(key(103, Algorithm::Ed25519).public_key().clone());
-                let governance = Governance {
-                    voting_asset_id: sccp_taira_xor_asset_definition_id(),
-                    bond_escrow_account: ballot_escrow,
-                    slash_receiver_account: slash_receiver,
-                    ..seated_governance()
-                };
+                let governance = seated_governance(Some(&custody));
                 let mut instructions =
                     seated_citizen_instructions(&governance, NumericSpec::fractional(9));
                 instructions.extend(civic_genesis_instructions(
-                    Some(&fixture_ballot_custody()),
+                    Some(&custody),
                     Some(&court),
                     |_| false,
                 ));
@@ -120,7 +116,7 @@ impl Fixture {
         epoch: u64,
         parameters: Vec<Parameter>,
         instructions: Vec<iroha_data_model::isi::InstructionBox>,
-        governance: Option<&iroha_config::parameters::actual::Governance>,
+        governance: Option<&Governance>,
     ) -> Self {
         let _profile = ChainDiscriminantGuard::enter(CHAIN_DISCRIMINANT);
         let genesis = key(101, Algorithm::Ed25519);
@@ -241,17 +237,26 @@ impl Fixture {
     }
 }
 
-/// Taira bonds citizenship in the same XOR as staking and names a fresh citizenship escrow.
-fn seated_governance() -> Governance {
-    Governance {
-        citizenship_asset_id: sccp_taira_xor_asset_definition_id(),
+/// Match the seated validator's asset and escrow settings. The Taira voting
+/// asset and ballot custody apply only when genesis enables citizen referenda.
+fn seated_governance(custody: Option<&BallotCustody>) -> Governance {
+    let profile: toml::Table = toml::from_str(CANONICAL_TAIRA_PROFILE).unwrap();
+    let asset = |key: &str| profile["gov"][key].as_str().unwrap().parse().unwrap();
+    let mut governance = Governance {
+        citizenship_asset_id: asset("citizenship_asset_id"),
         citizenship_escrow_account: crate::taira::parliament_seating::fixture_citizenship_escrow(),
         ..Governance::default()
+    };
+    if let Some([(_, escrow), (_, receiver)]) = custody {
+        governance.voting_asset_id = asset("voting_asset_id");
+        governance.bond_escrow_account = escrow.clone();
+        governance.slash_receiver_account = receiver.clone();
     }
+    governance
 }
 
-/// Sixteen genesis citizens bonded at the canonical Taira bond (`specs/sccp.md` §4.14.5), under
-/// the asset and escrow that the signed genesis executes with.
+/// Bond sixteen genesis citizens at the canonical Taira amount (`specs/sccp.md` §4.14.5)
+/// using the asset and escrow in the signed governance policy.
 fn seated_citizen_instructions(
     governance: &Governance,
     spec: NumericSpec,
@@ -307,7 +312,7 @@ type FixtureGenesisResult = std::result::Result<(SignedBlock, Hash, Hash, Vec<u8
 pub fn execute_fixture_genesis(
     manifest: &iroha_genesis::RawGenesisTransaction,
     key: &KeyPair,
-    governance: Option<&iroha_config::parameters::actual::Governance>,
+    governance: Option<&Governance>,
 ) -> FixtureGenesisResult {
     use iroha_config::{
         kura::InitMode,
@@ -660,7 +665,10 @@ fn a_fixture_founds_the_given_epoch_and_carries_the_given_instructions() {
 #[test]
 fn a_fixture_signs_the_given_parameters_and_governance_policy() {
     let recipe = iroha_core::runtime::catalog::citizen_referenda_genesis_parameter_v1().unwrap();
-    let seated = seated_governance();
+    let seated = Governance {
+        citizenship_escrow_account: crate::taira::parliament_seating::fixture_citizenship_escrow(),
+        ..Default::default()
+    };
     let build = |governance| {
         Fixture::build_with_governance(
             20,
@@ -675,7 +683,7 @@ fn a_fixture_signs_the_given_parameters_and_governance_policy() {
         let parameters = fixture.manifest.effective_parameters().unwrap();
         assert_eq!(parameters.custom().get(recipe.id()), Some(&recipe));
     }
-    // The citizenship asset and escrow are part of the signed execution policy.
+    // Changing the citizenship escrow alone must change the signed execution policy.
     let policy = |fixture: &Fixture| {
         fixture
             .manifest
@@ -688,7 +696,7 @@ fn a_fixture_signs_the_given_parameters_and_governance_policy() {
 
 #[test]
 fn seated_governance_uses_taira_xor_and_a_fresh_citizenship_escrow() {
-    let seated = seated_governance();
+    let seated = seated_governance(None);
     let default = Governance::default();
     assert_eq!(
         seated.citizenship_asset_id,
@@ -715,13 +723,27 @@ fn seated_governance_uses_taira_xor_and_a_fresh_citizenship_escrow() {
 }
 
 #[test]
+fn referendum_governance_uses_taira_xor_and_the_fixture_ballot_custody() {
+    let custody = fixture_ballot_custody();
+    let governance = seated_governance(Some(&custody));
+    assert_eq!(governance.citizenship_asset_id, governance.voting_asset_id);
+    assert_eq!(
+        governance.voting_asset_id.to_string(),
+        crate::taira::DEFAULT_GAS_ASSET_ID
+    );
+    let [(_, escrow), (_, receiver)] = custody;
+    assert_eq!(governance.bond_escrow_account, escrow);
+    assert_eq!(governance.slash_receiver_account, receiver);
+}
+
+#[test]
 fn seated_citizens_bond_in_an_asset_of_the_given_scale() {
     use iroha_data_model::{
         asset::AssetDefinition,
         isi::{Register, governance::RegisterCitizen, register::RegisterBox},
     };
 
-    let governance = seated_governance();
+    let governance = seated_governance(None);
     for spec in [NumericSpec::default(), NumericSpec::fractional(9)] {
         let instructions = seated_citizen_instructions(&governance, spec);
         let assets = instructions

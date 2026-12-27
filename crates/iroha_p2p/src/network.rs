@@ -525,10 +525,10 @@ async fn receive_low<T>(receiver: &mut mpsc::Receiver<T>) -> (Option<T>, bool) {
     })
     .await
 }
-/// Allow up to four ready low-priority messages between explicit yields.
+/// Allow up to eight ready low-priority messages between explicit yields.
 /// Each one still passes through the full actor select and priority drains.
 fn should_yield_actor(low_turns: &mut usize, low_only: bool, post_capacity: usize) -> bool {
-    if low_only && *low_turns + 1 < post_capacity.min(4) {
+    if low_only && *low_turns + 1 < post_capacity.min(8) {
         *low_turns += 1;
         false
     } else {
@@ -1635,6 +1635,14 @@ impl<T: Pload + message::ClassifyTopic> DeferredPeerFrameQueue<T> {
             }
         }
         cleared
+    }
+    /// Even an empty peer FIFO can still need retry or safety rank cleanup.
+    fn is_idle(&self) -> bool {
+        self.by_peer.is_empty()
+            && self.safety_by_peer.is_empty()
+            && self.safety_burst_by_peer.is_empty()
+            && self.retry_members.is_empty()
+            && self.retry_peers.is_empty()
     }
     fn take_peer(
         &mut self,
@@ -14935,7 +14943,7 @@ impl<T: Pload + message::ClassifyTopic + Sync, E: Enc> NetworkBase<T, E> {
                 "enqueueing block sync frame to peer"
             );
         }
-        let Some(_) = self.peers.get(peer_id) else {
+        let Some(ref_peer) = self.peers.get(peer_id) else {
             if peer_id.public_key() == self.key_pair.public_key() {
                 #[cfg(debug_assertions)]
                 iroha_logger::trace!("Not sending message to myself");
@@ -14966,36 +14974,42 @@ impl<T: Pload + message::ClassifyTopic + Sync, E: Enc> NetworkBase<T, E> {
                 "peer session missing",
             );
         };
-        match self.flush_deferred_frames_for_peer(peer_id) {
-            DeferredFlushOutcome::Flushed => {}
-            DeferredFlushOutcome::PeerMissing => {
+        let ref_peer = if self.deferred_send_queue.is_idle() {
+            ref_peer
+        } else {
+            match self.flush_deferred_frames_for_peer(peer_id) {
+                DeferredFlushOutcome::Flushed => {}
+                DeferredFlushOutcome::PeerMissing => {
+                    return self.defer_missing_session_frame(
+                        peer_id,
+                        frame,
+                        topic,
+                        is_progress,
+                        "peer session missing after deferred flush",
+                    );
+                }
+                DeferredFlushOutcome::Backpressured(conn_id) => {
+                    return self.defer_frame(
+                        peer_id,
+                        frame,
+                        topic,
+                        Some(conn_id),
+                        false,
+                        "peer backpressured while flushing deferred frames",
+                    );
+                }
+            }
+            // Flushing may have disconnected the original session.
+            let Some(current) = self.peers.get(peer_id) else {
                 return self.defer_missing_session_frame(
                     peer_id,
                     frame,
                     topic,
                     is_progress,
-                    "peer session missing after deferred flush",
+                    "peer session disappeared before post",
                 );
-            }
-            DeferredFlushOutcome::Backpressured(conn_id) => {
-                return self.defer_frame(
-                    peer_id,
-                    frame,
-                    topic,
-                    Some(conn_id),
-                    false,
-                    "peer backpressured while flushing deferred frames",
-                );
-            }
-        }
-        let Some(ref_peer) = self.peers.get(peer_id) else {
-            return self.defer_missing_session_frame(
-                peer_id,
-                frame,
-                topic,
-                is_progress,
-                "peer session disappeared before post",
-            );
+            };
+            current
         };
         if !trust_gossip_allowed(topic, ref_peer.trust_gossip && self.trust_gossip) {
             let reason = if self.trust_gossip {

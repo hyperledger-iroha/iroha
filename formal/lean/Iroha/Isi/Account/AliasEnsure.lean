@@ -251,7 +251,13 @@ isi "iroha.alias.ensure" / "AccountAlias" where
     "crates/iroha_core/src/smartcontracts/isi/sns.rs::fn charge_sns_quote(",
     "crates/iroha_core/src/sns.rs::fn register_name_with_selector(",
     "crates/iroha_core/src/smartcontracts/isi/sns.rs::fn repair_alias_intent_resource(",
-    "crates/iroha_core/src/smartcontracts/isi/sns.rs::fn grant_exact_alias_permissions(", "crates/iroha_core/src/alias_setup.rs::fn classify_account_state(", "crates/iroha_core/src/smartcontracts/isi/domain/asset_alias_scope.rs::pub(crate) fn repair_account_alias_setup_state(", "crates/iroha_core/src/smartcontracts/isi/domain/asset_alias_scope.rs::impl Execute for Register<Account>"]
+    "crates/iroha_core/src/smartcontracts/isi/sns.rs::fn grant_exact_alias_permissions(",
+    "crates/iroha_core/src/alias_setup.rs::fn classify_account_state(",
+    "crates/iroha_core/src/smartcontracts/isi/domain/asset_alias_scope.rs::pub(crate) fn repair_account_alias_setup_state(",
+    "crates/iroha_core/src/state.rs::pub(crate) fn set_account_primary_label(",
+    "crates/iroha_core/src/state.rs::fn refresh_account_scope_directory_entry(",
+    "crates/iroha_core/src/state/account_scope_restore.rs::pub(super) fn entry<'a>(",
+    "crates/iroha_core/src/smartcontracts/isi/domain/asset_alias_scope.rs::impl Execute for Register<Account>"]
   model := AccountAlias.apply
   characterization := [AccountAlias.ok]
   effects := [AccountAlias.effects]

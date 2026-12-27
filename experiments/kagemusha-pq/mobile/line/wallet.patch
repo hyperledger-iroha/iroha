@@ -47,11 +47,44 @@
  mod mask_test;
 --- a/src/recursive/packed/opening.rs
 +++ b/src/recursive/packed/opening.rs
-@@ -230,6 +230,7 @@
+@@ -230,6 +230,9 @@
      let f = f.private(c, &y);
      endpoint::prove(c, k, &f, &mut y, &polys)?;
      let t = endpoint::bind(c, &f, &y)?;
-+    line::audit(c, k, &t, &polys)?;
++    let [_, wire, products, quotient_panel] = tables;
++    let roots = [wire.root(), products.root(), quotient_panel.root()];
++    line::audit(c, k, &t, &polys, [wire, products, quotient_panel], roots)?;
      let source = transpose(&t.coeff, E::ZERO);
      let (residue, q) = quotient(&polys[12..], [k.z, k.next], &source);
      y.extend_from_slice(&residue[..3]);
+--- a/src/recursive/packed/table.rs
++++ b/src/recursive/packed/table.rs
+@@ -200,6 +200,28 @@
+         }
+     }
+
++    /// Reproduce the salt columns of one aligned coset by absolute row.
++    /// The caller uses them inside a local root check, never on the wire.
++    pub(super) fn block_salts(&self, block: usize) -> Result<Vec<[F; SALT]>> {
++        ensure!(block < (1usize << BITS) / D);
++        let key = self
++            .key
++            .as_ref()
++            .context("public panel has no salt stream")?;
++        let mut salts = vec![[F::ZERO; SALT]; D];
++        salts
++            .par_chunks_exact_mut(GROUP)
++            .enumerate()
++            .for_each(|(i, group)| {
++                let mut rng = ChaCha20Rng::from_seed(key.get_seed());
++                rng.set_stream((block * (D / GROUP) + i) as u64);
++                for row in group {
++                    *row = std::array::from_fn(|_| F::sample(&mut rng));
++                }
++            });
++        Ok(salts)
++    }
++
+     pub(super) fn open(&self, i: usize) -> Result<Opening> {
+         let mut row = vec![];
+         let Binding::Private(tree) = &self.binding else {

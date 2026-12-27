@@ -3008,6 +3008,10 @@
       {
         "name": "authorization",
         "type": "AxtAnchoredSpendIssuerAuthorizationV1"
+      },
+      {
+        "name": "source_evidence",
+        "type": "Vec<u8>"
       }
     ]
   },

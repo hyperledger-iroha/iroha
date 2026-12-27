@@ -94,6 +94,7 @@ inductive NativeCheck where
   | spartanTransition
   | parliament
   | consent
+  | privateSponsorship
   | padding
   | replication
   | amx
@@ -119,6 +120,7 @@ def nativePass (n : NativeCheck → Bool) : Bool :=
   (n .spartanCutover && n .spartanTransition) &&
   n .parliament &&
   n .consent &&
+  n .privateSponsorship &&
   n .padding &&
   n .replication &&
   n .amx &&

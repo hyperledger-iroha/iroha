@@ -246,6 +246,7 @@ fn invalid_or_uninstalled_attachment_requests_have_no_network_generation_side_ef
         network: "taira".into(),
         alias: "privateapp".into(),
         account_alias: "admin".into(),
+        child_admin_policy: None,
         timeout: MAX_ATTACH,
     };
     assert!(store.up_dataspace(&runtime, &request).is_err());
@@ -259,6 +260,58 @@ fn invalid_or_uninstalled_attachment_requests_have_no_network_generation_side_ef
     assert!(!root.join("attachments").exists());
     assert!(!root.join("releases").exists());
     assert!(store.dataspace_status("unknown").is_err());
+}
+
+#[test]
+fn attachment_cannot_add_administrators_to_an_existing_private_generation() {
+    let _guard = super::super::native_test_guard();
+    let temporary = tempfile::tempdir().unwrap();
+    let store = ManagedStore::open(&temporary.path().join("managed")).unwrap();
+    let original = profile("fixture-chain", 369, "https://fixture.example/");
+    let binding = Binding {
+        profile: ProfileBinding::from_profile(&original),
+        spec: super::super::tests::private_spec(),
+        account_alias: "admin".into(),
+        context: None,
+    };
+    let runtime = runtime(
+        &temporary.path().join("bundle"),
+        &InstalledNetworkProfiles::new(vec![original]).unwrap(),
+    );
+    let bytes = encode(&binding).unwrap();
+    let directory = store
+        .publish_attachment("private", &[("request.lock", b""), (BINDING, &bytes)])
+        .unwrap();
+    let admin = iroha_crypto::KeyPair::from_seed(vec![0xb1; 32], iroha_crypto::Algorithm::Ed25519);
+    let mut request = DataspaceRequest {
+        name: "private".into(),
+        network: "fixture".into(),
+        alias: binding.spec.dataspace_alias.clone(),
+        account_alias: binding.account_alias.clone(),
+        child_admin_policy: Some(
+            iroha_data_model::runtime::child_admin::ChildRuntimeAdminPolicyV1 {
+                revision: 1,
+                admins: vec![admin.public_key().clone()],
+                threshold: 1,
+                notice: Default::default(),
+                provenance: None,
+            },
+        ),
+        timeout: MAX_ATTACH,
+    };
+    assert!(matches!(
+        store.up_dataspace(&runtime, &request),
+        Err(Error::Invalid(reason)) if reason.contains("cannot be changed on restart")
+    ));
+    request.child_admin_policy.as_mut().unwrap().revision = 2;
+    assert!(matches!(
+        store.up_dataspace(&runtime, &request),
+        Err(Error::Invalid(reason)) if reason.contains("invalid initial")
+    ));
+    assert_eq!(
+        directory.read(BINDING, MAX_METADATA).unwrap().as_slice(),
+        bytes.as_slice()
+    );
 }
 
 #[test]

@@ -30,6 +30,9 @@
     "crates/iroha_core/src/smartcontracts/isi/sns.rs::fn ensure_alias_lifecycle_authority(",
     "crates/iroha_core/src/smartcontracts/isi/domain/asset_alias_scope.rs::pub(crate) fn ensure_alias_can_change_recovery_binding(",
     "crates/iroha_core/src/smartcontracts/isi/domain/asset_alias_scope.rs::pub(crate) fn upsert_account_rekey_record(",
+    "crates/iroha_core/src/state.rs::pub(crate) fn set_account_primary_label(",
+    "crates/iroha_core/src/state.rs::fn refresh_account_scope_directory_entry(",
+    "crates/iroha_core/src/state/account_scope_restore.rs::pub(super) fn entry<'a>(",
     "crates/iroha_core/src/state.rs::pub(crate) fn replace_account_rekey_record(",
     "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::pub(crate) fn ensure_kaigi_relay_home_change_allowed(",
     "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::fn validate_indexed_kaigi_dependency(",
@@ -1337,6 +1340,9 @@
     "crates/iroha_core/src/smartcontracts/isi/sns.rs::fn grant_exact_alias_permissions(",
     "crates/iroha_core/src/alias_setup.rs::fn classify_account_state(",
     "crates/iroha_core/src/smartcontracts/isi/domain/asset_alias_scope.rs::pub(crate) fn repair_account_alias_setup_state(",
+    "crates/iroha_core/src/state.rs::pub(crate) fn set_account_primary_label(",
+    "crates/iroha_core/src/state.rs::fn refresh_account_scope_directory_entry(",
+    "crates/iroha_core/src/state/account_scope_restore.rs::pub(super) fn entry<'a>(",
     "crates/iroha_core/src/smartcontracts/isi/domain/asset_alias_scope.rs::impl Execute for Register<Account>"
    ],
    "obligations": [
@@ -30849,7 +30855,12 @@
    "model": "Iroha.Isi.Nexus.Fee.Create.exec",
    "rust": [
     "crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for nexus::CreateFeeSponsorProgram",
-    "crates/iroha_core/src/smartcontracts/isi/world.rs::fn ensure_fee_sponsor_program_owner("
+    "crates/iroha_core/src/smartcontracts/isi/world.rs::fn ensure_fee_sponsor_program_owner(",
+    "crates/iroha_core/src/runtime/catalog/private_sponsorship.rs::pub(crate) fn selected(",
+    "crates/iroha_core/src/runtime/catalog/private_sponsorship.rs::pub(crate) fn check_transition(",
+    "crates/iroha_core/src/smartcontracts/isi/world.rs::fn private_fee_sponsor_scope(",
+    "crates/iroha_core/src/smartcontracts/isi/world.rs::fn manages_fee_sponsor_program(",
+    "crates/iroha_core/src/smartcontracts/isi/domain/asset_alias_scope.rs::fn ensure_account_not_retained_by_private_sponsorship("
    ],
    "obligations": [
     {
@@ -31016,7 +31027,10 @@
    "rust": [
     "crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for nexus::FundFeeSponsorProgram",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::pub(crate) fn execute_initial_genesis_fee_sponsor_funding_transfer(",
-    "crates/iroha_core/src/smartcontracts/isi/asset.rs::pub(in crate::smartcontracts::isi) fn ensure_user_numeric_asset_source_authority("
+    "crates/iroha_core/src/smartcontracts/isi/asset.rs::pub(in crate::smartcontracts::isi) fn ensure_user_numeric_asset_source_authority(",
+    "crates/iroha_core/src/smartcontracts/isi/world.rs::fn fee_sponsor_asset_scope(",
+    "crates/iroha_core/src/smartcontracts/isi/asset.rs::pub(in crate::smartcontracts::isi) fn execute_private_fee_sponsor_funding(",
+    "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn ensure_not_private_fee_custody("
    ],
    "obligations": [
     {
@@ -31480,7 +31494,10 @@
    "rust": [
     "crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for nexus::StageFeeSponsorProgramRevision",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn validate_fee_sponsor_revision(",
-    "crates/iroha_data_model/src/nexus/fee_sponsor_program.rs::impl FeeSponsorProgramRevision {"
+    "crates/iroha_data_model/src/nexus/fee_sponsor_program.rs::impl FeeSponsorProgramRevision {",
+    "crates/iroha_core/src/runtime/catalog/private_sponsorship.rs::pub(crate) fn local_asset(",
+    "crates/iroha_core/src/executor.rs::fn private_payment_sponsor_asset(",
+    "crates/iroha_core/src/executor.rs::fn validate_fee_sponsor_rules("
    ],
    "obligations": [
     {
@@ -39676,6 +39693,10 @@
     "crates/iroha_data_model/src/runtime/lifecycle.rs::pub fn capture(",
     "crates/iroha_data_model/src/runtime/lifecycle.rs::pub fn check_at(",
     "crates/iroha_data_model/src/runtime/definition.rs::pub fn check_closure(",
+    "crates/iroha_data_model/src/runtime/axt_source_receipts.rs::pub const MODULE:",
+    "crates/iroha_data_model/src/runtime/axt_source_receipts.rs::pub const SERVICE:",
+    "crates/iroha_data_model/src/runtime/axt_source_receipts.rs::pub const SERVICE_CLOSURE:",
+    "crates/iroha_data_model/src/runtime/axt_source_receipts.rs::pub(super) fn selected_in(",
     "crates/iroha_data_model/src/runtime/definition.rs::pub fn typed_dependencies(",
     "crates/iroha_core/src/runtime/ironwood.rs::pub(crate) fn enabled(",
     "crates/iroha_core/src/runtime/ironwood/admission.rs::pub(crate) fn instructions(",
@@ -47075,6 +47096,7 @@
     "crates/iroha_core/src/runtime.rs::fn draft_addition_for_selection(",
     "crates/iroha_core/src/runtime/catalog/parliament_runtime_enactment.rs::pub(super) fn draft_parliament_anonymous(",
     "crates/iroha_core/src/runtime/catalog/service_addition.rs::pub(super) fn draft_service_addition(",
+    "crates/iroha_core/src/runtime/catalog/service_addition.rs::pub(super) fn draft_service_change(",
     "crates/iroha_core/src/runtime/change_set.rs::pub fn needs_disable_notice(",
     "crates/iroha_core/src/runtime/change_set.rs::pub fn notice_for(",
     "crates/iroha_core/src/runtime/change_set/anonymous.rs::pub(crate) fn require_global(",
@@ -49280,10 +49302,14 @@
     "crates/iroha_core/src/runtime/catalog/global_foundation.rs::const SCCP_CITIZEN_REFERENDA: Recipe",
     "crates/iroha_core/src/runtime/catalog/global_foundation.rs::const NPOS_ELECTION: Recipe",
     "crates/iroha_core/src/runtime/catalog/global_foundation.rs::const STAKING_COMMISSION: Recipe",
+    "crates/iroha_core/src/runtime/catalog/global_foundation.rs::const AXT_SOURCE_RECEIPTS: Recipe",
     "crates/iroha_core/src/runtime/catalog/additions.rs::pub const NPOS_ELECTION: Addition",
     "crates/iroha_core/src/runtime/catalog/additions.rs::pub const STAKING_COMMISSION: Addition",
+    "crates/iroha_core/src/runtime/catalog/additions.rs::pub const RUNTIME_LIFECYCLE: Addition",
+    "crates/iroha_core/src/runtime/catalog/additions.rs::pub const NATIVE_AMX_CAPTURE: Addition",
     "crates/iroha_core/src/runtime/catalog/global_foundation.rs::const RECIPES",
     "crates/iroha_core/src/runtime/catalog/global_foundation.rs::pub(crate) fn names_global_foundation(",
+    "crates/iroha_core/src/runtime/catalog/global_foundation.rs::fn validate_foundation_ownership(",
     "crates/iroha_core/src/runtime/catalog/global_foundation.rs::pub(super) fn compile_global_foundations(",
     "crates/iroha_core/src/runtime/lifecycle_activation.rs::pub(crate) fn owns_global_foundation(",
     "crates/iroha_core/src/runtime/lifecycle_activation.rs::fn globally_founded(",

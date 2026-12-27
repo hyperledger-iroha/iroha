@@ -94,7 +94,9 @@ def custodyOf (custody : AccountId) (l : TransferLeg) : AssetKey :=
 /-- The asset family's policy below the sealed AMX capability. -/
 structure PKernel (A : Type) where
   /-- Check the entire signed payment, the exact current assessment for a governed asset,
-  and the absence of an assessment on other assets. A failed read produces no vote. -/
+  and the absence of an assessment on other assets. In the private sponsorship
+  selection this also excludes a payer, payee, AMX custody or assessed treasury
+  sharing the restricted fee currency's sponsor balance. A failed read produces no vote. -/
   supported : A → Ledger → TransferLeg → Option Bool
   /-- Source funds after any maintenance due at this ledger cut. -/
   projected : A → Ledger → AssetKey → Option Nat
@@ -108,7 +110,8 @@ structure PKernel (A : Type) where
   apply : Bool → A → Move → A
   transcript : Bool → A → Move → Bool
   /-- Validate the frozen policy revision and post the collection transcript, receipt and
-  reserved billing position, including zero-fee payments, in the same transaction. -/
+  reserved billing position, including zero-fee payments, in the same transaction.
+  A private treasury must stay disjoint from custody at collection. -/
   collect : A → Escrow → Option A
 
 structure PState (A : Type) where

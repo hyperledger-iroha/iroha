@@ -14,6 +14,9 @@ specs/ivm_header.md text eol=lf
 # The CancelAssetLock V1 payload is compared byte for byte by SDKs.
 fixtures/sorafs_manifest/appeal_finance/cancel_asset_lock_v1.json text eol=lf
 
+# Core compares the shared native payment SDK vectors with the exact generator output.
+fixtures/sdk/native_payment_v1.json text eol=lf
+
 # The release version guard compares the Swift tag file byte for byte.
 IrohaSwift/VERSION text eol=lf
 

@@ -65,7 +65,35 @@ impl IdDeriveInput {
         }
     }
 }
+
+// Darling validates each field in isolation. Reject placements it cannot see
+// before an ambiguous identifier can determine equality, ordering and hashing.
+fn validate_id_placement(input: &syn::DeriveInput) -> syn::Result<()> {
+    if let Some(attr) = input.attrs.iter().find(|attr| attr.path().is_ident("id")) {
+        return Err(syn::Error::new_spanned(
+            attr,
+            "IdEqOrdHash expects the identifier attribute on a field",
+        ));
+    }
+    if let syn::Data::Struct(data) = &input.data {
+        let mut marked = data
+            .fields
+            .iter()
+            .filter_map(|field| field.attrs.iter().find(|attr| attr.path().is_ident("id")));
+        if let Some(duplicate) = marked.nth(1) {
+            return Err(syn::Error::new_spanned(
+                duplicate,
+                "IdEqOrdHash permits only one explicit identifier field",
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub fn impl_id_eq_ord_hash(emitter: &mut Emitter, input: &syn::DeriveInput) -> TokenStream {
+    if emitter.handle(validate_id_placement(input)).is_none() {
+        return quote!();
+    }
     let Some(input) = emitter.handle(darling_result(IdDeriveInput::from_derive_input(input)))
     else {
         return quote!();
@@ -150,4 +178,31 @@ fn get_id_type(emitter: &mut Emitter, input: &IdDeriveInput) -> (syn::Type, syn:
     );
     // return dummy types
     (parse_quote! {()}, parse_quote! {()})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::EmitterExt;
+
+    #[test]
+    fn invalid_placement_suppresses_all_generated_implementations() {
+        for source in [
+            "#[id] struct Example { id: u64 }",
+            "#[id(transparent)] struct Example(u64);",
+            "struct Example { #[id] first: u32, #[id(transparent)] second: Other }",
+            "struct Example(#[id(transparent)] Other, #[id] u64);",
+        ] {
+            let input = syn::parse_str(source).expect("valid Rust syntax");
+            let mut emitter = Emitter::new();
+            let output = impl_id_eq_ord_hash(&mut emitter, &input);
+            assert!(output.is_empty());
+            assert!(
+                emitter
+                    .finish_token_stream()
+                    .to_string()
+                    .contains("compile_error")
+            );
+        }
+    }
 }

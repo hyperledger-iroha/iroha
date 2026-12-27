@@ -8,7 +8,7 @@ edition = "2024"
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = [
-    'cfg(feature, values("schema-structural"))',
+  'cfg(feature, values("schema-structural"))',
 ] }
 
 [lib]
@@ -19,19 +19,31 @@ crate-type = ["cdylib", "rlib"]
 iroha_fs = { workspace = true }
 iroha_model_base = { workspace = true }
 iroha_parliament_ballot = { workspace = true }
-iroha_crypto = { path = "../../../crates/iroha_crypto", features = ["node-crypto", "gost", "sm"], default-features = false }
-iroha_data_model = { path = "../../../crates/iroha_data_model", features = ["application-model"], default-features = false }
+iroha_crypto = { path = "../../../crates/iroha_crypto", features = [
+  "node-crypto",
+  "gost",
+  "sm",
+], default-features = false }
+iroha_data_model = { path = "../../../crates/iroha_data_model", features = [
+  "application-model",
+], default-features = false }
 iroha_primitives = { path = "../../../crates/iroha_primitives" }
 iroha_schema = { path = "../../../crates/iroha_schema" }
 iroha_service_model = { path = "../../../crates/iroha_service_model" }
 iroha_version = { path = "../../../crates/iroha_version" }
 iroha_torii_shared = { path = "../../../crates/iroha_torii_shared" }
-norito = { path = "../../../crates/norito", default-features = false, features = ["node-codec"] }
+norito = { path = "../../../crates/norito", default-features = false, features = [
+  "node-codec",
+] }
 ivm = { path = "../../../crates/ivm" }
 ivm_abi = { path = "../../../crates/ivm_abi" }
-sorafs_manifest = { path = "../../../crates/sorafs_manifest", features = ["pqc"] }
+sorafs_manifest = { path = "../../../crates/sorafs_manifest", features = [
+  "pqc",
+] }
 iroha_core_privacy = { path = "../../../crates/iroha_core_privacy", default-features = false }
-iroha_core_zk = { path = "../../../crates/iroha_core_zk", default-features = false, features = ["zk-preverify"] }
+iroha_core_zk = { path = "../../../crates/iroha_core_zk", default-features = false, features = [
+  "zk-preverify",
+] }
 iroha_zkp_halo2 = { path = "../../../crates/iroha_zkp_halo2" }
 zk_ace_prover = { path = "../../../crates/zk_ace_prover" }
 sorafs_car = { path = "../../../crates/sorafs_car" }
@@ -43,7 +55,10 @@ rustix = { version = "1.1.4", features = ["process"] }
 hex = "0.4.3"
 base64 = { workspace = true }
 sha2 = "0.11.1"
-zeroize = { version = "1.8.2", default-features = false, features = ["alloc", "std"] }
+zeroize = { version = "1.8.2", default-features = false, features = [
+  "alloc",
+  "std",
+] }
 futures = { workspace = true }
 blake3 = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread"] }
@@ -56,8 +71,15 @@ pyo3-build-config = "0.30.1"
 [dev-dependencies]
 iroha_allocation = { workspace = true }
 kotodama_lang = { path = "../../../crates/kotodama_lang" }
-iroha_core = { path = "../../../crates/iroha_core", features = ["node", "iroha-core-tests"], default-features = false }
-iroha_data_model = { path = "../../../crates/iroha_data_model", features = ["privacy-exact12-conformance", "test-fixtures", "transparent_api"], default-features = false }
+iroha_core = { path = "../../../crates/iroha_core", features = [
+  "node",
+  "iroha-core-tests",
+], default-features = false }
+iroha_data_model = { path = "../../../crates/iroha_data_model", features = [
+  "privacy-exact12-conformance",
+  "test-fixtures",
+  "transparent_api",
+], default-features = false }
 tempfile = { workspace = true }
 once_cell = "1.21.3"
 ed25519-dalek = "3.0.0"

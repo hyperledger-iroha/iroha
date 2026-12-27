@@ -14,9 +14,13 @@ workspace = true
 [dependencies]
 # Compose peer topology without compiling the aggregate ledger/proof model.
 iroha_model_base = { workspace = true }
-iroha_crypto = { workspace = true, default-features = false, features = ["node-crypto"] }
+iroha_crypto = { workspace = true, default-features = false, features = [
+  "node-crypto",
+] }
 iroha_primitives.workspace = true
-norito = { workspace = true, default-features = false, features = ["node-codec"] }
+norito = { workspace = true, default-features = false, features = [
+  "node-codec",
+] }
 
 [dev-dependencies]
 iroha_config.workspace = true

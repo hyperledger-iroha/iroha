@@ -295,7 +295,7 @@
    "title": "AXT anchored spends and FASTPQ AXT proofs",
    "requirements": ["REQ-021", "REQ-075", "REQ-108"],
    "owner_tasks": ["A.1", "A.3"],
-   "summary": "AXT envelopes are built by syscalls inside an IVM invocation and carried in the block. A dataspace proof and an anchored spend inside an envelope are both refused today; the one instruction that consumes an AXT FASTPQ proof is the fee-sponsor vault allocation."
+   "summary": "AXT syscalls assemble an envelope during IVM execution. The proof syscall checks a staged spend against its finalized source. Publishing spends also requires current issuer authority and consumes the handle budget and replay keys. Fee-sponsor vault allocation checks a FASTPQ AXT proof separately."
   },
   {
    "id": "ivm_proof",
@@ -548,7 +548,7 @@
    "id": "fastpq.axt",
    "family": "FASTPQ q77",
    "status": "implemented",
-   "guarantee": "AXT-bound quantity transfer with its outer metadata and expiry. Consumed by the fee-sponsor vault allocation. Inside an AXT envelope the proof is refused: anchored source binding (D7, WG openings) is open (A.1, A.3).",
+   "guarantee": "AXT-bound quantity transfer with its outer metadata and expiry. Fee-sponsor vault allocation checks the envelope. Staged AXT spends additionally bind the proof to the claimed transfer and authenticated source anchor.",
    "verifier": {"path": "crates/fastpq_prover/src/axt_binding.rs", "symbol": "pub fn verify_axt_proof_envelope_with_outer_metadata"},
    "tests": [
     {
@@ -905,7 +905,6 @@
   "authority_words": ["authority", "authorization"],
   "authority_passthrough": [
    {"symbol": "account", "what": "Existence lookup of the signing account; it grants nothing."},
-   {"symbol": "get", "what": "Lookup of the signer's own record (its lock or citizen entry)."},
    {"symbol": "store_relay_health", "what": "Writes the signer into the relay's feedback row after the host check."},
    {"symbol": "persisted_kaigi_rekey_graph", "what": "Loads the account-id rekey graph used by the lineage comparison that follows."},
    {"symbol": "private_settlement_abort_receipt_v1", "what": "Writes the sponsor into the abort receipt after the sponsor check."},
@@ -1012,6 +1011,10 @@
     "scope": "partial",
     "pattern": "Ballot|Conviction|Parliament",
     "reason": "Voting operations. Proposal instructions and citizen registration carry no ballot."
+   },
+   "citizen_referendum": {
+    "scope": "out",
+    "reason": "CreateCitizenReferendumV1 records a citizen's public question and freezes the voting policy. It verifies no proof and carries no ballot. The votes use governance::CastPlainBallot and governance::UpdatePlainConviction."
    },
    "nexus": {
     "scope": "partial",
@@ -5619,8 +5622,8 @@
      {"path": "IrohaSwift/Sources/IrohaSwift/ToriiParliamentAPIV1.swift", "via": ["wire_id"]}
     ],
     "javascript": [
-     {"path": "javascript/iroha_js/index.d.ts", "via": ["wire_id"]},
-     {"path": "javascript/iroha_js/src/parliamentApiV1.js", "via": ["wire_id"]}
+     {"path": "javascript/iroha_js/index.d.ts", "via": ["type_name", "wire_id"]},
+     {"path": "javascript/iroha_js/src/parliamentApiV1.js", "via": ["type_name", "wire_id"]}
     ],
     "python": [
      {"path": "python/iroha_torii_client/parliament_api.py", "via": ["type_name", "wire_id"]}
@@ -5651,7 +5654,9 @@
    },
    "owner_tasks": ["P.8"],
    "note": "Carries Parliament private ballots (timed OVN, threshold BLS release); Core replays every pulse, roster, corpus, release and certificate. specs/parliament_private_ballot_design.md section 12.1 retires timed OVN for the anonymous ballot: its client routes are already removed, while this handler, `iroha_core_timed_ovn` and the node TLE release runtime remain. The anonymous-ballot layer (crates/iroha_parliament_ballot; PARLIAMENT_BALLOT_QUALIFICATION_V1 = None) reaches Core only through the anonymous family's reducer and its credential registration (operation anonymous_ballot::RegisterParliamentCredentialV1), which no selection activates at this revision.",
-   "native_bridges": [],
+   "native_bridges": [
+    {"path": "crates/iroha_js_codec/src/governance_instructions.rs", "via": ["type_name"]}
+   ],
    "torii": ["crates/iroha_torii/src/gov.rs"]
   },
   {
@@ -5830,17 +5835,17 @@
      "path": "crates/iroha_core/src/smartcontracts/isi/world.rs",
      "symbol": "fn execute_plain_ballot_position(",
      "scope": "file",
-     "what": "The shared plain-ballot executor that holds the exact scoped permission, citizen and lock-owner checks."
+     "what": "The shared executor checks the selected voting right, citizenship policy and lock ownership."
     },
     {
      "path": "crates/iroha_core/src/smartcontracts/isi/world.rs",
-     "symbol": "execute_plain_ballot_position",
-     "what": "Delegate: the exact scoped permission, citizen and lock-owner checks of a plain ballot position."
+     "symbol": "cast_plain_ballot",
+     "what": "The registered handler passes ExactPermission. For a referendum in the citizen table, citizen_referendum::dispatch passes Citizenship to the same helper."
     },
     {
      "path": "crates/iroha_core/src/smartcontracts/isi/world.rs",
-     "symbol": "ensure_exact_governance_ballot_permission( authority, &ballot.referendum_id, state_transaction, )?;",
-     "what": "Require the signer's exact CanSubmitGovernanceBallot permission for this ballot referendum before executing its position.",
+     "symbol": "PlainBallotRight::ExactPermission => ensure_exact_governance_ballot_permission( authority, &ballot.referendum_id, state_transaction, )?, PlainBallotRight::Citizenship => { if !crate::smartcontracts::isi::citizen_referendum::is_citizen( &state_transaction.world, &state_transaction.gov, authority, ) {",
+     "what": "Require the exact referendum permission for ordinary ballots and check the signer’s citizenship for citizen referenda.",
      "scope": "file"
     },
     {
@@ -5928,24 +5933,29 @@
      "path": "crates/iroha_core/src/smartcontracts/isi/world.rs",
      "symbol": "fn execute_plain_ballot_position(",
      "scope": "file",
-     "what": "The shared plain-ballot executor that holds the exact scoped permission, citizen and lock-owner checks."
-    },
-    {"path": "crates/iroha_core/src/smartcontracts/isi/world.rs", "symbol": "!= *authority", "what": "`owner` must equal the signer."},
-    {
-     "path": "crates/iroha_core/src/smartcontracts/isi/world.rs",
-     "symbol": "execute_plain_ballot_position",
-     "what": "Delegate: the exact scoped permission, citizen and lock-owner checks of a plain ballot position."
+     "what": "The shared executor checks the selected voting right, citizenship policy and lock ownership."
     },
     {
      "path": "crates/iroha_core/src/smartcontracts/isi/world.rs",
-     "symbol": "\"owner must equal authority\".into(),",
+     "symbol": "!= *authority",
+     "what": "The update_plain_conviction helper checks the owner against the signer before reading the retained ballot.",
+     "scope": "file"
+    },
+    {
+     "path": "crates/iroha_core/src/smartcontracts/isi/world.rs",
+     "symbol": "update_plain_conviction",
+     "what": "The registered handler passes ExactPermission. For a referendum in the citizen table, citizen_referendum::dispatch passes Citizenship to the same helper."
+    },
+    {
+     "path": "crates/iroha_core/src/smartcontracts/isi/world.rs",
+     "symbol": "if update.owner != *authority { return Err(InstructionExecutionError::InvariantViolation( \"owner must equal authority\".into(), )); }",
      "scope": "file",
      "what": "The rejection of a conviction update whose `owner` is not the signer."
     },
     {
      "path": "crates/iroha_core/src/smartcontracts/isi/world.rs",
-     "symbol": "ensure_exact_governance_ballot_permission( authority, &ballot.referendum_id, state_transaction, )?;",
-     "what": "Require the signer's exact CanSubmitGovernanceBallot permission for this ballot referendum before executing its position.",
+     "symbol": "PlainBallotRight::ExactPermission => ensure_exact_governance_ballot_permission( authority, &ballot.referendum_id, state_transaction, )?, PlainBallotRight::Citizenship => { if !crate::smartcontracts::isi::citizen_referendum::is_citizen( &state_transaction.world, &state_transaction.gov, authority, ) {",
+     "what": "Require the exact referendum permission for ordinary ballots and check the signer’s citizenship for citizen referenda.",
      "scope": "file"
     },
     {
@@ -6100,7 +6110,7 @@
       "path": "crates/iroha_core/src/smartcontracts/ivm/host.rs",
       "symbol": "fn handle_axt_commit( &mut self, vm: &dyn ivm::host::SyscallContext, ) -> Result<u64, ivm::VMError> {"
      },
-     {"path": "crates/iroha_core/src/block.rs", "symbol": "pub fn validate_axt_envelopes<'block>("}
+     {"path": "crates/iroha_core/src/block.rs", "symbol": "pub fn validate_axt_envelopes("}
     ]
    },
    "kotodama": {
@@ -6120,15 +6130,15 @@
     "verification": "not_applicable",
     "state_effects": "implemented",
     "delivery": "not_delivered",
-    "missing": "A dataspace proof or an anchored spend inside the envelope (operations axt.ds_proof and axt.anchored_spend, both refused today; A.1, A.3); one-call and prepared SDK operation in the six SDK families, canonical fixtures, four-validator flow, cold restart and current-genesis replay"
+    "missing": "One-call and prepared SDK operations in six families, canonical fixtures, four-validator flow, cold restart and current-genesis replay"
    },
    "owner_tasks": ["A.1", "A.3"],
-   "note": "An AXT envelope is assembled by syscalls inside one IVM invocation (begin, touch, commit) and carried in the block; the block validator checks its descriptor, binding, touches and policy snapshot. An envelope that carries a dataspace proof or an anchored spend is a separate operation, and both are refused today."
+   "note": "An IVM invocation assembles an AXT envelope with begin, touch and commit. Block validation checks its descriptor, binding, touches and policy snapshot. Proof verification and authenticated spends are separate operations."
   },
   {
    "id": "axt.ds_proof",
    "product": "axt",
-   "role": "refused",
+   "role": "proof_verification",
    "isi": null,
    "carrier": {
     "kind": "syscall",
@@ -6138,15 +6148,19 @@
       "path": "crates/iroha_core/src/smartcontracts/ivm/host.rs",
       "symbol": "fn handle_axt_verify_ds_proof( &mut self, vm: &mut dyn ivm::host::SyscallContext, ) -> Result<u64, ivm::VMError> {"
      },
-     {"path": "crates/iroha_core/src/smartcontracts/ivm/host.rs", "symbol": "AxtProofAdmission::StandaloneUnanchored,"},
-     {"path": "crates/iroha_core/src/block.rs", "symbol": "fastpq_prover::verify_axt_proof_envelope_with_outer_metadata("}
+     {"path": "crates/iroha_core/src/smartcontracts/ivm/host.rs", "symbol": "self.check_staged_axt_proof(dsid, &proof)"},
+     {
+      "path": "crates/iroha_core/src/smartcontracts/ivm/host.rs",
+      "symbol": "staged.expiry_slot == proof.expiry_slot && staged.payload == proof.payload"
+     },
+     {"path": "crates/iroha_core/src/smartcontracts/ivm/host.rs", "symbol": "view.check_axt_source_proof(spend)?;"},
+     {"path": "crates/iroha_core/src/state/axt_source_transfer.rs", "symbol": "if !crate::runtime::keyed_state::selected(selection)"},
+     {"path": "crates/iroha_core/src/state/axt_source_transfer.rs", "symbol": "!iroha_data_model::runtime::axt_source_receipts::selected("},
+     {"path": "crates/iroha_core/src/state/axt_source_transfer.rs", "symbol": "let committed = State::authenticated_axt_execution_in("},
+     {"path": "crates/iroha_core/src/state/axt_source_transfer.rs", "symbol": "if !verify_axt_source_receipt_opening_v1("}
     ]
    },
    "relation": "fastpq.axt",
-   "refusal": {
-    "path": "crates/iroha_core/src/smartcontracts/ivm/host.rs",
-    "symbol": "\"standalone FASTPQ proof admission is unavailable until AXT_VERIFY_DS_PROOF binds the source roots and transaction set to an authoritative finalized source-state anchor\","
-   },
    "kotodama": {
     "builtins": ["VerifyDsProof"],
     "syscall": "VERIFY_DS_PROOF",
@@ -6158,24 +6172,49 @@
    "tests": [
     {
      "path": "crates/iroha_core/src/smartcontracts/ivm/host.rs",
-     "test": "axt_verify_ds_proof_rejects_unanchored_fastpq_without_state_or_cache_mutation"
+     "test": "axt_verify_ds_proof_rejects_unanchored_fastpq_without_state_or_cache_mutation",
+     "covers": "An unanchored proof fails before cache or envelope mutation."
     },
-    {"path": "crates/iroha_core/src/smartcontracts/ivm/host.rs", "test": "axt_verify_ds_proof_rejects_opaque_carrier_before_valid_cache_hit"}
+    {
+     "path": "crates/iroha_core/src/smartcontracts/ivm/host.rs",
+     "test": "axt_verify_ds_proof_rejects_opaque_carrier_before_valid_cache_hit",
+     "covers": "An opaque carrier cannot use a cached proof."
+    },
+    {
+     "path": "crates/iroha_core/src/state/axt_source_transfer/ordinary.rs",
+     "test": "axt_certified_source_authorizes_standalone_remote_spends_once",
+     "reaches": [
+      {"path": "crates/iroha_core/src/smartcontracts/ivm/host.rs", "symbol": "pub(crate) fn check_inline_proof_for_test("}
+     ]
+    }
    ],
    "status": {
     "presence": "carrier",
-    "verification": "refused",
-    "state_effects": "unreachable",
+    "verification": "implemented",
+    "state_effects": "none",
     "delivery": "not_delivered",
-    "missing": "Admission of a dataspace FASTPQ proof bound to an authoritative finalized source-state anchor (A.1, A.3); one-call and prepared SDK operation in the six SDK families, canonical fixtures, four-validator flow, cold restart and current-genesis replay"
+    "missing": "Typed instruction, one-call and prepared SDK operations in six families, canonical fixtures, four-validator flow, cold restart and current-genesis replay"
    },
    "owner_tasks": ["A.1", "A.3"],
-   "note": "The host has one production admission mode for a caller-carried dataspace proof, `StandaloneUnanchored`, and refuses it before any verification; the mode that verifies is compiled for tests only. A contract can therefore record no proof in an envelope (passing no proof only clears the cached entry). The block validator still holds the FASTPQ verifier call for a proof found in a block's envelope record; no execution of the host produces such a record."
+   "note": "The host matches the data space, expiry and exact proof bytes of a spend staged by the current invocation and checks the finalized source before consulting the proof cache. A successful inline proof confers no independent spend authority.",
+   "verifier": {"path": "crates/fastpq_prover/src/axt_binding.rs", "symbol": "pub fn verify_axt_proof_envelope_against_anchor_and_claimed_source_v1("},
+   "test_evidence": "default",
+   "verifier_path": [
+    {"path": "crates/iroha_core/src/smartcontracts/ivm/host.rs", "symbol": "fn handle_axt_verify_ds_proof("},
+    {"path": "crates/iroha_core/src/smartcontracts/ivm/host.rs", "symbol": "fn check_staged_axt_proof("},
+    {
+     "path": "crates/iroha_core/src/smartcontracts/ivm/host.rs",
+     "symbol": "fn check_axt_source_proof(&self, spend: &AxtAnchoredSpendV1) -> Result<(), ivm::VMError> {"
+    },
+    {"path": "crates/iroha_core/src/state/axt_source_transfer.rs", "symbol": "pub(crate) fn check_axt_source_proof_v1("},
+    {"path": "crates/iroha_core/src/state/axt_source_transfer.rs", "symbol": "fn check_axt_quantity_claim("}
+   ],
+   "test_note": "The positive fixture checks the staged proof twice and rejects a mismatched expiry through the host helpers. It does not invoke the syscall end to end."
   },
   {
    "id": "axt.anchored_spend",
    "product": "axt",
-   "role": "refused",
+   "role": "proof_effect",
    "isi": null,
    "carrier": {
     "kind": "syscall",
@@ -6185,12 +6224,18 @@
       "path": "crates/iroha_core/src/smartcontracts/ivm/host.rs",
       "symbol": "fn handle_axt_stage_anchored_spend( &mut self, vm: &dyn ivm::host::SyscallContext, ) -> Result<u64, ivm::VMError> {"
      },
-     {"path": "crates/iroha_core/src/block.rs", "symbol": ".find(|envelope| !envelope.spends.is_empty())"}
+     {"path": "crates/iroha_core/src/smartcontracts/ivm/host.rs", "symbol": "tx.verify_current_axt_spend_authority_v1("},
+     {"path": "crates/iroha_core/src/state/axt_source_transfer.rs", "symbol": "if !crate::runtime::keyed_state::selected(selection)"},
+     {"path": "crates/iroha_core/src/state/axt_source_transfer.rs", "symbol": "!iroha_data_model::runtime::axt_source_receipts::selected("},
+     {"path": "crates/iroha_core/src/state/axt_source_transfer.rs", "symbol": "let committed = State::authenticated_axt_execution_in("},
+     {"path": "crates/iroha_core/src/state/axt_source_transfer.rs", "symbol": "if !verify_axt_source_receipt_opening_v1("},
+     {"path": "crates/iroha_core/src/state/axt_source_transfer.rs", "symbol": "self.publish_verified_axt_spends_v1(projected, &sources)?;"},
+     {"path": "crates/iroha_core/src/state/axt_spend_issuer.rs", "symbol": "self.world.reserve_verified_axt_spend_replay("},
+     {"path": "crates/iroha_core/src/block.rs", "symbol": "axt_spend::validate_executed_spends("},
+     {"path": "crates/iroha_core/src/block/valid/axt_spend.rs", "symbol": "AXT spends require the exact sealed execution output"}
     ]
    },
    "relation": "fastpq.axt",
-   "refusal": {"path": "crates/iroha_core/src/fastpq/mod.rs", "symbol": "pub(crate) const AXT_UNANCHORED_REMOTE_SPEND_REJECTION: &str ="},
-   "refusal_site": {"path": "crates/iroha_core/src/block.rs", "symbol": "crate::fastpq::AXT_UNANCHORED_REMOTE_SPEND_REJECTION,"},
    "kotodama": {
     "builtins": ["StageAnchoredSpend"],
     "syscall": "AXT_STAGE_ANCHORED_SPEND",
@@ -6202,23 +6247,42 @@
    "tests": [
     {
      "path": "crates/iroha_core/src/block/axt_anchored_spend_admission_tests.rs",
-     "test": "signed_spends_are_rejected_before_fastpq_verification"
+     "test": "signed_spend_without_original_execution_rejects_before_fastpq_verification",
+     "covers": "Without the original sealed execution output, block validation fails before proof verification."
     },
     {
      "path": "crates/iroha_core/src/block/axt_anchored_spend_admission_tests.rs",
-     "test": "malformed_signed_spends_are_all_rejected_before_verifier_dispatch"
+     "test": "malformed_signed_spends_are_all_rejected_before_verifier_dispatch",
+     "covers": "Malformed spend preflight fails before verifier dispatch."
     },
-    {"path": "crates/iroha_core/src/smartcontracts/ivm/host.rs", "test": "axt_stage_anchored_spend_preserves_exact_signed_wire_in_call_order"}
+    {
+     "path": "crates/iroha_core/src/smartcontracts/ivm/host.rs",
+     "test": "axt_stage_anchored_spend_preserves_exact_signed_wire_in_call_order",
+     "covers": "The staging syscall preserves signed wire bytes and call order."
+    },
+    {
+     "path": "crates/iroha_core/src/state/axt_source_transfer/ordinary.rs",
+     "test": "axt_certified_source_authorizes_standalone_remote_spends_once"
+    }
    ],
    "status": {
     "presence": "carrier",
-    "verification": "refused",
-    "state_effects": "unreachable",
+    "verification": "implemented",
+    "state_effects": "gated",
     "delivery": "not_delivered",
-    "missing": "Anchored-spend instruction with D7 source and current issuer checks (A.1, A.3): authenticated finalized source roots and transaction set, and fresh issuer authorization of the exact intent, proof and effective amount; one-call and prepared SDK operation in the six SDK families, canonical fixtures, four-validator flow, cold restart and current-genesis replay"
+    "missing": "Typed instruction, one-call and prepared SDK operations in six families, canonical fixtures, four-validator flow, cold restart and current-genesis replay"
    },
    "owner_tasks": ["A.1", "A.3"],
-   "note": "The host stages an issuer-signed spend in the active envelope; it is only a producer of the signed wire. Block validation rejects every envelope whose spend list is not empty with the typed refusal, before any FASTPQ proof is examined (the cited test asserts a verification count of zero). There is no anchored-spend instruction."
+   "note": "Publication requires keyed State and source receipts in the runtime selection. Execution checks the current issuer and the exact certified source transfer, then records handle budget and replay effects together. Block validation matches the sealed execution output. This path does not credit a destination balance directly.",
+   "verifier": {"path": "crates/fastpq_prover/src/axt_binding.rs", "symbol": "pub fn verify_axt_proof_envelope_against_anchor_and_claimed_source_v1("},
+   "test_evidence": "default",
+   "verifier_path": [
+    {"path": "crates/iroha_core/src/smartcontracts/ivm/host.rs", "symbol": "pub(crate) fn record_completed_axt_states("},
+    {"path": "crates/iroha_core/src/state/axt_source_transfer.rs", "symbol": "pub(crate) fn record_axt_invocation_v1("},
+    {"path": "crates/iroha_core/src/state/axt_source_transfer.rs", "symbol": "fn verify_axt_source_v1<'a>("},
+    {"path": "crates/iroha_core/src/state/axt_source_transfer.rs", "symbol": "pub(crate) fn check_axt_source_proof_v1("},
+    {"path": "crates/iroha_core/src/state/axt_source_transfer.rs", "symbol": "fn check_axt_quantity_claim("}
+   ]
   },
   {
    "id": "wg.witness_assertion",
@@ -8348,7 +8412,7 @@
     "name": "VERIFY_DS_PROOF",
     "number": "0xB3",
     "product": "axt",
-    "does": "Record a dataspace proof in the active AXT envelope. The host refuses every caller-carried proof (`StandaloneUnanchored`); passing no proof clears the cached entry.",
+    "does": "Check the exact proof of a staged spend against finalized source state before cache lookup. Passing no proof clears the cached entry.",
     "kotodama_builtins": ["VerifyDsProof"],
     "host": {
      "path": "crates/iroha_core/src/smartcontracts/ivm/host.rs",
@@ -8362,7 +8426,7 @@
     "name": "AXT_STAGE_ANCHORED_SPEND",
     "number": "0xB5",
     "product": "axt",
-    "does": "Stage one issuer-signed anchored spend in the active envelope. Block validation refuses every envelope that carries a spend.",
+    "does": "Stage one signed anchored spend in the active envelope. Publication requires current issuer authority, authenticated source evidence, a sufficient handle budget and fresh replay keys.",
     "kotodama_builtins": ["StageAnchoredSpend"],
     "host": {
      "path": "crates/iroha_core/src/smartcontracts/ivm/host.rs",
@@ -9584,6 +9648,29 @@
     }
    },
    {
+    "id": "governance.parliament.attempt.list",
+    "method": "GET",
+    "path": "/v1/gov/parliament/attempts",
+    "surface": "public",
+    "effect": "read",
+    "sdk": "true",
+    "product": "voting",
+    "does": "List a page of Parliament attempts with the signed caller’s seats, invitations and actions.",
+    "operations": [],
+    "handler": {"path": "crates/iroha_torii/src/gov/account_reads.rs", "symbol": "fn handle_parliament_attempts("},
+    "sdk_literal": "/v1/gov/parliament/attempts",
+    "sdk_files": {
+     "rust": [],
+     "kotlin_java_android": [],
+     "swift": [],
+     "javascript": [
+      {"path": "javascript/iroha_js/src/governanceReadsV1.js", "via": ["route_path"]}
+     ],
+     "python": [],
+     "csharp": []
+    }
+   },
+   {
     "id": "governance.parliament.attempt.plan",
     "method": "GET",
     "path": "/v1/gov/parliament/attempts/{governance_attempt_id}/plan",
@@ -10118,6 +10205,7 @@
      ],
      "javascript": [
       {"path": "javascript/iroha_js/src/nexusApp.js", "via": ["route_path"]},
+      {"path": "javascript/iroha_js/src/noritoRpcClient.js", "via": ["route_path"]},
       {"path": "javascript/iroha_js/src/toriiBrowserClient.js", "via": ["route_path"]},
       {"path": "javascript/iroha_js/src/toriiClient.js", "via": ["route_path"]}
      ],
@@ -11380,7 +11468,7 @@
    ]
   },
   "ivm_syscalls": {
-   "what": "Verify syscalls of an IVM invocation. They establish a statement for the running contract and confer no reusable authorization; the only instruction a contract can queue through the bridge is SubmitBallot. The AXT proof syscall refuses every caller-carried proof, and block validation refuses every envelope that carries a spend (operations axt.ds_proof and axt.anchored_spend).",
+   "what": "Verify syscalls of an IVM invocation. They establish a statement for the running contract and confer no reusable authorization; the only instruction a contract can queue through the bridge is SubmitBallot. The AXT proof syscall requires an exact staged spend and its authenticated source. Publishing spends separately binds them to their issuer and execution.",
    "sites": [
     {"path": "crates/iroha_core/src/smartcontracts/ivm/host.rs", "symbol": "ivm::syscalls::SYSCALL_ZK_VOTE_VERIFY_BALLOT => {"},
     {"path": "crates/iroha_core/src/smartcontracts/ivm/host.rs", "symbol": "ivm::syscalls::SYSCALL_ZK_VERIFY_BATCH => {"},
@@ -11393,7 +11481,7 @@
      "path": "crates/iroha_core/src/smartcontracts/ivm/host.rs",
      "symbol": "fn handle_axt_verify_ds_proof( &mut self, vm: &mut dyn ivm::host::SyscallContext, ) -> Result<u64, ivm::VMError> {"
     },
-    {"path": "crates/iroha_core/src/block.rs", "symbol": "pub fn validate_axt_envelopes<'block>("}
+    {"path": "crates/iroha_core/src/block.rs", "symbol": "pub fn validate_axt_envelopes("}
    ],
    "references": [
     {"inventory": "ivm_proof", "key": "syscall_relations/guest_proof_verification"},
@@ -12917,7 +13005,7 @@
    {
     "product": "zk_ams",
     "owner_paths": ["crates/iroha_core_privacy/src/privacy_engines/zk_ams.rs", "crates/iroha_zkp_halo2/src/vega/zk_ams"],
-    "census": {"iroha_hash": 2, "keccak256": 427, "pedersen": 7, "poseidon": 15, "sha2_256": 3, "sha3_256": 2, "sha3_512": 7, "shake256": 17},
+    "census": {"iroha_hash": 2, "keccak256": 419, "pedersen": 7, "poseidon": 15, "sha2_256": 3, "sha3_256": 2, "sha3_512": 7, "shake256": 15},
     "native": [
      {
       "role": "MKHE transcript and certificates",
@@ -14485,6 +14573,9 @@
     "symbols": ["get_private_settlement_context_async"]
    },
    {"family": "rust", "path": "crates/iroha/src/client/taira_affine.rs", "product": "ram_lfe", "symbols": ["post_taira_ram_lfe_affine"]},
+   {"family": "rust", "path": "crates/iroha/src/http.rs", "product": "voting", "symbols": ["isolated_ballot_transport"]},
+   {"family": "rust", "path": "crates/iroha/src/http_default.rs", "product": "voting", "symbols": ["isolated_ballot_transport"]},
+   {"family": "rust", "path": "crates/iroha/src/http_default/scoped_tls.rs", "product": "voting", "symbols": ["isolated_ballot_transport"]},
    {"family": "rust", "path": "crates/iroha/src/kaigi.rs", "product": "soracloud_fhe", "symbols": ["decrypt"]},
    {
     "family": "rust",
@@ -15468,6 +15559,7 @@
      "buildFinalizeElectionTransaction",
      "buildParliamentAttemptDraftRequestV1",
      "buildParliamentTransitionDraftRequestV1",
+     "buildParliamentTransitionInstruction",
      "buildSubmitBallotInstruction",
      "buildSubmitBallotTransaction",
      "draftAnonymousParliamentInstructionV1",
@@ -15478,6 +15570,7 @@
      "draftParliamentTransitionV1",
      "getElectionTally",
      "getParliamentAttemptV1",
+     "listParliamentAttemptsV1",
      "normalizeParliamentAttemptDraftResponseV1",
      "normalizeParliamentAttemptReadResponseV1",
      "normalizeParliamentTransitionDraftResponseV1",
@@ -15855,6 +15948,7 @@
     "symbols": [
      "buildParliamentAttemptDraftRequestV1",
      "buildParliamentTransitionDraftRequestV1",
+     "buildParliamentTransitionInstruction",
      "checkAnonymousParliamentDraft",
      "normalizeParliamentAttemptDraftResponseV1",
      "normalizeParliamentAttemptReadResponseV1",
@@ -16075,7 +16169,8 @@
      "draftParliamentAttemptV1",
      "draftParliamentTransitionV1",
      "getElectionTally",
-     "getParliamentAttemptV1"
+     "getParliamentAttemptV1",
+     "listParliamentAttemptsV1"
     ]
    },
    {
@@ -16376,6 +16471,7 @@
      "activate_ram_lfe_program_policy",
      "claim_identifier",
      "deactivate_ram_lfe_program_policy",
+     "ram_lfe_statement_commitments_v1",
      "register_identifier_policy",
      "register_ram_lfe_program_policy",
      "revoke_identifier"

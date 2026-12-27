@@ -1,7 +1,11 @@
 import Iroha.Isi.Nexus.FeeProgress
+import Iroha.Isi.Nexus.FeePrivate
 import Iroha.Isi.Nexus.FeeStranded
 
-/-! Family invariant over every reachable state, and the catalog entries. -/
+/-! Family invariant over reachable Global states and the catalog entries.
+The executable models and their witnesses describe the Global selection. Separate lemmas
+in `Private` cover the additional guards and principal movements of an independently
+signed private root. A private program cannot grant a relay lease. -/
 
 namespace Iroha.Isi.Nexus.Fee
 
@@ -138,7 +142,12 @@ isi "nexus::RegisterVerifiedFeeSponsorVaultAllocation" where
   property := [Register.active, Register.verified]
 
 isi "nexus::CreateFeeSponsorProgram" where
-  rust := ["crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for nexus::CreateFeeSponsorProgram", "crates/iroha_core/src/smartcontracts/isi/world.rs::fn ensure_fee_sponsor_program_owner("]
+  rust := ["crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for nexus::CreateFeeSponsorProgram", "crates/iroha_core/src/smartcontracts/isi/world.rs::fn ensure_fee_sponsor_program_owner(",
+    "crates/iroha_core/src/runtime/catalog/private_sponsorship.rs::pub(crate) fn selected(",
+    "crates/iroha_core/src/runtime/catalog/private_sponsorship.rs::pub(crate) fn check_transition(",
+    "crates/iroha_core/src/smartcontracts/isi/world.rs::fn private_fee_sponsor_scope(",
+    "crates/iroha_core/src/smartcontracts/isi/world.rs::fn manages_fee_sponsor_program(",
+    "crates/iroha_core/src/smartcontracts/isi/domain/asset_alias_scope.rs::fn ensure_account_not_retained_by_private_sponsorship("]
   model := Create.exec
   characterization := [Create.ok_iff]
   effects := [Create.within]
@@ -146,7 +155,10 @@ isi "nexus::CreateFeeSponsorProgram" where
   invariant := [Create.fresh, Create.advances]
 
 isi "nexus::StageFeeSponsorProgramRevision" where
-  rust := ["crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for nexus::StageFeeSponsorProgramRevision", "crates/iroha_core/src/smartcontracts/isi/world.rs::fn validate_fee_sponsor_revision(", "crates/iroha_data_model/src/nexus/fee_sponsor_program.rs::impl FeeSponsorProgramRevision {"]
+  rust := ["crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for nexus::StageFeeSponsorProgramRevision", "crates/iroha_core/src/smartcontracts/isi/world.rs::fn validate_fee_sponsor_revision(", "crates/iroha_data_model/src/nexus/fee_sponsor_program.rs::impl FeeSponsorProgramRevision {",
+    "crates/iroha_core/src/runtime/catalog/private_sponsorship.rs::pub(crate) fn local_asset(",
+    "crates/iroha_core/src/executor.rs::fn private_payment_sponsor_asset(",
+    "crates/iroha_core/src/executor.rs::fn validate_fee_sponsor_rules("]
   model := Stage.exec
   characterization := [Stage.ok_iff]
   effects := [Stage.within]
@@ -204,7 +216,10 @@ isi "nexus::UnenrollFeeSponsorBeneficiary" where
   invariant := [Unenroll.removed]
 
 isi "nexus::FundFeeSponsorProgram" where
-  rust := ["crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for nexus::FundFeeSponsorProgram", "crates/iroha_core/src/smartcontracts/isi/asset.rs::pub(crate) fn execute_initial_genesis_fee_sponsor_funding_transfer(", "crates/iroha_core/src/smartcontracts/isi/asset.rs::pub(in crate::smartcontracts::isi) fn ensure_user_numeric_asset_source_authority("]
+  rust := ["crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for nexus::FundFeeSponsorProgram", "crates/iroha_core/src/smartcontracts/isi/asset.rs::pub(crate) fn execute_initial_genesis_fee_sponsor_funding_transfer(", "crates/iroha_core/src/smartcontracts/isi/asset.rs::pub(in crate::smartcontracts::isi) fn ensure_user_numeric_asset_source_authority(",
+    "crates/iroha_core/src/smartcontracts/isi/world.rs::fn fee_sponsor_asset_scope(",
+    "crates/iroha_core/src/smartcontracts/isi/asset.rs::pub(in crate::smartcontracts::isi) fn execute_private_fee_sponsor_funding(",
+    "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn ensure_not_private_fee_custody("]
   model := Fund.exec
   characterization := [Fund.ok_iff]
   effects := [Fund.within]

@@ -12,13 +12,14 @@ workspace = true
 
 [features]
 default = []
+diagnostic-prefix = ["dep:syn"]
 repr = ["dep:darling", "syn/full"]
 
 [dependencies]
 darling = { workspace = true, optional = true }
 manyhow = { workspace = true }
 proc-macro2 = { workspace = true }
-syn = { workspace = true, features = ["parsing"] }
+syn = { workspace = true, features = ["parsing"], optional = true }
 
 [dev-dependencies]
 quote = { workspace = true }

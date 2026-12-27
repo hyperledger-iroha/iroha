@@ -8,7 +8,10 @@ Hashes and trust identities are atoms. The native verifier authenticates each ne
 block against the current prefix, starting at original genesis. Decoding, execution
 proof verification, lease ownership and worker completion are explicit hypotheses.
 The verifier retains its native constant-size decision window. Only the cursor is
-modeled here. We do not prove cryptography, worker fairness or archive availability. -/
+modeled here. We do not prove cryptography, worker fairness or archive availability.
+An optional recovery signer has a separate pending journal and admission budget.
+The handoff order and authenticated source scan remain shared. Each historical
+lookup uses its selected signer’s route and original lease. -/
 
 -- Rust: crates/irohad/src/amx_relay/ledger.rs::fn decode_checked(
 -- Rust: crates/irohad/src/amx_relay/ledger.rs::fn verify_step(

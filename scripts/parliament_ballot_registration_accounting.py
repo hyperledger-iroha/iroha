@@ -51,9 +51,10 @@ SOURCES = (
     "crates/norito_derive_syntax/src/enum_index.rs",
     "crates/norito_derive_syntax/src/lib.rs",
     "crates/norito_derive_syntax/src/rename.rs",
+    MODEL + "parameter/parliament_lifecycle.rs",
 )
 # Review the corresponding field layout and admission rule before updating.
-REVIEWED_SOURCE_SHA256 = "0b29e4e3fc4b71bb5afd46cf14023e2c677e1121ecf3849443d5b4441a367445"
+REVIEWED_SOURCE_SHA256 = "2ea9a33e73c1a7653b7d47ce39f39f9dfe9842be4b47772df48f1217c306dcae"
 HEADER = 40
 COUNT = 8
 ENUM = 4

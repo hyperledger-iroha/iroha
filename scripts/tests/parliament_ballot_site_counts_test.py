@@ -229,6 +229,28 @@ def test_one_operation_more_or_less_is_refused(mode, unit, change):
         counts.compare(mode, measured, WANTED)
 
 
+def test_counter_adds_only_the_five_semantic_refusals_to_valid_inputs(tmp_path):
+    from check_parliament_ballot_canonical_resources_test import fixture
+    from parliament_ballot_worker_refusals_test import original
+
+    source, _, _ = original()
+    manifest = dict(fixture(), envelope_bytes=len(source.envelope), context_bytes=len(source.context))
+    (tmp_path / "envelope.norito").write_bytes(source.envelope)
+    (tmp_path / "context.norito").write_bytes(source.context)
+    (tmp_path / "manifest.json").write_bytes(counts.canonical(manifest))
+    name, _, cases = counts.fixture(tmp_path)
+    assert name == "s3-valid" and len(cases) == 23
+    assert cases[:18] == counts.probe.cases(source.envelope, source.context, "valid", "other")
+    assert tuple(cases[18:]) == counts.refusals.semantic_cases(source)
+    assert [c.name for c in cases[18:]] == [
+        "other_network", "other_profile", "bad_list_digest", "short_proof", "long_proof"]
+    manifest.update(variant="late-invalid", typed_verifier_result="BallotProofErrorV1::Rejected",
+                    observed_backend_stage="ProofError::ChallengeMismatch")
+    (tmp_path / "manifest.json").write_bytes(counts.canonical(manifest))
+    name, _, cases = counts.fixture(tmp_path)
+    assert name == "s3-late-invalid" and len(cases) == 1 and cases[0].stage == "proof"
+
+
 def test_schedule_of_a_case_depends_on_the_stage(monkeypatch):
     permutations = {"complete": 30, "proof": 20, "envelope_decode": 0, "stamp": 10}
     monkeypatch.setattr(counts.worker_shapes.Context, "read",
@@ -476,6 +498,21 @@ def test_ledger_refuses_missing_and_duplicated_cases(monkeypatch, capture, dupli
         capture.rows.pop()
     with pytest.raises(ValueError, match="cases are missing"):
         ledger.kernel_counts(SimpleNamespace(modes=[mode], root=Path("test"), repo=ledger.ROOT))
+
+
+@pytest.mark.parametrize("mode", ["accel", "portable"])
+def test_ledger_requires_semantic_controls_even_when_primary_cases_match(mode, monkeypatch, capture):
+    from parliament_ballot_worker_refusals_test import original
+    import parliament_ballot_worker_obligations as ledger
+
+    source, _, _ = original()
+    monkeypatch.setattr(ledger, "checked_counter", lambda root, repo: capture.data["counter_sha256"])
+    primary = [{"fixture": "s3-valid", "seats": 3, "case": source}]
+    data = {**capture.data, "mode": mode, "cases": [capture.rows[0]]}
+    build = SimpleNamespace(name=mode, json=lambda _: data, image=SimpleNamespace(sha256=data["worker_sha256"]),
+                            sites=capture.sites, campaign=primary)
+    with pytest.raises(ValueError, match="semantic controls missing"):
+        ledger.kernel_counts(SimpleNamespace(modes=[build], root=Path("test"), repo=ledger.ROOT))
 
 
 @pytest.mark.parametrize("mode", ["accel", "portable"])

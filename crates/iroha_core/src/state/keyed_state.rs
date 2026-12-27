@@ -407,6 +407,13 @@ impl StateBlockFields<'_> {
     }
 
     fn keyed_execution(&self) -> Result<ExecutionVersion, CutError> {
+        self.keyed_execution_for(None)
+    }
+
+    fn keyed_execution_for(
+        &self,
+        genesis: Option<&crate::block::AuthenticatedGenesisTransaction>,
+    ) -> Result<ExecutionVersion, CutError> {
         let predecessor = self.keyed_predecessor()?;
         let schema = schema_for_world(
             &self.world,
@@ -415,9 +422,10 @@ impl StateBlockFields<'_> {
         )?;
         let parent = if let Some(cut) = &predecessor {
             cut.published.root().into()
-        } else if self._curr_block.is_genesis()
-            && runtime::keyed_state::selected(self.world.runtime_selection.get_before_block())
-        {
+        } else if self._curr_block.is_genesis() {
+            // The authenticated founding selection is installed on the pristine overlay.
+            // Its parent is the empty tree under that schema, even if the unpublished
+            // World began with the default selection.
             KeyedStateTreeV1::new(schema.digest, &self.state_ref.ivm_execution_budget())
                 .root()
                 .into()
@@ -428,10 +436,11 @@ impl StateBlockFields<'_> {
                 .root(self.world.runtime_selection.get_before_block())?
                 .into()
         };
-        let tree = capture_keyed_image(
+        let tree = crate::state::authority_registry::original_stream::capture_execution_image(
             self,
             &schema,
             predecessor.as_ref().map(|cut| &cut.published),
+            genesis,
         )
         .map_err(capture_error)?;
         Ok(ExecutionVersion {
@@ -493,6 +502,15 @@ impl StateBlock<'_> {
     pub(in crate::state) fn project_keyed_state_transition(
         &self,
     ) -> Result<crate::sumeragi::commitment::WorldStateTransition, CutError> {
+        self.project_receipt_transition(None)
+    }
+
+    /// A receipt may observe the authenticated, still executing genesis
+    /// prefix. This read-only projection never installs a sealed version.
+    pub(in crate::state) fn project_receipt_transition(
+        &self,
+        genesis: Option<&crate::block::AuthenticatedGenesisTransaction>,
+    ) -> Result<crate::sumeragi::commitment::WorldStateTransition, CutError> {
         let pool = self.state_ref.pipeline_parallelism().pool();
         if let Some(cut) = &self.keyed_execution {
             return cut.transition(&self.world.external_event_buf, pool.as_deref());
@@ -500,7 +518,7 @@ impl StateBlock<'_> {
         self.fields
             .as_ref()
             .expect("original executing block")
-            .keyed_execution()?
+            .keyed_execution_for(genesis)?
             .transition(&self.world.external_event_buf, pool.as_deref())
     }
 

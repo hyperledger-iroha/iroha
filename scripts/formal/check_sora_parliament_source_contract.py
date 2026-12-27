@@ -2249,18 +2249,23 @@ def require_parliament_event_capture(state: str) -> None:
         state, "    pub(crate) fn apply_without_execution_with_sumeragi_commit(", state_path,
     )))
     carrier = compact_rust(mask_rust(rust_item(state, "    fn apply_without_execution_inner(", state_path)))
-    if (production.count("state.apply_without_execution_inner(block,committee)") != 1
-            or carrier.count("self.prepare_carrier_publication_events(block.as_ref().header())") != 1
+    if (production.count("self.finalize_sumeragi_execution_outputs(") != 1
+            or production.count("state.apply_without_execution_inner(") != 1
+            or carrier.count("self.prepare_deterministic_carrier_metadata(") != 1
+            or carrier.count("self.prepare_carrier_publication_events(") != 1
             or "take_external_events" in production + carrier):
         raise RuntimeError(
             f"{state_path}: committed carrier events must drain only through the "
             "original Parliament projection"
         )
     require_all(state_path, production, (
-        "let(events,authorization)=state.apply_without_execution_inner(block,committee);"
-        "authorization.map(|()|events)",
+        "self.finalize_sumeragi_execution_outputs(block,certificate,|state,output|{"
+        "let(events,authorization)=state.apply_without_execution_inner(block,committee,Some(output));"
+        "authorization.map(|()|events)})",
     ))
     require_all(state_path, carrier, (
+        "if let Err(error) = self.prepare_deterministic_carrier_metadata(block.as_ref(), topology, output)"
+        "{ return (Vec::new(), Err(error)); }"
         "let events = match self.prepare_carrier_publication_events(block.as_ref().header()) {"
         "Ok(events) => events, Err(error) => return (Vec::new(), Err(error)), }; (events, Ok(()))".replace(" ", ""),
     ))

@@ -637,7 +637,13 @@ fn assert_original_partial_leg_prefix(
         .iter()
         .map(Layout::size)
         .sum::<usize>();
-    let (prefix, digits) = (controls, original_quantity_layout(&frame.payload));
+    // The typed leg already accounts for the assessment field preceding the amount.
+    let digits = canonical.amount.admission_clone_layout().unwrap().size();
+    assert!(
+        digits > 0,
+        "the fixture must require native quantity backing"
+    );
+    let prefix = controls;
     let mut registration = crate::unit_test_support::release_registration(pool);
     let baseline = pool.reserved_bytes();
     let limit = pool.limit_bytes();
@@ -762,7 +768,8 @@ fn rejected_amx_worker_occurrence_retains_source_prefix_and_replays_before_later
             let expected = norito::decode_canonical::<AmxTransferLegV1>(&valid.transaction.leg(valid.dataspace).unwrap().payload).unwrap();
             // The source and receiver accounts are 50-byte IDs that retain no allocation.
             let controls = norito::core::PreparedDecodeWorkspace::allocation_layouts().iter().map(Layout::size).sum::<usize>();
-            let digits = original_quantity_layout(&valid.transaction.leg(valid.dataspace).unwrap().payload);
+            let digits = expected.amount.admission_clone_layout().unwrap().size();
+            assert!(digits > 0, "the valid fixture must require native quantity backing");
             let original_prefix = controls + digits;
             publication_tests::with_worker_chain(chain, ConsensusMode::Permissioned,
                 Arc::new(crate::sumeragi::lanes::merge::NoLanes),
@@ -864,48 +871,23 @@ fn rejected_amx_worker_occurrence_retains_source_prefix_and_replays_before_later
         })).unwrap().join().unwrap();
 }
 
-/// Both allocation accounting and the invalid-scale fixture must locate the same amount.
-/// The assessment occupies a field even when this asset carries no retail fee.
-fn amx_amount_offset(payload: &[u8]) -> usize {
-    use iroha_data_model::{
-        account::AccountId, asset::AssetId, validation_fee::RetailFeeAssessmentV1,
-    };
-    use norito::core::framed_field;
-    let mut offset = 0;
-    let _source = framed_field::<AssetId>(payload, &mut offset).unwrap();
-    let _receiver = framed_field::<AccountId>(payload, &mut offset).unwrap();
-    let _assessment = framed_field::<Option<RetailFeeAssessmentV1>>(payload, &mut offset).unwrap();
-    offset
-}
-
-fn original_quantity_layout(frame: &[u8]) -> usize {
-    use iroha_primitives::numeric::{Quantity, QuantityDecodePlan};
-    use norito::core as codec;
-    let view = codec::from_bytes_view(frame).unwrap();
-    let _flags = codec::DecodeFlagsGuard::enter(view.flags());
-    codec::with_payload_ctx(view.as_bytes(), || {
-        let mut offset = amx_amount_offset(view.as_bytes());
-        codec::framed_field::<Quantity>(view.as_bytes(), &mut offset)
-            .unwrap()
-            .with_payload(|bytes| {
-                QuantityDecodePlan::decode_payload(bytes)
-                    .map_err(codec::DecodeIntoError::<std::convert::Infallible>::Codec)
-            })
-            .unwrap()
-            .allocation_layout()
-            .size()
-    })
-}
-
 fn late_invalid_amx_leg_frame(frame: &[u8]) -> Vec<u8> {
-    use iroha_data_model::sumeragi_amx::AmxTransferLegV1;
+    use iroha_data_model::{
+        account::AccountId, asset::AssetId, sumeragi_amx::AmxTransferLegV1,
+        validation_fee::RetailFeeAssessmentV1,
+    };
     use iroha_primitives::{bigint::BigInt, numeric::Quantity};
     use norito::core as codec;
     let view = codec::from_bytes_view(frame).unwrap();
     let _flags = codec::DecodeFlagsGuard::enter(view.flags());
     codec::with_payload_ctx(view.as_bytes(), || {
-        let amount_start = amx_amount_offset(view.as_bytes());
-        let mut offset = amount_start;
+        let mut offset = 0;
+        let _source = codec::framed_field::<AssetId>(view.as_bytes(), &mut offset).unwrap();
+        let _receiver = codec::framed_field::<AccountId>(view.as_bytes(), &mut offset).unwrap();
+        let _assessment =
+            codec::framed_field::<Option<RetailFeeAssessmentV1>>(view.as_bytes(), &mut offset)
+                .unwrap();
+        let amount_start = offset;
         let amount = codec::framed_field::<Quantity>(view.as_bytes(), &mut offset).unwrap();
         let mut numeric_offset = 0;
         let _mantissa = codec::framed_field::<BigInt>(amount.bytes(), &mut numeric_offset).unwrap();

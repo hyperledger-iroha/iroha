@@ -15611,6 +15611,11 @@ pub mod isi {
             authority: &AccountId,
             state_transaction: &mut StateTransaction<'_, '_>,
         ) -> Result<(), Error> {
+            if crate::executor::root_fees::private_sponsorship_enabled(&state_transaction.world) {
+                return Err(invalid_fee_sponsor_program(
+                    "private fee sponsor vaults cannot issue relay allocations",
+                ));
+            }
             if *self.program_revision() == 0 {
                 return Err(invalid_fee_sponsor_program(
                     "verified fee sponsor vault allocation revision must be non-zero",
@@ -16151,22 +16156,81 @@ pub mod isi {
         if definition.balance_scope_policy() == AssetBalancePolicy::Global {
             return Ok(());
         }
-        // TODO: Carry balance scope through sponsor vault keys, queue reservations, relay leases,
-        // and settlement accounting before permitting DataspaceRestricted sponsorship.
         Err(invalid_fee_sponsor_program(format!(
             "{operation} requires global-balance fee assets; `{}` is DataspaceRestricted",
             definition.id()
         )))
     }
-    fn ensure_fee_sponsor_program_owner(
+    // One signed private World owns exactly one fee currency and balance bucket.
+    // A catalog entry or an ambient route on Global cannot grant this authority.
+    fn private_fee_sponsor_scope(
+        tx: &StateTransaction<'_, '_>,
+    ) -> Result<Option<DataSpaceId>, Error> {
+        use iroha_data_model::block::consensus::SumeragiRootScope;
+
+        if !crate::executor::root_fees::private_sponsorship_enabled(&tx.world) {
+            return Ok(None);
+        }
+        let scope = crate::sumeragi::lanes::routing::read_routing_root_scope(&tx.world).map_err(
+            |reason| {
+                tx.world.attempt_error_to_instruction_error(
+                    crate::execution_attempt::ExecutionAttemptError::Deferred(reason),
+                )
+            },
+        )?;
+        let Some(SumeragiRootScope::Dataspace { dataspace_id, .. }) = scope else {
+            return Err(invalid_fee_sponsor_program(
+                "private sponsorship requires a signed data space root",
+            ));
+        };
+        if tx.current_dataspace_id != Some(dataspace_id)
+            || tx.world.current_dataspace_id != Some(dataspace_id)
+        {
+            return Err(invalid_fee_sponsor_program(
+                "private sponsorship requires the exact signed root data space",
+            ));
+        }
+        Ok(Some(dataspace_id))
+    }
+
+    fn fee_sponsor_asset_scope(
+        tx: &StateTransaction<'_, '_>,
+        definition: &AssetDefinition,
+        operation: &str,
+    ) -> Result<AssetBalanceScope, Error> {
+        let Some(dataspace) = private_fee_sponsor_scope(tx)? else {
+            ensure_global_fee_sponsor_asset(definition, operation)?;
+            return Ok(AssetBalanceScope::Global);
+        };
+        let policy = crate::executor::root_fees::execution_custody_policy(tx)?;
+        if definition.id() != &policy.fee_asset_id
+            || definition.balance_scope_policy() != AssetBalancePolicy::DataspaceRestricted
+        {
+            return Err(invalid_fee_sponsor_program(format!(
+                "{operation} requires the private root's restricted fee currency"
+            )));
+        }
+        // The current policy cannot replace the captured currency or its custody.
+        // Recheck its live definition and owning domain using the fee admission reader.
+        crate::executor::root_fees::validate_committed(&tx.world).map_err(|error| {
+            tx.world.attempt_error_to_instruction_error(
+                error.map_rejection(|error| invalid_fee_sponsor_program(error.to_string())),
+            )
+        })?;
+        Ok(AssetBalanceScope::Dataspace(dataspace))
+    }
+
+    fn manages_fee_sponsor_program(
         authority: &AccountId,
         program_id: &iroha_data_model::nexus::FeeSponsorProgramId,
         state_transaction: &StateTransaction<'_, '_>,
-    ) -> Result<(), Error> {
-        if crate::executor::is_initial_genesis_context(state_transaction) {
-            return Ok(());
+    ) -> bool {
+        if authority == &program_id.sponsor
+            || crate::executor::is_initial_genesis_context(state_transaction)
+        {
+            return true;
         }
-        let delegated = state_transaction
+        state_transaction
             .world
             .account_permissions
             .get(authority)
@@ -16187,8 +16251,15 @@ pub mod isi {
                             token.sponsor.subject_id() == program_id.sponsor.subject_id()
                         })
                     })
-                });
-        if authority != &program_id.sponsor && !delegated {
+                })
+    }
+    fn ensure_fee_sponsor_program_owner(
+        authority: &AccountId,
+        program_id: &iroha_data_model::nexus::FeeSponsorProgramId,
+        state_transaction: &StateTransaction<'_, '_>,
+    ) -> Result<(), Error> {
+        private_fee_sponsor_scope(state_transaction)?;
+        if !manages_fee_sponsor_program(authority, program_id, state_transaction) {
             return Err(InstructionExecutionError::InvariantViolation(
                 format!("authority `{authority}` cannot manage fee sponsor program `{program_id}`")
                     .into(),
@@ -16201,7 +16272,9 @@ pub mod isi {
         program_id: &iroha_data_model::nexus::FeeSponsorProgramId,
         state_transaction: &StateTransaction<'_, '_>,
     ) -> Result<(), Error> {
-        if ensure_fee_sponsor_program_owner(authority, program_id, state_transaction).is_ok() {
+        // A registrar permission can replace owner authority, never the root check.
+        private_fee_sponsor_scope(state_transaction)?;
+        if manages_fee_sponsor_program(authority, program_id, state_transaction) {
             return Ok(());
         }
         let allowed = state_transaction
@@ -16258,6 +16331,45 @@ pub mod isi {
         revision
             .validate()
             .map_err(|error| invalid_fee_sponsor_program(error.to_string()))?;
+        let private_scope = private_fee_sponsor_scope(state_transaction)?;
+        if private_scope.is_some() {
+            if revision.eligibility != iroha_data_model::nexus::FeeSponsorEligibility::EnrolledOnly
+            {
+                return Err(invalid_fee_sponsor_program(
+                    "private sponsorship requires explicit beneficiary enrollment",
+                ));
+            }
+            let [budget] = revision.asset_budgets.as_slice() else {
+                return Err(invalid_fee_sponsor_program(
+                    "private sponsorship requires exactly one root currency budget",
+                ));
+            };
+            // Counters belong to the program across revisions. A new denominator
+            // could otherwise reset a live window or reopen a spent one.
+            if let Some(active) = state_transaction
+                .world
+                .fee_sponsor_programs
+                .get(&revision.program_id)
+                .and_then(|program| program.active_revision)
+            {
+                let key = FeeSponsorProgramRevisionKey::new(revision.program_id.clone(), active);
+                let previous = state_transaction
+                    .world
+                    .fee_sponsor_program_revisions
+                    .get(&key)
+                    .ok_or_else(|| {
+                        invalid_fee_sponsor_program("active fee sponsor revision is missing")
+                    })?;
+                if !matches!(previous.asset_budgets.as_slice(), [old]
+                    if old.asset_definition_id == budget.asset_definition_id
+                        && old.epoch_length_blocks == budget.epoch_length_blocks)
+                {
+                    return Err(invalid_fee_sponsor_program(
+                        "private fee sponsor currency and budget epoch length are immutable",
+                    ));
+                }
+            }
+        }
         if revision.revision == 0 {
             return Err(invalid_fee_sponsor_program(
                 "fee sponsor program revision must be non-zero",
@@ -16290,6 +16402,26 @@ pub mod isi {
             for selector in &rule.selectors {
                 match selector {
                     FeeSponsorRuleSelector::NativeInstruction(selector) => {
+                        // Only individual transfers and single direct atomic
+                        // payments expose an exact asset in the private matcher.
+                        // A generic container can hide unrelated operations.
+                        let allow_scope =
+                            private_scope.filter(|_| rule.effect == FeeSponsorRuleEffect::Allow);
+                        if allow_scope.is_some()
+                            && !matches!(
+                                (
+                                    selector.wire_id.as_str(),
+                                    selector.asset_definition_id.is_some()
+                                ),
+                                (iroha_data_model::isi::TransferBox::WIRE_ID, true)
+                                    | (iroha_data_model::isi::settlement::SettlementInstructionBox::WIRE_ID, true)
+                                    | (iroha_data_model::isi::Log::WIRE_ID, false)
+                            )
+                        {
+                            return Err(invalid_fee_sponsor_program(
+                                "private native sponsorship requires Log or an exact asset for an individual transfer or direct atomic payment",
+                            ));
+                        }
                         // The root's selection decides which instructions exist, never the
                         // release's registry: releases that differ in what they register must
                         // validate a revision alike (`specs/live_runtime_upgrades.md` §5.2).
@@ -16309,21 +16441,40 @@ pub mod isi {
                                 rule.id, selector.wire_id
                             )));
                         }
-                        if let Some(asset_definition_id) = &selector.asset_definition_id
-                            && state_transaction
+                        if let Some(asset_definition_id) = &selector.asset_definition_id {
+                            if let Some(scope) = allow_scope {
+                                if !crate::runtime::catalog::private_sponsorship::local_asset(
+                                    &*state_transaction.world,
+                                    asset_definition_id,
+                                    scope,
+                                ) {
+                                    return Err(invalid_fee_sponsor_program(
+                                        "private sponsorship requires a registered restricted payment asset on the signed root",
+                                    ));
+                                }
+                            } else if state_transaction
                                 .world
                                 .asset_definitions
                                 .get(asset_definition_id)
                                 .is_none()
-                        {
-                            return Err(invalid_fee_sponsor_program(format!(
-                                "fee sponsor rule `{}` references unknown asset definition `{asset_definition_id}`",
-                                rule.id
-                            )));
+                            {
+                                return Err(invalid_fee_sponsor_program(format!(
+                                    "fee sponsor rule `{}` references unknown asset definition `{asset_definition_id}`",
+                                    rule.id
+                                )));
+                            }
                         }
                     }
                     FeeSponsorRuleSelector::ContractCall(selector)
                     | FeeSponsorRuleSelector::EnrolledMultisigContractCall(selector) => {
+                        if let Some(scope) = private_scope
+                            && (selector.entrypoints.is_empty()
+                                || selector.contract_address.dataspace_id().ok() != Some(scope))
+                        {
+                            return Err(invalid_fee_sponsor_program(
+                                "private sponsorship requires exact local contract entrypoints",
+                            ));
+                        }
                         if state_transaction
                             .world
                             .contract_instances
@@ -16345,6 +16496,21 @@ pub mod isi {
                                 rule.id
                             )));
                         }
+                    }
+                    FeeSponsorRuleSelector::Ivm(_) | FeeSponsorRuleSelector::IvmProved(_)
+                        if private_scope.is_some() =>
+                    {
+                        return Err(invalid_fee_sponsor_program(
+                            "private sponsorship requires address-bound contracts",
+                        ));
+                    }
+                    FeeSponsorRuleSelector::Multisig(_)
+                        if private_scope.is_some()
+                            && rule.effect == FeeSponsorRuleEffect::Allow =>
+                    {
+                        return Err(invalid_fee_sponsor_program(
+                            "private multisig sponsorship requires an enrolled exact contract call",
+                        ));
                     }
                     FeeSponsorRuleSelector::Multisig(_)
                     | FeeSponsorRuleSelector::Ivm(_)
@@ -16378,7 +16544,11 @@ pub mod isi {
                         budget.asset_definition_id
                     ))
                 })?;
-            ensure_global_fee_sponsor_asset(definition, "fee sponsor program revision")?;
+            fee_sponsor_asset_scope(
+                state_transaction,
+                definition,
+                "fee sponsor program revision",
+            )?;
             if budget.per_transaction.is_zero()
                 || budget.per_block.is_zero()
                 || budget.per_program_epoch.is_zero()
@@ -16402,15 +16572,6 @@ pub mod isi {
         }
         Ok(())
     }
-    fn fee_sponsor_asset_scope(
-        definition: &AssetDefinition,
-        dataspace: iroha_model_base::topology::DataSpaceId,
-    ) -> AssetBalanceScope {
-        match definition.balance_scope_policy() {
-            AssetBalancePolicy::Global => AssetBalanceScope::Global,
-            AssetBalancePolicy::DataspaceRestricted => AssetBalanceScope::Dataspace(dataspace),
-        }
-    }
     impl Execute for nexus::CreateFeeSponsorProgram {
         #[metrics(+"create_fee_sponsor_program")]
         fn execute(
@@ -16421,6 +16582,16 @@ pub mod isi {
             use iroha_data_model::nexus::FeeSponsorProgramLifecycle;
             let program = self.program().clone();
             ensure_fee_sponsor_program_owner(authority, &program.id, state_transaction)?;
+            if crate::executor::root_fees::private_sponsorship_enabled(&state_transaction.world) {
+                let custody = crate::executor::root_fees::sponsor_vault_custody(state_transaction)?;
+                // The payout stays reachable until closure. Naming a third party
+                // here would let an unfunded program block that party's rekey.
+                if &program.id.sponsor == custody || program.payout_account != program.id.sponsor {
+                    return Err(invalid_fee_sponsor_program(
+                        "private payouts must return to the sponsor, distinct from fee custody",
+                    ));
+                }
+            }
             if state_transaction
                 .world
                 .accounts
@@ -16578,6 +16749,9 @@ pub mod isi {
                 ))
                 .cloned()
                 .ok_or_else(|| invalid_fee_sponsor_program("staged revision record is missing"))?;
+            if crate::executor::root_fees::private_sponsorship_enabled(&state_transaction.world) {
+                validate_fee_sponsor_revision(&revision, state_transaction)?;
+            }
             for budget in &revision.asset_budgets {
                 let vault_key = iroha_data_model::nexus::FeeSponsorVaultKey {
                     program_id: program_id.clone(),
@@ -16691,7 +16865,13 @@ pub mod isi {
                 .get(&program_id)
                 .cloned()
                 .ok_or_else(|| invalid_fee_sponsor_program("fee sponsor program not found"))?;
-            if program.lifecycle != FeeSponsorProgramLifecycle::Paused {
+            // A prefunded private program must retain an exit even when its
+            // first revision can never meet the activation reserve.
+            let cancel_staging = program.lifecycle == FeeSponsorProgramLifecycle::Staged
+                && crate::executor::root_fees::private_sponsorship_enabled(
+                    &state_transaction.world,
+                );
+            if program.lifecycle != FeeSponsorProgramLifecycle::Paused && !cancel_staging {
                 return Err(invalid_fee_sponsor_program(
                     "fee sponsor program must be paused before closing",
                 ));
@@ -16782,6 +16962,13 @@ pub mod isi {
                     "closed fee sponsor program cannot enroll beneficiaries",
                 ));
             }
+            if program.lifecycle == FeeSponsorProgramLifecycle::Closing
+                && crate::executor::root_fees::private_sponsorship_enabled(&state_transaction.world)
+            {
+                return Err(invalid_fee_sponsor_program(
+                    "closing private fee sponsor program cannot enroll beneficiaries",
+                ));
+            }
             // Eligibility binds an exact account identity, not account existence. An
             // authorized sponsor may fund that identity's first self-registration
             // transaction; enrollment itself creates no account or execution authority.
@@ -16869,7 +17056,11 @@ pub mod isi {
                 .get(self.asset_definition_id())
                 .cloned()
                 .ok_or_else(|| invalid_fee_sponsor_program("fee sponsor vault asset not found"))?;
-            ensure_global_fee_sponsor_asset(&definition, "fee sponsor vault funding")?;
+            let scope = fee_sponsor_asset_scope(
+                state_transaction,
+                &definition,
+                "fee sponsor vault funding",
+            )?;
             if state_transaction
                 .world
                 .accounts
@@ -16882,15 +17073,20 @@ pub mod isi {
                     "configured sponsor vault custody account is not registered",
                 ));
             }
-            let dataspace = state_transaction
-                .current_dataspace_id
-                .unwrap_or(iroha_model_base::topology::DataSpaceId::UNIVERSAL);
             let source = AssetId::with_scope(
                 self.asset_definition_id().clone(),
                 program_id.sponsor.clone(),
-                fee_sponsor_asset_scope(&definition, dataspace),
+                scope,
             );
-            if crate::executor::is_initial_genesis_context(state_transaction) {
+            if matches!(scope, AssetBalanceScope::Dataspace(_)) {
+                crate::smartcontracts::isi::asset::isi::execute_private_fee_sponsor_funding(
+                    state_transaction,
+                    authority,
+                    &program_id,
+                    source,
+                    self.amount().clone(),
+                )?;
+            } else if crate::executor::is_initial_genesis_context(state_transaction) {
                 crate::smartcontracts::isi::asset::isi::execute_initial_genesis_fee_sponsor_funding_transfer(
                     state_transaction,
                     authority,
@@ -16945,6 +17141,13 @@ pub mod isi {
                 .get(&program_id)
                 .ok_or_else(|| invalid_fee_sponsor_program("fee sponsor program not found"))?;
             let payout_account = program.payout_account.clone();
+            if payout_account != program_id.sponsor
+                && crate::executor::root_fees::private_sponsorship_enabled(&state_transaction.world)
+            {
+                return Err(invalid_fee_sponsor_program(
+                    "private fee withdrawals must return to the sponsor",
+                ));
+            }
             if !matches!(
                 program.lifecycle,
                 FeeSponsorProgramLifecycle::Paused | FeeSponsorProgramLifecycle::Closing
@@ -17001,13 +17204,10 @@ pub mod isi {
                 )));
             }
             vault.balance = remaining;
-            let dataspace = state_transaction
-                .current_dataspace_id
-                .unwrap_or(iroha_model_base::topology::DataSpaceId::UNIVERSAL);
             let source = AssetId::with_scope(
                 self.asset_definition_id().clone(),
                 crate::executor::root_fees::sponsor_vault_custody(state_transaction)?.clone(),
-                fee_sponsor_asset_scope(&definition, dataspace),
+                fee_sponsor_asset_scope(state_transaction, &definition, "fee sponsor withdrawal")?,
             );
             let withdrawal = VerifiedFeeSponsorVaultWithdrawal::new(
                 authority.clone(),
@@ -24399,6 +24599,7 @@ AccountEvent::PermissionRemoved(change))
             )
         }
         include!("world_validation_fee_tests.rs");
+        include!("world_private_sponsor_tests.rs");
         include!("world_fee_sponsor_ledger_effect_tests.rs");
         include!("world_parliament_due_effect_tests.rs");
         include!("world_certified_activation_tests.rs");

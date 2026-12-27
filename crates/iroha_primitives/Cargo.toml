@@ -29,19 +29,27 @@ simd-accel = []
 
 [dependencies]
 iroha_allocation = { workspace = true }
-norito = { workspace = true, default-features = false, features = ["base-codec"] }
+norito = { workspace = true, default-features = false, features = [
+  "base-codec",
+] }
 iroha_primitives_derive = { path = "../iroha_primitives_derive" }
 
 iroha_macro = { workspace = true }
 iroha_schema = { workspace = true }
 blake3 = { workspace = true }
 
-smallvec = { version = "1.15.1", default-features = false, features = ["union"] }
+smallvec = { version = "1.15.1", default-features = false, features = [
+  "union",
+] }
 thiserror = { workspace = true }
 parking_lot = { workspace = true }
 # Quantity's bounded JSON decoder accounts for num-bigint 0.5.1's native-digit allocation.
-num-bigint = { version = "=0.5.1", default-features = false, features = ["std"] }
-num-traits = { version = "0.2.19", default-features = false, features = ["std"] }
+num-bigint = { version = "=0.5.1", default-features = false, features = [
+  "std",
+] }
+num-traits = { version = "0.2.19", default-features = false, features = [
+  "std",
+] }
 trybuild = { workspace = true, optional = true }
 
 [target.'cfg(unix)'.dependencies]

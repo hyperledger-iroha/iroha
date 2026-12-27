@@ -11,7 +11,7 @@ publish = false
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = [
-    'cfg(feature, values("schema-structural"))',
+  'cfg(feature, values("schema-structural"))',
 ] }
 
 [[bin]]
@@ -49,20 +49,30 @@ dev-vote-fixture = ["dep:iroha_pasta", "dep:iroha_plonk", "dep:ff"]
 iroha_model_base = { workspace = true }
 iroha_service_model = { workspace = true }
 hex = { workspace = true }
-norito = { workspace = true, features = ["node-codec", "bench-internal", "simd-accel", "parallel-stage1"], default-features = false }
+norito = { workspace = true, features = [
+  "node-codec",
+  "bench-internal",
+  "simd-accel",
+  "parallel-stage1",
+], default-features = false }
 tempfile = { workspace = true }
 iroha_core = { workspace = true, default-features = false, features = ["node"] }
 iroha_core_zk = { workspace = true, default-features = false }
 iroha_config = { workspace = true }
 iroha_torii = { workspace = true, features = [
-    "node-api",
-    "ws_integration_tests",
-    "telemetry",
-    "schema",
-    "zk-verify-batch",
+  "node-api",
+  "ws_integration_tests",
+  "telemetry",
+  "schema",
+  "zk-verify-batch",
 ], default-features = false }
-iroha_crypto = { workspace = true, default-features = false, features = ["node-crypto"] }
-iroha_data_model = { workspace = true, features = ["application-model", "transparent_api"], default-features = false }
+iroha_crypto = { workspace = true, default-features = false, features = [
+  "node-crypto",
+] }
+iroha_data_model = { workspace = true, features = [
+  "application-model",
+  "transparent_api",
+], default-features = false }
 iroha_telemetry = { workspace = true }
 iroha_torii_shared = { workspace = true }
 iroha_genesis = { workspace = true }
@@ -89,12 +99,20 @@ walkdir = "2.5"
 rayon = { workspace = true }
 zlib-rs = { version = "0.6.8", default-features = false, features = ["std"] }
 blake2 = { version = "0.11.0", default-features = false, features = ["alloc"] }
-ed25519-dalek = { version = "3.0.0", default-features = false, features = ["rand_core"] }
+ed25519-dalek = { version = "3.0.0", default-features = false, features = [
+  "rand_core",
+] }
 soranet-handshake-harness = { path = "../tools/soranet-handshake-harness" }
 sha2 = { version = "0.11.1", default-features = false, features = ["alloc"] }
 sorafs_car = { workspace = true }
 sorafs_manifest = { path = "../crates/sorafs_manifest", features = ["pqc"] }
-tokio = { workspace = true, features = ["rt", "rt-multi-thread", "time", "macros", "sync"] }
+tokio = { workspace = true, features = [
+  "rt",
+  "rt-multi-thread",
+  "time",
+  "macros",
+  "sync",
+] }
 tower = { version = "0.5.2", features = ["util"] }
 axum = { workspace = true }
 base64 = { workspace = true }
@@ -113,9 +131,13 @@ soranet_pq = { path = "../crates/soranet_pq" }
 [target.'cfg(unix)'.dependencies]
 # Include the pprof route in the Unix OpenAPI projection. Its signal-based
 # sampler cannot be linked into Windows workspace tests through feature unification.
-iroha_torii = { workspace = true, default-features = false, features = ["profiling"] }
+iroha_torii = { workspace = true, default-features = false, features = [
+  "profiling",
+] }
 
 [dev-dependencies]
 assert_cmd = "2.1.1"
 tempfile = { workspace = true }
-norito = { path = "../crates/norito", default-features = false, features = ["node-codec"] }
+norito = { path = "../crates/norito", default-features = false, features = [
+  "node-codec",
+] }

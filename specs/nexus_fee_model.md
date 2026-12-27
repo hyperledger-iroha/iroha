@@ -20,7 +20,15 @@ projection beside the original canonical parameter. Each block and quote view
 captures that exact version; same-block `SetParameter` instructions cannot change
 that block's admission, charge, output receipt or execution-policy commitment.
 Restore rebuilds the projection from the original parameter bytes. Missing policy
-is permitted only before H1; ordinary execution and quoting reject absence.
+is permitted in the empty State before H1. Ordinary execution and quotes require
+the committed policy.
+
+During authenticated global genesis with AXT source receipts, an intermediate
+receipt projects the actual State around each original transaction. With an
+empty block history, the fee policy remains absent until its signed instruction
+executes. That projection grants no spending or fee authority. Sealing H1,
+publishing or restoring committed State, and validating subsequent blocks still
+require the authored policy.
 
 A fresh `GenesisBuilder` authors the recipe's fee declaration when the caller
 does not supply one. Editing an unsigned manifest preserves its existing
@@ -35,7 +43,7 @@ check that signed H1 contains exactly one original declaration and that its
 payload matches the executed parameter.
 
 Global execution burns the exact signed network XOR currency. A data space root
-burns its own registered, currency restricted to that data space and requires positive base
+burns its own registered currency restricted to that data space and requires positive base
 and gas rates. Public claim exemptions and public sponsor vaults cannot authorize
 private-root fees. The typed sink remains the receiver for SCCP and SoraCloud fee
 transfers; alias changes cannot redirect it. Currency and sponsor custody are
@@ -104,6 +112,17 @@ ledger state, a quote is an observation rather than a reservation; queue
 admission repeats the checks and creates deterministic maximum-bound
 reservations to prevent concurrent oversubscription.
 
+For a selected private program, the Rust caller can pin its ID with
+`active_fee_sponsor_intent` and use the resulting draft for the same quote
+flow. Program lookup requires the sponsor, a manager for that sponsor, or
+a currently enrolled beneficiary. A private quote exposes capacity for this
+draft alone. Each capacity equals the one charge bound and the projected
+floor is zero. A wallet must request a fresh quote for a different payment.
+These values cannot be used to infer the program balance or plan a batch.
+The queue uses the actual internal limits. A decision or repeated probes can
+still reveal whether a specific amount fits, and authorized ledger readers
+can see balances, enrollments and receipts.
+
 Rejections include a stable fee code, whether retrying can help, the observed
 height, the exact program/revision when applicable, and remediation guidance.
 Important codes include `invalid_fee_intent`, `program_not_found`,
@@ -142,8 +161,8 @@ select an exact asset definition. Contract calls select an exact contract
 address, deployed code hash, and entrypoint set. Raw and proved IVM operations
 select an exact code hash. A matching deny rule overrides an allow rule.
 
-Eligibility is represented by explicit on-chain enrollment records. A
-dataspace may name one exact default program with
+Eligibility is represented by explicit on-chain enrollment records. On
+Global, a data space may name one exact default program with
 `fee_sponsor_program_id`; this grants route-default eligibility only when the
 active revision permits it. It does not change the program/revision named in a
 signed transaction.
@@ -160,15 +179,61 @@ withdrawal token, and Core releases value only to the recorded payout account
 in a paused or closing lifecycle state. One program cannot consume another
 program's balance.
 
-Sponsor-program vault assets must use the `Global` balance policy in the first
-release. Revision staging, vault funding, receipt-lease registration, and a
-later `Global` to `DataspaceRestricted` policy migration all fail closed when
-they would create an unscoped sponsor balance. Supporting
-`DataspaceRestricted` sponsor assets requires a future scope-keyed vault,
-reservation, and spend-lease ledger. This restriction does not prevent an
-authority from paying a dataspace-restricted PipelineGas asset in direct mode;
-that debit is reserved and settled against the transaction's exact route
-bucket.
+On Global, every sponsor asset must use the `Global` balance policy.
+Staging, funding, lease registration and asset-policy migration preserve
+that rule. An authority can pay a restricted PipelineGas asset directly
+from the exact route bucket.
+
+### Independent private data spaces
+
+A signed child administrator foundation can activate
+`iroha.dataspace.fee_sponsorship.v1` through the
+[governed change process](runtime_upgrades.md#independently-governed-child-roots).
+The catalog entry, route default, publication and scheduled change confer no
+spending authority. During emergency containment new sponsored charges stop.
+A child without this selection continues to require direct fees.
+
+- At cutover the signed private currency must be local and restricted. Its
+  registered custody must be separate from the sink, free of ordinary funds,
+  retail enrollment and conflicting escrow obligations. Sponsor records and
+  receipt allocations must be empty. A retail DAY asset requires customer
+  identity and reserve handling incompatible with this fee account. It can
+  be the payment principal when the fee currency is separate.
+- The signed child owns a single World and one immutable fee currency.
+  The existing vault and counter keys identify a program and definition
+  within that World. Funding, queue holds, withdrawals and burns all use
+  `AssetBalanceScope::Dataspace` with the signed child ID. Every charge
+  checks the local physical balance and the program's own allocation.
+  Only a typed deposit, verified charge or authorized payout can move that
+  backing. No receipt lease, public vault, second gas charge or private
+  claim exemption participates.
+- The payout account must be the sponsor itself. A delegated manager cannot
+  redirect funds or bind another account to the program's lifecycle. Pause
+  or close the program before withdrawing its remaining balance.
+- Only `EnrolledOnly` is allowed. A private allow rule can cover a Log,
+  an individual payer-owned transfer of an exact local asset, or one direct
+  `SettleAtomic` payment under `iroha.settlement` with an exact asset, one
+  payer-owned movement and no escrow legs. Contract rules pin a live local
+  address, code hash and nonempty entrypoint set. Multisig requires the
+  enrolled contract-call selector. Opaque actions, generic multisig approvals,
+  transfer batches and unbound IVM programs cannot authorize payment.
+  Each operation is checked and any matching deny prevails.
+- One immutable revision sets a single budget for the root currency.
+  The per-transaction cap, block cap, program and beneficiary epoch caps,
+  and reserve floor all apply on admission. Settlement repeats the checks
+  and records the actual debit, including chargeable business failures.
+  Counters are shared across revisions and re-enrollments. Epoch length
+  stays fixed. Epoch number is `(height - 1) / epoch_length_blocks`. An
+  idle root advances no windows. Each debit removes at most one expired
+  block, program and beneficiary row before inserting the current rows,
+  bounding rows per program by two plus peak distinct spenders in one epoch.
+  Historical costs remain in the certified receipts.
+- Fund the sponsor's own maintenance transactions separately. In particular,
+  [AMX recovery](native_amx_relay.md) uses funded authority accounts. A
+  separate recovery signer can pay for Settle and Global handoffs when
+  Prepare capacity is exhausted. Provision enough for retries and rejections.
+
+### Pipeline gas
 
 The committed `ivm_gas_tech_account_id`, `ivm_gas_accepted_assets` and
 `ivm_gas_units_per_gas` parameters are the only pipeline fee authority. Missing
@@ -260,8 +325,8 @@ the original outer entrypoint, physical dataspace and lane, applying height,
 actual authority or sponsor program and revision, signed asset/amount cap,
 canonical payload length, metering inputs and actual amount. Settlement
 records `Burn`, because the native charge reduces the payer or sponsor custody
-balance and the global XOR supply; a committed sink or a fee quote is not
-proof of a paid charge.
+balance and the corresponding supply of Global XOR or the private root's
+currency. Reconciliation requires the actual receipt and its executed result.
 
 The execution owner retains the fee overlay until its receipt-bearing terminal
 output is funded. A business rejection whose diagnostic is too large retains
@@ -285,10 +350,11 @@ arrays are exact-width uppercase hexadecimal in Norito JSON.
 
 - Author the canonical root currency and custody in genesis and accepted PipelineGas
   assets in their existing committed parameters.
-- Keep every sponsor-program budget and vault asset globally scoped.
+- Use Global assets for Global programs. Use the signed local currency for a
+  governed private program and keep its custody separate.
 - Create a program, stage an immutable revision, fund every budgeted asset,
   enroll beneficiaries, and schedule activation.
-- Configure route defaults by exact program ID only where desired.
+- Configure route defaults by exact program ID on Global. Enroll each private beneficiary.
 - Grant allocation submitters `CanManageFeeSponsorProgram` only for their exact sponsor.
 - Use `/v1/fees/quote` in clients and automation; do not manufacture maxima or
   encode fee controls in transaction metadata.

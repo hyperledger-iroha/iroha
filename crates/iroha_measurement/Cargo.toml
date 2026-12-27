@@ -16,7 +16,9 @@ workspace = true
 # here, including as dev-dependencies.
 [dependencies]
 iroha_allocation = { workspace = true }
-norito = { workspace = true, default-features = false, features = ["base-codec"] }
+norito = { workspace = true, default-features = false, features = [
+  "base-codec",
+] }
 
 [target.'cfg(unix)'.dependencies]
 # The recorder uses only native clock and resource APIs. Keep the same
@@ -24,4 +26,8 @@ norito = { workspace = true, default-features = false, features = ["base-codec"]
 libc = { version = "0.2.177", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_System_ProcessStatus"] }
+windows-sys = { version = "0.61.2", features = [
+  "Win32_Foundation",
+  "Win32_System_Threading",
+  "Win32_System_ProcessStatus",
+] }

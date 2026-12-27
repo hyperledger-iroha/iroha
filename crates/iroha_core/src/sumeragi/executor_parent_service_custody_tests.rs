@@ -908,6 +908,9 @@ fn queue_original_tick(chain: &CertifiedTestChain, worker: &mut Worker<'_>) {
 
 #[test]
 fn parent_service_busy_view_keeps_completed_payload_and_original_preparation() {
+    // Pin before chain construction. Older State generations retired by setup
+    // must not refund the pool during the exact busy-view accounting check.
+    let _state_retirement = crossbeam_epoch::pin();
     publication_tests::with_worker_from(
         executed_chain,
         ConsensusMode::Permissioned,

@@ -101,3 +101,31 @@ fn fee_totals_release_only_admitted_holds_across_all_resources() {
     assert!(store.assets.0.is_empty() && store.windows.0.is_empty() && store.leases.0.is_empty());
     store.reserve(second, hold).unwrap();
 }
+
+pub(crate) fn check_private_sponsor_reservation(
+    world: &impl WorldReadOnly,
+    beneficiary: &AccountId,
+    ds: DataSpaceId,
+    quote: FeeAdmissionQuote,
+) {
+    let mut hold =
+        Queue::fee_admission_reservation_from_quote(world, beneficiary, 2, quote).unwrap();
+    assert!(matches!(hold.asset_charges.keys().next(),
+        Some(FeeReservationAssetSource::SponsorProgram {
+            scope: iroha_data_model::asset::AssetBalanceScope::Dataspace(id), ..
+        }) if *id == ds));
+    assert_eq!(hold.window_charges.len(), 3);
+    // Exercise concurrent reservation and exact release at the available limit.
+    hold.asset_remaining.clone_from(&hold.asset_charges);
+    let first = EntrypointHash::from_untyped_unchecked(Hash::new(b"private hold 1"));
+    let second = EntrypointHash::from_untyped_unchecked(Hash::new(b"private hold 2"));
+    let mut store = FeeAdmissionReservationStore::default();
+    store.reserve(first, hold.clone()).unwrap();
+    assert!(
+        matches!(store.reserve(second,hold.clone()), Err(Error::NexusFeeAdmissionRejected {
+        code: FeeRejectionCode::VaultInsufficient, reason
+    }) if reason == "private sponsor capacity is reserved")
+    );
+    store.release(&first);
+    store.reserve(second, hold).unwrap();
+}

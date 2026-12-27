@@ -48,6 +48,8 @@ pub enum ExecutionWitnessKeyTagV1 {
     RewardExposureArchive = 0xDC,
     /// Selected successor's native per-block lifecycle runtime selection anchor.
     TriggerLifecycleSelection = 0xDD,
+    /// Successful AXT source execution at one ordered Network input position.
+    AxtSourceReceipt = 0xDE,
 }
 
 const fn tagged_fixed_key<const N: usize>(
@@ -125,6 +127,7 @@ mod tests {
             FeeRecord,
             RewardExposureArchive,
             TriggerLifecycleSelection,
+            AxtSourceReceipt,
         ];
         let distinct = tags
             .into_iter()
@@ -163,5 +166,7 @@ mod tests {
         assert_eq!(TRIGGER_LIFECYCLE_SELECTION_WITNESS_KEY_V1[0], 0xDD);
         assert!(std::str::from_utf8(TRIGGER_LIFECYCLE_SELECTION_WITNESS_KEY_V1).is_err());
         assert!(!fixed.contains(&TRIGGER_LIFECYCLE_SELECTION_WITNESS_KEY_V1[0]));
+        assert_eq!(AxtSourceReceipt as u8, 0xDE);
+        assert!(!fixed.contains(&(AxtSourceReceipt as u8)));
     }
 }

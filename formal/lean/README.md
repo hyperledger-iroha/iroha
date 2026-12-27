@@ -190,7 +190,7 @@ Block start also stops, without lapsing the row, when the successor does not fit
 
 The positive fixture exercises a successful schedule and activation. Its controls cover allocation refusal, missing validator support and separate lapses for failed SCCP verifier or accounting checks. Verifier retention applies to every successor. Only a release that supports the successor can assess its SCCP accounting through the local catalog. `sccp_missing_release_stops` demonstrates the final block refusal when the staged selection remains unsupported.
 
-The translation pins the SoraCloud, private settlement and SoraFS guards and the activated branch’s replication-index write. The projected store covers selection and definitions. Native guard results are observations, and the proof makes no claim about replication-index contents. A separate replay compiles the production G3 publisher against instrumented callbacks. It checks the call order and original refusal cause, and compares the resulting World and receipts with Lean for all 64 callback combinations.
+The translation pins the SoraCloud, private sponsorship, private settlement and SoraFS guards and the activated branch’s replication-index write. The projected store covers selection and definitions. Native guard results are observations, and the proof makes no claim about replication-index contents. A separate replay compiles the production G3 publisher against instrumented callbacks. It checks the call order and original refusal cause, and compares the resulting World and receipts with Lean for all 64 callback combinations.
 
 `WorklistIdentity.sort_projects` proves that sorting the original fixed-width byte IDs at equal heights gives the same order as sorting their big-endian numeric projections, including IDs with leading zeros. The worklist replay compiles the production filter, projection and tuple sort. It compares every ordered pair of height and change-set ID with Lean for 36 input tables, including equal heights, terminal rows and the maximum `u64` height.
 
@@ -1466,12 +1466,35 @@ python3 -B scripts/formal/fastpq_decoder_refinement.py --check
 python3 -B scripts/formal/fastpq_schedule_refinement.py --check
 python3 -B scripts/formal/fastpq_merkle_refinement.py --check
 python3 -B scripts/formal/fastpq_walk_refinement.py --check
+python3 -B scripts/formal/fastpq_payload_refinement.py --check
+python3 -B scripts/formal/fastpq_frame_refinement.py --check
+python3 -B scripts/formal/fastpq_sampling_refinement.py --check
+python3 -B scripts/formal/fastpq_composition_refinement.py --check
+python3 -B scripts/formal/fastpq_arrays_refinement.py --check
+python3 -B scripts/formal/fastpq_policy_refinement.py --check
+export FASTPQ_TEST_MIR="$(mktemp -d)"
+python3 -B scripts/formal/fastpq_verifier_mir.py --emit "$FASTPQ_TEST_MIR"
+python3 -B scripts/formal/fastpq_verifier_mir.py --check --mir "$FASTPQ_TEST_MIR"
+python3 -B scripts/formal/fastpq_norito_replay.py
+python3 -B scripts/formal/fastpq_sampling_replay.py
+python3 -B scripts/formal/fastpq_composition_replay.py
 python3 -B scripts/formal/fastpq_transform_replay.py
 python3 -B scripts/formal/amx_reservation_replay.py
 python3 -B scripts/formal/amx_decision_replay.py
 python3 -B scripts/formal/amx_relay_replay.py
-pytest -q pytests/scripts/fastpq_amx_contract_test.py pytests/scripts/fastpq_*_refinement_test.py
+pytest -q pytests/scripts/fastpq_amx_contract_test.py pytests/scripts/fastpq_*_refinement_test.py \
+  pytests/scripts/fastpq_sampling_replay_test.py pytests/scripts/fastpq_composition_replay_test.py \
+  pytests/scripts/fastpq_norito_replay_test.py pytests/scripts/fastpq_verifier_mir_test.py pytests/scripts/fastpq_export_test.py
 ```
+
+The MIR commands use the pinned compiler, Cargo’s development profile
+and the default FASTPQ library without tests. The companion Norito build
+uses `base-codec,json,simd-accel`. The check reads the production call
+sites, checks result branches and compares the normal instructions of
+each reviewed function, including operands, with its stored digest.
+The `FASTPQ_TEST_MIR` test variable selects this pair of files for the
+compiler mutation tests. Running the checker with just `--check` emits
+both libraries in a temporary directory.
 
 Each target audits its theorems' transitive axiom dependencies. The source checker follows imports from the two targets, checks every proof module is included, and pins the Rust items listed in its `-- Rust:` comments. After a relevant change, review the model and its assumptions, then record the review with `python3 -B scripts/formal/fastpq_amx_contract.py --refresh`.
 
@@ -1572,11 +1595,11 @@ budget. A whole raw tape counts as one oracle call.
 | Experiment | Bound | Lean theorem |
 | --- | --- | --- |
 | False AIR acceptance with ten independent challenges | $<2^{-198}$ | [`Concrete.indexed`](Fastpq/Security/ConcreteExecution.lean) |
-| Classical Fiat–Shamir, $t=2^{40}$ calls | $<2^{-157}$ | [`ReceiptGame.example_bound`](Fastpq/Security/ReceiptGame.lean) |
+| Classical Fiat–Shamir, $t=2^{40}$ calls | $<2^{-157}$ | [`ByteVerifier.classical`](Fastpq/Security/ByteVerifier.lean) |
 | Quantum Fiat–Shamir, $t=2^{40}$ calls | $\le 2^{-114}$ | [`DeepEndToEnd.quantum`](Fastpq/Security/DeepEndToEnd.lean) |
 | Sampling failure in one independent attempt | $<2^{-139}$ | [`SimulatorLaw.stream_bound`](Fastpq/Security/SimulatorLaw.lean) |
-| Absolute difference in output probabilities for one simulated reply at $t=2^{40}$ | $<2^{-72}$ | [`AdaptiveReplies.one_request`](Fastpq/Security/AdaptiveReplies.lean) |
-| Adaptive schedule of $m$ replies at $t=2^{40}$ | $\le\min(1,m2^{-72})$ | [`AdaptiveReplies.example_bound`](Fastpq/Security/AdaptiveReplies.lean) |
+| Absolute difference in output probabilities for one simulated reply at $t=2^{40}$ | $<2^{-72}$ | [`RawOperations.layout_request`](Fastpq/Security/RawLayouts.lean) |
+| Adaptive schedule of $m$ replies at $t=2^{40}$ | $\le\min(1,m2^{-72})$ | [`RawOperations.layout_sequential`](Fastpq/Security/RawLayouts.lean) |
 
 **Soundness.** [`Compiled.Satisfiable`](Fastpq/Security/Compiled.lean) asks for base-valued
 rows that make all 923 constraints vanish on the trace subgroup. When this
@@ -1640,13 +1663,81 @@ account for collisions.
 
 [`DeepPayload.Codec.exact`](Fastpq/Security/DeepPayload.lean) proves
 that a payload label decodes to a value exactly when it is the value's
-canonical encoding. The row, quotient and mask, out-of-domain answers
+canonical encoding. The [byte-level proof](Fastpq/Security/PayloadBytes.lean)
+also shows that every string of the prescribed length whose little-endian
+words are below the modulus has a unique typed interpretation. The
+[payload checker](../../scripts/formal/fastpq_payload_refinement.py)
+compares the field order and width calculations with the Rust routines.
+The row, quotient and mask, out-of-domain answers
 and terminal vector occupy 2,408, 96, 19,328 and 4,096 bytes respectively.
 A group of arity $a$ occupies $32a$ bytes. [`DeepWire.logged`](Fastpq/Security/WireReceipt.lean)
 uses the unique reading of the transcript, public position labels, the
 923-term [residue loop](Fastpq/Security/DeepOOD.lean) and the
 [terminal scan](Fastpq/Security/TerminalSource.lean) to establish the
 receipt equations from the actual per-leaf inputs and computations.
+
+[`FrameBinding.frame_eq`](Fastpq/Security/FrameBinding.lean) equates two
+typed frames exactly when their oracle addresses agree. It retains the
+context label, oracle, round, level, index and complete field slices.
+Digest and payload labels use little-endian byte order. For the challenge
+register the first 64-bit word is the high block. [`tape_bytes`](Fastpq/Security/FrameBinding.lean)
+recovers every raw byte in its original order, including ignored suffixes.
+
+[`NoritoProof.exact`](Fastpq/Security/NoritoProof.lean) characterizes a
+successful decode by canonical byte equality, array preflight and limits.
+It checks the 40-byte header, schema, CRC-64/XZ, compact field lengths,
+counts and the ten fields of the q77 frame. The [wire replay](../../scripts/formal/fastpq_norito_replay.py)
+uses the production DTO declarations, custom serializers and Norito crate.
+Its 500,084-byte maximum-size fixture tests encoding and decoding. It
+contains synthetic commitments and carries no claim of proof acceptance.
+
+[`ProofArrays.arrays`](Fastpq/Security/ProofArrays.lean) checks ordered
+rows, quotient openings, FRI groups and all supplied sibling streams.
+`ProofArrays.computed` proves that installing these vectors leaves the
+reached hash outputs intact. [`VerifierPolicy.portable`](Fastpq/Security/VerifierPolicy.lean)
+shows that the segment admission arithmetic agrees on 32- and 64-bit hosts.
+
+[`CompiledVerifier.toGame`](Fastpq/Security/CompiledVerifier.lean) relates the
+normal-return control flow to the byte submission in both oracle games.
+The compiler comparison emits the block numbers and branch targets of the
+decoder and final decision. Lean’s `execute` follows these tables up to
+the first result write. `byte_control` and `query_control` prove totality
+and the verdict for every combination of the four decoder tests and
+the five final checks. The projection interprets call results using the
+separate codec, statement, transcript and opening models.
+`classical_win` and `quantum_event` rewrite the win predicate in each
+game as a false statement accepted by the projected verifier.
+`observed` gives the callback result in both branches and relates a
+successful work report to the typed log.
+`CompiledVerifier.accepted` identifies the returned row root and establishes
+the ordered query and callback conditions. [`VerifierReport.measured`](Fastpq/Security/VerifierReport.lean)
+accounts for at most 5,983 hash calls and exactly ten tape calls.
+A failed policy check or decode cannot win, even with a copied log.
+
+[`VerifierTrace.Input`](Fastpq/Security/TraceData.lean) contains the
+preflighted openings, digests including siblings, statement label and
+worker schedule. The construction computes each initial composition value,
+expands the compressed fibers, checks the roots and runs the degree scan.
+[`TraceCalls.exact`](Fastpq/Security/TraceSchedules.lean) characterizes
+all worker orders of the translated Merkle traversal. The proof recovers
+a list of worker ordinals from each level's callbacks. [`VerifierTrace.logged`](Fastpq/Security/VerifierTrace.lean)
+derives the receipt equations. The classical host admits only reads
+already paid for in the shared table. In the quantum game each work label
+identifies the submitted data and a copied log of the verifier's calls.
+[`VerifierTrace.coverage`](Fastpq/Security/TraceAcceptance.lean) proves
+that some schedule accepts exactly when the verifier without the log
+comparison succeeds and the recorded callbacks constitute a valid
+execution. [`VerifierTrace.cost`](Fastpq/Security/TraceAcceptance.lean)
+gives the call limit even when digest values repeat.
+[`VerifierTrace.initial_value`](Fastpq/Security/TraceAcceptance.lean)
+identifies the first fold input with four 301-word dot products followed
+by interpolation, the weighted quotient terms and the final mask addition.
+The [composition check](../../scripts/formal/fastpq_composition_refinement.py)
+compares these equations and the register order with the Rust query path.
+The [composition replay](../../scripts/formal/fastpq_composition_replay.py)
+compares the compiled Rust weight loop and all four limbs against Lean
+and an independent Horner evaluation on five rows, including an accumulator
+that wraps 149 times.
 
 **Zero knowledge.** [`compiledSimulation`](Fastpq/Security/Privacy.lean)
 gives equal event counts for the honest openings and a witness-free simulator
@@ -1657,6 +1748,22 @@ fix the quotient mask by interpolation. Subtracting the DEEP polynomial
 then fixes the composition mask. [`Disclosure.independent`](Fastpq/Security/Disclosure.lean)
 proves that the conditional trace-pad lists at any two batching scalars
 are permutations. This permits guesses to depend on the scalar.
+
+[`EntropyProgram.draw_eq`](Fastpq/Security/EntropyProgram.lean) flattens
+the three Rust sampling loops into a single fallible word stream. It
+proves the slice offsets, the five-attempt limit and the result of every
+quartic constructor. Under uniform independent draws, [`EntropyProgram.joint`](Fastpq/Security/EntropySuffix.lean)
+counts the masks and the next $n$ words at the actual cursor. Conditional
+on success, the following words are fresh even when some coordinates
+needed several trials. This conclusion requires no second random stream.
+
+The [sampling replay](../../scripts/formal/fastpq_sampling_replay.py) uses
+the locked `zeroize` dependency offline. It checks 25 individual word streams
+and one complete draw with four rejected words before the first and last
+coordinates of each array. [The Lean runner](tools/FastpqSamplingReplay.lean)
+proves its tail-recursive fill agrees with `EntropyProgram.sample` on
+every input. The replay compares the array lengths, every coordinate, the
+number of calls and the two unread words.
 
 [`ProverCoins.uniform`](Fastpq/Security/ProverCoins.lean) counts the raw
 preimages of every mask triple in Rust order. Conditional on successful
@@ -1685,6 +1792,16 @@ cannot increase the maximum difference between two future tests. Replacing
 one more reply therefore adds at most the one-request error, even if the
 histories reached in the two experiments differ.
 
+[`RawGates`](Fastpq/Security/RawGates.lean) builds swap and XOR operations
+from matrices with orthonormal columns. The XOR action is an involution
+and can change the result only on a matching hidden entry. A common newer
+write takes precedence. [`RawTransport`](Fastpq/Security/RawTransport.lean)
+composes local basis equations in execution order. [`RawOperations`](Fastpq/Security/RawOperations.lean)
+tracks the report register loaded by the translated sampler. The
+[layout constructors](Fastpq/Security/RawLayouts.lean) derive the sample
+partition and its weights. For a uniform auxiliary tape a permutation
+and an inverse suffice for the equal-width layouts.
+
 [`AdaptiveReplies.tested_example`](Fastpq/Security/BooleanReplies.lean)
 needs circuit realizations only for Boolean decisions on the next
 history. For finite output laws $P,Q$, a score $0\le f\le1$ obeys
@@ -1704,6 +1821,39 @@ $P(A)\ge P(A\cap U)>Q(A)-b$. Applying it to the complementary test
 gives $P(A)<Q(A)+b$. This argument uses the same error budget even when
 the real abort response depends on history.
 
+[`RawOperations.RecordedTests.layoutTests`](Fastpq/Security/RawProjector.lean)
+is a sufficient condition for the adaptive result. A single description
+per history suffices if every supported output coordinate has the same
+classical label for a given sample. The unobserved coordinates can remain
+in superposition. The proof changes only the final accepting coordinates
+when the Boolean test changes. A failure label never accepts on the
+real side of this comparison.
+
+[`Observer.routed`](Fastpq/Security/ObserverRouting.lean) needs only the
+encoding of each finite key at the oracle operation and at measurement.
+Each physical route is an injection on one finite list, so it has an
+inverse. The construction follows the logical step forward and the
+physical route backward to recover each intermediate wire. It checks
+preparation, the controlled swap or XOR operation for both choices and
+the final label. The sample layout recovers the operand on every supported
+sample. `Endpoints.compile` supplies these derived wires to the circuit
+proof, including when different logical steps merge.
+
+[`Observer.sequential`](Fastpq/Security/ObserverCompiler.lean) specializes
+the adaptive bound to a [finite control program](Fastpq/Security/ObserverCircuit.lean).
+Each key pairs a work register with a public history or failure. The
+original instructions may replace the report. Switched instructions
+preserve the report loaded by the honest sampler. For each history,
+`Observer.Verified` requires a sample layout for every batch and read,
+and [wiring checks](Fastpq/Security/ObserverProgram.lean) on every key
+for each packed sample. Lean compiles injective routes,
+[controlled swaps and XOR reads](Fastpq/Security/ObserverGates.lean)
+into basis-state operations and derives the final measurement for all
+Boolean tests. This construction covers classical control in the
+computational basis. The [Rust process callbacks](../../crates/fastpq_prover/src/backend/air/q77.rs)
+report admission, completion and rejection events. They supply no
+oracle circuit or wiring for this model.
+
 **Scope of the checks.** The main Lean project keeps the coding premise
 explicit. The [curve interface](Fastpq/Security/Curve.lean) and
 [`Agreement.correlated`](Fastpq/Security/MeasuredAgreement.lean) isolate
@@ -1721,26 +1871,26 @@ export for every requested theorem and permits only `propext`,
 `leanchecker --from-export` to replay the proofs and their mathematical
 dependencies in an empty kernel.
 
-* For each accepted Rust execution, [`Verified.Encoded`](../fastpq_ark/Verified.lean)
-  requires the actual callback trace, decoded challenges, canonical
-  payloads and computations for the five folds. [`DeepWire.logged`](Fastpq/Security/WireReceipt.lean)
-  derives the typed receipt from these inputs. The source checks cover
-  individual translated functions. Applying the AIR result to ledger
-  validity also requires correspondence between the ledger rules and
-  the AIR relation.
-* The circuit model assumes the indicated basis, work operations and copied
-  output representation. Compiling arbitrary adversary code to that circuit
-  is outside this proof.
-* The simulation uses uniform independent raw draws, typed fresh targets,
-  conditional populations after disclosure and isometric continuations.
-  [`AdaptiveReplies.Certified`](Fastpq/Security/AdaptiveReplies.lean) requires
-  the sampler's abort behavior and a circuit realization for every history
-  and bounded continuation. The alternative [`Tested`](Fastpq/Security/BooleanReplies.lean)
-  condition restricts these obligations to supported draws and Boolean
-  tests. The [batch](Fastpq/Security/RawPartition.lean)
-  and [later read](Fastpq/Security/RawReadPartition.lean) constructors
-  derive the weights from finite sample layouts. An implementation still
-  needs to supply the layouts and prove its pointwise gate operations.
+* The combined classical and quantum bounds use the same generated
+  verifier. Neither theorem takes an accepted-receipt implication or a
+  supplied inclusion between the callback log and the charged table.
+  The verifier starts from a byte submission. Its environment supplies the
+  relation and its public AIR interpretation, the absorbed context label,
+  hash registers, allocation charges and remaining scope budget. The
+  [MIR comparison](../../scripts/formal/fastpq_verifier_mir.py) checks the
+  pinned compiler's normal-return paths. Rust name resolution, the
+  translation, library and allocator semantics and code generation remain
+  trusted. Applying the AIR result to ledger validity also requires a
+  proof of the ledger relation.
+* The quantum experiment uses a finite real-amplitude circuit with a copied
+  verifier log. The observer is a mathematical input to the experiment.
+  Rust implements the prover and verifier.
+* The privacy bounds require a packed sample layout, a representation
+  of each gate in the indicated bases and a report register for the
+  specified observer. The proof derives the cut equations, terminal
+  sampler and adjacent probabilities. Uniform independent input words
+  are a premise of the counting argument. It gives no probability law
+  for allocator or entropy-source errors.
 
 The results concern ideal oracles. Concrete SHA3/SHAKE security, entropy,
 side channels and knowledge extraction are outside these claims. The

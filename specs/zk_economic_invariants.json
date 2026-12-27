@@ -1443,7 +1443,11 @@
      "status": "defined",
      "statement": "A lock record keeps its custody (asset definition, escrow account, slash receiver) with the referendum.",
      "sites": [
-      {"path": "crates/iroha_core/src/smartcontracts/isi/world.rs", "symbol": "let custody = crate::state::GovernanceLockCustody {"}
+      {
+       "path": "crates/iroha_core/src/smartcontracts/isi/world.rs",
+       "symbol": "let custody = crate::state::GovernanceLockCustody::of_plain_ballots(policy);"
+      },
+      {"path": "crates/iroha_core/src/state.rs", "symbol": "pub fn of_plain_ballots("}
      ]
     },
     "cancellation_expiry": {
@@ -1514,25 +1518,26 @@
    "value_bearing": true,
    "pool": {
     "boundary": "transparent_custody",
-    "unit": "Units of a global fee asset in a fee-sponsor vault; for an anchored spend, units of the destination issuer.",
-    "supply_source": "The program owner funds its vault from its own balance. An anchored spend has no implemented source.",
-    "asset_binding": "One vault per program and fee asset definition."
+    "unit": "Fee asset units in a program vault or public usage of a signed handle allowance.",
+    "supply_source": "The program owner funds its vault. An anchored spend consumes an issuer-authorized allowance against a finalized source transfer.",
+    "asset_binding": "One vault per program and fee asset definition. The signed spend binds its asset and exact effective amount to the source transfer."
    },
    "lifecycle": {
     "retained_state_readability": {
      "status": "defined",
-     "statement": "A verified allocation is one committed record under a key derived from program, asset and lease id; it keeps the proof digest and statement digest, not the proof.",
+     "statement": "A verified allocation is one committed record under a key derived from program, asset and lease id; it keeps the proof digest and statement digest, not the proof. Anchored spends retain handle, issuer nonce, source transfer and family budget records.",
      "sites": [
       {
        "path": "crates/iroha_core/src/smartcontracts/isi/world.rs",
        "symbol": "let key = verified_fee_sponsor_vault_allocation_state_key(",
        "within": "fn fee_sponsor_vault_allocation_admission("
-      }
+      },
+      {"path": "crates/iroha_core/src/state/axt_spend_issuer.rs", "symbol": "pub(crate) fn publish_verified_axt_spends_v1("}
      ]
     },
     "cancellation_expiry": {
      "status": "defined",
-     "statement": "A lease ends at its expiry height, which equals the proof's expiry and precedes any scheduled revision activation; an expired lease locks nothing.",
+     "statement": "A lease ends at its expiry height, which equals the proof's expiry and precedes any scheduled revision activation; an expired lease locks nothing. An anchored spend requires an unexpired authorization at the execution slot, including the allowed skew.",
      "sites": [
       {
        "path": "crates/iroha_core/src/smartcontracts/isi/world.rs",
@@ -1542,18 +1547,20 @@
       {
        "path": "crates/iroha_core/src/smartcontracts/isi/world.rs",
        "symbol": "\"verified fee sponsor vault proof expiry must equal the allocation lease expiry\""
-      }
+      },
+      {"path": "crates/iroha_core/src/state/axt_spend_issuer.rs", "symbol": "if slot > expiry {"}
      ]
     },
     "failure_atomicity": {
      "status": "defined",
-     "statement": "The record is inserted after every check; a refused registration writes nothing. A local FASTPQ allocation refusal defers the attempt instead of rejecting it.",
+     "statement": "The record is inserted after every check; a refused registration writes nothing. A local FASTPQ allocation refusal defers the attempt instead of rejecting it. A failed replay reservation rolls back preceding pairs before publishing the handle budgets or counters.",
      "sites": [
       {
        "path": "crates/iroha_core/src/smartcontracts/isi/world.rs",
        "symbol": "state_transaction.defer_execution(reason);",
        "within": "impl Execute for nexus::RegisterVerifiedFeeSponsorVaultAllocation"
-      }
+      },
+      {"path": "crates/iroha_core/src/state/axt_spend_issuer.rs", "symbol": "for prior in &projected.ordered[..index] {"}
      ],
      "tests": [
       {
@@ -1615,7 +1622,7 @@
     }
    },
    "effects": ["axt.anchored_spend", "axt.fee_sponsor_vault_allocation"],
-   "defects": ["D-AXT-ANCHORED-SPEND-NOT-CONNECTED"],
+   "defects": ["D-AXT-SPEND-VERIFIER-FAULT-COVERAGE"],
    "owner_tasks": ["A.1", "A.3"]
   },
   {
@@ -6427,31 +6434,69 @@
    "protocol": "axt",
    "operation": "axt.anchored_spend",
    "class": "inter_pool_movement",
-   "summary": "An issuer-signed spend inside an AXT envelope would credit value on a destination dataspace against a finalized transfer on a source dataspace. Every envelope that carries a spend is refused before any proof is read.",
-   "effect_status": "unreachable",
-   "handler": {"path": "crates/iroha_core/src/block.rs", "symbol": "crate::fastpq::AXT_UNANCHORED_REMOTE_SPEND_REJECTION,"},
+   "summary": "When keyed State and source receipts are active, an anchored spend consumes an issuer-authorized handle allowance against a finalized transfer. Publication records the budget and replay identities without crediting a destination balance.",
+   "effect_status": "gated",
+   "handler": {"path": "crates/iroha_core/src/smartcontracts/ivm/host.rs", "symbol": "pub(crate) fn record_completed_axt_states("},
    "authorized_issuance_source": {
     "kind": "issuer_authority",
-    "statement": "Designed: the current destination issuer authorizes the exact spend against one finalized source transfer."
+    "statement": "The current issuer authorizes the signed spend against the exact certified source transfer. This publication issues no units.",
+    "sites": [
+     {"path": "crates/iroha_core/src/smartcontracts/ivm/host.rs", "symbol": "tx.verify_current_axt_spend_authority_v1("},
+     {"path": "crates/iroha_core/src/state/axt_source_transfer.rs", "symbol": "if !verify_axt_source_receipt_opening_v1("},
+     {"path": "crates/iroha_core/src/state/axt_spend_issuer.rs", "symbol": "if fresh != projected {"}
+    ]
    },
    "proof": {"authorizes": true},
    "invariants": [
     {
      "kind": "spent_once",
-     "status": "not_enforced",
-     "statement": "The reservation of the issuer nonce and of the source transfer exists and nothing calls it.",
-     "defects": ["D-AXT-ANCHORED-SPEND-NOT-CONNECTED"]
+     "status": "enforced",
+     "statement": "The issuer nonce and source transfer are reserved as a pair. Block validation checks replay records against the sealed execution output.",
+     "sites": [
+      {"path": "crates/iroha_core/src/state/axt_spend_issuer.rs", "symbol": "self.world.reserve_verified_axt_spend_replay("},
+      {"path": "crates/iroha_core/src/block/valid/axt_spend.rs", "symbol": "\"AXT replay records differ from execution\","}
+     ],
+     "does_not_establish": ["proof_soundness"]
+    },
+    {
+     "kind": "bounded_custody",
+     "status": "enforced",
+     "statement": "The effective amount must fit the remaining handle family budget. Block validation checks the same consumption against execution.",
+     "sites": [
+      {"path": "crates/iroha_core/src/state/axt_spend_issuer.rs", "symbol": ".try_consume(&family, amount, expiry)"},
+      {"path": "crates/iroha_core/src/state/axt_spend_issuer.rs", "symbol": "self.world.axt_handle_budget_ledger.insert(family, budget);"},
+      {"path": "crates/iroha_core/src/block/valid/axt_spend.rs", "symbol": ".try_consume(&family, amount, expiry)"}
+     ],
+     "does_not_establish": ["proof_soundness", "hidden_conservation"]
     }
    ],
    "exposure_after_erroneous_acceptance": {
-    "hidden_inflation": {"possible": "not_applicable", "bound": "The effect cannot run."},
-    "reserve_theft": {"possible": "not_applicable", "bound": "The effect cannot run."},
-    "transparent_minting": {"possible": "not_applicable", "bound": "The effect cannot run."},
-    "summary": "Nothing is exposed today because every spend is refused. When A.3 connects it, the answers must be given for the destination issuer's budget."
+    "hidden_inflation": {"possible": "not_applicable", "bound": "The handle allowance is public and this publication creates no private balance."},
+    "reserve_theft": {"possible": "no", "bound": "Recording usage of the handle does not debit a funded vault or reserve."},
+    "transparent_minting": {"possible": "no", "bound": "The recorded effect consumes budget and replay identities without issuing units."},
+    "summary": "An erroneous acceptance could consume the authorized handle allowance and reserve replay keys for a transfer. This publication alone does not credit a destination balance."
    },
-   "mutation_tests": [],
-   "required_before_enabling": "D7 finalized source binding and current issuer authorization (A.1); the spend instruction with its replay reservation, issuer budget and exact effective amount (A.3).",
-   "defects": ["D-AXT-ANCHORED-SPEND-NOT-CONNECTED"]
+   "mutation_tests": [
+    {
+     "path": "crates/iroha_core/src/state/axt_source_transfer/ordinary.rs",
+     "test": "axt_certified_source_authorizes_standalone_remote_spends_once",
+     "status": "existing",
+     "shows": "A corrupted second source receipt leaves the replay ledgers empty. The exact pair publishes once and a duplicate is rejected.",
+     "exercises": ["record_completed_axt_states"]
+    },
+    {
+     "path": "crates/iroha_core/src/state/axt_spend_issuer/tests.rs",
+     "test": "current_issuer_rejects_replayed_source_handle_and_exhausted_family",
+     "status": "existing",
+     "shows": "A consumed source transfer, a replayed handle and insufficient remaining family budget each prevent authorization.",
+     "exercises": ["SourceTransferConsumed", "HandleConsumed", "RemainingExceeded"]
+    }
+   ],
+   "defects": ["D-AXT-SPEND-VERIFIER-FAULT-COVERAGE"],
+   "apply_sites": [
+    {"path": "crates/iroha_core/src/state/axt_source_transfer.rs", "symbol": "pub(crate) fn record_axt_invocation_v1("},
+    {"path": "crates/iroha_core/src/state/axt_spend_issuer.rs", "symbol": "pub(crate) fn publish_verified_axt_spends_v1("}
+   ]
   },
   {
    "id": "race.game_settlement",
@@ -7961,9 +8006,13 @@
   "axt.envelope": {
    "value_bearing": false,
    "reason": "carrier_without_value",
-   "note": "An envelope without a spend records descriptor, touches and policy snapshot; an envelope with a spend is the refused operation axt.anchored_spend."
+   "note": "The envelope records descriptor, touches and policy snapshot. Spend effects are classified under axt.anchored_spend."
   },
-  "axt.ds_proof": {"value_bearing": false, "reason": "refused_no_value", "note": "The host refuses every caller-carried dataspace proof before verification."},
+  "axt.ds_proof": {
+   "value_bearing": false,
+   "reason": "verification_only",
+   "note": "The proof syscall checks a staged spend against an authenticated source. It does not consume budget or reserve replay identities."
+  },
   "axt.anchored_spend": {"value_bearing": true, "effects": ["axt.anchored_spend"]},
   "wg.witness_assertion": {"value_bearing": false, "reason": "absent_no_value", "note": "No instruction or carrier exists."},
   "confidential.shield_transfer_unshield": {"value_bearing": true, "effects": ["confidential_assets.shield", "confidential_assets.transfer", "confidential_assets.unshield"]},
@@ -8228,14 +8277,14 @@
    "required": "P.9 delivers the three instructions with amount, authority and conservation effects, and a per-asset public reserve or supply ledger so that cumulative unshields cannot exceed shields (finding R6-22, item 1)."
   },
   {
-   "id": "D-AXT-ANCHORED-SPEND-NOT-CONNECTED",
-   "kind": "effect_absent",
+   "id": "D-AXT-SPEND-VERIFIER-FAULT-COVERAGE",
+   "kind": "mutation_test_missing",
    "owner": ["A.1", "A.3"],
-   "path": "crates/iroha_core/src/state/axt_handle_budget.rs",
-   "symbol": "pub(crate) fn reserve_verified_axt_spend_replay(",
-   "line": 39,
-   "summary": "The ledger reservation of the two replay identities of an anchored spend (issuer nonce and source transfer) exists with its own test (`anchored_axt_source_transfer_replay_is_cross_envelope_and_atomic`, written through the `state_test!` macro), and nothing calls it: an envelope that carries a spend is refused before any proof is read.",
-   "required": "A.1 binds the finalized source and the current issuer; A.3 delivers the spend with its replay reservation, issuer budget and exact effective amount."
+   "path": "crates/iroha_core/src/state/axt_spend_issuer.rs",
+   "symbol": "pub(crate) fn publish_verified_axt_spends_v1(",
+   "line": 250,
+   "summary": "The certified transfer fixture exercises successful spends, corrupted receipt evidence and replay. It does not isolate the ledger effects of an erroneously accepted proof.",
+   "required": "Check the handle budget, paired replay reservations and rollback at the publication boundary under a verifier fault."
   },
   {
    "id": "D-GAME-SETTLEMENT-NO-PROOF-TEST",
@@ -8285,9 +8334,9 @@
    "transparent_supply_change": 1,
    "withdrawal": 4
   },
-  "effects_by_status": {"absent": 3, "gated": 9, "implemented": 22, "unreachable": 3},
-  "invariants_by_status": {"enforced": 101, "enforced_by_absence": 10, "not_applicable": 2, "not_enforced": 13},
-  "cited_tests": 88,
+  "effects_by_status": {"absent": 3, "gated": 10, "implemented": 22, "unreachable": 2},
+  "invariants_by_status": {"enforced": 103, "enforced_by_absence": 10, "not_applicable": 2, "not_enforced": 12},
+  "cited_tests": 90,
   "added_tests": 20,
   "defects": 16,
   "suspension_switches": 0

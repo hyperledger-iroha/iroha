@@ -57,8 +57,8 @@ export interface CanonicalRequestHeadersInput
   privateKey: CanonicalRequestBytes;
   /**
    * Also send `X-Iroha-Public-Key`, the unsigned name of the signing key.
-   * Off by default; browser code leaves it off until the deployed edge's CORS
-   * allow-list names the header.
+   * Set to true for Torii single-key authentication. Defaults to false here.
+   * The higher-level `buildCanonicalJsonRequest` always sends the key.
    */
   includePublicKeyHeader?: boolean;
   /** Non-negative JavaScript safe integer rendered as exact unsigned decimal. */
@@ -118,8 +118,9 @@ export interface CanonicalJsonRequestInput {
     input: CanonicalJsonRequestSignerInput,
   ) => CanonicalJsonRequestSignature | Promise<CanonicalJsonRequestSignature>;
   /**
-   * Canonical bytes of the signing key (1 to 8,258 bytes); required with `sign`,
-   * derived from `privateKey` otherwise, which it must match when given.
+   * Canonical signing key bytes (1 to 8,258 bytes) sent as padded standard
+   * base64 in `X-Iroha-Public-Key`. Required with `sign`. When using
+   * `privateKey`, the helper derives the key and checks any supplied value.
    */
   publicKey?: CanonicalRequestBytes;
   /** Non-negative JavaScript safe integer rendered as exact unsigned decimal. */

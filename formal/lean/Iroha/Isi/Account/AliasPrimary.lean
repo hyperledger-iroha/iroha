@@ -25,9 +25,20 @@ def permitsChange (w : World Bindings) (id : AccountId) (old next : Option Label
     check (!w.fam.pendingRequest current)
     check (!w.fam.recoveryPolicy current)
 
+/-- Both callers have looked up the account. Rust refreshes the live scope directory
+and its reverse indexes immediately after writing or clearing the primary label. -/
+def setLabel (s : Bindings) (id : AccountId) (next : Option Label) : Bindings :=
+  refresh {s with primaryLabel := put s.primaryLabel id next} id true
+
+theorem setLabel_scope (s : Bindings) (id : AccountId) (next : Option Label) :
+    (setLabel s id next).scopeDirectory id = some (deriveEntry (setLabel s id next) id) := by
+  let labeled := {s with primaryLabel := put s.primaryLabel id next}
+  change put s.scopeDirectory id (some (deriveEntry labeled id)) id = some (deriveEntry labeled id)
+  simp [put]
+
 def finish (s : Bindings) (id : AccountId) (old next : Option Label) : Check Bindings :=
   if old = next then .ok s else
-  let written := {s with primaryLabel := put s.primaryLabel id next}
+  let written := setLabel s id next
   match next with
   | none => .ok written
   | some k =>
@@ -102,11 +113,11 @@ theorem finish_frame {s s' : Bindings} {id : AccountId} {next}
   · cases next with
     | none => simp [finish,eq] at h; cases h; exact ⟨rfl,rfl⟩
     | some k =>
-      let written := {s with primaryLabel := put s.primaryLabel id (some k)}
+      let written := setLabel s id (some k)
       cases hr : reassigned written k id with
       | error e => simp [finish,eq,written] at hr h; rw [hr] at h; cases h
       | ok v =>
-        change reassigned {s with primaryLabel := put s.primaryLabel id (some k)} k id = .ok v at hr
+        change reassigned (setLabel s id (some k)) k id = .ok v at hr
         simp [finish,eq,hr] at h; cases h; exact ⟨rfl,rfl⟩
 
 theorem new_primary (a id expected next) (w w' : World Bindings)
@@ -125,6 +136,9 @@ isi "iroha.account.alias.primary.compare_and_set" where
     "crates/iroha_core/src/smartcontracts/isi/sns.rs::fn ensure_alias_lifecycle_authority(",
     "crates/iroha_core/src/smartcontracts/isi/domain/asset_alias_scope.rs::pub(crate) fn ensure_alias_can_change_recovery_binding(",
     "crates/iroha_core/src/smartcontracts/isi/domain/asset_alias_scope.rs::pub(crate) fn upsert_account_rekey_record(",
+    "crates/iroha_core/src/state.rs::pub(crate) fn set_account_primary_label(",
+    "crates/iroha_core/src/state.rs::fn refresh_account_scope_directory_entry(",
+    "crates/iroha_core/src/state/account_scope_restore.rs::pub(super) fn entry<'a>(",
     "crates/iroha_core/src/state.rs::pub(crate) fn replace_account_rekey_record(",
     "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::pub(crate) fn ensure_kaigi_relay_home_change_allowed(",
     "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::fn validate_indexed_kaigi_dependency(",

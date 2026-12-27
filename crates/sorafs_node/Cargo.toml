@@ -14,7 +14,7 @@ path = "src/bin/sorafs-node.rs"
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = [
-    'cfg(feature, values("schema-structural"))',
+  'cfg(feature, values("schema-structural"))',
 ] }
 
 [dependencies]
@@ -22,21 +22,38 @@ iroha_model_base = { workspace = true }
 axum = { workspace = true, features = ["http1", "tokio", "json"] }
 iroha_config = { path = "../iroha_config" }
 iroha_fs = { workspace = true }
-iroha_data_model = { path = "../iroha_data_model", default-features = false, features = ["application-model"] }
+iroha_data_model = { path = "../iroha_data_model", default-features = false, features = [
+  "application-model",
+] }
 iroha_logger = { workspace = true }
 iroha_telemetry = { path = "../iroha_telemetry" }
-norito = { workspace = true, default-features = false, features = ["node-codec"] }
+norito = { workspace = true, default-features = false, features = [
+  "node-codec",
+] }
 sorafs_manifest = { path = "../sorafs_manifest", features = ["pqc"] }
 thiserror = "2.0.17"
 sorafs_car = { path = "../sorafs_car", features = ["manifest"] }
 hex = { workspace = true }
 blake3 = "1.8.2"
 sorafs_chunker = { path = "../sorafs_chunker" }
-tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio = { workspace = true, features = [
+  "fs",
+  "io-util",
+  "macros",
+  "net",
+  "rt-multi-thread",
+  "signal",
+  "sync",
+  "time",
+] }
 base64 = { workspace = true }
 rand = { workspace = true }
-rand_chacha = { version = "0.10.0", default-features = false, features = ["std"] }
-iroha_crypto = { path = "../iroha_crypto", default-features = false, features = ["node-crypto"] }
+rand_chacha = { version = "0.10.0", default-features = false, features = [
+  "std",
+] }
+iroha_crypto = { path = "../iroha_crypto", default-features = false, features = [
+  "node-crypto",
+] }
 ed25519-dalek = "3.0.0"
 reqwest = { workspace = true, features = ["multipart", "rustls", "stream"] }
 url.workspace = true
@@ -50,8 +67,20 @@ assert_cmd = "2.1.1"
 # Unit-test fixtures deliberately construct and corrupt typed ledger events.
 # Keep that construction surface test-only; production users retain the
 # getter-only data-model API.
-iroha_data_model = { path = "../iroha_data_model", default-features = false, features = ["application-model", "transparent_api"] }
-tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "signal", "test-util", "time"] }
+iroha_data_model = { path = "../iroha_data_model", default-features = false, features = [
+  "application-model",
+  "transparent_api",
+] }
+tokio = { workspace = true, features = [
+  "fs",
+  "io-util",
+  "macros",
+  "net",
+  "rt-multi-thread",
+  "signal",
+  "test-util",
+  "time",
+] }
 tower = { version = "0.5.2", features = ["util"] }
 
 [[test]]

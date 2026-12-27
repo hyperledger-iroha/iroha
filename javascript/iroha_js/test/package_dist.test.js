@@ -566,7 +566,6 @@ test("package Nexus browser export has an enforced browser-only dependency graph
       "dist/norito.js",
       "dist/noritoClassedRaceSchemas.js",
       "dist/noritoContractCodecs.js",
-      "dist/noritoContractMetadata.js",
       "dist/noritoGameCodecs.js",
       "dist/noritoGameEngine.js",
       "dist/noritoGameInstructionCodecs.js",

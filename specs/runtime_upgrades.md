@@ -338,6 +338,15 @@ The [child-admin contract](runtime/child_admin_v1.md) defines the source boundar
 rotation, immutable foundation, lineage and remaining qualification. Existing children
 have no inferred administrator or live initialization path.
 
+The independent addition `iroha.dataspace.fee_sponsorship.v1` moves the eleven
+sponsor instruction bindings together to one successor of the original owner,
+retaining their existing interfaces, storage and services. The child foundation
+and original definitions stay unchanged. Drafting and the actual activation
+boundary check the [local custody preconditions](nexus_fee_model.md#independent-private-data-spaces).
+Only the signed child administrator route can select the addition. Split
+bindings or removal are refused. Program pause and closing remain the way
+to drain a vault and withdraw to its registered payout account.
+
 ## Envelopes
 
 Every release decodes the same bytes alike and stops at the same envelope (design §5.2):

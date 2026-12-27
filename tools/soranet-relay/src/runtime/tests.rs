@@ -1967,7 +1967,7 @@ mod tests {
     }
     #[test]
     fn a_replay_store_from_a_clock_that_was_ahead_stops_the_start() {
-        let directory = TempDir::new().expect("directory");
+        let directory = secure_test_tempdir();
         let mut pow = config::PowConfig {
             revocation_store_path: directory.path().join("replays.norito"),
             ..config::PowConfig::default()

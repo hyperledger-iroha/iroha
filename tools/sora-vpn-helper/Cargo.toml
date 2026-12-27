@@ -24,15 +24,35 @@ loopback-testing = []
 [dependencies]
 blake3 = { workspace = true }
 hex = { workspace = true }
-iroha_crypto = { workspace = true, features = ["application"], default-features = false }
-iroha_data_model = { workspace = true, features = ["application-model"], default-features = false }
-nix = { version = "0.31.3", features = ["fs", "signal", "socket", "uio", "user"] }
-norito = { workspace = true, default-features = false, features = ["node-codec"] }
+iroha_crypto = { workspace = true, features = [
+  "application",
+], default-features = false }
+iroha_data_model = { workspace = true, features = [
+  "application-model",
+], default-features = false }
+nix = { version = "0.31.3", features = [
+  "fs",
+  "signal",
+  "socket",
+  "uio",
+  "user",
+] }
+norito = { workspace = true, default-features = false, features = [
+  "node-codec",
+] }
 quinn = { workspace = true }
 rand = { workspace = true }
 rustls = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "signal", "sync", "time"] }
+tokio = { workspace = true, features = [
+  "io-util",
+  "macros",
+  "net",
+  "rt",
+  "signal",
+  "sync",
+  "time",
+] }
 zeroize = { workspace = true }
 
 [dev-dependencies]

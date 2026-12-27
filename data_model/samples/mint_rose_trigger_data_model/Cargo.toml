@@ -10,5 +10,9 @@ authors.workspace = true
 license.workspace = true
 
 [dependencies]
-iroha_data_model = { workspace = true, default-features = false, features = ["application-model"] }
-norito = { workspace = true, default-features = false, features = ["base-codec"] }
+iroha_data_model = { workspace = true, default-features = false, features = [
+  "application-model",
+] }
+norito = { workspace = true, default-features = false, features = [
+  "base-codec",
+] }

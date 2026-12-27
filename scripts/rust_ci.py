@@ -46,6 +46,33 @@ sys.modules[_DOCS_SPEC.name] = KOTODAMA_DOCS
 _DOCS_SPEC.loader.exec_module(KOTODAMA_DOCS)
 DEFAULT_MANIFEST = ROOT / "ci" / "rust_lanes.toml"
 CHECK_NAMES = ("clippy", "build", "test", "doc")
+# The deepest signed-body test holds Deploy's native resource guard while 64
+# genuine two-minute intervals expire. Give it an independent hosted job.
+DEPLOY_HISTORY = "managed::stream_token_custody::body_history::"
+DEPLOY_DEEP = DEPLOY_HISTORY + "deep_history_tests::"
+DEPLOY_CAMPAIGN = DEPLOY_DEEP + (
+    "sixty_four_genuine_bodies_bound_retained_visits_and_refuse_oldest_material_substitution"
+)
+DEPLOY_SLICES = {"ordinary": "node-deploy", "history": "node-deploy-history", "deep": "node-deploy-deep"}
+# The SCCP key change spans two real one-hour epochs. Keep live rotation
+# campaigns on separate runners without increasing harness concurrency.
+NPOS_TARGET = "sumeragi_npos_committee_transition"
+NPOS_CAMPAIGNS = {
+    "npos-key-change": ("sccp_key_transition::actual_native_key_change_rotates_sccp_four_to_seven",),
+    "npos-activation": (
+        "complete_real_xor_committee_rotates_four_to_seven_to_four",
+        "eight_candidates_use_overlapping_nominations_to_expand_four_to_seven",
+        "three_new_stakers_expand_four_to_seven_and_certify_the_successor",
+    ),
+    "npos-retention": (
+        "complete_dkg_but_missing_target_custody_certifies_four_retained",
+        "eleven_candidates_freeze_exact_seven_and_certify_retention_without_reroll",
+        "five_candidates_freeze_exact_four_and_certify_retention_without_reroll",
+        "overfull_pool_freezes_seven_then_missing_incumbent_custody_certifies_four_retained",
+    ),
+}
+INTEGRATION_TARGETS = ("core_api", "network_functional", "sccp_lanes")
+INTEGRATION_SLICES = ("ordinary", *INTEGRATION_TARGETS, "npos", *NPOS_CAMPAIGNS)
 LANE_NAME = re.compile(r"[a-z0-9][a-z0-9_-]*")
 # Keep execution ownership intact while fitting its four checks into hosted jobs.
 EXECUTION_JOB_GROUPS = {
@@ -138,13 +165,27 @@ class LaneManifest:
         }
 
 
-def _binary_free_jobs(rows: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Route execution and Core to host-provisioned swap after binary routing."""
+def _binary_free_jobs(
+    rows: list[dict[str, Any]], *, hosted_tests: bool = False,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Route hosted jobs after binary routing, preserving isolated compile ownership."""
     standard, swap = [], []
     for row in rows:
         packages = row["packages"].split(",")
         if row["lane"] != "execution":
-            if "iroha_core" in packages:
+            node = hosted_tests and row["lane"] == "node"
+            if node and "iroha_deploy" in packages:
+                swap.extend(
+                    {"lane": lane, "packages": "iroha_deploy", "package_count": 1,
+                     "compile_unit_budget": False, "deploy_slice": part}
+                    for part, lane in DEPLOY_SLICES.items()
+                )
+                packages.remove("iroha_deploy")
+                if not packages:
+                    continue
+                row = {**row, "packages": ",".join(packages), "package_count": len(packages)}
+            # The CLI library's offline OpenSSH probe uses the host-provisioned container.
+            if "iroha_core" in packages or (node and "iroha_cli_lib" in packages):
                 swap.append({**row, "compile_unit_budget": False})
             else:
                 standard.append(row)
@@ -207,13 +248,21 @@ class Classification:
                     package for package in packages
                     if bool(self.package_binaries.get(package)) == requires_binaries
                 )
-                if selected:
+                if requires_binaries and "integration_tests" in selected:
+                    if lane != "integration" or selected != ("integration_tests",):
+                        raise ClassificationError("expected a dedicated integration_tests network owner")
+                    matrices[kind].extend(
+                        {"lane": lane if part == "ordinary" else f"{lane}-{part.replace('_', '-')}",
+                         "packages": "integration_tests", "package_count": 1, "integration_slice": part}
+                        for part in INTEGRATION_SLICES
+                    )
+                elif selected:
                     matrices[kind].append({
                         "lane": lane,
                         "packages": ",".join(selected),
                         "package_count": len(selected),
                     })
-        standard, swap = _binary_free_jobs(matrices["binary_free"])
+        standard, swap = _binary_free_jobs(matrices["binary_free"], hosted_tests=True)
         privacy = [row for row in swap if row["lane"] == "execution-privacy"]
         swap = [row for row in swap if row["lane"] != "execution-privacy"]
         return {
@@ -1039,6 +1088,145 @@ def commands_for_checks(
     return commands
 
 
+def isolated_test_matrix(
+    *, root: Path = ROOT, manifest_path: Path = DEFAULT_MANIFEST
+) -> dict[str, dict[str, list[dict[str, Any]]]]:
+    """Group every workspace member for compilation, including network test owners."""
+
+    result = _run(("cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"), cwd=root)
+    packages = workspace_packages(json.loads(result.stdout), root=root)
+    manifest = load_lane_manifest(manifest_path)
+    validate_manifest(manifest, packages)
+    # No test executable runs, so even the network suites need no daemon artifacts.
+    rows = [
+        {"lane": lane, "packages": ",".join(names), "package_count": len(names)}
+        for lane, names in manifest.lanes.items() if names
+    ]
+    standard, swap = _binary_free_jobs(rows)
+    return {"standard": {"include": standard}, "swap": {"include": swap}}
+
+
+def run_isolated_tests(
+    packages: Sequence[str], *, root: Path = ROOT, dry_run: bool = False
+) -> None:
+    """Compile each package's tests in a separate Cargo feature resolution."""
+
+    failed = []
+    for package in packages:
+        if not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_-]*", package):
+            raise ClassificationError(f"invalid Cargo package name: {package}")
+        command = ["cargo", "test", "--locked", "--no-run", "--package", package]
+        # These tools have no testable targets under their default features.
+        if package in {"iroha_native_source_delivery", "kotlin-fixture-gen", "telemetry-schema-diff", "xtask"}:
+            command.extend(["--features", f"{package}/dev-tools"])
+        print("+", " ".join(command), flush=True)
+        if not dry_run:
+            try:
+                _run(command, cwd=root, capture_output=False)
+            except ClassificationError as error:
+                print(error, file=sys.stderr)
+                failed.append(package)
+    if failed:
+        raise ClassificationError(f"isolated test compilation failed: {', '.join(failed)}")
+
+
+def _libtest_list(command: Sequence[str], filters: Sequence[str], root: Path) -> set[str]:
+    """Require a complete libtest listing, including an explicit count for zero ignored tests."""
+    result = _run([*command, "--", "--list", *filters], cwd=root)
+    lines = [line for line in result.stdout.splitlines() if line]
+    summary = re.fullmatch(r"(\d+) tests?, 0 benchmarks?", lines[-1]) if lines else None
+    names = [line.removesuffix(": test") for line in lines[:-1] if line.endswith(": test")]
+    if (not summary or len(names) != len(lines) - 1 or len(names) != int(summary[1])
+            or len(set(names)) != len(names) or "" in names):
+        raise ClassificationError("missing or inconsistent libtest listing")
+    return set(names)
+
+
+def _deploy_test_command(command: list[str], part: str, root: Path, dry_run: bool) -> list[str]:
+    """Check the actual libtest selection before running this part of the package."""
+    filters = {
+        "ordinary": ["--skip", DEPLOY_HISTORY],
+        "history": [DEPLOY_HISTORY, "--skip", DEPLOY_DEEP],
+        "deep": [DEPLOY_DEEP],
+    }[part]
+    if not dry_run:
+        complete = _libtest_list([*command, "--lib"], [], root)
+        ignored = _libtest_list([*command, "--lib"], ["--ignored"], root)
+        history = {name for name in complete if DEPLOY_HISTORY in name}
+        deep = {name for name in history if DEPLOY_DEEP in name}
+        expected = {"ordinary": complete - history, "history": history - deep, "deep": deep}
+        if DEPLOY_CAMPAIGN not in deep - ignored or not ignored <= complete:
+            raise ClassificationError("missing or ignored Deploy deep history campaign")
+        selected = _libtest_list([*command, "--lib"], filters, root)
+        if selected != expected[part] or not selected - ignored:
+            raise ClassificationError(f"empty or inconsistent Deploy {part} selection")
+        print(f"Deploy {part}: {len(selected - ignored)} of {len(complete - ignored)} runnable library tests",
+              flush=True)
+    # Keep integration targets and doctests in the ordinary package run.
+    targets = [] if part == "ordinary" else ["--lib"]
+    output = ["--nocapture"] if part == "deep" else []
+    return [*command, *targets, "--", *filters, *output]
+
+
+def _integration_test_commands(
+    command: list[str], part: str, root: Path, dry_run: bool
+) -> list[list[str]]:
+    """Split complete Cargo targets except for the serial NPoS campaigns."""
+    if part in INTEGRATION_TARGETS:
+        return [[*command, "--test", part]]
+    if part == "ordinary":
+        # Keep Cargo's default compilation (including examples) and verify
+        # the actual runnable targets before applying any explicit selectors.
+        manifest = tomllib.loads((root / "integration_tests/Cargo.toml").read_text())
+        targets = {target["name"] for target in manifest["test"] if not target.get("required-features")}
+        dedicated = {*INTEGRATION_TARGETS, NPOS_TARGET}
+        if not dedicated < targets or manifest["package"].get("autotests", True):
+            raise ClassificationError("missing or ambiguous integration test targets")
+        compile_tests = [*command, "--no-run", "--message-format=json-render-diagnostics"]
+        if not dry_run:
+            print("+", " ".join(compile_tests), flush=True)
+            result = _run(compile_tests, cwd=root)
+            try:
+                events = [json.loads(line) for line in result.stdout.splitlines()]
+                built = {
+                    (tuple(event["target"]["kind"]), event["target"]["name"])
+                    for event in events
+                    if event["reason"] == "compiler-artifact" and event.get("executable") and event["profile"]["test"]
+                }
+            except (ValueError, KeyError, TypeError) as error:
+                raise ClassificationError("invalid Cargo test artifact evidence") from error
+            inventory = {(("test",), name) for name in targets} | {(("lib",), "integration_tests")}
+            if built != inventory:
+                raise ClassificationError(f"integration default test inventory changed: {built ^ inventory}")
+        remaining = [arg for name in sorted(targets - dedicated) for arg in ("--test", name)]
+        return [
+            *([compile_tests] if dry_run else []),
+            [*command, "--lib", *remaining],
+            [*command, "--doc"],
+        ]
+
+    # Exact exclusions prevent an unrelated test with a matching substring
+    # from disappearing. Check libtest's actual selection in every job.
+    target = [*command, "--test", NPOS_TARGET]
+    campaigns = [case for cases in NPOS_CAMPAIGNS.values() for case in cases]
+    filters = ["--exact"]
+    if part == "npos":
+        filters.extend(arg for name in campaigns for arg in ("--skip", name))
+    else:
+        filters.extend(NPOS_CAMPAIGNS[part])
+    if not dry_run:
+        complete = _libtest_list(target, [], root)
+        ignored = _libtest_list(target, ["--ignored"], root)
+        named = set(campaigns)
+        if len(named) != len(campaigns) or not ignored <= complete or not named <= complete - ignored:
+            raise ClassificationError("missing, repeated, or ignored integration campaign")
+        expected = complete - named if part == "npos" else set(NPOS_CAMPAIGNS[part])
+        selected = _libtest_list(target, filters, root)
+        if selected != expected or not selected - ignored:
+            raise ClassificationError(f"empty or inconsistent integration {part} selection")
+    return [[*target, "--", *filters]]
+
+
 def run_checks(
     packages: Sequence[str],
     checks: Sequence[str],
@@ -1047,9 +1235,27 @@ def run_checks(
     dry_run: bool = False,
     workspace: bool = False,
     local: bool = False,
+    deploy_slice: str | None = None,
+    integration_slice: str | None = None,
 ) -> None:
     """Execute locked checks, optionally reusing the local incremental build lane."""
 
+    if deploy_slice:
+        if (deploy_slice not in DEPLOY_SLICES or tuple(packages) != ("iroha_deploy",)
+                or tuple(checks) != CHECK_NAMES or workspace or local):
+            raise ClassificationError("Deploy slices require only iroha_deploy and all hosted checks")
+        if deploy_slice != "ordinary":
+            checks = ("test",)
+    elif deploy_slice == "" and "iroha_deploy" in packages:
+        raise ClassificationError("missing Deploy slice in hosted matrix")
+    if integration_slice:
+        if (integration_slice not in INTEGRATION_SLICES or tuple(packages) != ("integration_tests",)
+                or tuple(checks) != CHECK_NAMES or workspace or local):
+            raise ClassificationError("integration slices require only integration_tests and all hosted checks")
+        if integration_slice != "ordinary":
+            checks = ("test",)
+    elif integration_slice == "" and "integration_tests" in packages:
+        raise ClassificationError("missing integration slice in hosted matrix")
     inventory = workspace_check_features(root)
     if workspace:
         packages = tuple(sorted(inventory))
@@ -1060,14 +1266,27 @@ def run_checks(
         print("No affected Rust packages; Cargo validation is not required.")
         return
     for command in commands:
+        if deploy_slice and command[1] == "test":
+            command = _deploy_test_command(command, deploy_slice, root, dry_run)
         if local:
             command = [
                 str(root / "scripts" / "cargo_fast.sh"),
                 "--stable-local-metadata", "--incremental", "--", *command[1:],
             ]
-        print("+", " ".join(command), flush=True)
-        if not dry_run:
-            _run(command, cwd=root, capture_output=False)
+        planned = [command]
+        if integration_slice and command[1] == "test":
+            planned = _integration_test_commands(command, integration_slice, root, dry_run)
+        failures = []
+        for step in planned:
+            print("+", " ".join(step), flush=True)
+            if not dry_run:
+                try:
+                    _run(step, cwd=root, capture_output=False)
+                except ClassificationError as error:
+                    # Preserve --no-fail-fast across separate test and doctest commands.
+                    failures.append(str(error))
+        if failures:
+            raise ClassificationError("\n".join(failures))
 
 
 def _write_json(path: Path, result: Classification) -> None:
@@ -1267,6 +1486,22 @@ def build_parser() -> argparse.ArgumentParser:
         "--local", action="store_true",
         help="use cargo_fast with stable development metadata and incremental reuse",
     )
+    run.add_argument(
+        "--deploy-slice", choices=("", *DEPLOY_SLICES),
+        help="hosted Deploy test partition, empty for other swap lanes",
+    )
+    run.add_argument(
+        "--integration-slice", choices=("", *INTEGRATION_SLICES),
+        help="hosted integration test partition, empty for other network lanes",
+    )
+    isolated = subparsers.add_parser(
+        "isolated-tests", help="compile test targets one workspace package at a time"
+    )
+    mode = isolated.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--matrix", action="store_true", help="print GitHub job matrices")
+    mode.add_argument("--packages", help="comma-separated Cargo package names")
+    isolated.add_argument("--dry-run", action="store_true", help="only print Cargo commands")
+
     binaries = subparsers.add_parser(
         "build-binaries", help="build selected binaries with their declared feature isolation"
     )
@@ -1310,7 +1545,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                 dry_run=args.dry_run,
                 workspace=args.workspace,
                 local=args.local,
+                **({} if args.deploy_slice is None else {"deploy_slice": args.deploy_slice}),
+                **({} if args.integration_slice is None else {"integration_slice": args.integration_slice}),
             )
+        elif args.command == "isolated-tests":
+            if args.matrix:
+                for name, matrix in isolated_test_matrix().items():
+                    print(f"{name}={json.dumps(matrix, separators=(',', ':'))}")
+            else:
+                run_isolated_tests(_parse_packages(args.packages), dry_run=args.dry_run)
         elif args.command == "build-binaries":
             build_binaries(_parse_packages(args.binaries), args.output_dir)
         else:

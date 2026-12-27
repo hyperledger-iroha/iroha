@@ -70,7 +70,8 @@ mod taira;
 mod taira_bfv;
 mod trace;
 pub use bgv_affine::{
-    RamLfeBgvAffineErrorV1, RamLfeBgvAffineFunctionErrorV1, RamLfeBgvAffineFunctionV1,
+    RamLfeBgvAffineErrorV1, RamLfeBgvAffineEvaluationV1, RamLfeBgvAffineEvaluatorV1,
+    RamLfeBgvAffineFunctionErrorV1, RamLfeBgvAffineFunctionV1, RamLfeBgvAffineInputV1,
     RamLfeBgvAffinePlanV1, RamLfeBgvAffineProgramV1,
 };
 pub use bgv_input::{RamLfeBgvInputErrorV1, RamLfeBgvPackedInputV1};

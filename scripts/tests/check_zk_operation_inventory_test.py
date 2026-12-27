@@ -2003,30 +2003,42 @@ class PlainBallotAndRestoreGuards(Base):
 
 
 class AxtSplit(Base):
-    """The refusals of AXT proofs and anchored spends are operations of their own."""
+    """Staged source proof checks and replay-protected spends have separate effects."""
 
-    def test_spend_and_proof_are_refused_operations_with_their_refusal_tests(self) -> None:
+    def test_staged_proofs_and_authenticated_spends_are_distinct_operations(self) -> None:
         spend = operation(INVENTORY, "axt.anchored_spend")
-        self.assertEqual((spend["status"]["verification"], spend["status"]["state_effects"]), ("refused", "unreachable"))
-        self.assertIn("AXT_UNANCHORED_REMOTE_SPEND_REJECTION", spend["refusal"]["symbol"])
-        self.assertIn("signed_spends_are_rejected_before_fastpq_verification", [test["test"] for test in spend["tests"]])
+        self.assertEqual((spend["status"]["verification"], spend["status"]["state_effects"]), ("implemented", "gated"))
+        spend_tests = [test["test"] for test in spend["tests"]]
+        self.assertIn("signed_spend_without_original_execution_rejects_before_fastpq_verification", spend_tests)
+        self.assertIn("axt_certified_source_authorizes_standalone_remote_spends_once", spend_tests)
         proof = operation(INVENTORY, "axt.ds_proof")
-        self.assertEqual((proof["status"]["verification"], proof["status"]["state_effects"]), ("refused", "unreachable"))
-        self.assertIn("standalone FASTPQ proof admission is unavailable", proof["refusal"]["symbol"])
+        self.assertEqual((proof["status"]["verification"], proof["status"]["state_effects"]), ("implemented", "none"))
+        self.assertIn("axt_verify_ds_proof_rejects_unanchored_fastpq_without_state_or_cache_mutation",
+                      [test["test"] for test in proof["tests"]])
         envelope = operation(INVENTORY, "axt.envelope")
         self.assertEqual(envelope["status"]["verification"], "not_applicable")
         self.assertNotIn("StageAnchoredSpend", envelope["kotodama"]["builtins"])
         self.assertNotIn("VerifyDsProof", envelope["kotodama"]["builtins"])
 
-    def test_the_refusals_are_anchored_in_the_source(self) -> None:
-        path = "crates/iroha_core/src/block.rs"
-        old = "                .find(|envelope| !envelope.spends.is_empty())\n"
-        self.assert_fails(run("check_anchors", overrides=replaced(path, old, "                .find(|_| false)\n")),
-                          "operations[axt.anchored_spend].carrier.evidence")
+    def test_source_authentication_replay_and_execution_checks_are_anchored(self) -> None:
         host = "crates/iroha_core/src/smartcontracts/ivm/host.rs"
-        errors = run("check_anchors", overrides=replaced(
-            host, "standalone FASTPQ proof admission is unavailable until AXT_VERIFY_DS_PROOF binds", "proof admitted when AXT_VERIFY_DS_PROOF binds"))
-        self.assert_fails(errors, "operations[axt.ds_proof].refusal")
+        transfer = "crates/iroha_core/src/state/axt_source_transfer.rs"
+        issuer = "crates/iroha_core/src/state/axt_spend_issuer.rs"
+        block = "crates/iroha_core/src/block/valid/axt_spend.rs"
+        for identifier, path, check in (
+            ("axt.ds_proof", host, "self.check_staged_axt_proof(dsid, &proof)"),
+            ("axt.ds_proof", host, "view.check_axt_source_proof(spend)?;"),
+            ("axt.anchored_spend", host, "tx.verify_current_axt_spend_authority_v1("),
+            ("axt.anchored_spend", transfer, "if !verify_axt_source_receipt_opening_v1("),
+            ("axt.anchored_spend", transfer, "self.publish_verified_axt_spends_v1(projected, &sources)?;"),
+            ("axt.anchored_spend", issuer, "self.world.reserve_verified_axt_spend_replay("),
+            ("axt.anchored_spend", block, "AXT spends require the exact sealed execution output"),
+        ):
+            with self.subTest(check=check):
+                inventory = {"operations": [{"id": identifier, "carrier": operation(INVENTORY, identifier)["carrier"]}]}
+                self.assert_clean(run("check_anchors", inventory))
+                errors = run("check_anchors", inventory, overrides=replaced(path, check, ""))
+                self.assert_fails(errors, f"operations[{identifier}].carrier.evidence")
 
     def test_a_production_admission_mode_that_verifies_changes_the_census(self) -> None:
         host = "crates/iroha_core/src/smartcontracts/ivm/host.rs"

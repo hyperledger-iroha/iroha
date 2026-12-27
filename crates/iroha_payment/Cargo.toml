@@ -13,7 +13,12 @@ workspace = true
 [features]
 # The C/JNI library supplies its own minimal network adapter. The Rust SDK
 # supplies its configured account transport to the same payment engine.
-mobile = ["dep:iroha_service_model", "dep:reqwest", "dep:url", "dep:webpki-root-certs"]
+mobile = [
+  "dep:iroha_service_model",
+  "dep:reqwest",
+  "dep:url",
+  "dep:webpki-root-certs",
+]
 # File-backed workflow fixtures need the descriptor budget. The model's
 # certificate fixtures are used only by this crate's unit tests.
 test-fixtures = ["dep:rustix"]
@@ -23,13 +28,21 @@ mutation-testing = []
 iroha_allocation.workspace = true
 iroha_fs.workspace = true
 iroha_model_base.workspace = true
-iroha_data_model = { workspace = true, default-features = false, features = ["application-model", "http", "transparent_api"] }
-iroha_crypto = { workspace = true, default-features = false, features = ["node-crypto"] }
+iroha_data_model = { workspace = true, default-features = false, features = [
+  "application-model",
+  "http",
+  "transparent_api",
+] }
+iroha_crypto = { workspace = true, default-features = false, features = [
+  "node-crypto",
+] }
 iroha_primitives.workspace = true
 iroha_torii_shared.workspace = true
 iroha_version.workspace = true
 iroha_service_model = { workspace = true, optional = true }
-norito = { workspace = true, default-features = false, features = ["node-codec"] }
+norito = { workspace = true, default-features = false, features = [
+  "node-codec",
+] }
 sorafs_manifest.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 eyre.workspace = true
@@ -54,9 +67,18 @@ webpki-root-certs = "1.0.11"
 url.workspace = true
 reqwest = { workspace = true, features = ["rustls"] }
 iroha_service_model.workspace = true
-iroha_data_model = { workspace = true, default-features = false, features = ["test-fixtures", "transparent_api"] }
+iroha_data_model = { workspace = true, default-features = false, features = [
+  "test-fixtures",
+  "transparent_api",
+] }
 iroha_test_samples.workspace = true
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time", "net", "io-util"] }
+tokio = { workspace = true, features = [
+  "macros",
+  "rt-multi-thread",
+  "time",
+  "net",
+  "io-util",
+] }
 tempfile.workspace = true
 
 [target.'cfg(unix)'.dev-dependencies]

@@ -15,7 +15,7 @@ The file-only `[amx_relay]` table has these local settings:
 | `poll_interval_ms` | 2000 | Observation cadence, bounded to 1–60000 ms |
 | `max_source_heights_per_pass` | 32 | Nonzero bound, at most 32 |
 | `max_finality_proof_reads` | 64 | Nonzero bound, at most 64 per observation |
-| `max_pending_finality_walks` | 16 | 1–64 ordinary carrier checkpoint slots per destination, plus two reserved handoff slots |
+| `max_pending_finality_walks` | 16 | 1–64 ordinary carrier checkpoint slots per signing account at each destination, plus two reserved handoff slots |
 | `routes` | `[]` | At most 32 explicitly provisioned destinations |
 
 Each `[[amx_relay.routes]]` contains `network_id`, `chain_id`, `scope_json`, `authority`,
@@ -29,9 +29,34 @@ Other fields use
 their native Norito JSON/TOML types; the digest is exactly 64 lowercase hexadecimal
 characters. File paths resolve relative to the
 node configuration. A route's SDK account file is loaded without environment
-aliases and must match all three authority/network/chain pins. The account must
+aliases and must match all three authority/network/chain pins. Its address
+profile governs the destination's signed genesis account literals. A separate
+recovery account file must declare the same destination profile. The account must
 already hold the assets authorized by its exact signature-bound fee intent.
 There is no validator-key fallback, automatic minting or inferred sponsor.
+
+A private data space destination requires an authority-paid positive Nexus
+limit in its signed genesis currency. Neither signing account can be the
+root's sponsor vault custody account. The relay never draws on a customer
+sponsor program for private delivery. Global routes retain their configured
+fee intent.
+
+For independent recovery funding, provision both `recovery_authority` and
+`recovery_account_config` on the private route before its first start. These
+select a second funded account and SDK file on the same destination. The
+primary account signs Prepare. The recovery account signs only Settle and
+Global handoffs, using the same explicit fee limits. With both fields absent,
+one account pays for all three operations. A partial pair, a repeated account
+or file, or recovery settings on a Global destination fail activation.
+Only the Prepare signer needs the owner's exact debit consent. Paying for
+settlement confers no permission to prepare the customer's debit.
+
+Each account needs funds in its own restricted fee balance. Allow for multiple
+paid attempts, including rejected executions and any required handoffs. Startup
+checks the immutable currency and custody pins. The destination checks the
+current rates and available funds. The relay isolates recovery spending from
+Prepare traffic when the second account is configured. It cannot reserve funds
+against other uses of that account or guarantee that future rates fit its cap.
 
 For complete delivery, provision these routes across the participating nodes.
 Each row describes the source ledger observed by the relay and the destination
@@ -101,6 +126,11 @@ coordinates, the exact instruction digest and any signed expiry wake coordinate;
 endpoint, fee-cap and observation-cadence changes do not create a
 new plan. Account authority remains the workflow's immutable binding; operators
 must retain that authority and journal while its carriers remain unresolved.
+Before scanning, the relay pins the original private signing accounts, including
+whether a recovery account was provisioned, under
+`<journal_dir>.finality/accounts/<network-hex>`. Changing the assignment at
+restart is refused because another signer would select a different workflow
+identity. Retain this binding with the journal and native finality records.
 Changing the configured fee intent refuses signing and dispatch of an old payload;
 it never creates another workflow identity. Read-only authenticated recovery still
 accepts an already successful exact source delivery under its original signed fee
@@ -166,7 +196,8 @@ block. Per-observation proof limits retain each admitted obligation's authentica
 progress in signed local custody, with three resident decisions per walk. The route's
 existing account key signs local progress; only native finality verifies execution.
 Custody lives in a sibling directory formed by appending `.finality` to the complete
-journal directory name, then the destination network identity. It binds the original
+journal directory name, then the destination network identity. A dedicated
+recovery signer uses the sibling `<network-hex>.recovery` directory. It binds the original
 genesis, root, chain, instance, signer, source-plan digest and exact instruction.
 Carrier identity is retained before dispatch; the existing exact-carrier journal
 remains the only outbound delivery owner.
@@ -175,7 +206,11 @@ Each admitted slot reserves its full maximum record size, one native checkpoint
 plus a 64 KiB envelope. Alongside the configured ordinary slots, the route reserves
 two slots for one handoff group, one live approval slot and one atomic staging slot,
 with fixed zero-length locks. The maximum payload reservation is therefore
-`(max_pending_finality_walks + 4) * MAX_PENDING_RECORD_BYTES`. Ordinary exhaustion
+`(max_pending_finality_walks + 4) * MAX_PENDING_RECORD_BYTES` per account.
+An optional recovery signer doubles this bound for that destination. It shares
+the source scan and authenticated handoff order with the Prepare signer, with
+a separate fresh-admission cursor and quota so a full Prepare queue cannot
+consume the slots needed to settle existing escrows. Ordinary exhaustion
 defers fresh carriers before signing, while admitted updates remain possible.
 The dedicated handoff carrier and effect scan are admitted together, so a cold
 route with full ordinary custody can still verify the authority needed to resume it.

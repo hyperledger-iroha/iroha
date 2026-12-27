@@ -15,7 +15,13 @@ goal=ArkLib.Data.CodingTheory.ReedSolomon.MutualCorrelatedAgreement.Johnson.Curv
 targets=(Fastpq.Security.ConcreteExecution Fastpq.Security.ReceiptGame
          Fastpq.Security.VerifierLog Fastpq.Security.RawSequence
          Fastpq.Security.ExecutionSequence Fastpq.Security.AdaptiveReplies
-         Fastpq.Security.WireReceipt Fastpq.Security.BooleanReplies)
+         Fastpq.Security.WireReceipt Fastpq.Security.BooleanReplies
+         Fastpq.Security.FrameBinding Fastpq.Security.TraceSchedules
+         Fastpq.Security.VerifierTrace Fastpq.Security.EntropySuffix
+         Fastpq.Security.RawLayouts Fastpq.Security.TraceAcceptance
+         Fastpq.Security.RawProjector Fastpq.Security.ByteVerifier
+         Fastpq.Security.ObserverCompiler Fastpq.Security.CompiledVerifier
+         Fastpq.Security.ObserverRouting)
 
 # Large imported modules can exhaust the default stack on macOS.
 if [[ $(uname -s) == Darwin && $(ulimit -s) != unlimited ]] && (( $(ulimit -s) < 65520 )); then
@@ -28,6 +34,7 @@ trap 'rm -rf "$stage"' EXIT
 mkdir -p "$stage/Sumeragi" "$model" "$work/results"
 cp -R "$source_dir/Fastpq" "$stage/"
 cp "$source_dir/Sumeragi/AvailabilityInterpolation.lean" "$stage/Sumeragi/"
+cp "$source_dir/Sumeragi/NoritoChecksum.lean" "$stage/Sumeragi/"
 cp "$here/lean-toolchain" "$here/lakefile.toml" "$stage/"
 (cd "$stage" && patch -s -F 0 -p1 < "$here/lean436.patch")
 rsync -rc "$stage/" "$model/"
@@ -84,8 +91,96 @@ roots=(
   Fastpq.Security.RawSequence.sequential
   Fastpq.Security.RawExecution.sequential
   Fastpq.Security.SimulatorLaw.stream_bound
+  Fastpq.Security.FrameBinding.positions
+  Fastpq.Security.FrameBinding.frame_eq
+  Fastpq.Security.FrameBinding.tape_bytes
+  Fastpq.Security.TraceCalls.exact
+  Fastpq.Security.VerifierTrace.logged
+  Fastpq.Security.VerifierTrace.complete
+  Fastpq.Security.EntropyProgram.draw_eq
+  Fastpq.Security.EntropyProgram.conditional
+  Fastpq.Security.EntropyProgram.joint
+  Fastpq.Security.EntropyProgram.failure_probability
+  Fastpq.Security.Verified.sampling
+  Fastpq.Security.RawOperations.xor_permutation
+  Fastpq.Security.RawOperations.Storage.terminal
+  Fastpq.Security.RawOperations.layout_request
+  Fastpq.Security.RawOperations.layout_sequential
+  Fastpq.Security.Verified.circuit
+  Fastpq.Security.VerifierPolicy.admission
+  Fastpq.Security.VerifierPolicy.portable
+  Fastpq.Security.NoritoProof.exact
+  Fastpq.Security.NoritoProof.unique
+  Fastpq.Security.NoritoProof.Codec.many_inverse
+  Fastpq.Security.ProofArrays.arrays
+  Fastpq.Security.ProofArrays.computed
+  Fastpq.Security.ProofArrays.stream_exact
+  Fastpq.Security.ProofArrays.plans_for
+  Fastpq.Security.VerifierDecision.exact_decision
+  Fastpq.Security.VerifierDecision.evidence
+  Fastpq.Security.ByteVerifier.characterization
+  Fastpq.Security.ByteVerifier.accepted
+  Fastpq.Security.ByteVerifier.equivalent
+  Fastpq.Security.Observer.Command.compact
+  Fastpq.Security.Observer.Route.run
+  Fastpq.Security.Observer.stored
+  Fastpq.Security.Observer.xor_basis
+  Fastpq.Security.Observer.blank_basis
+  Fastpq.Security.Observer.exchange_basis
+  Fastpq.Security.Observer.Query.frame
+  Fastpq.Security.Observer.BatchSite.frame
+  Fastpq.Security.Observer.Check.path
+  Fastpq.Security.Observer.Check.projector
+  Fastpq.Security.Observer.Check.steps
+  Fastpq.Security.Observer.tests
+  Fastpq.Security.Observer.sequential
 )
-leanexport Verified -- "${roots[@]}" > "$stage/proofs.ndjson"
-python3 -B "$here/check_export.py" "$stage/proofs.ndjson" "${roots[@]}"
-leanchecker --from-export "$stage/proofs.ndjson"
+# The supplementary modules use only the standard library. Export them
+# separately so that their replay does not need the coding library.
+replay_roots() {
+  local module=$1
+  shift
+  local export_file="$stage/$module.ndjson"
+  leanexport "$module" -- "$@" > "$export_file"
+  python3 -B "$here/check_export.py" "$export_file" "$@"
+  leanchecker --from-export "$export_file"
+}
+
+replay_roots Verified "${roots[@]}"
+replay_roots Fastpq.Security.TraceAcceptance \
+  Fastpq.Security.VerifierTrace.installed \
+  Fastpq.Security.VerifierTrace.coverage \
+  Fastpq.Security.VerifierTrace.cost \
+  Fastpq.Security.VerifierTrace.initial_value
+replay_roots Fastpq.Security.RawProjector \
+  Fastpq.Security.RawOperations.Projector.ofColumns \
+  Fastpq.Security.RawOperations.Projector.measure \
+  Fastpq.Security.RawOperations.Projector.observe \
+  Fastpq.Security.RawOperations.Projector.steps \
+  Fastpq.Security.RawOperations.RecordedTests.layoutTests
+replay_roots Fastpq.Security.CompiledVerifier \
+  Fastpq.Security.VerifierReport.tally_exact \
+  Fastpq.Security.VerifierReport.count \
+  Fastpq.Security.VerifierReport.measured \
+  Fastpq.Security.VerifierReport.unchanged \
+  Fastpq.Security.CompiledVerifier.branches \
+  Fastpq.Security.CompiledVerifier.decoded \
+  Fastpq.Security.CompiledVerifier.bound \
+  Fastpq.Security.CompiledVerifier.decision \
+  Fastpq.Security.CompiledVerifier.returned \
+  Fastpq.Security.CompiledVerifier.toGame \
+  Fastpq.Security.CompiledVerifier.accepted \
+  Fastpq.Security.CompiledVerifier.context \
+  Fastpq.Security.CompiledVerifier.classical_win \
+  Fastpq.Security.CompiledVerifier.quantum_event \
+  Fastpq.Security.CompiledVerifier.observed \
+  Fastpq.Security.CompiledVerifier.byte_control \
+  Fastpq.Security.CompiledVerifier.query_control
+replay_roots Fastpq.Security.ObserverRouting \
+  Fastpq.Security.Observer.Route.onto \
+  Fastpq.Security.Observer.Route.restore \
+  Fastpq.Security.Observer.propagate \
+  Fastpq.Security.Observer.endpoint \
+  Fastpq.Security.Observer.Connected.check \
+  Fastpq.Security.Observer.routed
 echo "Kernel replay of the exported Appendix C proofs passed"

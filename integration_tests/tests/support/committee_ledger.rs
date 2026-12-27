@@ -79,6 +79,8 @@ struct AssessedPayment {
     height: u64,
     payer: AccountId,
     assessment: RetailFeeAssessmentV1,
+    /// A later block refused the same payment intent and quote as stale.
+    replay_refused: bool,
 }
 
 /// Facts a new session needs, read only from blocks verified back to the signed genesis.
@@ -90,8 +92,6 @@ struct History {
     assessed: BTreeMap<[u8; 32], AssessedPayment>,
     /// Release key installed last.
     release_key: Option<TleKeySessionId>,
-    /// Signers of an included payment whose fee assessment did not apply.
-    refused: BTreeSet<AccountId>,
     /// Admitted fee proposals by content.
     proposals: BTreeSet<[u8; 32]>,
     /// Admitted price proposals in ledger order.
@@ -209,9 +209,8 @@ impl History {
             .metadata()
             .get(RETAIL_FEE_ASSESSMENT_METADATA_KEY)
         {
-            if !applied {
-                self.refused.insert(transaction.authority().clone());
-                return Ok(());
+            if let Some(reason) = rejection {
+                return fees::record_replay(self, height, transaction, value.get(), reason);
             }
             self.assessed.insert(
                 *transaction.hash().as_ref(),
@@ -219,6 +218,7 @@ impl History {
                     height,
                     payer: transaction.authority().clone(),
                     assessment: norito::json::from_str(value.get())?,
+                    replay_refused: false,
                 },
             );
         }
@@ -971,6 +971,31 @@ async fn exercise(network: &Network) -> Result<()> {
     // The replayed ledger must still finalize, not only answer reads.
     ledger.advance_to(height + 1).await?;
     ledger.registry_everywhere(height + 1).await?;
+    Ok(())
+}
+
+#[test]
+fn fee_ledger_genesis_accepts_the_short_committee_epoch() -> Result<()> {
+    use iroha_data_model::sumeragi_finality::authenticated_genesis;
+
+    init_instruction_registry();
+    let network = genesis()?.build();
+    let bundle = network.native_genesis_provisioning_bundle()?;
+    let _profile = iroha_data_model::account::address::ChainDiscriminantGuard::enter(
+        bundle.chain_discriminant,
+    );
+    let manifest: iroha_genesis::RawGenesisTransaction =
+        norito::json::from_slice(&bundle.manifest_json)?;
+    let params = manifest.effective_parameters()?;
+    assert_eq!(params.sumeragi().epoch_length_blocks.get(), EPOCH);
+    iroha_genesis::validate_prepared_genesis_bundle(
+        &bundle.signed_wire,
+        &manifest,
+        &bundle.public_key,
+        bundle.block_hash,
+    )?;
+    let (epoch, _) = authenticated_genesis(&network.genesis().0)?.into_parts();
+    assert_eq!(epoch.authorization.last_height, EPOCH);
     Ok(())
 }
 

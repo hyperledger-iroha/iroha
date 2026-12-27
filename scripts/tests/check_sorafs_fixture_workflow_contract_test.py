@@ -12,6 +12,11 @@ from pathlib import Path
 
 import pytest
 
+try:
+    import tomllib
+except ModuleNotFoundError:  # pragma: no cover - Python 3.10 CI
+    import tomli as tomllib
+
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW_ROOT = REPO_ROOT / ".github" / "workflows"
@@ -672,11 +677,12 @@ def test_reference_sdk_regeneration_is_closed_and_double_run_stable() -> None:
 def test_manifest_generator_enables_required_vrf_and_drand_crypto() -> None:
     """The standalone locked generator must compile without feature unification."""
 
-    manifest = read("crates/sorafs_manifest/Cargo.toml")
-    assert (
-        'iroha_crypto = { workspace = true, default-features = false, '
-        'features = ["application", "bls"] }'
-    ) in manifest
+    manifest = tomllib.loads(read("crates/sorafs_manifest/Cargo.toml"))
+    assert manifest["dependencies"]["iroha_crypto"] == {
+        "workspace": True,
+        "default-features": False,
+        "features": ["application", "bls"],
+    }
 
 
 def test_por_fixture_generator_has_a_strict_isolated_output_root() -> None:

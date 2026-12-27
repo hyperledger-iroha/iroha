@@ -598,11 +598,25 @@ jobs:
     if: needs.rust_changes.outputs.has_swap_rust == 'true'
     needs: [rust_changes, ci_image]
     runs-on: ubuntu-24.04
-    timeout-minutes: 240
+    # The longest Deploy test retains 64 genuine expiry intervals. Keep it
+    # independent of the other node builds and allow its full campaign budget.
+    timeout-minutes: ${{ startsWith(matrix.lane, 'node') && 360 || 240 }}
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.rust_changes.outputs.swap_matrix) }}
     steps:
+      # The container, swap file and the node test binaries share one disk.
+      - name: Free space for the Rust node build
+        if: matrix.lane == 'node'
+        shell: bash
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$RUNNER_OS" = Linux
+          sudo rm -rf -- /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+          df -h /
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
@@ -638,6 +652,12 @@ jobs:
           name: compile-units-${{ matrix.lane }}
           path: target/ci/iroha-data-model-compile-units.json
           if-no-files-found: error
+      - name: Install OpenSSH for the CLI configuration-only probe
+        if: matrix.lane == 'node' && contains(format(',{0},', matrix.packages), ',iroha_cli_lib,')
+        shell: bash
+        run: |
+          docker exec -i --user 0 --workdir / iroha-core-tests bash -s < ci/install_arch_openssh.sh
+          docker exec iroha-core-tests /usr/bin/ssh -V
       - name: Run locked affected checks
         env:
           IROHA_CLI_DIR: ${{ github.workspace }}/test
@@ -649,6 +669,7 @@ jobs:
           python3 scripts/rust_ci.py run
           --packages "${{ matrix.packages }}"
           --checks clippy,build,test,doc
+          --deploy-slice "${{ matrix.deploy_slice }}"
       - name: Test the ballot proofs on the CPU's AES and carry-less multiplication
         if: matrix.lane == 'execution-ballot'
         shell: bash
@@ -676,7 +697,7 @@ jobs:
     runs-on: ubuntu-24.04
     container:
       image: ${{ needs.ci_image.outputs.image }}
-    timeout-minutes: 240
+    timeout-minutes: ${{ matrix.integration_slice && 360 || 240 }}
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.rust_changes.outputs.binary_matrix) }}
@@ -732,6 +753,7 @@ jobs:
           python3 scripts/rust_ci.py run
           --packages "${{ matrix.packages }}"
           --checks clippy,build,test,doc
+          --integration-slice "${{ matrix.integration_slice }}"
       - name: Verify the signed proof policy boundary and restart all four validators
         if: matrix.lane == 'integration'
         run: |

@@ -821,7 +821,8 @@ pub struct FeeSponsorEnrollment {
     /// Consensus height at which enrollment took effect.
     pub enrolled_at_height: u64,
 }
-/// Primary key for one program-isolated fee-asset vault allocation.
+/// Primary key for one program-isolated fee-asset vault allocation within a World.
+/// An independent root has one immutable currency and signed local balance scope.
 #[derive(
     Debug,
     Clone,

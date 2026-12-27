@@ -450,6 +450,33 @@ def lanes_snapshot(heights, rescued=0, halted=False):
     }
 
 
+def test_stopped_peer_timings_emit_only_numeric_observations_and_leave_the_receipt_alone(tmp_path, capsys):
+    instance = "ab" * 32
+    record = dict(pair_index=1, variant="four_lane", lanes_after=lanes_snapshot({1: 1, 2: 2, 3: 3}),
+                  status_after={f"peer{i}": {"instance": instance} for i in range(4)})
+    original = json.dumps(record)
+    event = dict(message="sumeragi block worker completed", instance=instance, height=3, block="cd" * 32,
+                 phase="append", outcome="ok", elapsed_us=123, certified=True, extra="private fixture")
+    for peer in record["status_after"]:
+        (tmp_path / peer).mkdir()
+        (tmp_path / peer / "boot0.log").write_text(json.dumps({
+            "timestamp": "1970-01-01T00:00:00.005000Z", "fields": event,
+        }))
+    gate.print_phase_timings(record, (1, 10), tmp_path)
+    line = capsys.readouterr().out
+    assert line.startswith("phases pair 1 four_lane global ")
+    assert json.loads(line.split(" ", 5)[5]) == {"append_ok_us": {"n": 4, "sum": 492, "p50": 123, "p95": 123}}
+    (tmp_path / "peer3" / "boot0.log").write_text(json.dumps({
+        "timestamp": "private fixture", "fields": event,
+    }))
+    gate.print_phase_timings(record, (1, 10), tmp_path)
+    assert capsys.readouterr().out == "phases pair 1 four_lane unavailable\n"
+    (tmp_path / "peer3" / "boot0.log").write_text("")
+    gate.print_phase_timings(record, (1, 10), tmp_path)
+    assert capsys.readouterr().out == "phases pair 1 four_lane unavailable\n"
+    assert json.dumps(record) == original
+
+
 def test_four_lane_run_must_advance_every_lane_frontier_and_apply_lane_blocks():
     before = lanes_snapshot({1: 0, 2: 0, 3: 0})
     after = lanes_snapshot({1: 7, 2: 9, 3: 8})

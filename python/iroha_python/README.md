@@ -39,6 +39,23 @@ response and checks the network, beneficiary and original opening. The ledger
 verifies signatures, live permissions and expiry. Use
 `get_identifier_claim_by_receipt` to read the persisted binding after commitment.
 
+## RAM-LFE V1 statement commitments
+
+`iroha_python.ram_lfe_statement_commitments_v1` takes exact canonical Norito
+frames for `RamLfePolicyV1`, `RamLfeExecutionContextV1`, `RamLfeReceiptV1` and
+`RamLfeOpeningV1`. Pass the policy from authenticated State. Supply the
+context, beneficiary, associated data, input ciphertext and expiry from the
+original request, independently of the receipt. The authenticated requester
+and beneficiary use the selected chain discriminant. Set `max_payload_bytes`
+to bound the combined size of the four frames, both UTF-8 account strings,
+associated data and input ciphertext before decoding. The SDK checks these
+bindings and the exclusive expiry against `now_ms` before returning the
+receipt and opening commitments as two 48-byte values.
+
+These commitments identify the public statements. They cannot establish
+private execution, decryption, replay freshness or authority to claim an
+identifier. The signed owner-response JSON above is a separate contract.
+
 ## Local contract argument verification
 
 `iroha_python.encode_contract_arguments_v1` is the exact callable from the
@@ -2888,10 +2905,24 @@ native SDK test is skipped.
 
 ## Integration tests
 
-The SDK ships an opt-in integration harness that exercises runtime and metadata
-endpoints against a live Torii node. The Python helper spins up the single-node
-docker-compose topology, waits for the API to become available, and runs
-`pytest` with the `integration` marker:
+[Python SDK CI](../../.github/workflows/python-checks.yml) builds the native
+extension, daemon, CLI and Kagami from one checkout. Both clients check
+liveness and read the block wire version after genesis. To run both complete
+suites from the repository root with the same binaries, native extension and
+Python dependencies as CI, use a disposable four-validator network.
+
+```bash
+(
+  set -e
+  ./scripts/test_env.py setup
+  trap './scripts/test_env.py cleanup' EXIT
+  IROHA_TORII_URL=http://127.0.0.1:8080 PYTHONPATH="$PWD/python/iroha_native/src" \
+    SKIP_LINT=1 SKIP_FIXTURES=1 bash python/iroha_python/scripts/run_checks.sh
+)
+```
+
+The optional Docker Compose helper starts four validators, waits for the API to
+become available and runs `pytest` with the `integration` marker.
 
 ```bash
 export IROHA_GENESIS_SIGNED_FILE="$PWD/target/python-integration-genesis/genesis.signed.nrt"

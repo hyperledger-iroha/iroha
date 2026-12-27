@@ -21,7 +21,11 @@ sha3 = "0.12.0"
 sha2 = { version = "0.11.1", default-features = false, features = ["alloc"] }
 toml.workspace = true
 hkdf = "0.13.0"
-chacha20poly1305 = { version = "0.11.0", default-features = false, features = ["alloc", "getrandom", "rand_core"] }
+chacha20poly1305 = { version = "0.11.0", default-features = false, features = [
+  "alloc",
+  "getrandom",
+  "rand_core",
+] }
 blake3 = "1.8.2"
 iroha_audio = { path = "../iroha_audio" }
 ryu = "1.0.20"
@@ -38,7 +42,10 @@ serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0"
 
 [target.'cfg(windows)'.dev-dependencies]
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_System_Threading"] }
+windows-sys = { version = "0.61.2", features = [
+  "Win32_Foundation",
+  "Win32_System_Threading",
+] }
 
 [[bench]]
 name = "codec"
@@ -161,14 +168,14 @@ base-codec = ["json"]
 # Portable accelerators are always compiled and retain deterministic scalar
 # fallbacks; platform-specific Stage-1/CRC backends remain explicit leaves.
 node-codec = [
-    "base-codec",
-    "compression",
-    "columnar",
-    "json-std-io",
-    "simd-accel",
-    "crc-key-hash",
-    "simdutf8-validate",
-    "parallel-stage1-rayon",
+  "base-codec",
+  "compression",
+  "columnar",
+  "json-std-io",
+  "simd-accel",
+  "crc-key-hash",
+  "simdutf8-validate",
+  "parallel-stage1-rayon",
 ]
 simd-accel = []
 # Indexed signed-wire archives train dictionaries through zstd's ZDICT API.

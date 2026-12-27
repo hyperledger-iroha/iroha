@@ -2,6 +2,8 @@
 
 """Generate an inventory of crates missing crate-level docs or using allow(missing_docs)."""
 
+# Run at the repository root with Python 3.11+ and Git. No environment settings
+# are required. Only the selected JSON and Markdown inventories are replaced.
 from __future__ import annotations
 
 import argparse
@@ -9,15 +11,16 @@ import json
 import pathlib
 import re
 import subprocess
-from typing import Iterable, List, Optional, Sequence, Tuple
+import tomllib
+from collections.abc import Iterable, Sequence
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
 ALLOW_RE = re.compile(r"allow\s*\(\s*missing_docs\s*\)", re.IGNORECASE)
 
 
-def iter_crate_tomls() -> Iterable[pathlib.Path]:
-    """Yield Cargo.toml files that define a package (ignores virtual workspaces)."""
+def iter_packages() -> Iterable[tuple[pathlib.Path, str]]:
+    """Yield package roots and their manifest text in tracked path order."""
     result = subprocess.run(
         ["git", "ls-files", "*Cargo.toml"],
         capture_output=True,
@@ -35,28 +38,18 @@ def iter_crate_tomls() -> Iterable[pathlib.Path]:
             text = path.read_text(encoding="utf-8")
         except OSError:
             continue
-        if "[package]" not in text:
-            continue
-        yield path
+        if "[package]" in text:
+            yield path.parent, text
 
 
-def parse_crate_name(toml_text: str) -> Optional[str]:
-    """Best-effort parse of the crate name without pulling in external deps."""
+def parse_crate_name(toml_text: str) -> str | None:
+    """Read the package name, keeping partial manifests useful during edits."""
     try:
-        import tomllib  # type: ignore[attr-defined]
-    except ModuleNotFoundError:  # pragma: no cover
-        tomllib = None
-
-    if tomllib:
-        try:
-            data = tomllib.loads(toml_text)
-            package = data.get("package")
-            if isinstance(package, dict):
-                name = package.get("name")
-                if isinstance(name, str):
-                    return name
-        except Exception:
-            pass
+        package = tomllib.loads(toml_text).get("package")
+    except (ValueError, RecursionError, OverflowError):
+        package = None
+    if isinstance(package, dict) and isinstance(package.get("name"), str):
+        return package["name"]
 
     in_package = False
     for raw_line in toml_text.splitlines():
@@ -77,83 +70,62 @@ def parse_crate_name(toml_text: str) -> Optional[str]:
     return None
 
 
-def crate_has_docs(crate_root: pathlib.Path) -> bool:
-    """Check for crate-level //! or #![doc] comments near the top of lib/main."""
-    candidates = [
-        crate_root / "src" / "lib.rs",
-        crate_root / "src" / "main.rs",
-    ]
-    saw_root = False
-    for candidate in candidates:
-        if not candidate.exists():
-            continue
-        saw_root = True
-        try:
-            lines = candidate.read_text(encoding="utf-8").splitlines()
-        except OSError:
-            continue
-        head = lines[:80]
-        if any(
-            line.lstrip().startswith("//!")
-            or line.lstrip().startswith("#![doc")
-            for line in head
-        ):
-            return True
-    # If no src root exists, treat it as documented to avoid false positives.
-    return not saw_root
+def _read_lines(path: pathlib.Path) -> list[str]:
+    try:
+        return path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return []
 
 
-def allow_sites(crate_root: pathlib.Path) -> List[Tuple[pathlib.Path, int, str]]:
-    """Return locations of allow(missing_docs) within a crate."""
-    sites: List[Tuple[pathlib.Path, int, str]] = []
+def scan_crate(crate_root: pathlib.Path) -> tuple[bool, list[dict]]:
+    """Check crate headers and collect production allow sites in source order."""
+    # A documented entry point is enough. Keep its lines for the site scan
+    # even when the other entry point has no header.
+    src = crate_root / "src"
+    roots = {}
+    missing_docs = False
+    for path in (src / "lib.rs", src / "main.rs"):
+        if not path.exists():
+            continue
+        roots[path] = _read_lines(path)
+        missing_docs = not any(
+            line.lstrip().startswith(("//!", "#![doc")) for line in roots[path][:80]
+        )
+        if not missing_docs:
+            break
+
+    sites = []
     for path in sorted(crate_root.rglob("*.rs")):
         if any(part in {"target", "tests", "benches", "examples"} for part in path.parts):
             continue
-        try:
-            lines = path.read_text(encoding="utf-8").splitlines()
-        except OSError:
-            continue
+        lines = roots[path] if path in roots else _read_lines(path)
         for idx, line in enumerate(lines, start=1):
             if ALLOW_RE.search(line):
-                sites.append((path.relative_to(ROOT), idx, line.strip()))
-    return sites
+                sites.append({
+                    "path": str(path.relative_to(ROOT)),
+                    "line": idx,
+                    "context": line.strip(),
+                })
+    return missing_docs, sites
 
 
-def build_inventory() -> Tuple[List[dict], List[str], int]:
-    crates = []
+def build_inventory() -> tuple[list[dict], int]:
+    """Return the report entries and the number of packages examined."""
     entries = []
-    missing_crate_docs = 0
-    allow_count = 0
-
-    for toml_path in sorted(iter_crate_tomls(), key=lambda p: p.as_posix()):
-        crate_root = toml_path.parent
-        try:
-            toml_text = toml_path.read_text(encoding="utf-8")
-        except OSError:
-            toml_text = ""
-
-        name = parse_crate_name(toml_text) or toml_path.parent.name
-        missing_docs = not crate_has_docs(crate_root)
-        allows = allow_sites(crate_root)
-
-        crates.append(crate_root)
-        if missing_docs or allows:
-            missing_crate_docs += int(missing_docs)
-            allow_count += len(allows)
-            entries.append(
-                {
-                    "crate": str(crate_root.relative_to(ROOT)),
-                    "name": name,
-                    "missing_crate_docs": missing_docs,
-                    "allow_missing_docs": [
-                        {"path": str(path), "line": line, "context": context}
-                        for path, line, context in allows
-                    ],
-                }
-            )
+    crates_scanned = 0
+    for root, manifest in iter_packages():
+        crates_scanned += 1
+        missing_docs, sites = scan_crate(root)
+        if missing_docs or sites:
+            entries.append({
+                "crate": str(root.relative_to(ROOT)),
+                "name": parse_crate_name(manifest) or root.name,
+                "missing_crate_docs": missing_docs,
+                "allow_missing_docs": sites,
+            })
 
     entries.sort(key=lambda entry: entry["crate"])
-    return entries, [str(crate.relative_to(ROOT)) for crate in crates], allow_count
+    return entries, crates_scanned
 
 
 def write_json(path: pathlib.Path, entries: Sequence[dict]) -> None:
@@ -161,11 +133,10 @@ def write_json(path: pathlib.Path, entries: Sequence[dict]) -> None:
     path.write_text(json.dumps(list(entries), indent=2) + "\n", encoding="utf-8")
 
 
-def write_markdown(
-    path: pathlib.Path, entries: Sequence[dict], crates_scanned: int, allow_count: int
-) -> None:
+def write_markdown(path: pathlib.Path, entries: Sequence[dict], crates_scanned: int) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    missing_docs = sum(1 for entry in entries if entry["missing_crate_docs"])
+    missing_docs = sum(entry["missing_crate_docs"] for entry in entries)
+    allow_count = sum(len(entry["allow_missing_docs"]) for entry in entries)
 
     lines = [
         "# Missing Docs Inventory",
@@ -180,26 +151,23 @@ def write_markdown(
         "",
     ]
 
-    if not entries:
-        lines.append("The inventory is clean—no crates are missing crate-level docs and "
-                     "`allow(missing_docs)` does not appear in production sources.")
+    if entries:
+        lines.extend(["## Entries", ""])
+    else:
+        lines.append(
+            "The inventory is clean—no crates are missing crate-level docs and "
+            "`allow(missing_docs)` does not appear in production sources."
+        )
         lines.append("")
-        path.write_text("\n".join(lines), encoding="utf-8")
-        return
 
-    lines.append("## Entries")
-    lines.append("")
     for entry in entries:
         lines.append(
             f"- `{entry['name']}` ({entry['crate']}): "
             f"{'missing crate docs; ' if entry['missing_crate_docs'] else ''}"
             f"{len(entry['allow_missing_docs'])} allow(missing_docs) site(s)"
         )
-        if entry["allow_missing_docs"]:
-            for site in entry["allow_missing_docs"]:
-                lines.append(
-                    f"  - {site['path']}:{site['line']} — {site['context']}"
-                )
+        for site in entry["allow_missing_docs"]:
+            lines.append(f"  - {site['path']}:{site['line']} — {site['context']}")
         lines.append("")
 
     path.write_text("\n".join(lines), encoding="utf-8")
@@ -221,9 +189,9 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    entries, crates, allow_count = build_inventory()
+    entries, crates_scanned = build_inventory()
     write_json(ROOT / args.json, entries)
-    write_markdown(ROOT / args.md, entries, len(crates), allow_count)
+    write_markdown(ROOT / args.md, entries, crates_scanned)
 
 
 if __name__ == "__main__":

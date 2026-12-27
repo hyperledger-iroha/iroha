@@ -41,6 +41,10 @@ supply. This ordering also handles the fee asset as principal and the receiver a
 It checks every unrelated balance and supply, including insertions and removals.
 A sponsor must also lose exactly the burn from its program vault, with matching block,
 program-epoch and beneficiary-epoch counters and no unrelated sponsor movements.
+For a charged private call the audit rechecks the active root selection, signed
+revision, enrollment, exact contract rule, budget and restricted custody. Only
+the deterministic [expired counters](nexus_fee_model.md#independent-private-data-spaces)
+may disappear.
 
 | Verified outcome | Principal | Fee |
 | --- | --- | --- |
@@ -57,18 +61,18 @@ without proving which internal instruction produced a matching net movement.
 
 This read-only audit scans the monetary ledgers outside consensus. It covers one
 direct, externally signed contract payment on one route. It rejects callbacks,
-independently settled legs, separate pipeline gas charges and private-root sponsors.
+independently settled legs and separate pipeline gas charges.
 It cannot attest arbitrary durable state, predict inclusion or establish finality.
 
 [Core tests](../crates/iroha_core/src/state/output_kotodama_settlement_tests.rs) compile
 a contract, seed the existing deployment and funds, sign the invocation and seal actual
-Network output. They compare a per-gas charge to the single-input block's own gas
-counter on success, a second transfer failing after the first, and exhaustion of
-a one-unit VM limit. When that limit cannot pay for the first opcode, the
-charged rejection counts exactly the retained first-use controller record.
-An uncharged admission refusal leaves both the record and its gas absent.
-The tests cover a receiver paying fees, a sponsored success and
-rejection, a stale revision and mismatched evidence.
+Network output. They compare receipt gas with the single-input block's gas
+counter on success, failure of the second transfer and exhaustion of a one-unit
+VM limit. When the first opcode cannot start, both counters include exactly
+the retained first-use controller record. The tests check the exact charge and
+the unused unit for both the signer and the sponsor. An uncharged refusal for
+a stale sponsor revision leaves both the record and its gas absent. Other cases
+cover a receiver paying fees, sponsored success and failure, and mismatched evidence.
 Run `cargo test -p iroha_core --lib -- kotodama_settlement` with the repository toolchain.
 
 The [four-validator fixture](../integration_tests/tests/threshold_escrow/settlement.rs)

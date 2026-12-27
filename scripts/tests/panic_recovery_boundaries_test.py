@@ -197,6 +197,7 @@ def test_read_index_folds_reject_raw_thread_workers(relative: str) -> None:
         "crates/iroha_core/src/executor_opaque_sccp_record_tests.rs",
         "crates/iroha_core/src/executor/fee_sponsor_multisig.rs",
         "crates/iroha_core/src/executor/fee_sponsor_multisig_tests.rs",
+        "crates/iroha_core/src/executor/private_sponsor_tests.rs",
     ),
 )
 def test_core_recovery_support_seals_exact_permission_include(

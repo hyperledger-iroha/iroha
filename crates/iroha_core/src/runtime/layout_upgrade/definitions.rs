@@ -16,7 +16,7 @@ use iroha_data_model::{
             ChangeSetStatusV1, ChangeSetV1, RestrictionKindV1, RootScopeV1,
             SelectionTransitionV1 as Transition,
         },
-        obligation::MigrationStatusV1,
+        obligation::{MigrationRecordV1, MigrationStatusV1},
     },
 };
 use mv::storage::StorageReadOnly as _;
@@ -248,12 +248,54 @@ fn require_drained_obligations(world: &impl WorldReadOnly) -> Result<(), Catalog
     Ok(())
 }
 
+// A status tag is insufficient on a restored root. The kernel counts even an
+// empty final copy as one stage. It records cutover at a separate boundary
+// before the first drain stage, retaining the copy cursor and row count.
+fn require_progress(
+    table: &Table,
+    record: &MigrationRecordV1,
+    step: MigrationStep,
+    restriction: Option<RestrictionV1>,
+    effective_height: u64,
+) -> Result<(), CatalogError> {
+    let ready = match (step, record.status, restriction) {
+        (MigrationStep::CutOver, MigrationStatusV1::Complete(at), None) => {
+            record.stages > 0 && record.started_at <= at && at < effective_height
+        }
+        (
+            MigrationStep::Retire,
+            MigrationStatusV1::Drained(at),
+            Some(RestrictionV1::CompletionOnly(cutover)),
+        ) => {
+            record.stages >= 2
+                && record.started_at < cutover
+                && cutover < at
+                && at < effective_height
+        }
+        _ => false,
+    };
+    if !ready {
+        return Err(fail(format!("{} is not ready for {step:?}", table.source)));
+    }
+    if record.cursor.is_empty() != (record.rows == 0) {
+        return Err(fail(format!(
+            "{} copy cursor disagrees with row count",
+            table.source
+        )));
+    }
+    if !record.cursor.is_empty() {
+        (table.compare)(&record.cursor, &record.cursor)
+            .map_err(|error| fail(format!("{} copy cursor: {error}", table.source)))?;
+    }
+    Ok(())
+}
+
 /// Draft a single root-bound migration step. This reads the same committed
 /// selection, migration records and authority scope as other governed changes.
 /// The caller supplies the qualification digest, never a proposed authority.
 ///
 /// # Errors
-/// Refuses missing lifecycle support, premature transitions, restrictions,
+/// Refuses missing lifecycle support, inconsistent progress, premature transitions, restrictions,
 /// unsigned scope changes, unrecognized owners and stranded obligations.
 pub fn draft(
     world: &impl WorldReadOnly,
@@ -269,16 +311,12 @@ pub fn draft(
     if step != MigrationStep::Start {
         require_drained_obligations(world)?;
     }
+    let records = world.runtime_migrations();
     let change = build(
         release_catalog()?,
         current,
         &PublishedDefinitions(world.runtime_definitions()),
-        |id| {
-            world
-                .runtime_migrations()
-                .get(id)
-                .map(|record| record.status)
-        },
+        |id| records.get(id),
         network,
         step,
         effective_height,
@@ -314,11 +352,11 @@ pub fn draft(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn build(
+fn build<'records>(
     catalog: &ReleaseCatalog,
     current: &RootSelectionV1,
     published: &impl DefinitionLookup,
-    status: impl Fn(&DefinitionId) -> Option<MigrationStatusV1>,
+    record: impl Fn(&DefinitionId) -> Option<&'records MigrationRecordV1>,
     network: NetworkId,
     step: MigrationStep,
     effective_height: u64,
@@ -379,7 +417,17 @@ fn build(
         {
             return Err(fail("incomplete migration cohort"));
         }
-        match (step, status(&migration)) {
+        let progress = record(&migration);
+        if let Some(progress) = progress {
+            require_progress(
+                table,
+                progress,
+                step,
+                restriction.map(|r| r.restriction),
+                effective_height,
+            )?;
+        }
+        match (step, progress) {
             (MigrationStep::Start, None)
                 if !activated && !current.installed_storage.contains(&to) =>
             {
@@ -390,9 +438,7 @@ fn build(
                 successor.installed_storage.push(to);
                 successor.active.push(migration);
             }
-            (MigrationStep::CutOver, Some(MigrationStatusV1::Complete(height)))
-                if restriction.is_none() && height < effective_height =>
-            {
+            (MigrationStep::CutOver, Some(_)) => {
                 transitions.push(Transition::Restrict {
                     definition: migration,
                     restriction: RestrictionKindV1::CompletionOnly,
@@ -402,13 +448,7 @@ fn build(
                     restriction: RestrictionKindV1::CompletionOnly.at(effective_height),
                 });
             }
-            (MigrationStep::Retire, Some(MigrationStatusV1::Drained(height)))
-                if height < effective_height
-                    && matches!(
-                        restriction.map(|r| &r.restriction),
-                        Some(RestrictionV1::CompletionOnly(_))
-                    ) =>
-            {
+            (MigrationStep::Retire, Some(_)) => {
                 transitions.push(Transition::RetireStorage(from));
                 transitions.push(Transition::Restrict {
                     definition: migration,
@@ -472,6 +512,86 @@ mod tests {
     }
 
     #[test]
+    fn retained_progress_requires_an_ordered_copy_cutover_and_drain() {
+        let cut = |record: &MigrationRecordV1| {
+            require_progress(&TABLES[0], record, MigrationStep::CutOver, None, 4)
+        };
+        let retire = |record: &MigrationRecordV1, cutover| {
+            require_progress(
+                &TABLES[0],
+                record,
+                MigrationStep::Retire,
+                Some(RestrictionV1::CompletionOnly(cutover)),
+                6,
+            )
+        };
+        let mut record = MigrationRecordV1::started(2);
+        record.status = MigrationStatusV1::Complete(3);
+        assert!(cut(&record).is_err());
+        record.stages = 1;
+        cut(&record).unwrap();
+        for at in [1, 4, 5] {
+            record.status = MigrationStatusV1::Complete(at);
+            assert!(cut(&record).is_err());
+        }
+        record.status = MigrationStatusV1::Drained(5);
+        assert!(retire(&record, 4).is_err());
+        record.stages = 2;
+        retire(&record, 4).unwrap();
+        for cutover in [1, 2, 5, 6] {
+            assert!(retire(&record, cutover).is_err());
+        }
+        for status in [
+            MigrationStatusV1::Drained(6),
+            MigrationStatusV1::Drained(7),
+            MigrationStatusV1::StaleWrite(5),
+            MigrationStatusV1::Faulted(5),
+        ] {
+            record.status = status;
+            assert!(retire(&record, 4).is_err());
+        }
+    }
+
+    #[test]
+    fn transition_checks_the_cursor_under_the_installed_key_codec() {
+        use iroha_data_model::bridge::SccpNetworkV1;
+        use norito::core::WireLayout;
+
+        let counts = super::super::table("world.sccp_pending_counts").unwrap();
+        let cursor = |network| {
+            norito::codec::encode_bare_with_layout(&(network, 1_u32), WireLayout::Compact).unwrap()
+        };
+        let mut record = MigrationRecordV1::started(2);
+        record.stages = 1;
+        record.status = MigrationStatusV1::Complete(3);
+        let cut = |record: &MigrationRecordV1| {
+            require_progress(counts, record, MigrationStep::CutOver, None, 4)
+        };
+        record.cursor = cursor(SccpNetworkV1::TonTestnet);
+        assert!(cut(&record).is_err());
+        record.rows = 1;
+        cut(&record).unwrap();
+        record.cursor = cursor(SccpNetworkV1::TonTestnetKusd);
+        assert!(cut(&record).is_err());
+        record.stages = 2;
+        record.status = MigrationStatusV1::Drained(5);
+        let retire = |record: &MigrationRecordV1| {
+            require_progress(
+                counts,
+                record,
+                MigrationStep::Retire,
+                Some(RestrictionV1::CompletionOnly(4)),
+                6,
+            )
+        };
+        assert!(retire(&record).is_err());
+        record.cursor.clear();
+        assert!(retire(&record).is_err());
+        record.cursor = cursor(SccpNetworkV1::TonTestnet);
+        retire(&record).unwrap();
+    }
+
+    #[test]
     fn all_sources_move_together_and_no_definition_is_rewritten() {
         let catalog = release_catalog().unwrap();
         let mut known = catalog.definitions.clone();
@@ -512,7 +632,16 @@ mod tests {
             .find(|id| matches!(known.get(id), Some(Definition::Migration(_))))
             .copied()
             .unwrap();
-        let ready = |_: &DefinitionId| Some(MigrationStatusV1::Complete(3));
+        let complete = MigrationRecordV1 {
+            status: MigrationStatusV1::Complete(3),
+            stages: 1,
+            ..MigrationRecordV1::started(2)
+        };
+        let faulted = MigrationRecordV1 {
+            status: MigrationStatusV1::Faulted(3),
+            ..complete.clone()
+        };
+        let ready = |_: &DefinitionId| Some(&complete);
         let try_cut = |current: &RootSelectionV1| {
             build(
                 catalog,
@@ -531,7 +660,7 @@ mod tests {
                 &copying,
                 &known,
                 |id| if *id == skip {
-                    Some(MigrationStatusV1::Faulted(3))
+                    Some(&faulted)
                 } else {
                     ready(id)
                 },
@@ -606,11 +735,33 @@ mod tests {
             )
             .is_err()
         );
+        let drained = MigrationRecordV1 {
+            status: MigrationStatusV1::Drained(5),
+            stages: 2,
+            ..complete
+        };
+        let premature = MigrationRecordV1 {
+            status: MigrationStatusV1::Drained(3),
+            ..drained.clone()
+        };
+        assert!(
+            build(
+                catalog,
+                &cut,
+                &known,
+                |id| Some(if *id == skip { &premature } else { &drained }),
+                network,
+                MigrationStep::Retire,
+                6,
+                [6; 32],
+            )
+            .is_err()
+        );
         let end = build(
             catalog,
             &cut,
             &known,
-            |_| Some(MigrationStatusV1::Drained(5)),
+            |_| Some(&drained),
             network,
             MigrationStep::Retire,
             6,

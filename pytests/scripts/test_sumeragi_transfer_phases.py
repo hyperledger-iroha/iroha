@@ -7,10 +7,60 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
-from sumeragi_transfer_phases import report
+from sumeragi_transfer_phases import report, scaling_timings
 
 
 class TransferPhaseTests(unittest.TestCase):
+    def test_scaling_window_separates_attempts_and_joins_only_the_same_acquisition(self):
+        primary, lane = "ab" * 32, "cd" * 32
+        source = dict(process_id=9, acquisition=7, instance=lane, height=8, block="ef" * 32,
+                      availability_digest="01" * 32)
+
+        def event(ms, message, **fields):
+            return json.dumps({
+                "timestamp": f"1970-01-01T00:00:00.{ms:03d}000Z",
+                "fields": {"message": "sumeragi " + message, **fields},
+            })
+
+        worker = dict(instance=primary, height=2, block="bb" * 32, phase="execute", outcome="ok",
+                      certified=False)
+        rows = [
+            event(1, "payload row admitted", **{**source, "acquisition": 9}),
+            event(3, "payload row admitted", **{**source, "acquisition": 9}),
+            event(4, "payload custody verified", **{**source, "acquisition": 9},
+                  origin="network_rows", proposer=0, payload_bytes=10),
+            event(3, "payload row admitted", **{**source, "acquisition": 6}),
+            event(4, "payload row admitted", **{**source, "process_id": 8}),
+            event(5, "payload row admitted", **{**source, "availability_digest": "aa" * 32}),
+            event(6, "payload row admitted", **source),
+            event(7, "payload row admitted", **source),
+            event(8, "payload custody verified", **source, origin="network_rows", proposer=0, payload_bytes=10),
+            event(9, "persistence attempt", instance=lane, phase="record", outcome="retry", height=8, elapsed_us=5),
+            event(10, "global proposal attempt", height=2, view=0, stage="merge", outcome="retry",
+                  elapsed_us=12, demand_us=2, merge_us=10, parent_us=0, selection_us=0, assembly_us=0,
+                  encoding_us=0, merge_walks=3, merge_opens=1),
+            event(11, "block worker completed", **worker, elapsed_us=55),
+            event(12, "block worker completed", **worker, elapsed_us=10),
+            event(13, "block worker completed", **worker, elapsed_us=1000),
+        ]
+        with TemporaryDirectory() as tmp:
+            log = Path(tmp) / "boot0.log"
+            log.write_text("\n".join(rows))
+            data = scaling_timings([log], (2, 12), primary, {lane})
+            self.assertEqual(data["lane"]["first_row_to_custody_ms"]["sum"], 2)
+            self.assertEqual(data["lane"]["record_retry_us"]["sum"], 5)
+            self.assertEqual(data["build_retry"]["merge_us"]["sum"], 10)
+            self.assertEqual(data["build_retry"]["merge_walks"]["sum"], 3)
+            self.assertEqual(data["global"]["execute_ok_us"], {"n": 2, "sum": 65, "p50": 10, "p95": 55})
+            with self.assertRaisesRegex(ValueError, "unknown instance"):
+                scaling_timings([log], (2, 12), primary, set())
+            log.write_text("\n".join([rows[-6], rows[-3]]))
+            self.assertNotIn("first_row_to_custody_ms", scaling_timings([log], (2, 12), primary, {lane})["lane"])
+            with log.open("ab") as f:
+                f.truncate(64 * 1024 * 1024 + 1)
+            with self.assertRaisesRegex(ValueError, "too large"):
+                scaling_timings([log], (2, 12), primary, {lane})
+
     def test_results_join_only_the_same_peer_boot_candidate_view_and_result(self):
         block, other, result = ("ab" * 32, "cd" * 32, "ef" * 32)
         instance = "00" * 32

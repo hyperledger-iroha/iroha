@@ -17629,14 +17629,22 @@
       },
       {
         "path": "crates/iroha_core/src/smartcontracts/ivm/host.rs",
-        "reason": "Shape bound of one host syscall family (NFT enumeration, spend frames) inside the guest memory and gas budgets listed above. The NFT recipient ceiling, a fixed protocol constant, also sizes the account-identifier prefix the host copies at setup for that syscall, so host setup does not grow with the World; M.1 inventories each syscall's semantics.",
+        "reason": "The NFT enumeration syscall uses a fixed recipient ceiling. The host copies at most that many account identifiers at setup, so setup cost stays bounded as the World grows. Guest memory and gas budgets apply separately.",
         "symbols": [
-          "CREATE_NFTS_FOR_ALL_MAX_RECIPIENTS",
-          "MAX_SPEND_FRAME_BYTES_V1"
+          "CREATE_NFTS_FOR_ALL_MAX_RECIPIENTS"
         ],
         "exprs": {
-          "CREATE_NFTS_FOR_ALL_MAX_RECIPIENTS": "256",
-          "MAX_SPEND_FRAME_BYTES_V1": "4 * 1024 * 1024"
+          "CREATE_NFTS_FOR_ALL_MAX_RECIPIENTS": "256"
+        }
+      },
+      {
+        "path": "crates/iroha_core/src/state.rs",
+        "reason": "The host caps one anchored AXT spend payload at 4 MiB, including its proof and source evidence. The inner source evidence decoder uses the same ceiling to bound its input and scale its allocation limits. The separate proof blob and guest memory limits still apply.",
+        "symbols": [
+          "MAX_AXT_SPEND_FRAME_BYTES_V1"
+        ],
+        "exprs": {
+          "MAX_AXT_SPEND_FRAME_BYTES_V1": "4 * 1024 * 1024"
         }
       },
       {
@@ -18370,10 +18378,12 @@
           {
             "path": "crates/iroha_p2p/src/peer/receive_credit/stream.rs",
             "symbols": [
-              "BODY_READ_BUDGET"
+              "BODY_READ_BUDGET",
+              "BULK_READ_BUDGET"
             ],
             "exprs": {
-              "BODY_READ_BUDGET": "4"
+              "BODY_READ_BUDGET": "4",
+              "BULK_READ_BUDGET": "8"
             }
           }
         ]
@@ -22416,6 +22426,16 @@
         ]
       },
       {
+        "path": "crates/iroha_plonk_gadgets/src/range/running_sum.rs",
+        "reason": "LimbBits::MAX caps the configured limb width of the running sum range check at 24 bits. This fixes the largest lookup table the chip can construct. The circuit configuration chooses the width independently of individual proof and transaction sizes.",
+        "symbols": [
+          "MAX"
+        ],
+        "exprs": {
+          "MAX": "24"
+        }
+      },
+      {
         "reason": "The Algebraic15 range gate uses nine advice columns for one input and eight digits. WIDTH describes a fixed circuit row, independent of Kura record size and proof admission.",
         "files": [
           {
@@ -22437,6 +22457,16 @@
         ],
         "exprs": {
           "MAX_BODY_BYTES": "8192"
+        }
+      },
+      {
+        "path": "crates/iroha_data_model/src/nexus/staking/delegation.rs",
+        "reason": "DelegationContract::LIMIT names the signed metadata field for optional nomination capacity. The validator contract reads the amount separately as a count of XOR minor units.",
+        "symbols": [
+          "LIMIT"
+        ],
+        "exprs": {
+          "LIMIT": "\"delegation_limit_xor_minor\""
         }
       },
       {
@@ -25215,6 +25245,16 @@
             }
           }
         ]
+      },
+      {
+        "path": "crates/iroha_core/src/state/fastpq_quantity_capture/commitment_journal/finalized_source/witness/bundle_staging.rs",
+        "reason": "A separate 16 MiB scratch pool stages ordered transcript bundles for optional parallel encoding. If the allocation fails, the encoder traverses the original witness directly with the same byte order and archive limits.",
+        "symbols": [
+          "BUDGET"
+        ],
+        "exprs": {
+          "BUDGET": "LazyLock::new(|| AllocationBudget::new(16 * 1024 * 1024))"
+        }
       },
       {
         "reason": "Local scratch for the bare executed result after exact proposal comparison. The per-row allocation unit and separate process-wide pool only choose whether the immutable wire traversal replays the typed result's complete encoding. Lack of room or credit repeats the ordinary traversal with identical output, archive and wire limits.",
@@ -31431,7 +31471,8 @@
             {
               "path": "crates/iroha_data_model/src/nexus/staking/delegation.rs",
               "sites": {
-                "commission_bps > 10_000": 1
+                "commission_bps > 10_000": 1,
+                "commission_bps >= 10_000": 1
               }
             },
             {
@@ -32509,6 +32550,18 @@
           ]
         },
         {
+          "reason": "Parallel witness encoding requires at least 256 transcript bundles and two workers. Smaller inputs and pools use the same ordered encoding directly.",
+          "files": [
+            {
+              "path": "crates/iroha_core/src/state/fastpq_quantity_capture/commitment_journal/finalized_source/witness/bundle_staging.rs",
+              "sites": {
+                "bundles.len() < 256": 1,
+                "workers.current_num_threads() < 2": 1
+              }
+            }
+          ]
+        },
+        {
           "reason": "The FASTPQ quantity census and retained output byte check can dispatch independent rows to the local execution pool at 256 entries. Smaller inputs use the same ordered seals or canonical row lengths. A refused parallel pass replays serially to preserve the first failure. The threshold changes scheduling only.",
           "files": [
             {
@@ -32666,6 +32719,23 @@
               "sites": {
                 "layer_domain < 2": 1,
                 "pair_index >= layer_domain / 2": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "AXT checks individual source records. The fixed-field receipt value is capped at 1,024 bytes before decoding, after all ordinary writes have been charged. The ordinary transfer also checks the 32-level FASTPQ membership path. The separate proof and transaction byte ceilings still apply.",
+          "files": [
+            {
+              "path": "crates/iroha_core/src/state/axt_source_transfer/ordinary.rs",
+              "sites": {
+                "opening.membership.audit_path().len() > 32": 1
+              }
+            },
+            {
+              "path": "crates/iroha_data_model/src/nexus/axt/source_receipt.rs",
+              "sites": {
+                "frame.len() <= 1024": 1
               }
             }
           ]
@@ -35404,6 +35474,28 @@
               "path": "crates/iroha_torii/src/vpn.rs",
               "sites": {
                 "VPN_QUOTE_CLOCK_ALLOWANCE_MS.min(lease_duration_ms / 10)": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "Private sponsorship cleanup inspects up to three existing ordered counters for one program and asset. The iterator bounds the cleanup scan to the capacity of its local array and does not reject a transaction.",
+          "files": [
+            {
+              "path": "crates/iroha_core/src/executor.rs",
+              "sites": {
+                ".take(3)": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "Retiring a drained table requires evidence of at least one copy stage and one drain stage across the cutover. This minimum checks migration progress on a restored root. It does not cap the resources consumed by a stage.",
+          "files": [
+            {
+              "path": "crates/iroha_core/src/runtime/layout_upgrade/definitions.rs",
+              "sites": {
+                "record.stages >= 2": 1
               }
             }
           ]

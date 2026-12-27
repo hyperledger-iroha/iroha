@@ -62,26 +62,32 @@ pub(super) fn is_durable(dir: &Path) -> bool {
     fs::read(dir.join(MARKER_FILE)).is_ok_and(|bytes| bytes == MARKER)
 }
 
-/// Highest run number that already wrote a configuration in this peer directory.
+/// Highest run number among the regular run files in this peer directory.
 ///
 /// A new process must continue the sequence: run one with a genesis clears the store.
 pub(super) fn last_run(peer_dir: &Path) -> usize {
-    fs::read_dir(peer_dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|entry| {
-            entry
-                .file_name()
-                .to_str()?
-                .strip_prefix("run-")?
-                .split_once('-')?
-                .0
-                .parse()
-                .ok()
-        })
-        .max()
-        .unwrap_or(0)
+    read_last_run(peer_dir).unwrap_or(0)
+}
+
+/// A retained restart must be able to distinguish an incomplete scan from an empty one.
+fn read_last_run(peer_dir: &Path) -> std::io::Result<usize> {
+    let mut latest = 0;
+    for entry in fs::read_dir(peer_dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(run) = name
+            .to_str()
+            .and_then(|name| name.strip_prefix("run-"))
+            .and_then(|suffix| suffix.split_once('-'))
+            .and_then(|(number, _)| number.parse::<usize>().ok())
+        else {
+            continue;
+        };
+        if entry.file_type()?.is_file() {
+            latest = latest.max(run);
+        }
+    }
+    Ok(latest)
 }
 
 impl DurableNetworkDirectory {
@@ -303,6 +309,48 @@ impl NetworkBuilder {
 }
 
 impl Network {
+    /// Check every retained validator before reopening a previously running ledger.
+    ///
+    /// The run counter captured during construction controls whether startup clears Kura.
+    /// A second directory scan alone cannot repair a missing counter. The journal check
+    /// establishes only that a store is present. Each peer still has to replay it.
+    ///
+    /// # Errors
+    /// Fails if the original run sequence cannot accommodate the planned starts, a
+    /// validator is still running or its configured Kura store lacks a block journal.
+    pub fn ensure_durable_restart(&self, planned_starts: usize) -> Result<()> {
+        ensure!(
+            self.retained_genesis.is_some()
+                && is_durable(&self.env.dir)
+                && !self.peers.is_empty()
+                && planned_starts > 0,
+            "a restart requires a retained durable network and a positive start count"
+        );
+        for peer in &self.peers {
+            let previous = peer.runs_count.load(Ordering::Relaxed);
+            ensure!(
+                !peer.is_running()
+                    && previous > 0
+                    && previous.checked_add(planned_starts).is_some()
+                    && previous == read_last_run(&peer.dir)?,
+                "cannot continue the retained run sequence of {}",
+                peer.mnemonic()
+            );
+            let layers = self
+                .config_layers_for_peer(peer)
+                .map(Cow::into_owned)
+                .collect::<Vec<_>>();
+            let (store, _, _) = resolve_kura_store_dir(peer, &layers)?;
+            ensure!(
+                fs::symlink_metadata(&store).is_ok_and(|info| info.is_dir())
+                    && detect_block_height_from_storage(&store, 0).is_some(),
+                "missing or incomplete retained Kura store for {}",
+                peer.mnemonic()
+            );
+        }
+        Ok(())
+    }
+
     /// Persist the restart recipe once the exact signed genesis is bound.
     pub(super) fn retain_foundation(
         &self,
@@ -405,6 +453,66 @@ mod tests {
     }
 
     #[test]
+    fn durable_restart_checks_all_loaded_counters_before_any_store_reset() -> Result<()> {
+        let parent = tempfile::tempdir()?;
+        let root = parent.path().join("ledger");
+        let first = founded(&root);
+        let original_hash = first.genesis().0.hash();
+        assert!(first.ensure_durable_restart(3).is_err());
+        for peer in &first.peers {
+            let blocks = iroha_core::kura::Kura::canonical_storage_path(&peer.dir.join("storage"));
+            fs::create_dir_all(&blocks)?;
+            // Only journal occupancy is under test. No blocks are decoded here.
+            fs::write(blocks.join("blocks.hashes"), [0_u8; CryptoHash::LENGTH])?;
+            fs::write(peer.dir.join("run-3-config.toml"), b"")?;
+        }
+        drop(first);
+        let seat = root.join(seat_name(2));
+        let marker = seat.join("run-3-config.toml");
+        let hashes = iroha_core::kura::Kura::canonical_storage_path(&seat.join("storage"))
+            .join("blocks.hashes");
+        let reopen = || -> Result<Network> {
+            let directory = DurableNetworkDirectory::open(&root)?;
+            Ok(crate::tests::build_with_isolated_permit(
+                NetworkBuilder::from_durable_directory(directory)?,
+            ))
+        };
+
+        fs::remove_file(&marker)?;
+        let incomplete = reopen()?;
+        assert!(incomplete.ensure_durable_restart(3).is_err());
+        fs::write(&marker, b"")?;
+        // The already constructed peer would still start at run one.
+        assert!(incomplete.ensure_durable_restart(3).is_err());
+        assert_eq!(fs::read(&hashes)?, [0_u8; CryptoHash::LENGTH]);
+        drop(incomplete);
+
+        let network = reopen()?;
+        assert_eq!(
+            network.native_genesis_provisioning_bundle()?.block_hash,
+            original_hash
+        );
+        network.ensure_durable_restart(3)?;
+        assert!(network.ensure_durable_restart(usize::MAX).is_err());
+        fs::remove_file(marker)?;
+        assert!(network.ensure_durable_restart(3).is_err());
+        #[cfg(unix)]
+        {
+            let link = seat.join("run-3-genesis.nrt");
+            std::os::unix::fs::symlink(&hashes, &link)?;
+            assert!(network.ensure_durable_restart(3).is_err());
+            fs::remove_file(link)?;
+        }
+        fs::write(seat.join("run-3-genesis.nrt"), b"")?;
+        network.ensure_durable_restart(3)?;
+        fs::write(&hashes, [0_u8; 1])?;
+        assert!(network.ensure_durable_restart(3).is_err());
+        fs::remove_file(hashes)?;
+        assert!(network.ensure_durable_restart(3).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn durable_directory_refuses_reuse_foreign_and_changed_originals() -> Result<()> {
         let parent = tempfile::tempdir()?;
         let root = parent.path().join("ledger");
@@ -464,6 +572,11 @@ mod tests {
         ] {
             fs::write(dir.path().join(name), b"")?;
         }
+        fs::create_dir(dir.path().join("run-12-config.toml"))?;
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("run-2-config.toml", dir.path().join("run-13-config.toml"))?;
+        assert!(read_last_run(&dir.path().join("run-2-config.toml")).is_err());
+        assert_eq!(read_last_run(dir.path())?, 10);
         assert_eq!(last_run(dir.path()), 10);
         Ok(())
     }

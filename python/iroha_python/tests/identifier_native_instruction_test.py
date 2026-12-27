@@ -20,6 +20,7 @@ from iroha_python import (
     TransactionConfig,
     TransactionDraft,
     authority_fee_payment,
+    ram_lfe_statement_commitments_v1,
 )
 from iroha_python.client import ToriiCanonicalRequestAuth
 
@@ -148,6 +149,30 @@ def test_identifier_registration_keeps_exact_keyword_only_chain_context() -> Non
         Instruction.register_identifier_policy(*args, 753)
     with pytest.raises(TypeError, match="exact integer"):
         Instruction.register_identifier_policy(*args, chain_discriminant=True)
+
+
+def test_statement_commitments_reject_owner_json_and_wrong_input_types() -> None:
+    args: dict[str, Any] = {
+        "policy_frame": json.dumps(_program()).encode(),
+        "context_frame": b"context",
+        "receipt_frame": json.dumps(_receipt()).encode(),
+        "opening_frame": json.dumps(_opening(public=True)).encode(),
+        "beneficiary": _BENEFICIARY,
+        "requester": _BENEFICIARY,
+        "associated_data": b"request",
+        "input_ciphertext": b"ciphertext",
+        "expires_at_ms": 200,
+        "now_ms": 100,
+        "chain_discriminant": 753,
+        "max_payload_bytes": 16384,
+    }
+    with pytest.raises(ValueError):
+        ram_lfe_statement_commitments_v1(**args)
+    with pytest.raises(ValueError, match="max_payload_bytes"):
+        ram_lfe_statement_commitments_v1(**{**args, "max_payload_bytes": 1})
+    for field in ("chain_discriminant", "now_ms", "expires_at_ms", "max_payload_bytes"):
+        with pytest.raises(TypeError):
+            ram_lfe_statement_commitments_v1(**{**args, field: True})
 
 
 def test_invalid_policy_or_receipt_leaves_draft_unchanged() -> None:

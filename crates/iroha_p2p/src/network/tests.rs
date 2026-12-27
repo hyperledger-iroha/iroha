@@ -8994,6 +8994,48 @@ fn flush_deferred_frames_expires_entries_before_posting() {
     );
 }
 #[test]
+fn deferred_queue_is_busy_with_either_kind_of_pending_frame() {
+    let_deferred_queue_clock!(peer_id, now);
+    let mut queue = DeferredPeerFrameQueue::<DummyMsg>::new(16, usize::MAX, Duration::from_secs(1));
+    for topic in [message::Topic::Other, message::Topic::ConsensusSafety] {
+        assert!(queue.is_idle());
+        let frame = dummy_relay_frame(peer_id.clone(), &peer_id);
+        let outcome = queue.enqueue(peer_id.clone(), frame, topic, None, now);
+        assert!(outcome.enqueued);
+        assert!(!queue.is_idle());
+        assert_eq!(queue.take_peer(&peer_id, now).0.len(), 1);
+    }
+    assert!(queue.is_idle());
+}
+#[test]
+fn send_frame_to_peer_clears_stale_retry_and_safety_rank_even_without_frames() {
+    let_deferred_test_network!(network);
+    let peer_id = random_peer_id();
+    let peer_addr = socket_addr!(127.0.0.1:45690);
+    let (handle, mut receivers) = test_wire_peer_handle::<DummyMsg>(4);
+    insert_dummy_ref_peer(&mut network, peer_id.clone(), peer_addr, 92, handle);
+    let mut send_once = |network: &mut NetworkBase<DummyMsg, ChaCha20Poly1305>| {
+        assert!(network.send_frame_to_peer(
+            &peer_id,
+            dummy_relay_frame(network.self_id.clone(), &peer_id),
+            message::Topic::Other,
+        ));
+        assert!(network.deferred_send_queue.is_idle());
+        assert!(receivers.try_recv_other().is_ok());
+        assert!(matches!(receivers.try_recv_any(), Err(TryRecvError::Empty)));
+    };
+    assert!(network.deferred_send_queue.is_idle());
+    send_once(&mut network);
+    network.deferred_send_queue.schedule_retry(&peer_id);
+    assert!(!network.deferred_send_queue.is_idle());
+    send_once(&mut network);
+    network
+        .deferred_send_queue
+        .note_served(&peer_id, message::Topic::ConsensusSafety);
+    assert!(!network.deferred_send_queue.is_idle());
+    send_once(&mut network);
+}
+#[test]
 fn send_frame_to_peer_flushes_queued_frame_and_sends_current_frame() {
     let_deferred_test_network!(network);
     let peer_id = random_peer_id();

@@ -294,6 +294,7 @@ impl ReleaseCatalog {
                     deferred_consent_compositions,
                     native_escrow_capture_compositions,
                     native_amx_capture_compositions,
+                    axt_receipt_compositions,
                     native_game_capture_compositions,
                     retirement_compositions,
                     c10_compositions,

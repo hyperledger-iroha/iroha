@@ -48,19 +48,35 @@ description = "Reference SoraNet relay daemon"
 iroha_model_base = { workspace = true }
 clap = { version = "4.5.51", features = ["derive"] }
 hex = { workspace = true, features = ["alloc"] }
-norito = { workspace = true, default-features = false, features = ["node-codec"] }
+norito = { workspace = true, default-features = false, features = [
+  "node-codec",
+] }
 base64 = { workspace = true }
 quinn = { workspace = true, features = ["bloom", "log", "platform-verifier"] }
 rustls = { workspace = true }
 rustls-platform-verifier = "0.7.1"
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal", "net", "io-util", "sync"] }
+tokio = { workspace = true, features = [
+  "macros",
+  "rt-multi-thread",
+  "signal",
+  "net",
+  "io-util",
+  "sync",
+] }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true, features = ["env-filter", "fmt"] }
 bytes = { workspace = true }
-futures-util = { version = "0.3.31", default-features = false, features = ["sink", "std"] }
-iroha_crypto = { workspace = true, default-features = false, features = ["application"] }
-iroha_data_model = { workspace = true, features = ["application-model"], default-features = false }
+futures-util = { version = "0.3.31", default-features = false, features = [
+  "sink",
+  "std",
+] }
+iroha_crypto = { workspace = true, default-features = false, features = [
+  "application",
+] }
+iroha_data_model = { workspace = true, features = [
+  "application-model",
+], default-features = false }
 iroha_fs = { workspace = true }
 rand = { workspace = true, features = ["std_rng"] }
 blake3 = { workspace = true, features = ["zeroize"] }
@@ -70,22 +86,31 @@ sha2 = { version = "0.11.1", default-features = false, features = ["alloc"] }
 tokio-rustls = { workspace = true }
 tokio-tungstenite = { workspace = true }
 ed25519-dalek = { version = "3.0.0", default-features = false, features = [] }
-sorafs_orchestrator = { path = "../../crates/sorafs_orchestrator", default-features = false, features = ["private-read-quic"], optional = true }
+sorafs_orchestrator = { path = "../../crates/sorafs_orchestrator", default-features = false, features = [
+  "private-read-quic",
+], optional = true }
 soranet_pq = { workspace = true }
 tempfile = "3.23.0"
 zeroize = { version = "1.8.2", default-features = false, features = ["alloc"] }
 
 [dev-dependencies]
-iroha_data_model = { workspace = true, default-features = false, features = ["test-fixtures", "transparent_api"] }
+iroha_data_model = { workspace = true, default-features = false, features = [
+  "test-fixtures",
+  "transparent_api",
+] }
 iroha_service_model = { workspace = true }
 rcgen = "=0.14.10"
-sorafs_orchestrator = { path = "../../crates/sorafs_orchestrator", default-features = false, features = ["loopback-testing"] }
+sorafs_orchestrator = { path = "../../crates/sorafs_orchestrator", default-features = false, features = [
+  "loopback-testing",
+] }
 tokio = { workspace = true, features = ["test-util"] }
 
 [target.'cfg(unix)'.dev-dependencies]
 rustix = { version = "1.1.4", features = ["process"] }
 sora-vpn-backend = { path = "../sora-vpn-backend" }
-sora-vpn-helper = { path = "../sora-vpn-helper", features = ["loopback-testing"] }
+sora-vpn-helper = { path = "../sora-vpn-helper", features = [
+  "loopback-testing",
+] }
 
 [[test]]
 name = "soranet_relay_integration"

@@ -769,6 +769,42 @@ mod tests {
         );
     }
 
+    /// The block schema must distinguish full State roots from marked hashes
+    /// even though both occupy exactly 32 bytes in a finalized spend anchor.
+    #[test]
+    fn wire_schema_hash_covers_both_finalized_spend_state_roots() {
+        use core::any::TypeId;
+
+        use iroha_data_model::{
+            nexus::AxtFinalizedSpendAnchorV1, sumeragi_finality::KeyedStateRoot,
+        };
+        use iroha_schema::Metadata;
+
+        let [block, consensus, execution] = covered_wire_roots();
+        let abi = ivm::syscalls::compute_abi_hash(ivm::SyscallPolicy::AbiV1);
+        let Some(Metadata::Struct(anchor)) = block.get::<AxtFinalizedSpendAnchorV1>() else {
+            panic!("the signed block must cover finalized spend anchors");
+        };
+        for name in ["pre_state_root", "post_state_root"] {
+            let mut altered = anchor.clone();
+            let root = altered
+                .declarations
+                .iter_mut()
+                .find(|field| field.name == name)
+                .expect("the anchor binds both State roots");
+            assert_eq!(root.ty, TypeId::of::<KeyedStateRoot>());
+            root.ty = TypeId::of::<Hash>();
+            let mut changed = block.clone();
+            changed.insert::<AxtFinalizedSpendAnchorV1>(Metadata::Struct(altered));
+            assert!(wire_root_defects(&changed).is_empty());
+            assert_ne!(
+                hash_with_certified_result_framing(&[&changed, &consensus, &execution], abi),
+                wire_schema_hash(),
+                "{name} must bind the complete State root type"
+            );
+        }
+    }
+
     /// The canonical result payload remains covered inside opaque consensus witnesses.
     #[test]
     fn wire_schema_hash_covers_canonical_execution_result_fields() {

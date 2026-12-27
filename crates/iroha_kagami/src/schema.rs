@@ -16,8 +16,7 @@ impl<T: Write> RunArgs<T> for Args {
     fn run(self, writer: &mut BufWriter<T>) -> Outcome {
         if let (Some(genesis), Some(permissions)) = (&self.genesis_out, &self.permissions_out) {
             color_eyre::eyre::ensure!(
-                crate::atomic_output::resolve_output_file(genesis)?
-                    != crate::atomic_output::resolve_output_file(permissions)?,
+                !schema_outputs_overlap(genesis, permissions)?,
                 "genesis and permission schema outputs must be distinct"
             );
         }
@@ -38,6 +37,32 @@ impl<T: Write> RunArgs<T> for Args {
         Ok(())
     }
 }
+
+fn schema_outputs_overlap(genesis: &Path, permissions: &Path) -> color_eyre::Result<bool> {
+    let genesis = crate::atomic_output::resolve_output_file(genesis)?;
+    let permissions = crate::atomic_output::resolve_output_file(permissions)?;
+    if genesis == permissions {
+        return Ok(true);
+    }
+    if genesis.parent() != permissions.parent() {
+        return Ok(false);
+    }
+
+    // Ask the destination filesystem how it treats case and Unicode aliases,
+    // even when neither output exists. Leave the real destinations untouched.
+    let parent = genesis.parent().expect("resolved output has a parent");
+    let probe = tempfile::tempdir_in(parent)?;
+    let candidate = |path: &Path| {
+        probe
+            .path()
+            .join(path.file_name().expect("resolved output has a file name"))
+    };
+    std::fs::File::create_new(candidate(&genesis))?;
+    let overlap = candidate(&permissions).try_exists()?;
+    probe.close()?;
+    Ok(overlap)
+}
+
 fn write_schema(path: &Path, schemas: &MetaMap) -> Outcome {
     validate_schema(schemas);
     crate::atomic_output::write_file(path, ".kagami-schema-", |file| {
@@ -88,6 +113,28 @@ mod tests {
         assert!(error.to_string().contains("must be distinct"));
         assert!(writer.buffer().is_empty());
         assert!(!directory.path().join("output.json").exists());
+    }
+
+    #[test]
+    fn schema_output_names_follow_the_destination_filesystem() {
+        let directory = tempfile::tempdir().unwrap();
+        let genesis = directory.path().join("Schema.json");
+        let permissions = directory.path().join("schema.json");
+        std::fs::write(&genesis, b"original").unwrap();
+        let aliases = permissions.try_exists().unwrap();
+        assert_eq!(
+            schema_outputs_overlap(&genesis, &permissions).unwrap(),
+            aliases
+        );
+        assert_eq!(std::fs::read(&genesis).unwrap(), b"original");
+        std::fs::remove_file(&genesis).unwrap();
+
+        assert_eq!(
+            schema_outputs_overlap(&genesis, &permissions).unwrap(),
+            aliases
+        );
+        assert!(!schema_outputs_overlap(&genesis, &directory.path().join("other.json")).unwrap());
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
     }
 
     #[test]

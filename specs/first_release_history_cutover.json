@@ -366,6 +366,22 @@
   ],
   "retired_identifiers": [
     {
+      "identifier": "LEGACY_LIMBS_V2",
+      "retired": "split width in the MKHE publisher. The native40 source supplies the complete polynomial set"
+    },
+    {
+      "identifier": "RnsNativeCollectiveKeyTailBuilderV2",
+      "retired": "construction of a two-limb extension from the separate collective profile"
+    },
+    {
+      "identifier": "RnsNativeCompositeProviderIdentityV2",
+      "retired": "combined provider for a prefix and separate tail. Publication uses one source identity"
+    },
+    {
+      "identifier": "RnsNativeTailPublicationResourceLedgerV2",
+      "retired": "separate native40 tail publication. The publisher accounts for the entire manifest"
+    },
+    {
       "identifier": "LEGACY_RNS_LIMBS_V1",
       "retired": "unused alternate width in the native40 polynomial reader. Its malformed manifest test still requires rejection of 38 limbs"
     },
@@ -1564,13 +1580,6 @@
       "path": "crates/iroha_core/src/smartcontracts/isi/identifier.rs",
       "anchor": "execution.verification_mode != RamLfeVerificationMode::Signed",
       "summary": "identifier claims still accept the signed-receipt RAM-LFE mode"
-    },
-    {
-      "id": "T1-A10",
-      "owner": "C.5",
-      "path": "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/incremental_source_rns_native_tail_publication_v2.rs",
-      "anchor": "const LEGACY_LIMBS_V2: usize = 38;",
-      "summary": "The MKHE source publisher retains authenticated receipts for the 38-limb prefix when staging the native40 source. The native40 reader requires the complete set"
     }
   ]
 }

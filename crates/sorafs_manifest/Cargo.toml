@@ -44,16 +44,25 @@ required-features = ["dev-tools"]
 blake3 = "1.8.2"
 hex = "0.4.3"
 base64 = { workspace = true, features = ["std"] }
-norito = { workspace = true, default-features = false, features = ["base-codec"] }
+norito = { workspace = true, default-features = false, features = [
+  "base-codec",
+] }
 thiserror = "2.0.17"
 url = { workspace = true }
 sorafs_chunker = { path = "../sorafs_chunker" }
 ed25519-dalek = "3.0.0"
-iroha_crypto = { workspace = true, default-features = false, features = ["application", "bls"] }
+iroha_crypto = { workspace = true, default-features = false, features = [
+  "application",
+  "bls",
+] }
 iroha_primitives = { workspace = true }
 iroha_schema = { workspace = true }
 soranet_pq = { path = "../soranet_pq", default-features = false }
-chacha20poly1305 = { version = "0.11.0", default-features = false, features = ["alloc", "getrandom", "rand_core"] }
+chacha20poly1305 = { version = "0.11.0", default-features = false, features = [
+  "alloc",
+  "getrandom",
+  "rand_core",
+] }
 rand = { workspace = true }
 
 iroha_pasta = { workspace = true }

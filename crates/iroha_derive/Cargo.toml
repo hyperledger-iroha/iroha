@@ -29,7 +29,9 @@ syn = { workspace = true, features = ["default", "full"] }
 quote = { workspace = true }
 proc-macro2 = { workspace = true }
 manyhow = { workspace = true }
-iroha_derive_primitives = { path = "../iroha_derive_primitives" }
+iroha_derive_primitives = { path = "../iroha_derive_primitives", features = [
+  "diagnostic-prefix",
+] }
 trybuild = { workspace = true, optional = true }
 
 [dev-dependencies]

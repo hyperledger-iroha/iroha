@@ -33,9 +33,6 @@ impl WorldTransaction<'_, '_> {
     /// # Errors
     /// Rejects malformed identities, mismatched source/issuer scope, a zero slot,
     /// or reuse of either permanent replay identity.
-    // TODO: Connect only after the complete finalized-State source resolver and
-    // issuer authorization gate exist; remote spends remain fail-closed.
-    #[allow(dead_code)]
     pub(crate) fn reserve_verified_axt_spend_replay(
         &mut self,
         issuer_nonce: AxtAnchoredSpendReplayKeyV1,

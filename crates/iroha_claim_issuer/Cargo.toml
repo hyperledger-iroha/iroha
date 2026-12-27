@@ -14,11 +14,15 @@ license.workspace = true
 workspace = true
 
 [dependencies]
-iroha_data_model = { workspace = true, default-features = false, features = ["application-model"] }
+iroha_data_model = { workspace = true, default-features = false, features = [
+  "application-model",
+] }
 iroha_fs = { workspace = true }
 iroha_primitives = { workspace = true }
 hex = { workspace = true }
-norito = { workspace = true, default-features = false, features = ["base-codec"] }
+norito = { workspace = true, default-features = false, features = [
+  "base-codec",
+] }
 sha2 = { version = "0.11.1", default-features = false }
 thiserror = { workspace = true }
 

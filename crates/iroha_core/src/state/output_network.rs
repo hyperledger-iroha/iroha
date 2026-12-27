@@ -26,6 +26,22 @@ use iroha_data_model::{
     transaction::{TransactionResult, error::TransactionRejectionReason},
 };
 
+#[path = "output_network_axt.rs"]
+mod axt;
+
+impl StateBlock<'_> {
+    pub(super) fn axt_source_receipts_selected(&self) -> Result<bool, &'static str> {
+        let current = self.world.runtime_selection.get();
+        if !crate::runtime::keyed_state::selected(current) {
+            return Ok(false);
+        }
+        iroha_data_model::runtime::axt_source_receipts::selected(
+            current,
+            &crate::runtime::change_set::PublishedDefinitions(&self.world.runtime_definitions),
+        )
+    }
+}
+
 struct FrozenNetworkSource<'source> {
     pub(super) routing: RoutingDecision,
     admission: Option<
@@ -676,6 +692,11 @@ impl<'source> ExecutionOutputProducer<'_, '_, 'source> {
         if captured_native != routing {
             return Err("Network source changed its captured native route".into());
         }
+        let receipt = if admitted.is_ok() && quarantine != QuarantineAdmission::Overflow {
+            axt::SourceReceipt::begin(self.state, input_index, input, genesis)?
+        } else {
+            None
+        };
         let mut custody;
         let row;
         (row, custody) = execute_network_attempt_with_amx(
@@ -694,6 +715,11 @@ impl<'source> ExecutionOutputProducer<'_, '_, 'source> {
             cache,
             self.amx_legs.as_deref_mut(),
         )?;
+        if let Some(receipt) = receipt
+            && row.result().is_ok()
+        {
+            receipt.record(self.state, &row)?;
+        }
         if custody.is_some() {
             let destination = self
                 .lifecycle_custody

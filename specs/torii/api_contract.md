@@ -453,6 +453,29 @@ independently of its definition's home. One selected authoritative execution
 returns the complete authorized collection. GET and POST/query share these
 rules, and subsequent reads recheck permission revocation.
 
+## Signed transaction submission
+
+`POST /v1/pipeline/transactions` distinguishes validation, queue admission and
+finality. These are the single-transaction outcomes most relevant to clients.
+The [OpenAPI responses](../../crates/iroha_torii/assets/openapi/torii.json)
+list the complete operation-specific header values. The shared request size,
+content negotiation, authentication and proxy rules also apply.
+
+| HTTP status | Meaning | Example `X-Iroha-Reject-Code` when present |
+| --- | --- | --- |
+| 202 | Accepted for processing. The default response carries a signed admission receipt. `Prefer: return=minimal` requests an empty body. | — |
+| 400 | Invalid transaction payload, signature, lifetime, chain binding or limits. A transaction signature failure is distinct from HTTP API-token authentication (401). | `PRTRY:TX_SIGNATURE_INVALID` |
+| 403 | The authority is unregistered or a governance or lane policy denies admission. | `PRTRY:UNREGISTERED_AUTHORITY` |
+| 409 | Already queued or committed. Check the existing transaction by hash. | `PRTRY:ALREADY_ENQUEUED` |
+| 422 | The transaction cannot cover the Nexus fee admission bound. | `PRTRY:NEXUS_FEE_ADMISSION_REJECTED` |
+| 429 | Queue capacity, latency budget or per-authority limit reached. | `PRTRY:QUEUE_FULL` |
+| 503 | Admission worker or authoritative route unavailable, or the dispatch outcome is unknown. | `transaction_dispatch_outcome_unknown` |
+
+Acceptance does not establish commitment. If dispatch is inconclusive, use
+the returned identity to reconcile [transaction status](#transaction-status-privacy)
+before considering another submission. An absent status alone does not prove
+that admission failed. A retry delay does not authorize automatic replay.
+
 ## Transaction status privacy
 
 `GET /v1/pipeline/transactions/status` is intentionally a public, status-only

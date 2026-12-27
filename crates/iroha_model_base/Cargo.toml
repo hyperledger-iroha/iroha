@@ -16,15 +16,21 @@ default = []
 transparent_api = ["iroha_data_model_derive/transparent_api"]
 
 [dependencies]
-iroha_crypto = { workspace = true, default-features = false, features = ["json"] }
+iroha_crypto = { workspace = true, default-features = false, features = [
+  "json",
+] }
 iroha_data_model_derive = { path = "../iroha_data_model_derive" }
 iroha_primitives = { workspace = true, features = ["json"] }
 iroha_schema = { workspace = true }
-norito = { workspace = true, default-features = false, features = ["base-codec"] }
+norito = { workspace = true, default-features = false, features = [
+  "base-codec",
+] }
 sha2 = { version = "0.11.1", default-features = false, features = ["alloc"] }
 # Name normalization is consensus-visible. The source checks the baked data
 # against the existing reviewed fingerprint before accepting normalization.
-icu_normalizer = { version = "=2.4.0", default-features = false, features = ["compiled_data"] }
+icu_normalizer = { version = "=2.4.0", default-features = false, features = [
+  "compiled_data",
+] }
 idna = { version = "1.1.0", default-features = false, features = ["std"] }
 
 [dev-dependencies]
@@ -34,5 +40,9 @@ iroha_allocation = { workspace = true }
 mv = { workspace = true }
 # The immutable schema fixture was captured with all algorithm enum variants.
 # Keep this test selection separate from the minimal production dependency.
-iroha_crypto = { workspace = true, default-features = false, features = ["bls", "gost", "sm"] }
+iroha_crypto = { workspace = true, default-features = false, features = [
+  "bls",
+  "gost",
+  "sm",
+] }
 hex = { workspace = true }

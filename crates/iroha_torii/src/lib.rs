@@ -310,7 +310,9 @@ use iroha_executor_data_model::permission::account::{
     AccountAliasPermissionScope, CanResolveAccountAlias,
 };
 #[cfg(feature = "app_api")]
-use iroha_executor_data_model::permission::nexus::CanEnrollFeeSponsorProgram;
+use iroha_executor_data_model::permission::nexus::{
+    CanEnrollFeeSponsorProgram, CanManageFeeSponsorProgram,
+};
 use iroha_executor_data_model::permission::query::{
     CanReadAllLedgerData, CanReadRestrictedDataspace,
 };
@@ -619,27 +621,80 @@ where
         AsyncWrite::poll_write_vectored(std::pin::Pin::new(&mut self.0), cx, bufs)
     }
 }
-struct ToriiTokioSleep(std::pin::Pin<Box<Sleep>>);
+/// Hyper drops its header timeout after every complete HTTP/1 head. Keep one
+/// timer per connection so extending the next deadline can use Tokio's in-place
+/// reset instead of cancelling and registering on the shared timer driver.
+#[derive(Clone, Default)]
+struct ToriiTokioTimer {
+    idle: Arc<parking_lot::Mutex<Option<HeaderTimer>>>,
+}
+struct HeaderTimer {
+    sleep: std::pin::Pin<Box<Sleep>>,
+    wake: Arc<HeaderTimerWake>,
+}
+/// A timer left on the wheel between requests must not retain or wake the
+/// connection task. Only an actively polled timeout has a registered waiter.
+#[derive(Default)]
+struct HeaderTimerWake(futures::task::AtomicWaker);
+impl futures::task::ArcWake for HeaderTimerWake {
+    fn wake_by_ref(wake: &Arc<Self>) {
+        wake.0.wake();
+    }
+}
+struct ToriiTokioSleep {
+    owner: ToriiTokioTimer,
+    deadline: tokio::time::Instant,
+    active: Option<HeaderTimer>,
+}
 impl core::future::Future for ToriiTokioSleep {
     type Output = ();
     fn poll(
-        mut self: std::pin::Pin<&mut Self>,
+        self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Self::Output> {
-        self.0.as_mut().poll(cx)
+        let this = self.get_mut();
+        // Already buffered headers never poll their timeout. Overlapping
+        // sleeps get independent timers and never share a deadline or waker.
+        let active = this.active.get_or_insert_with(|| {
+            let idle = this.owner.idle.lock().take();
+            if let Some(mut timer) = idle {
+                timer.sleep.as_mut().reset(this.deadline);
+                timer
+            } else {
+                HeaderTimer {
+                    sleep: Box::pin(tokio::time::sleep_until(this.deadline)),
+                    wake: Arc::default(),
+                }
+            }
+        });
+        active.wake.0.register(cx.waker());
+        let wake = futures::task::waker_ref(&active.wake);
+        active
+            .sleep
+            .as_mut()
+            .poll(&mut std::task::Context::from_waker(&wake))
+    }
+}
+impl Drop for ToriiTokioSleep {
+    fn drop(&mut self) {
+        if let Some(timer) = self.active.take() {
+            drop(timer.wake.0.take());
+            let _previous = self.owner.idle.lock().replace(timer);
+        }
     }
 }
 impl hyper::rt::Sleep for ToriiTokioSleep {}
-#[derive(Clone, Copy, Debug)]
-struct ToriiTokioTimer;
 impl hyper::rt::Timer for ToriiTokioTimer {
     fn sleep(&self, duration: Duration) -> std::pin::Pin<Box<dyn hyper::rt::Sleep>> {
-        Box::pin(ToriiTokioSleep(Box::pin(tokio::time::sleep(duration))))
+        // Preserve Tokio's overflow handling. An unpolled Sleep never registers.
+        self.sleep_until(tokio::time::sleep(duration).deadline().into())
     }
     fn sleep_until(&self, deadline: Instant) -> std::pin::Pin<Box<dyn hyper::rt::Sleep>> {
-        Box::pin(ToriiTokioSleep(Box::pin(tokio::time::sleep_until(
-            deadline.into(),
-        ))))
+        Box::pin(ToriiTokioSleep {
+            owner: self.clone(),
+            deadline: deadline.into(),
+            active: None,
+        })
     }
     fn now(&self) -> Instant {
         tokio::time::Instant::now().into()
@@ -853,7 +908,7 @@ where
         }
     });
     let mut http = hyper::server::conn::http1::Builder::new();
-    http.timer(ToriiTokioTimer)
+    http.timer(ToriiTokioTimer::default())
         .header_read_timeout(config.header_read_timeout)
         .max_headers(config.max_headers.get())
         .max_buf_size(max_header_bytes);
@@ -33069,6 +33124,35 @@ async fn handler_retail_recipient_route(
     alias_json_response(StatusCode::OK, &(response))
 }
 #[cfg(feature = "app_api")]
+fn can_read_private_fee_sponsor_program(
+    world: &impl WorldReadOnly,
+    caller: &AccountId,
+    program_id: &FeeSponsorProgramId,
+) -> Result<bool, Error> {
+    use iroha_data_model::nexus::FeeSponsorEnrollmentKey;
+
+    if world.accounts().get(caller).is_none() {
+        return Ok(false);
+    }
+    let key = FeeSponsorEnrollmentKey {
+        program_id: program_id.clone(),
+        beneficiary: caller.clone(),
+    };
+    if caller == &program_id.sponsor
+        || world
+            .fee_sponsor_enrollments()
+            .get(&key)
+            .is_some_and(|row| row.key == key)
+    {
+        return Ok(true);
+    }
+    let permission = torii_permission_target(&CanManageFeeSponsorProgram {
+        sponsor: program_id.sponsor.clone(),
+    })?;
+    Ok(torii_account_has_permission(world, caller, &permission))
+}
+
+#[cfg(feature = "app_api")]
 async fn handler_fee_sponsor_program_by_id(
     State(app): State<SharedAppState>,
     method: axum::http::Method,
@@ -33085,12 +33169,12 @@ async fn handler_fee_sponsor_program_by_id(
         "v1/fee-sponsor-programs/by-id",
     )
     .await?;
-    if !visibility.is_signed() {
+    let Some(caller) = visibility.caller() else {
         return Ok(torii_canonical_auth_required_response(
             "fee_sponsor_program_signature_required",
             "fee sponsor program lookup requires canonical request signing",
         ));
-    }
+    };
     let request: FeeSponsorProgramByIdRequest =
         norito::json::from_slice(body.as_ref()).map_err(|err| {
             Error::Query(iroha_data_model::ValidationFail::QueryFailed(
@@ -33123,7 +33207,31 @@ async fn handler_fee_sponsor_program_by_id(
         ));
     }
     let program = {
+        use iroha_data_model::block::consensus::SumeragiRootScope;
+
+        // Check access before revealing program existence or lifecycle. Read
+        // enrollment and the program from the same committed snapshot.
         let world = app.state.world_view();
+        match iroha_core::sumeragi::lanes::routing::read_routing_root_scope(&world) {
+            Ok(Some(SumeragiRootScope::Global)) => {}
+            Ok(Some(SumeragiRootScope::Dataspace { .. })) => {
+                if !can_read_private_fee_sponsor_program(&world, caller, &program_id)? {
+                    return Ok(torii_proxy_error_response(
+                        StatusCode::FORBIDDEN,
+                        "fee_sponsor_program_not_authorized",
+                        "private program reads require the sponsor, a sponsor manager or explicit beneficiary enrollment",
+                    ));
+                }
+            }
+            Ok(None) => {
+                return Ok(torii_proxy_error_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "fee_sponsor_program_scope_unavailable",
+                    "the executing root scope could not be verified",
+                ));
+            }
+            Err(_) => return Err(crate::app_auth::canonical_request_capacity_error()),
+        }
         world.fee_sponsor_programs().get(&program_id).cloned()
     };
     let Some(program) = program else {
@@ -33291,35 +33399,64 @@ fn fee_quote_remediation(code: FeeRejectionCode) -> &'static str {
         }
     }
 }
+/// The executing root determines which balances and remediation may be
+/// disclosed. A Global transaction may also route to a data space.
 #[cfg(feature = "app_api")]
-fn fee_quote_error_details(
+#[derive(Clone, Copy)]
+enum FeeQuoteAudience {
+    Standard,
+    PrivateAuthority,
+    PrivateBeneficiary { enabled: bool },
+}
+
+#[cfg(feature = "app_api")]
+fn fee_quote_rejection_response(
     code: FeeRejectionCode,
     payload: &TransactionPayload,
     observation_height: u64,
-) -> FeeErrorDetails {
+    audience: FeeQuoteAudience,
+) -> Response {
     let (program_id, program_revision) = payload
         .fee_payment
         .sponsor_program()
         .map_or((None, None), |(program_id, revision)| {
             (Some(program_id.to_string()), Some(revision))
         });
-    FeeErrorDetails {
+    let remediation = match (audience, code) {
+        (FeeQuoteAudience::PrivateAuthority, FeeRejectionCode::AuthorityPayerInsufficient) => {
+            "Fund the authority's local fee currency balance in this private data space and request a fresh quote"
+        }
+        (
+            FeeQuoteAudience::PrivateBeneficiary { enabled: false },
+            FeeRejectionCode::InvalidFeeIntent,
+        ) => {
+            "This private data space has no active sponsorship policy. Wait for activation or explicitly authorize a new authority-paid draft"
+        }
+        (
+            FeeQuoteAudience::PrivateBeneficiary { enabled: true },
+            FeeRejectionCode::InvalidFeeIntent,
+        ) => {
+            "Check that this private data space currently admits sponsorship and that the draft uses an eligible authority and the local fee currency"
+        }
+        (FeeQuoteAudience::PrivateBeneficiary { .. }, FeeRejectionCode::BeneficiaryNotEligible) => {
+            "Request explicit enrollment in this private data space's sponsor program. Route defaults do not grant eligibility"
+        }
+        _ => fee_quote_remediation(code),
+    };
+    let fee = FeeErrorDetails {
         code: code.as_str().to_owned(),
         retryable: fee_quote_rejection_retryable(code),
         program_id,
         program_revision,
         observation_height: Some(observation_height),
-        remediation: Some(fee_quote_remediation(code).to_owned()),
+        remediation: Some(remediation.to_owned()),
         ..FeeErrorDetails::default()
-    }
-}
-#[cfg(feature = "app_api")]
-fn fee_quote_rejection_response(
-    status: StatusCode,
-    code: FeeRejectionCode,
-    payload: &TransactionPayload,
-    observation_height: u64,
-) -> Response {
+    };
+    let status = if code == FeeRejectionCode::InvalidProgramConfiguration {
+        StatusCode::SERVICE_UNAVAILABLE
+    } else {
+        StatusCode::UNPROCESSABLE_ENTITY
+    };
     let envelope = ErrorEnvelope::new(
         "fee_quote_rejected",
         "Fee admission rejected the unsigned transaction payload.",
@@ -33327,7 +33464,7 @@ fn fee_quote_rejection_response(
     .with_details(ErrorDetails {
         layer: Some("torii".to_owned()),
         endpoint: Some("/v1/fees/quote".to_owned()),
-        fee: Some(fee_quote_error_details(code, payload, observation_height)),
+        fee: Some(fee),
         ..ErrorDetails::default()
     });
     (status, NoritoBody(envelope)).into_response()
@@ -33652,10 +33789,10 @@ async fn handler_fee_quote(
         || !request.authority_witness.binds(&request.payload.authority)
     {
         return Ok(fee_quote_rejection_response(
-            StatusCode::UNPROCESSABLE_ENTITY,
             FeeRejectionCode::InvalidFeeIntent,
             &request.payload,
             next_block_height,
+            FeeQuoteAudience::Standard,
         ));
     }
     if request.payload.fee_payment.validate().is_err()
@@ -33664,25 +33801,46 @@ async fn handler_fee_quote(
             .any(|key| request.payload.metadata.get(key).is_some())
     {
         return Ok(fee_quote_rejection_response(
-            StatusCode::UNPROCESSABLE_ENTITY,
             FeeRejectionCode::InvalidFeeIntent,
             &request.payload,
             next_block_height,
+            FeeQuoteAudience::Standard,
         ));
     }
     let route = match fee_quote_routing_decision(&app, &request.payload) {
         Ok(route) => route,
         Err(code) => {
             return Ok(fee_quote_rejection_response(
-                if code == FeeRejectionCode::InvalidProgramConfiguration {
-                    StatusCode::SERVICE_UNAVAILABLE
-                } else {
-                    StatusCode::UNPROCESSABLE_ENTITY
-                },
                 code,
                 &request.payload,
                 next_block_height,
+                FeeQuoteAudience::Standard,
             ));
+        }
+    };
+    // Use the same immutable scope and committed selection as the quote. An
+    // unreadable scope must never grant disclosure of Global vault balances.
+    let audience = {
+        use iroha_data_model::block::consensus::SumeragiRootScope;
+        match iroha_core::sumeragi::lanes::routing::read_routing_root_scope(quote_view.world()) {
+            Ok(Some(SumeragiRootScope::Global)) => FeeQuoteAudience::Standard,
+            Ok(Some(SumeragiRootScope::Dataspace { .. }))
+                if request.payload.fee_payment.sponsor_program().is_none() =>
+            {
+                FeeQuoteAudience::PrivateAuthority
+            }
+            Ok(Some(SumeragiRootScope::Dataspace { .. })) => FeeQuoteAudience::PrivateBeneficiary {
+                enabled: iroha_core::executor::private_sponsorship_enabled(quote_view.world()),
+            },
+            Ok(None) => {
+                return Ok(fee_quote_rejection_response(
+                    FeeRejectionCode::InvalidProgramConfiguration,
+                    &request.payload,
+                    next_block_height,
+                    FeeQuoteAudience::Standard,
+                ));
+            }
+            Err(_) => return Err(crate::app_auth::canonical_request_capacity_error()),
         }
     };
     let quote = {
@@ -33710,19 +33868,33 @@ async fn handler_fee_quote(
         Err(iroha_core::execution_attempt::ExecutionAttemptError::Rejected(err)) => {
             let code = err.code();
             return Ok(fee_quote_rejection_response(
-                if code == FeeRejectionCode::InvalidProgramConfiguration {
-                    StatusCode::SERVICE_UNAVAILABLE
-                } else {
-                    StatusCode::UNPROCESSABLE_ENTITY
-                },
                 code,
                 &request.payload,
                 next_block_height,
+                audience,
             ));
         }
     };
+    let response = fee_quote_response(
+        draft_quote,
+        FeeQuoteObservation {
+            ledger_time_ms,
+            next_block_height,
+            route_dataspace_id: route.dataspace_id,
+        },
+        audience,
+    )?;
+    alias_json_response(StatusCode::OK, &response)
+}
+
+#[cfg(feature = "app_api")]
+fn fee_quote_response(
+    draft_quote: iroha_core::executor::FeeAdmissionDraftQuote,
+    observation: FeeQuoteObservation,
+    audience: FeeQuoteAudience,
+) -> Result<FeeQuoteResponse, Error> {
     let quote = draft_quote.quote;
-    let components = quote
+    let components: Vec<_> = quote
         .charges
         .into_iter()
         .map(|charge| FeeQuoteComponent {
@@ -33731,33 +33903,36 @@ async fn handler_fee_quote(
             max_amount: charge.max_bound,
         })
         .collect();
-    let capacities = quote
-        .capacities
-        .into_iter()
-        .map(|(asset_definition_id, capacity)| FeeQuoteCapacity {
-            asset_definition_id,
-            vault_balance: capacity.vault_balance,
-            reserve_floor: capacity.reserve_floor,
-            block_remaining: capacity.block_remaining,
-            program_epoch_remaining: capacity.program_epoch_remaining,
-            beneficiary_epoch_remaining: capacity.beneficiary_epoch_remaining,
-        })
-        .collect();
-    let response = FeeQuoteResponse {
+    let capacities = match audience {
+        FeeQuoteAudience::PrivateBeneficiary { .. } => {
+            FeeQuoteCapacity::for_private_quote(&components).map_err(|reason| {
+                Error::Query(iroha_data_model::ValidationFail::InternalError(reason))
+            })?
+        }
+        FeeQuoteAudience::PrivateAuthority => Vec::new(),
+        FeeQuoteAudience::Standard => quote
+            .capacities
+            .into_iter()
+            .map(|(asset_definition_id, capacity)| FeeQuoteCapacity {
+                asset_definition_id,
+                vault_balance: capacity.vault_balance,
+                reserve_floor: capacity.reserve_floor,
+                block_remaining: capacity.block_remaining,
+                program_epoch_remaining: capacity.program_epoch_remaining,
+                beneficiary_epoch_remaining: capacity.beneficiary_epoch_remaining,
+            })
+            .collect(),
+    };
+    Ok(FeeQuoteResponse {
         intent: draft_quote.recommended_intent,
-        observation: FeeQuoteObservation {
-            ledger_time_ms,
-            next_block_height,
-            route_dataspace_id: route.dataspace_id,
-        },
+        observation,
         components,
         capacities,
         decision: FeeQuoteDecision::Accepted {
             debit_source: quote.debit_source,
             program_revision: quote.program_revision,
         },
-    };
-    alias_json_response(StatusCode::OK, &(response))
+    })
 }
 #[cfg(feature = "app_api")]
 /// Maximum decoded bank Core API response accepted for one fixed-field lookup.
@@ -34317,7 +34492,6 @@ async fn handler_ram_lfe_receipt_verify(
         &receipt,
         &program_policy,
         now_ms,
-        iroha_core::zk_guardrails::guardrails_from_config(&app.state.zk_snapshot()),
         app.state.chain_id_ref(),
         app.state.network_id_ref(),
     )

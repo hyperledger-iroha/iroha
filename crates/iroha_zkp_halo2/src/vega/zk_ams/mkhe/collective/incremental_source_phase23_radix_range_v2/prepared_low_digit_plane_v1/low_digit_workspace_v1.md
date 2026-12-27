@@ -23,7 +23,7 @@ provider/ledger control allocation, emitted chunks retained by consumers,
 MSM scratch, allocator metadata, stack/RSS and work units remain outside this
 slice. Delta and other earlier consumers still need their own coherent joins.
 No arithmetic or hardware execution path changes. Multiplicity generation,
-the 38-to-40 source migration, qPCS redesign, governed keys, composite admission
+native40 source correspondence, qPCS redesign, governed keys, composite admission
 and full resource/security qualification remain unfinished.
 
 The `low_digit_workspace_` test filter covers seven controls, including actual

@@ -545,28 +545,25 @@ Canonical instruction bridge
 AXT host flow
 - 0xB0 AXT_BEGIN — Args: `r10=&AxtDescriptor`. Resets any in-progress envelope and records its canonical binding. Gas: G_axt + bytes.
 - 0xB1 AXT_TOUCH — Args: `r10=&DataSpaceId`, `r11=&NoritoBytes(TouchManifest)` or `0`. Declares the manifest of keys touched for the data space within the current envelope. Gas: G_axt + bytes.
-- 0xB2 AXT_COMMIT — Args: none. Validates the declared data spaces, touches, and proofs for the active public envelope and clears host state on success. Remote spends are not accumulated through this syscall. Gas: G_axt + entries.
-- 0xB3 VERIFY_DS_PROOF — Args: `r10=&DataSpaceId`, `r11=&ProofBlob` (or `0` to clear). A zero proof pointer clears the recorded proof and cache entry. Iroha's production CoreHost rejects every non-zero standalone proof with `PermissionDenied` and an `AxtRejectReason::Proof` context until the proof is bound to an authoritative finalized source-state anchor; rejection does not record the proof or alter an existing verified-proof cache entry. Gas: G_verify + bytes.
-- 0xB5 AXT_STAGE_ANCHORED_SPEND — Args: `r10=&AxtAnchoredSpendV1`. CoreHost accepts only a canonical typed TLV whose public signed-spend fields and active descriptor binding are internally consistent, then stages that exact wire in the active envelope. Staging does not authenticate issuer authority, finality, source execution, transfer occurrence, or replay state. State admission rejects every nonempty spend before effects until those owners are connected. Standalone hosts reject the call. Gas: G_axt + bytes.
+- 0xB2 AXT_COMMIT — Validates the declared data spaces, touches, proofs and signed spends. It retains the original invocation and ordered records for State admission. Gas is G_axt plus entries.
+- 0xB3 VERIFY_DS_PROOF — `r10=&DataSpaceId`, `r11=&ProofBlob` or zero. Zero clears the recorded proof and cache entry. A nonzero pointer must match a signed spend staged by this invocation. The host checks the source against pinned State before cache lookup. It does not add a duplicate proof fragment or consume a spend. Gas is G_verify plus bytes.
+- 0xB5 AXT_STAGE_ANCHORED_SPEND — `r10=&AxtAnchoredSpendV1`. CoreHost stages the exact canonical wire after checking its public fields and descriptor binding. Hosts without State cannot authorize the spend. Gas is G_axt plus bytes.
 
-The final V1 remote-spend wire is `AxtAnchoredSpendV1` inside
-`AxtEnvelopeRecord.spends`. Core block and State admission also refuse every
-nonempty spend before mutation until a complete State-owned source anchor,
-successful execution receipt, exact transfer occurrence, and atomic
-nonce/budget/effect owner are connected. Syscall `0xB4` is unassigned in ABI
-V1; it returns `UnknownSyscall` before reading caller memory or charging gas.
-There is no reusable-handle remote-spend syscall in the release ABI. The B5
-typed producer stages a public signed-spend claim; authenticated State
-admission remains open.
+The V1 remote-spend wire in `AxtEnvelopeRecord.spends` carries the signed
+draft, issuer authorization and canonical `AxtSourceEvidenceV1`. The evidence
+contains the native certificate, the ordinary quantity opening and ordered
+effects, and the path for the successful transaction receipt. Only a keyed
+root with the governed source receipt service issues these receipts.
+State verifies the supplied quorum and availability against the executed
+schedule, ordered inputs, native result and exact successful transfer.
+Syscall `0xB4` is unassigned in ABI V1 and returns `UnknownSyscall`.
 
-The completed anchored-spend admission relation must check handle eras and
-sub-nonces against a permanent consensus-persisted authorization
-generation and counter for each data space. Zero is the inactive sentinel and an active generation
-is at least one. Policy-identity transitions atomically advance
-both dimensions, with the generation also bounded below by the new manifest's
-derived activation era, and neither dimension resets on rotation, reassignment,
-removal, or restart. The retained World budget and replay tables are not
-currently consumed by remote-spend admission because that path remains closed.
+After queued instructions, State checks the deployed entrypoint, active
+issuer, signed proof and intent, expiry, handle era and next counter.
+Publication binds the permanent issuer nonce and physical source transfer
+to the same use. It advances the counter and family budget together with
+the invocation's local effects. Replay checks the sealed result without
+charging the family or transferring the source funds again.
 
 AXT FastPQ proofs authenticate the exact manifest root, optional DA commitment,
 optional committed amount, and optional expiry in metadata inserted before the
@@ -578,29 +575,16 @@ or with the retired single-field metadata projection must be regenerated.
 `AssetHandle` and `RemoteSpendIntent.op` both carry the exact
 `AssetDefinitionId`; the handle field is part of the mandatory issuer-signature
 payload, and V1 accepts only the canonical `transfer` operation. Every handle
-use in the completed admission path must consume one proof-bound claim containing that handle's replay
-identity—including its exact asset-definition incarnation—asset, canonical
-accounts, and effective amount, matched one-for-one to a concrete FASTPQ
-transfer transcript. This is a proof-binding requirement, not a currently
-accepted host call. A historical claim cannot authorize a handle for a later
-registration of the same asset identifier. The `authorization` and
-`compliance` labels select an
-opaque-effect profile and do not themselves prove authority; such proofs cannot
-authorize a remote spend. A reusable handle and intent do not become an
-`AxtAnchoredSpendV1` through a VM syscall, and block admission rejects a
-nonempty signed-spend set independently of these earlier checks.
+use consumes one proof-bound claim containing the handle replay identity,
+asset incarnation, canonical accounts and exact effective amount. Claims
+match the concrete transfer transcript one for one. A historical claim
+cannot authorize a later registration of the same asset identifier.
+The opaque `authorization` and `compliance` labels grant no spending rights.
 
-`VERIFY_DS_PROOF` is not a standalone authorization primitive. FASTPQ's current
-one-field commitment has only a roughly 32-bit collision-binding ceiling, and
-the verifier reconstructs the complete caller-carried witness rather than
-authenticating a finalized remote state. Production CoreHost admission therefore
-fails closed for a non-zero standalone proof. Proofs may still enter the
-signed `AxtAnchoredSpendV1` shape only after issuer authorization binds the
-intent, proof, amount, receipt, occurrence, anchor and nonce. That signed
-shape is still only a claim until State authenticates the finalized source
-execution and exact transfer. Native lane
-relay and fee-vault admissions use separate finalized/current-state anchors and
-do not derive authority from standalone `VERIFY_DS_PROOF` success.
+A proof alone cannot authorize a payment. `VERIFY_DS_PROOF` verifies the
+inline evidence for a staged spend. State independently rechecks source
+finality and current issuer authorization at application. Native AMX relay
+and fee-vault admission use their own authenticated state.
 
 Contract-controlled asset locks
 

@@ -6,9 +6,14 @@ dyld_info, and one directory with the evidence of a build of the current checkou
 
     DIR/{accel,portable}/canonical_resource_probe   the finished worker
     DIR/{accel,portable}/build-record.json          its build, source.sha256 and features.json
+    DIR/{accel,portable}/canonical_resource_fixtures the retained fixture generators
+    DIR/fixtures/, fixtures.json, mining.json       shared paired inputs and generation receipts
+    DIR/mine-CASE.*                                commands, exits and raw generator output
     DIR/{rustc,cargo,tree-MODE,build-MODE}.*        raw command.json, stdout, stderr and exit
     DIR/{accel,portable}/campaign/                  check_parliament_ballot_canonical_resources.py
     DIR/{accel,portable}/sites.json                 parliament_ballot_site_counts.py
+    DIR/timing/build.json and raw release binaries  measure_parliament_ballot_cold.py --stage build
+    DIR/{accel,portable}/registration/              parliament_ballot_registration_sites.py
     DIR/{accel,portable}/refusals/                  parliament_ballot_worker_refusals.py
     DIR/{accel,portable}/shapes.json                parliament_ballot_worker_shapes.py
     DIR/site_counter.dylib                          the library that counted
@@ -38,6 +43,7 @@ if __package__:
                    parliament_ballot_site_counts as counts,
                    parliament_ballot_verifier_schedule as schedule,
                    parliament_ballot_worker_allocations as allocations,
+                   parliament_ballot_worker_fixtures as mining,
                    parliament_ballot_worker_image as worker_image,
                    parliament_ballot_worker_refusals as refusals,
                    parliament_ballot_worker_shapes as worker_shapes)
@@ -48,12 +54,13 @@ else:
     import parliament_ballot_site_counts as counts
     import parliament_ballot_verifier_schedule as schedule
     import parliament_ballot_worker_allocations as allocations
+    import parliament_ballot_worker_fixtures as mining
     import parliament_ballot_worker_image as worker_image
     import parliament_ballot_worker_refusals as refusals
     import parliament_ballot_worker_shapes as worker_shapes
 
 ROOT = Path(__file__).resolve().parents[1]
-MODES = ("accel", "portable")
+MODES = mining.MODES
 FIXTURES = {name: int(name[1:].partition("-")[0]) for name in cold.FULL}
 WORKER = "crates/iroha_parliament_ballot/examples/canonical_resource_probe"
 BUILD = ("cargo build --jobs 1 --locked --release -p iroha_parliament_ballot "
@@ -195,7 +202,8 @@ def replay_case(case_root: Path, case: probe.Case, manifest: dict, worker: Path)
 class Mode:
     """The evidence of one build mode. Nothing is cached outside this object."""
 
-    def __init__(self, root: Path, mode: str):
+    def __init__(self, root: Path, mode: str, repo: Path = ROOT):
+        self.repo = repo
         self.name, self.directory = mode, root.resolve() / mode
         self.worker = (self.directory / "canonical_resource_probe").read_bytes()
 
@@ -225,6 +233,20 @@ class Mode:
                     if row["fixture"] == "s3-valid" and row["case"].name == "original")
         return worker_shapes.check(self.json("shapes.json"), self.image.sha256, base.context, base.envelope)
 
+    def checked_pairs(self) -> dict:
+        """Bind both campaigns to the one generator and its original six public outputs."""
+        root = self.directory.parent
+        originals = {}
+        for mode in MODES:
+            path = root / mode / "build-record.json"
+            raw = path.read_bytes()
+            originals[path] = probe.digest(raw)
+            record = probe.strict_json(raw.decode())
+            require(record["mode"] == mode, "mining receipt names the wrong build")
+            if mode == "accel":
+                originals[path.parent / mining.GENERATOR] = record["generator_sha256"]
+        return mining.fixture_inputs(root, self.repo, originals, build_environment)
+
     @cached_property
     def campaign(self) -> list[dict]:
         """Check every retained case again from its raw evidence."""
@@ -242,7 +264,7 @@ class Mode:
                 and summary["build_mode_label"] == self.name and summary["worker_unchanged"] is True
                 and summary["complete_required_fixture_set"] is True and summary["profile_qualified"] is False,
                 f"{self.name}: incomplete or inconsistent campaign summary")
-        fixtures = cold.load_fixtures([self.directory.parent / "fixtures" / name for name in FIXTURES], {})
+        fixtures = self.checked_pairs()
         rows = []
         for name, seats in FIXTURES.items():
             folder = root / name
@@ -293,7 +315,7 @@ class Evidence:
     def __init__(self, root: Path | None, repo: Path):
         require(root is not None, "no worker executables were supplied (--workers DIR)")
         self.root, self.repo = Path(root).resolve(), repo.resolve()
-        self.modes = [Mode(self.root, mode) for mode in MODES]
+        self.modes = [Mode(self.root, mode, self.repo) for mode in MODES]
 
     @cached_property
     def permutations(self) -> dict[int, dict[str, int]]:
@@ -562,12 +584,27 @@ def checked_counter(root: Path, repo: Path) -> str:
     return library
 
 
-def fixture_permutations(case: probe.Case, seats: int, upper: dict[str, int]) -> dict[str, int]:
+def fixture_permutations(case: probe.Case, seats: int, upper: dict[str, int],
+                         *, original: probe.Case | None = None) -> dict[str, int]:
     """Specialize the maximum-policy schedule to the counted call's actual frame lengths."""
     stage = case.stage
     if stage is None:
         require(case.name == "empty_arena", "no exact kernel schedule for a partial allocation failure")
         return upper
+    if stage == "context_check":
+        # derive_checked stops at the list digest. The wider context_check
+        # ceiling also pays for the policy and scope. No other failure at
+        # this stage has been given an exact schedule.
+        require(original is not None and case.name == "bad_list_digest"
+                and case in refusals.semantic_cases(original), "unrecognized list digest refusal")
+        require(worker_shapes.Context.read(original.context).shape[0] == seats,
+                "counted context has another roster size")
+        frames, _, _ = schedule._canonical("vote", seats)
+        require([f["tag"] for f in frames[4:7]] == ["PARL/LIST/v1", "PARL/POLICY/v1", "PARL/SCOPE/v1"],
+                "list refusal hash order changed")
+        skipped = sum(model.sponge_permutations(frame["frame_bytes"], 64, 72) for frame in frames[5:7])
+        require(0 < skipped < upper[stage], "inconsistent list refusal schedule")
+        return {**upper, stage: upper[stage] - skipped}
     if upper[stage] == 0:
         return upper
     # The primary campaign has a complete context by this point. In
@@ -616,7 +653,16 @@ def kernel_counts(evidence: Evidence) -> dict:
                 f"{mode.name}: counted sites differ from the executable")
         rows = {(row["fixture"], row["case"]): row for row in data["cases"]}
         expected = {(row["fixture"], row["case"].name): row for row in mode.campaign}
-        require(rows.keys() == expected.keys() and len(rows) == len(data["cases"]), f"{mode.name}: cases are missing")
+        require(expected.keys() <= rows.keys() and len(rows) == len(data["cases"]),
+                f"{mode.name}: cases are missing or duplicated")
+        for primary in mode.campaign:
+            original = primary["case"]
+            if original.code == 0:
+                for child in refusals.semantic_cases(original):
+                    key = (primary["fixture"], child.name)
+                    require(key not in expected, "duplicate semantic control")
+                    expected[key] = {"case": child, "seats": primary["seats"], "original": original}
+        require(rows.keys() == expected.keys(), f"{mode.name}: semantic controls missing or extra cases")
         seen = {}
         for key, row in rows.items():
             case = expected[key]["case"]
@@ -629,17 +675,30 @@ def kernel_counts(evidence: Evidence) -> dict:
             require(all(address == f"{int(address, 16):#x}" for address in row["counts"]), "noncanonical site address")
             measured = counts.totals(mode.sites, counts.verify_pages(row, mode.sites, case, data))
             seats = expected[key]["seats"]
-            wanted = counts.required(case, fixture_permutations(case, seats, evidence.permutations[seats]))
+            permutations = fixture_permutations(case, seats, evidence.permutations[seats],
+                                                original=expected[key].get("original"))
+            wanted = counts.required(case, permutations)
             try:
                 seen["/".join(key)] = counts.compare(mode.name, measured, wanted)
             except ValueError as error:
                 raise ValueError(f"{mode.name}: {'/'.join(key)}: {error}") from error
         facts[mode.name] = seen
-    # The canonical executable accepts vote envelopes only. Scalar product
-    # counts in portable reports are supplied by the source schedule. Zero
-    # PMULL instructions is consistent with any number of scalar operations.
-    raise Unproven("Only vote sites were measured. Compiled registration and portable scalar work "
-                   "lack independent correspondence evidence.", facts)
+    # The canonical executable accepts vote envelopes only. The standalone
+    # worker runs the same registration backend with TEST_RECORD framing.
+    if __package__:
+        from . import parliament_ballot_registration_sites as registration
+    else:
+        import parliament_ballot_registration_sites as registration
+    if not all((evidence.root / mode / "registration/SHA256SUMS").is_file() for mode in MODES):
+        raise Unproven("Compiled registration and portable scalar work lack correspondence evidence.", facts)
+    require(evidence.repo == ROOT, "registration sources must match this checkout")
+    facts["registration_test_record"] = {
+        mode: registration.campaign(evidence.root, mode) for mode in MODES
+    }
+    # Zero PMULL instructions is consistent with any amount of scalar work.
+    # TEST_RECORD does not establish the canonical transaction adapter either.
+    raise Unproven("Portable scalar work and canonical registration framing still require "
+                   "independent compiled evidence.", facts)
 
 
 def kernel_maximum(evidence: Evidence) -> dict:

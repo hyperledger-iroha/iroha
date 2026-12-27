@@ -13,33 +13,33 @@ default = []
 dev-tools = []
 da-ipa = ["manifest", "dep:eyre", "dep:iroha_zkp_halo2"]
 manifest = [
-    "dep:iroha_model_base",
-    "dep:iroha_primitives",
-    "dep:sorafs_manifest",
-    "dep:iroha_data_model",
-    "dep:iroha_crypto",
-    "dep:ed25519-dalek",
-    "dep:httpdate",
-    "dep:url",
-    "dep:zstd",
-    "dep:toml",
+  "dep:iroha_model_base",
+  "dep:iroha_primitives",
+  "dep:sorafs_manifest",
+  "dep:iroha_data_model",
+  "dep:iroha_crypto",
+  "dep:ed25519-dalek",
+  "dep:httpdate",
+  "dep:url",
+  "dep:zstd",
+  "dep:toml",
 ]
 da_harness = [
-    "manifest",
-    "dep:iroha_model_base",
-    "dep:eyre",
-    "dep:clap",
-    "dep:iroha_crypto",
+  "manifest",
+  "dep:iroha_model_base",
+  "dep:eyre",
+  "dep:clap",
+  "dep:iroha_crypto",
 ]
 cli = [
-    "dep:iroha_model_base",
-    "manifest",
-    "sorafs_manifest/pqc",
-    "dep:ed25519-dalek",
-    "dep:iroha_crypto",
-    "dep:iroha_data_model",
-    "dep:eyre",
-    "dep:clap",
+  "dep:iroha_model_base",
+  "manifest",
+  "sorafs_manifest/pqc",
+  "dep:ed25519-dalek",
+  "dep:iroha_crypto",
+  "dep:iroha_data_model",
+  "dep:eyre",
+  "dep:clap",
 ]
 fetch_cli = ["cli"]
 [dependencies]
@@ -51,16 +51,28 @@ iroha_service_model = { workspace = true }
 sorafs_chunker = { path = "../sorafs_chunker" }
 blake3 = "1.8.2"
 thiserror = "2.0.17"
-norito = { workspace = true, default-features = false, features = ["base-codec"] }
-futures = { version = "0.3.31", default-features = false, features = ["std", "executor"] }
+norito = { workspace = true, default-features = false, features = [
+  "base-codec",
+] }
+futures = { version = "0.3.31", default-features = false, features = [
+  "std",
+  "executor",
+] }
 futures-timer = "3.0.4"
 tokio = { workspace = true, features = ["time", "rt", "macros"] }
 tempfile = "3.23.0"
-ed25519-dalek = { version = "3.0.0", optional = true, default-features = false, features = [] }
+ed25519-dalek = { version = "3.0.0", optional = true, default-features = false, features = [
+] }
 sorafs_manifest = { path = "../sorafs_manifest", default-features = false, optional = true }
-iroha_crypto = { workspace = true, optional = true, default-features = false, features = ["application"] }
-iroha_data_model = { workspace = true, optional = true, default-features = false, features = ["application-model"] }
-iroha_primitives = { workspace = true, optional = true, features = ["simd-accel"] }
+iroha_crypto = { workspace = true, optional = true, default-features = false, features = [
+  "application",
+] }
+iroha_data_model = { workspace = true, optional = true, default-features = false, features = [
+  "application-model",
+] }
+iroha_primitives = { workspace = true, optional = true, features = [
+  "simd-accel",
+] }
 eyre = { workspace = true, optional = true }
 clap = { workspace = true, features = ["derive"], optional = true }
 hex = "0.4.3"
@@ -77,11 +89,22 @@ toml = { workspace = true, optional = true }
 rustix = { version = "1.1.4", features = ["fs"] }
 
 [dev-dependencies]
-rcgen = { version = "0.14.5", default-features = false, features = ["crypto", "ring"] }
+rcgen = { version = "0.14.5", default-features = false, features = [
+  "crypto",
+  "ring",
+] }
 tokio-rustls = { workspace = true }
 iroha_model_base = { workspace = true }
 assert_cmd = "2.1.1"
-tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "time", "test-util", "net", "io-util"] }
+tokio = { workspace = true, features = [
+  "macros",
+  "rt",
+  "rt-multi-thread",
+  "time",
+  "test-util",
+  "net",
+  "io-util",
+] }
 sorafs_orchestrator = { workspace = true }
 
 [[bin]]

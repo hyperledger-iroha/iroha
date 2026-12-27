@@ -26,13 +26,20 @@ path = "tests/taira_consensus_contracts.rs"
 [dependencies]
 iroha_allocation = { workspace = true }
 iroha_model_base = { workspace = true }
-norito = { workspace = true, default-features = false, features = ["node-codec"] }
+norito = { workspace = true, default-features = false, features = [
+  "node-codec",
+] }
 iroha.workspace = true
 
 iroha_executor_data_model.workspace = true
-iroha_crypto = { workspace = true, features = ["consensus"], default-features = false }
+iroha_crypto = { workspace = true, features = [
+  "consensus",
+], default-features = false }
 iroha_config.workspace = true
-iroha_data_model = { workspace = true, features = ["application-model", "transparent_api"], default-features = false }
+iroha_data_model = { workspace = true, features = [
+  "application-model",
+  "transparent_api",
+], default-features = false }
 iroha_primitives.workspace = true
 iroha_genesis.workspace = true
 iroha_fs.workspace = true
@@ -47,7 +54,16 @@ url.workspace = true
 color-eyre.workspace = true
 rand.workspace = true
 tempfile.workspace = true
-tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "process", "sync", "io-util", "net", "signal"] }
+tokio = { workspace = true, features = [
+  "rt",
+  "rt-multi-thread",
+  "macros",
+  "process",
+  "sync",
+  "io-util",
+  "net",
+  "signal",
+] }
 futures = { workspace = true, features = ["std", "async-await"] }
 toml = { workspace = true }
 nix = { version = "0.31.3", features = ["signal", "resource", "fs", "user"] }
@@ -56,15 +72,28 @@ tracing-subscriber = { workspace = true }
 zeroize.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_SystemInformation", "Win32_System_Threading"] }
+windows-sys = { version = "0.61.2", features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_Storage_FileSystem",
+  "Win32_System_SystemInformation",
+  "Win32_System_Threading",
+] }
 
 [dev-dependencies]
-rcgen = { version = "0.14.5", default-features = false, features = ["crypto", "ring"] }
+rcgen = { version = "0.14.5", default-features = false, features = [
+  "crypto",
+  "ring",
+] }
 time.workspace = true
 base64 = { workspace = true, features = ["alloc"] }
 iroha_sumeragi = { workspace = true }
-iroha_core = { workspace = true, default-features = false, features = ["iroha-core-tests"] }
-irohad_lib = { path = "../irohad", default-features = false, features = ["daemon"] }
+iroha_core = { workspace = true, default-features = false, features = [
+  "iroha-core-tests",
+] }
+irohad_lib = { path = "../irohad", default-features = false, features = [
+  "daemon",
+] }
 
 [lints.clippy]
 # Reported by the Rust 1.99.1 clippy at the toolchain bump. TODO: fix the

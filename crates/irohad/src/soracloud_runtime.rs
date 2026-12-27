@@ -16816,7 +16816,7 @@ fn reclaim_inrou_qemu_file_if_present(
         .wrap_err("release the reclaimed Inrou QEMU disk write lease")
 }
 /// procfs reports a process that exits during a scan as a missing entry or as `ESRCH`.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", all(test, unix)))]
 fn process_has_exited(error: &io::Error) -> bool {
     error.kind() == io::ErrorKind::NotFound
         || error.raw_os_error() == Some(rustix::io::Errno::SRCH.raw_os_error())

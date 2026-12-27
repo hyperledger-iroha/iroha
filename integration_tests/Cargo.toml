@@ -100,8 +100,8 @@ js_host_parity = []
 # Opt-in STARK and ZK-ACE network suites. Every daemon verifies STARK proofs;
 # this selects only the suites' prover and conformance-fixture dependencies.
 stark-network-tests = [
-    "iroha_data_model/privacy-exact12-conformance",
-    "dep:zk_ace_prover",
+  "iroha_data_model/privacy-exact12-conformance",
+  "dep:zk_ace_prover",
 ]
 # Non-shipping native exact-12 fixture builders used only by explicit
 # four-peer privacy release gates.
@@ -109,11 +109,13 @@ privacy-release-evidence = ["iroha_core/privacy-release-evidence"]
 # Explicit, ignored release harness for real-process atomic private settlement.
 # The feature owns no fixture/proof bypass; it only keeps the multi-hour native
 # proof and sixteen-node topology out of ordinary integration-test binaries.
-atomic-private-settlement-release = ["iroha/test-network-private-settlement-evidence"]
+atomic-private-settlement-release = [
+  "iroha/test-network-private-settlement-evidence",
+]
 # Explicit ignored N=3 smoke over the canonical CPU/ARM SHA3 privacy prover.
 atomic-private-settlement-smoke = [
-    "atomic-private-settlement-release",
-    "iroha_torii/test-fixtures",
+  "atomic-private-settlement-release",
+  "iroha_torii/test-fixtures",
 ]
 # Non-shipping exact-seat threshold-share providers for the dedicated modern
 # Parliament four-validator corridor. The test target is absent unless this
@@ -125,21 +127,39 @@ iroha_fs = { workspace = true }
 iroha_allocation = { workspace = true }
 iroha_core_privacy = { workspace = true, default-features = false }
 iroha_model_base = { workspace = true }
-tokio = { workspace = true, features = ["fs", "io-util", "net", "process", "rt-multi-thread", "time", "test-util"] }
+tokio = { workspace = true, features = [
+  "fs",
+  "io-util",
+  "net",
+  "process",
+  "rt-multi-thread",
+  "time",
+  "test-util",
+] }
 eyre = { workspace = true }
 iroha_test_network = { workspace = true }
-iroha_data_model = { workspace = true, features = ["application-model", "http", "transparent_api"], default-features = false }
-iroha_crypto = { workspace = true, default-features = false, features = ["node-crypto"] }
+iroha_data_model = { workspace = true, features = [
+  "application-model",
+  "http",
+  "transparent_api",
+], default-features = false }
+iroha_crypto = { workspace = true, default-features = false, features = [
+  "node-crypto",
+] }
 iroha_torii_shared = { workspace = true }
 iroha_version = { workspace = true }
-norito = { workspace = true, default-features = false, features = ["node-codec"] }
+norito = { workspace = true, default-features = false, features = [
+  "node-codec",
+] }
 reqwest = { workspace = true, features = ["json", "rustls"] }
 sorafs_car = { workspace = true, features = ["manifest"] }
 sorafs_manifest = { workspace = true }
 blake3 = { workspace = true }
 hex = { workspace = true }
 rand = { workspace = true }
-rand_chacha = { version = "0.10.0", default-features = false, features = ["std"] }
+rand_chacha = { version = "0.10.0", default-features = false, features = [
+  "std",
+] }
 iroha = { workspace = true }
 zk_ace_prover = { path = "../crates/zk_ace_prover", optional = true }
 
@@ -152,7 +172,10 @@ kotodama_lang = { workspace = true }
 # Test-only executor and WebSocket features stay on the edges below.
 irohad_lib = { path = "../crates/irohad" }
 zeroize = { workspace = true }
-iroha_torii = { workspace = true, default-features = false, features = ["node-api", "ws_integration_tests"] }
+iroha_torii = { workspace = true, default-features = false, features = [
+  "node-api",
+  "ws_integration_tests",
+] }
 iroha_service_model = { workspace = true }
 iroha_logger = { workspace = true }
 iroha_config = { workspace = true }
@@ -168,16 +191,24 @@ toml = { workspace = true }
 futures-util = "0.3.31"
 iroha_test_samples = { workspace = true }
 iroha_genesis = { workspace = true }
-iroha_core = { workspace = true, features = ["node", "iroha-core-tests"], default-features = false }
+iroha_core = { workspace = true, features = [
+  "node",
+  "iroha-core-tests",
+], default-features = false }
 iroha_core_timed_ovn = { workspace = true }
-iroha_core_zk = { workspace = true, default-features = false, features = ["test-utils"] }
+iroha_core_zk = { workspace = true, default-features = false, features = [
+  "test-utils",
+] }
 iroha_sumeragi = { workspace = true }
 iroha_sccp = { workspace = true }
 iroha_p2p = { workspace = true }
 iroha_futures = { workspace = true }
 tracing = { workspace = true }
 sha2 = "0.11.1"
-p256 = { version = "0.14.0", default-features = false, features = ["std", "ecdsa"] }
+p256 = { version = "0.14.0", default-features = false, features = [
+  "std",
+  "ecdsa",
+] }
 
 mint_rose_trigger_data_model = { path = "../data_model/samples/mint_rose_trigger_data_model" }
 executor_custom_data_model = { path = "../data_model/samples/executor_custom_data_model" }

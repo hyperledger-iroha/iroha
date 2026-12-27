@@ -183,6 +183,18 @@ def test_out_of_range_lengths_and_cap_refusals(monkeypatch):
         M.registration()
 
 
+def test_changed_registration_byte_charge_invalidates_the_review(monkeypatch):
+    gas = ROOT / "crates/iroha_core/src/gas.rs"
+    original = Path.read_bytes
+    before = original(gas)
+    rate = b"const PER_BYTE_PARLIAMENT: u64 = 5;"
+    assert before.count(rate) == 1
+    changed = before.replace(rate, b"const PER_BYTE_PARLIAMENT: u64 = 6;")
+    monkeypatch.setattr(Path, "read_bytes", lambda path: changed if path == gas else original(path))
+    with pytest.raises(ValueError, match="registration or seal sources changed"):
+        M.report(ROOT)
+
+
 def test_report_is_diagnostic_and_rejects_source_drift(monkeypatch, tmp_path):
     report = M.report(ROOT)
     assert report["profile_qualified"] is False
@@ -194,6 +206,8 @@ def test_report_is_diagnostic_and_rejects_source_drift(monkeypatch, tmp_path):
         M.report(tmp_path)
     original = Path.read_bytes
     for relative in (M.BALLOT + "registration_input.rs", M.MODEL + "isi/mod.rs",
+                     M.MODEL + "account/witness.rs", M.MODEL + "parameter/parliament_lifecycle.rs",
+                     "crates/iroha_primitives/src/numeric.rs",
                      M.MODEL + "isi/registry/wire_ids.rs", "crates/iroha_core/src/tx.rs",
                      "crates/norito/src/core/byte_sequence.rs", "crates/norito/src/core/encoder.rs",
                      "crates/norito_derive/src/binary_decode.rs", "crates/norito/src/core/encode_frames.rs",

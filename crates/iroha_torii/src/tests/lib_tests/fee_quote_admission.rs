@@ -551,3 +551,185 @@ async fn fee_quote_admission_grows_an_insufficient_owner_before_consuming_multis
         .expect_err("growth must not bypass replay protection");
     assert_fee_quote_permission_refusal(replay, "request nonce already used");
 }
+
+#[test]
+fn private_sponsor_quotes_disclose_one_decision_and_preserve_global_snapshots() {
+    use iroha_core::executor::{
+        FeeAdmissionDraftQuote, FeeAdmissionQuote, FeeChargeBound, FeeSponsorCapacity,
+    };
+    use iroha_data_model::{
+        nexus::FeeDebitSource,
+        transaction::{FeeChargeKind, FeeChargeLimit, FeePaymentIntent},
+    };
+    let program = FeeSponsorProgramId::new(ALICE_ID.clone(), "bank".parse().unwrap());
+    let asset = AssetDefinitionId::derive_from_components(
+        DomainId::try_new("fees", "bank").unwrap(),
+        "local".parse().unwrap(),
+    );
+    let amount = Quantity::from(5_u32);
+    let observation = FeeQuoteObservation {
+        ledger_time_ms: 1_000,
+        next_block_height: 10,
+        route_dataspace_id: DataSpaceId::new(u64::MAX - 1),
+    };
+    let draft = FeeAdmissionDraftQuote {
+        recommended_intent: FeePaymentIntent::sponsor(
+            program.clone(),
+            7,
+            vec![FeeChargeLimit::new(
+                FeeChargeKind::Nexus,
+                asset.clone(),
+                amount.clone(),
+            )],
+            None,
+        ),
+        quote: FeeAdmissionQuote {
+            charges: vec![FeeChargeBound {
+                kind: FeeChargeKind::Nexus,
+                asset_definition_id: asset.clone(),
+                max_bound: amount.clone(),
+            }],
+            debit_source: FeeDebitSource::SponsorProgram(program),
+            program_revision: Some(7),
+            relay_leases: BTreeMap::new(),
+            capacities: BTreeMap::from([(
+                asset.clone(),
+                FeeSponsorCapacity {
+                    vault_balance: Quantity::from(10_000_u32),
+                    reserve_floor: Quantity::from(300_u32),
+                    block_remaining: Quantity::from(111_u32),
+                    program_epoch_remaining: Quantity::from(222_u32),
+                    beneficiary_epoch_remaining: Quantity::from(99_u32),
+                },
+            )]),
+            authority_balances: BTreeMap::new(),
+            authority_charge_assets: BTreeMap::new(),
+        },
+    };
+    let global =
+        fee_quote_response(draft.clone(), observation, FeeQuoteAudience::Standard).unwrap();
+    assert_eq!(
+        global.capacities[0].vault_balance,
+        Quantity::from(10_000_u32)
+    );
+    assert_eq!(global.capacities[0].reserve_floor, Quantity::from(300_u32));
+    assert_eq!(
+        global.capacities[0].block_remaining,
+        Quantity::from(111_u32)
+    );
+    assert_eq!(
+        global.capacities[0].program_epoch_remaining,
+        Quantity::from(222_u32)
+    );
+    assert_eq!(
+        global.capacities[0].beneficiary_epoch_remaining,
+        Quantity::from(99_u32)
+    );
+    let mut authority = draft.clone();
+    authority.recommended_intent =
+        FeePaymentIntent::authority(authority.recommended_intent.charge_limits().to_vec(), None);
+    authority.quote.debit_source = FeeDebitSource::Account(ALICE_ID.clone());
+    authority.quote.program_revision = None;
+    let authority =
+        fee_quote_response(authority, observation, FeeQuoteAudience::PrivateAuthority).unwrap();
+    assert!(authority.capacities.is_empty());
+    authority.validate_for_authority(&ALICE_ID).unwrap();
+    let private = fee_quote_response(
+        draft,
+        observation,
+        FeeQuoteAudience::PrivateBeneficiary { enabled: true },
+    )
+    .unwrap();
+    assert_eq!(private.intent, global.intent);
+    assert_eq!(private.decision, global.decision);
+    assert_eq!(private.observation, global.observation);
+    assert_eq!(private.components, global.components);
+    assert_eq!(
+        private.capacities,
+        vec![FeeQuoteCapacity {
+            asset_definition_id: asset,
+            vault_balance: amount.clone(),
+            reserve_floor: Quantity::zero(),
+            block_remaining: amount.clone(),
+            program_epoch_remaining: amount.clone(),
+            beneficiary_epoch_remaining: amount,
+        }]
+    );
+    let encoded = norito::json::to_vec(&private).unwrap();
+    let decoded: FeeQuoteResponse = norito::json::from_slice(&encoded).unwrap();
+    assert_eq!(private, decoded);
+    decoded.validate_for_authority(&ALICE_ID).unwrap();
+}
+
+#[tokio::test]
+async fn private_sponsor_rejections_guide_explicit_enrollment_and_never_switch_payers() {
+    use iroha_data_model::transaction::FeePaymentIntent;
+    let program = FeeSponsorProgramId::new(ALICE_ID.clone(), "bank".parse().unwrap());
+    let app = mk_app_state_for_tests();
+    let payload = TransactionBuilder::new(
+        *app.state.network_id_ref(),
+        ALICE_ID.clone(),
+        FeePaymentIntent::sponsor(program.clone(), 7, vec![], None),
+    )
+    .payload()
+    .clone();
+    for (enabled, code, expected) in [
+        (
+            false,
+            FeeRejectionCode::InvalidFeeIntent,
+            "no active sponsorship policy",
+        ),
+        (
+            true,
+            FeeRejectionCode::InvalidFeeIntent,
+            "local fee currency",
+        ),
+        (
+            true,
+            FeeRejectionCode::BeneficiaryNotEligible,
+            "explicit enrollment",
+        ),
+    ] {
+        let response = fee_quote_rejection_response(
+            code,
+            &payload,
+            19,
+            FeeQuoteAudience::PrivateBeneficiary { enabled },
+        );
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let envelope: ErrorEnvelope = norito::decode_from_bytes(&body).unwrap();
+        let fee = envelope.details.unwrap().fee.unwrap();
+        assert_eq!(fee.code, code.as_str());
+        assert!(!fee.retryable);
+        assert_eq!(fee.program_id, Some(program.to_string()));
+        assert_eq!(fee.program_revision, Some(7));
+        assert_eq!(fee.observation_height, Some(19));
+        assert!(fee.remediation.unwrap().contains(expected));
+        assert!(fee.available.is_none());
+    }
+    let mut authority = payload;
+    authority.fee_payment = FeePaymentIntent::authority(vec![], None);
+    for (audience, expected) in [
+        (FeeQuoteAudience::PrivateAuthority, "local fee currency"),
+        (FeeQuoteAudience::Standard, "select an eligible sponsor"),
+    ] {
+        let response = fee_quote_rejection_response(
+            FeeRejectionCode::AuthorityPayerInsufficient,
+            &authority,
+            19,
+            audience,
+        );
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let envelope: ErrorEnvelope = norito::decode_from_bytes(&body).unwrap();
+        let fee = envelope.details.unwrap().fee.unwrap();
+        assert!(fee.retryable);
+        assert_eq!(fee.program_id, None);
+        assert!(fee.remediation.unwrap().contains(expected));
+    }
+}

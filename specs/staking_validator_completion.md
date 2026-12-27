@@ -770,18 +770,28 @@ ledger needs no process while it waits, because an idle chain creates no block.
 each earlier one. `verify` runs the evidence verifier with all four staking
 requirements and the pool and wrapper artifacts.
 
-A session trusts no local progress file. It replays the certified blocks from
-genesis and derives the next step from them, so an interrupted session repeats
-nothing that was applied. Ballot secrets live only in memory. A session that
-stops during a ballot lets that attempt end under the protocol's own rules, and
-the next one starts a new attempt.
+The ledger refuses to start over when foundation, status or contract files
+survive a missing network directory. A new process checks every validator’s
+saved run number and Kura hash journal before provisioning custody or
+starting a peer. The replay and finality checks still determine whether
+the original stores agree.
+
+The Rust harness replays the certified blocks from genesis to determine
+which step comes next. An interrupted charging check can submit fresh
+payments while it completes the missing evidence. Ballot
+secrets live only in memory. If a session stops during a ballot, that attempt
+ends under the protocol’s own rules. The next session starts a new attempt.
 
 Before activation, the [fee checks](../integration_tests/tests/support/committee_ledger/fees.rs)
 require the inactive-policy conflict on both quotes and wallet status. They
 also require certified enrollment refusals from the wallet and the issuer.
 After activation, a refused self-enrollment must leave the wallet without
 an allowance. Each payment receipt must match the billing month and policy
-revision in the signed assessment.
+revision in the signed assessment. One billing month and policy revision must cover
+both institutional payments and the wallet’s included, crossing and overage
+payments. A later block must refuse a new transaction with the same wallet,
+overage quote and transfer intent as stale. Expiry, changed transfers and
+refusals from another month leave the check open.
 
 After a conversion, the [claim checks](../integration_tests/tests/support/committee_ledger/rewards.rs)
 finish any interrupted replay before waiting up to one epoch for unpaid

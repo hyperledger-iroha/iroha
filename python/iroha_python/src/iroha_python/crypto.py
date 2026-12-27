@@ -240,6 +240,7 @@ __all__ = [
     "signed_transaction_envelope_from_versioned_v1",
     "account_faucet_claim_hash_v1",
     "verify_prepared_transaction_context_v1",
+    "ram_lfe_statement_commitments_v1",
     "verify_account_onboarding_receipt_v1",
     "inspect_privacy_exact12_action_driver_transaction_context_v1",
     "privacy_vega_device_authentication_digest_v1",
@@ -2864,6 +2865,45 @@ def verify_prepared_transaction_context_v1(
     if not _is_native_crypto_instance(result, "SignedTransactionEnvelope"):
         raise RuntimeError("native prepared transaction verifier returned an invalid result")
     return result
+
+
+def ram_lfe_statement_commitments_v1(
+    *,
+    policy_frame: bytes,
+    context_frame: bytes,
+    receipt_frame: bytes,
+    opening_frame: bytes,
+    beneficiary: str,
+    requester: str,
+    associated_data: bytes,
+    input_ciphertext: bytes,
+    expires_at_ms: int,
+    now_ms: int,
+    chain_discriminant: int,
+    max_payload_bytes: int,
+) -> tuple[bytes, bytes]:
+    """Return two 48-byte commitments after checking V1 public statement bindings.
+
+    Supply the policy from authenticated State and the execution context, beneficiary,
+    associated data, ciphertext and expiry from the original request. The requester
+    must be the authenticated account asking to open the output. Set max_payload_bytes
+    to bound all byte inputs and both UTF-8 account strings together. A matching pair
+    of statements cannot prove execution, opening correctness or replay freshness.
+    """
+    return _crypto.ram_lfe_statement_commitments_v1(
+        policy_frame=policy_frame,
+        context_frame=context_frame,
+        receipt_frame=receipt_frame,
+        opening_frame=opening_frame,
+        beneficiary=beneficiary,
+        requester=requester,
+        associated_data=associated_data,
+        input_ciphertext=input_ciphertext,
+        expires_at_ms=expires_at_ms,
+        now_ms=now_ms,
+        chain_discriminant=chain_discriminant,
+        max_payload_bytes=max_payload_bytes,
+    )
 
 
 def verify_account_onboarding_receipt_v1(

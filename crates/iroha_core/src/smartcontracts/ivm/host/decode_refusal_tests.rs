@@ -833,7 +833,7 @@ fn local_refusal_axt_proof_envelope_defers_without_a_reject_record() {
     let policy = host.policy_entry_for(dsid).expect("policy entry");
     let proof = proof_blob_for(dsid, manifest_root, b"local-refusal-proof", 20);
     assert_local_refusal_defers(refuse_decode(|| {
-        host.validate_axt_proof(dsid, &proof, policy, AxtProofAdmission::AuthenticatedHandle)
+        host.validate_axt_proof(dsid, &proof, policy)
     }));
     assert!(
         host.take_axt_reject_for_tests().is_none(),
@@ -844,12 +844,7 @@ fn local_refusal_axt_proof_envelope_defers_without_a_reject_record() {
         expiry_slot: Some(20),
     };
     assert_completed_trap!(
-        host.validate_axt_proof(
-            dsid,
-            &malformed,
-            policy,
-            AxtProofAdmission::AuthenticatedHandle,
-        ),
+        host.validate_axt_proof(dsid, &malformed, policy),
         VmTrap::NoritoInvalid
     );
     let reject = host.take_axt_reject_for_tests().expect("reject context");

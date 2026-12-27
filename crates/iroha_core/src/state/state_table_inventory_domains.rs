@@ -56,26 +56,39 @@ pub(super) struct OtherDomains {
 pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
     OtherDomains {
         usage: Use::Name,
-        reason: "Runtime module names for nomination weighting, the second TON testnet verifier, Inrou advertisement retention and commission-only staking terms.",
+        reason: "The SCCP foundation recipe names its selected TON testnet light client module.",
+        literals: &[r"iroha.sccp.light_client.ton-testnet.v2"],
+    },
+    OtherDomains {
+        usage: Use::Record,
+        reason: "The Taira migration certificate signs the canonical preimage of one runtime migration authorization statement.",
+        literals: &[r"iroha:taira:runtime-migration-authorization:v1\0"],
+    },
+    OtherDomains {
+        usage: Use::Name,
+        reason: "Native module names for the NPoS election, Inrou watermark and staking commission additions.",
         literals: &[
             r"iroha.npos.election.v1",
-            r"iroha.sccp.light_client.ton-testnet.v2",
             r"iroha.soracloud.inrou_watermarks.v1",
             r"iroha.staking.commission.v1",
         ],
     },
     OtherDomains {
         usage: Use::Name,
-        reason: "The governed layout candidate names its migration implementation, module and successor trigger projection. The implementation closure binds the source and destination definition IDs.",
+        reason: "Module and semantic projection names used by the governed layout transition.",
         literals: &[
-            r"compact-v1-root-bound-copy-mirror-drain",
             r"iroha.runtime.governed_layouts.v1",
             r"iroha:state:trigger-data-action:expanded-network:v1",
         ],
     },
     OtherDomains {
+        usage: Use::Record,
+        reason: "The copy program reference closure binds a migration recipe and its source and destination definition IDs.",
+        literals: &[r"compact-v1-root-bound-copy-mirror-drain"],
+    },
+    OtherDomains {
         usage: Use::Name,
-        reason: "Successor instruction wire IDs for the governed layout candidate's settlement, trigger, SCCP and SoraCloud interfaces.",
+        reason: "Exact successor instruction wire IDs for the governed layout transitions. Each selects one canonical payload decoder.",
         literals: &[
             r"iroha.private_settlement.certified.finalize_atomic_private_settlement.v1",
             r"iroha.private_settlement.certified.register_atomic_private_settlement_prepare.v1",
@@ -96,6 +109,18 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
             r"iroha.soracloud.observed.rollback_soracloud_service.v1",
             r"iroha.soracloud.observed.set_soracloud_inrou_replica_runtime_state.v1",
             r"iroha.soracloud.observed.withdraw_soracloud_inrou_host.v1",
+        ],
+    },
+    OtherDomains {
+        usage: Use::Name,
+        reason: "Governed keyed State service that selects AXT source receipts",
+        literals: &[r"iroha.runtime.axt.source_receipts.v1"],
+    },
+    OtherDomains {
+        usage: Use::Record,
+        reason: "Immutable reference closure of the governed AXT receipt service",
+        literals: &[
+            r"iroha:runtime:axt:source-receipts:v1:keyed-state-ordered-effects-ordinary-write",
         ],
     },
     OtherDomains {
@@ -802,16 +827,6 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
         usage: Use::Record,
         reason: "Signing context for the Taira chain identifier and one canonical monetary migration plan carrying independently computed source and target roots.",
         literals: &[r"iroha:taira:monetary-migration:attest:v1\0"],
-    },
-    OtherDomains {
-        usage: Use::Record,
-        reason: "Binds the immutable sender, payload, execution position and block anchor of Taira's one migrated outbound SCCP transfer. Its current status is checked separately.",
-        literals: &[r"iroha:taira:outbound-owner:v1\0"],
-    },
-    OtherDomains {
-        usage: Use::Record,
-        reason: "Signing preimage of one proposed Taira runtime migration certificate. The source snapshot and successor certifications require separate verification.",
-        literals: &[r"iroha:taira:runtime-migration-authorization:v1\0"],
     },
     OtherDomains {
         usage: Use::Name,
@@ -1676,6 +1691,11 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
         literals: &[r"iroha:alias:frontier:v1|"],
     },
     OtherDomains {
+        usage: Use::BlockContent,
+        reason: "One successful Network input and its execution effects between two keyed State cuts in the AXT source receipt witness",
+        literals: &[r"iroha:axt:network-execution-effects:v1\0"],
+    },
+    OtherDomains {
         usage: Use::Record,
         reason: "AXT handle, anchor, receipt and spend-intent digests and derived asset-incarnation identifiers: each hashes one record of one transaction",
         literals: &[
@@ -2159,6 +2179,7 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
         reason: "Content-addressed identities of live-upgrade definitions and root selections (specs/live_runtime_upgrades.md §3), the fixed labels of the reference closures and statements of the baseline and of each release addition after it, and the names of baseline definitions and release-addition modules, which are hashed only inside their canonical descriptors. Each hashes one canonical descriptor, selection record or baseline or addition subject; none commits to State content, and the State commitment remains the World root",
         literals: &[
             r"iroha.account.signing_key.v1",
+            r"iroha.dataspace.fee_sponsorship.v1",
             r"iroha.dataspace.restricted_read_delegation.v1",
             r"iroha.events.data.ironwood.v1",
             r"iroha.events.data.v1",

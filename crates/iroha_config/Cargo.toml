@@ -48,11 +48,20 @@ iroha_service_model = { workspace = true }
 iroha_config_base = { workspace = true }
 iroha_data_model = { workspace = true, default-features = false }
 iroha_primitives = { workspace = true }
-iroha_crypto = { workspace = true, default-features = false, features = ["consensus", "pqc"] }
-norito = { workspace = true, default-features = false, features = ["node-codec"] }
+iroha_crypto = { workspace = true, default-features = false, features = [
+  "consensus",
+  "pqc",
+] }
+norito = { workspace = true, default-features = false, features = [
+  "node-codec",
+] }
 error-stack = { workspace = true }
 tracing = { workspace = true }
-tracing-subscriber = { workspace = true, features = ["fmt", "ansi", "env-filter"] }
+tracing-subscriber = { workspace = true, features = [
+  "fmt",
+  "ansi",
+  "env-filter",
+] }
 log = "0.4.28"
 url.workspace = true
 thiserror = { workspace = true }
@@ -66,7 +75,14 @@ zeroize = { workspace = true }
 
 [dev-dependencies]
 expect-test = { workspace = true }
-iroha_crypto = { workspace = true, default-features = false, features = ["consensus", "gost"] }
+iroha_crypto = { workspace = true, default-features = false, features = [
+  "consensus",
+  "gost",
+] }
 # Configuration fixtures include BLS validators; retain the data model's BLS curve registry.
-iroha_data_model = { workspace = true, default-features = false, features = ["bls"] }
-norito = { workspace = true, default-features = false, features = ["node-codec"] }
+iroha_data_model = { workspace = true, default-features = false, features = [
+  "bls",
+] }
+norito = { workspace = true, default-features = false, features = [
+  "node-codec",
+] }

@@ -178,9 +178,11 @@ def _parents(directory: Path, *, root: Path, publication: bool = False):
 
 @contextmanager
 def _metadata(path: Path, access: int, flags: int = 0):
+    # Request ordinary file access even when the caller has backup privileges.
+    # Only the directory sync below needs FILE_FLAG_BACKUP_SEMANTICS.
     handle = native._create(str(path), native.READ_CONTROL | _FILE_READ_ATTRIBUTES | access,
                             7, None, native.OPEN_EXISTING,
-                            native.OPEN_REPARSE_POINT | native.BACKUP_SEMANTICS | flags, None)
+                            native.OPEN_REPARSE_POINT | flags, None)
     if handle == native.INVALID_HANDLE:
         raise native._error()
     try:
@@ -297,10 +299,12 @@ def _new_output(path: Path, user: str, mode: int, *, readback: bool = False) -> 
         raise OSError("executable release outputs require both mode 0755 and the .exe suffix")
     # Unlike chmod on Windows, the protected descriptor enforces the requested
     # read and execute access at creation. Only the owner can modify the file.
+    # Deny only FILE_EXECUTE on data, preserving the owner's read/write rights.
+    deny = "" if mode == 0o755 else f"(D;;0x{_FILE_EXECUTE:08x};;;WD)"
     owner = "FA" if mode == 0o755 else "FRFWSDWDWO"
     readers = {0o600: "", 0o644: "(A;;FR;;;WD)", 0o755: "(A;;FRFX;;;WD)"}[mode]
     descriptor = c.c_void_p()
-    if not _descriptor(f"O:{user}D:P(A;;{owner};;;{user}){readers}", 1, c.byref(descriptor), None):
+    if not _descriptor(f"O:{user}D:P{deny}(A;;{owner};;;{user}){readers}", 1, c.byref(descriptor), None):
         raise native._error()
     try:
         attributes = _Attributes(c.sizeof(_Attributes), descriptor, False)
@@ -326,7 +330,8 @@ def _new_output(path: Path, user: str, mode: int, *, readback: bool = False) -> 
 
 def _sync_parent(parent) -> None:
     # Use the same write-through NTFS metadata operation as iroha_fs.
-    with _metadata(parent.path, _FILE_WRITE_ATTRIBUTES, _WRITE_THROUGH) as handle:
+    with _metadata(parent.path, _FILE_WRITE_ATTRIBUTES,
+                   native.BACKUP_SEMANTICS | _WRITE_THROUGH) as handle:
         if native._snapshot(handle)[0] != parent.identity:
             raise OSError("release output directory was replaced")
         basic = native._query(handle, 0, native.BasicInfo)

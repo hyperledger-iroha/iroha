@@ -274,6 +274,15 @@ pub(crate) fn finish_rekey(
     Ok(())
 }
 
+/// A vault owner cannot also be subject to automatic retail collection.
+/// The presence check deliberately does not decode the enrollment.
+pub(crate) fn has_enrollment_record(world: &impl WorldReadOnly, account: &AccountId) -> bool {
+    crate::state::canonical_text_digest::lookup(world.smart_contract_state(), STATE_PREFIX, || {
+        account_lookup(account, None)
+    })
+    .is_some()
+}
+
 /// Read authoritative retail enrollment; no metadata-supplied counters are consulted.
 ///
 /// # Errors
@@ -309,6 +318,14 @@ pub fn write_account(
     world: &mut WorldTransaction<'_, '_>,
     record: &RetailFeeAccountStateV1,
 ) -> Result<(), InstructionExecutionError> {
+    if crate::executor::private_sponsorship_enabled(world)
+        && world
+            .parameters()
+            .root_fees()
+            .is_some_and(|fees| record.account_id == fees.sponsor_vault_custody_account_id)
+    {
+        return Err(invalid("private sponsor custody cannot be retail enrolled"));
+    }
     let previous =
         account_state(world, &record.account_id).map_err(|error| world_read_error(world, error))?;
     reward_history::update(world, previous.as_ref(), Some(record))?;

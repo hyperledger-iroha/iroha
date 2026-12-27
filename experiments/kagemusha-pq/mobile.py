@@ -387,6 +387,10 @@ def stage(output, archive=None, *, opening_study=False, path_study=False,
                     apply_study_patch(wallet, line / "wallet.patch", env)
                     write_new(folder / "line.rs", source(line / "line.rs"))
                     (folder / "line").mkdir()
+                    write_new(folder / "line/anchor.rs", source(line / "anchor.rs"))
+                    write_new(folder / "line/fold.rs", source(line / "fold.rs"))
+                    (folder / "line/anchor").mkdir()
+                    write_new(folder / "line/anchor/tests.rs", source(line / "anchor_tests.rs"))
                     write_new(folder / "line/tests.rs", source(line / "tests.rs"))
             else:
                 write_new(folder / "endpoint.rs", source(setup / "endpoint.rs"))
@@ -441,7 +445,7 @@ def main(argv=None):
     study.add_argument("--affine-study", action="store_true",
                        help="Verify transposed PLONK and tensor openings in both parent slots")
     study.add_argument("--line-study", action="store_true",
-                       help="Audit the masked two-point to multilinear reduction inside the prover")
+                       help="Check a masked sum over all three full oracles privately, without paths")
     study.add_argument("--rank-two-study", action="store_true",
                        help="Verify one masked two-point equation in both parent slots with a FRI control")
     study.add_argument("--setup-study", action="store_true",

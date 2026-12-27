@@ -28,6 +28,7 @@
 //! until a governed change set ([`ReleaseCatalog::activation`]) moves the root to them.
 
 pub(crate) mod additions;
+mod axt_source_receipts;
 mod build_memo;
 mod child_admin;
 pub(crate) mod citizen_referenda;
@@ -39,10 +40,10 @@ pub(crate) use global_foundation::{
     GlobalFoundation, has_foundation_form, names_global_foundation,
 };
 pub use global_foundation::{
-    citizen_referenda_genesis_parameter_v1, commission_only_genesis_parameter,
-    npos_election_genesis_parameter_v1, private_swap_genesis_parameter_v1,
-    sccp_citizen_referenda_genesis_parameter_v1, sccp_genesis_parameter_v1,
-    sorafs_reliability_genesis_parameter_v1,
+    axt_source_receipts_genesis_parameter_v1, citizen_referenda_genesis_parameter_v1,
+    commission_only_genesis_parameter, npos_election_genesis_parameter_v1,
+    private_swap_genesis_parameter_v1, sccp_citizen_referenda_genesis_parameter_v1,
+    sccp_genesis_parameter_v1, sorafs_reliability_genesis_parameter_v1,
 };
 pub(crate) mod ivm_c10;
 mod kagemusha_spartan;
@@ -55,6 +56,7 @@ mod native_game_capture;
 pub(crate) mod parameters;
 pub(crate) mod parliament_runtime_enactment;
 pub(crate) mod private_settlement_padding;
+pub(crate) mod private_sponsorship;
 mod retirement;
 pub(crate) mod sccp;
 mod service_addition;
@@ -203,7 +205,7 @@ pub struct ReleaseCatalog {
     sccp_risk_compositions: BTreeMap<DefinitionId, AdditionDefinitions>,
     /// Typed Kaigi call owners keyed by the predecessor bundle that answers the call instructions.
     kaigi_session_compositions: BTreeMap<DefinitionId, AdditionDefinitions>,
-    /// Single-interface successors by native module and predecessor bundle.
+    /// Single-owner successors by native module and predecessor bundle.
     single_rebinds: BTreeMap<(&'static str, DefinitionId), AdditionDefinitions>,
     /// Citizen referendum owners keyed by the predecessor bundle that answers the public ballots.
     citizen_referendum_compositions: BTreeMap<DefinitionId, AdditionDefinitions>,
@@ -219,6 +221,7 @@ pub struct ReleaseCatalog {
     contract_lifecycle_compositions: BTreeMap<DefinitionId, contract_lifecycle::Composition>,
     native_escrow_capture_compositions: BTreeMap<DefinitionId, native_escrow_capture::Composition>,
     native_amx_capture_compositions: BTreeMap<DefinitionId, service_addition::Composition>,
+    axt_receipt_compositions: BTreeMap<DefinitionId, service_addition::Projection>,
     native_game_capture_compositions: BTreeMap<DefinitionId, native_game_capture::Composition>,
     retirement_compositions: BTreeMap<DefinitionId, service_addition::Composition>,
     c10_compositions: BTreeMap<DefinitionId, service_addition::Composition>,
@@ -720,6 +723,7 @@ impl ReleaseCatalog {
             contract_lifecycle_compositions: BTreeMap::new(),
             native_escrow_capture_compositions: BTreeMap::new(),
             native_amx_capture_compositions: BTreeMap::new(),
+            axt_receipt_compositions: BTreeMap::new(),
             native_game_capture_compositions: BTreeMap::new(),
             retirement_compositions: BTreeMap::new(),
             c10_compositions: BTreeMap::new(),
@@ -933,6 +937,7 @@ impl ReleaseCatalog {
                 || addition.module == additions::NPOS_ELECTION.module
                 || addition.module == additions::INROU_WATERMARKS.module
                 || addition.module == additions::STAKING_COMMISSION.module
+                || addition.module == additions::PRIVATE_SPONSORSHIP.module
                 || addition.module == additions::CITIZEN_REFERENDA.module
                 || addition.module == additions::PRIVATE_SWAP.module
                 || addition.module == additions::PRIVATE_SETTLEMENT_PADDING.module
@@ -1017,6 +1022,7 @@ impl ReleaseCatalog {
         catalog.compile_single_rebind(additions::NPOS_ELECTION)?;
         catalog.compile_single_rebind(additions::INROU_WATERMARKS)?;
         catalog.compile_single_rebind(additions::STAKING_COMMISSION)?;
+        catalog.compile_single_rebind(additions::PRIVATE_SPONSORSHIP)?;
         catalog.compile_citizen_referenda()?;
         catalog.compile_private_settlement_padding()?;
         catalog.compile_runtime_lifecycle_compositions()?;
@@ -1077,12 +1083,16 @@ impl ReleaseCatalog {
         catalog.compile_single_rebind(additions::NPOS_ELECTION)?;
         catalog.compile_single_rebind(additions::INROU_WATERMARKS)?;
         catalog.compile_single_rebind(additions::STAKING_COMMISSION)?;
+        catalog.compile_single_rebind(additions::PRIVATE_SPONSORSHIP)?;
         catalog.compile_citizen_referenda()?;
         catalog.compile_private_settlement_padding()?;
         // A signed child starts with its own administrator service. Index AMX
         // over those and all other compiled owners before Stock projects them
         // onto migrated storage. This does not change either founding recipe.
         catalog.compile_native_amx_capture()?;
+        // Source receipts are a root service. Project each existing family once,
+        // before the Stock and SCCP owners index the resulting profiles.
+        catalog.compile_axt_source_receipts()?;
         catalog.compile_stock_replay()?;
         catalog.publish_migrations(migrations)?;
         catalog.publish_sccp_profiles(
@@ -1573,6 +1583,15 @@ impl ReleaseCatalog {
         effective_height: u64,
         qualification: [u8; 32],
     ) -> Result<ChangeSetV1, CatalogError> {
+        if module == iroha_data_model::runtime::axt_source_receipts::MODULE {
+            return self.draft_axt_source_receipts(
+                current,
+                published,
+                network,
+                effective_height,
+                qualification,
+            );
+        }
         if module.starts_with(sccp::PREFIX) {
             return self.sccp_activation(
                 module,
@@ -1716,6 +1735,8 @@ impl ReleaseCatalog {
             self.single_rebind_for(current, additions::INROU_WATERMARKS)?
         } else if module == additions::STAKING_COMMISSION.module {
             self.single_rebind_for(current, additions::STAKING_COMMISSION)?
+        } else if module == additions::PRIVATE_SPONSORSHIP.module {
+            self.single_rebind_for(current, additions::PRIVATE_SPONSORSHIP)?
         } else if module == additions::CITIZEN_REFERENDA.module {
             self.citizen_referenda_for(current)?
         } else if module == additions::PRIVATE_SETTLEMENT_PADDING.module {
@@ -1802,6 +1823,8 @@ impl ReleaseCatalog {
             Some(additions::INROU_WATERMARKS.rebinds[0])
         } else if module == additions::STAKING_COMMISSION.module {
             Some(additions::STAKING_COMMISSION.rebinds[0])
+        } else if module == additions::PRIVATE_SPONSORSHIP.module {
+            Some(additions::PRIVATE_SPONSORSHIP.rebinds[0])
         } else if module == additions::CITIZEN_REFERENDA.module {
             Some(additions::CITIZEN_REFERENDA.rebinds[0])
         } else if module == additions::PRIVATE_SETTLEMENT_PADDING.module {
@@ -2084,6 +2107,11 @@ impl ReleaseCatalog {
         .chain(selection.installed_storage.iter().copied())
         .chain(selection.active.iter().copied())
         .find(|id| !self.executes_definition(id))
+        .or_else(|| {
+            self.axt_source_receipts_enabled(selection)
+                .err()
+                .map(|_| selection.services_profile)
+        })
         .or_else(|| self.unsupported_stock(selection))
     }
 }

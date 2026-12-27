@@ -21,15 +21,21 @@ iroha_config = { workspace = true }
 iroha_config_base = { workspace = true }
 iroha_operation_journal = { workspace = true }
 iroha_fs = { workspace = true }
-norito = { workspace = true, default-features = false, features = ["base-codec"] }
+norito = { workspace = true, default-features = false, features = [
+  "base-codec",
+] }
 hex = { workspace = true, features = ["std"] }
 zeroize = { workspace = true }
-ed25519-dalek = { version = "3.0.0", default-features = false, features = ["zeroize"] }
+ed25519-dalek = { version = "3.0.0", default-features = false, features = [
+  "zeroize",
+] }
 
 # Owner-only key files and journal directories: `O_NOFOLLOW` opens and the effective uid.
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1.1.4", features = ["fs", "process"] }
 
 [dev-dependencies]
-iroha_crypto = { workspace = true, default-features = false, features = ["node-crypto"] }
+iroha_crypto = { workspace = true, default-features = false, features = [
+  "node-crypto",
+] }
 tempfile = { workspace = true }

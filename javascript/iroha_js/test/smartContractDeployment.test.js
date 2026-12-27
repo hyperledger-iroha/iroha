@@ -90,7 +90,7 @@ function deploymentState(overrides = {}) {
     dataspace_id: "0",
     previous_contract_address: null,
     observed_block_height: "10",
-    observed_block_hash: hashLiteral("ab".repeat(32)),
+    observed_block_hash: "ab".repeat(32),
     ledger_time_ms: "123456",
     chain_discriminant: "753",
     ...overrides,
@@ -387,7 +387,7 @@ test("browser deployment retains the existing key locally and commits every step
     "irohac1qyqqqqqqqqqqqqzudkaymtar80ks74yh9u6nftj5antqjcs7h0p72",
   );
   assert.equal(result.observedBlockHeight, "10");
-  assert.equal(result.observedBlockHash, hashLiteral("ab".repeat(32)));
+  assert.equal(result.observedBlockHash, "ab".repeat(32));
   assert.equal(result.observedBlockHashHex, "ab".repeat(32));
   assert.equal(result.ledgerTimeMs, "123456");
   assert.equal(Object.hasOwn(result, "artifactAdmission"), false);
@@ -634,6 +634,19 @@ test("deployment rejects non-Rust aliases and state/address disagreement before 
       throw new Error("submission must not be reached");
     },
   };
+
+  for (const observed_block_hash of [
+    hashLiteral("ab".repeat(32)), "AB".repeat(32), "aa".repeat(32), "ab".repeat(31),
+  ]) {
+    await assert.rejects(
+      deploySmartContractBrowser({
+        ...base,
+        contractAlias: "demo::universal",
+        readDeploymentState: () => deploymentState({ observed_block_hash }),
+      }),
+      /observed_block_hash/u,
+    );
+  }
 
   for (const field of ["chain", "chain_id", "chainId"]) {
     await assert.rejects(

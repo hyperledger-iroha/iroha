@@ -333,6 +333,36 @@ test("string literals accept raw DEL and C1 characters but not U+0000..U+001F", 
   assert.deepEqual(Filter.parse(rendered).toJSON(), { op: "eq", args: ["a", value] });
 });
 
+test("quoted filter values keep raw text, short escapes and paired Unicode escapes", () => {
+  const literal = String.raw`雪🌸\uD83d\uDE80\u0041\\\/\'\"\t🌿`;
+  for (const quote of ['"', "'"]) {
+    const parsed = Filter.parse(`a = ${quote}${literal}${quote}`);
+    assert.equal(parsed.args[1], "雪🌸🚀A\\/'\"\t🌿");
+  }
+});
+
+test("malformed escapes and raw surrogates point at their first invalid scalar", () => {
+  const prefix = 'id = "雪" and\nx = "🌸';
+  const unpaired = "unpaired UTF-16 surrogate in `\\u` escape";
+  const invalid = "invalid `\\u` escape; expected four hexadecimal digits";
+  for (const [suffix, reason] of [
+    ["\\uD800\\uFFFF", unpaired],
+    ["\\uDC00", unpaired],
+    ["\\uD800\\u12xz", invalid],
+    ["\\u123", invalid],
+    ["\\🚀", "unknown escape sequence `\\🚀`"],
+    ["\\", "unterminated escape sequence"],
+    ["\ud800", "text must contain only Unicode scalar values"],
+  ]) {
+    assert.throws(() => Filter.parse(prefix + suffix), {
+      code: "invalid_filter", reason, line: 2, column: 7, offset: 24,
+    });
+  }
+  assert.throws(() => parseSort("id,\n-`🌸\udc00`"), {
+    code: "invalid_sort", line: 2, column: 4, offset: 10,
+  });
+});
+
 test("a one-operand and/or in the JSON form decodes to its operand", () => {
   const leaf = { op: "eq", args: ["a", 1] };
   for (const op of ["and", "or"]) {
@@ -404,6 +434,8 @@ test("structural limits apply to built, parsed and decoded filters", () => {
 });
 
 test("over-length filters report the limit position on a character boundary", () => {
+  const atLimit = "x".repeat(32_758) + "🌸";
+  assert.equal(Filter.parse(`a = "${atLimit}"`).args[1], atLimit);
   const cases = [
     // The 32768th byte is the second byte of a two-byte character: the
     // position moves back to that character, as in Rust.

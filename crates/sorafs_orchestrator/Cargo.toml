@@ -10,7 +10,7 @@ description = "High-level SoraFS orchestrator facade built on top of sorafs_car"
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = [
-    'cfg(feature, values("schema-structural"))',
+  'cfg(feature, values("schema-structural"))',
 ] }
 
 [features]
@@ -20,12 +20,12 @@ dev-tools = ["sorafs_car/da-ipa"]
 # The CLI builds and signs publication transactions, so it needs the data
 # model's constructor surface (`transparent_api`) in standalone builds too.
 cli-orchestrator = [
-    "dep:iroha_torii_shared",
-    "dep:iroha_version",
-    "dep:sha2",
-    "dep:sha3",
-    "dep:toml",
-    "iroha_data_model/transparent_api",
+  "dep:iroha_torii_shared",
+  "dep:iroha_version",
+  "dep:sha2",
+  "dep:sha3",
+  "dep:toml",
+  "iroha_data_model/transparent_api",
 ]
 local-quic-proxy = ["dep:quinn", "dep:rcgen", "dep:sha2"]
 # Ordered private reads over caller-owned QUIC endpoints.
@@ -34,19 +34,28 @@ private-read-quic = ["dep:quinn"]
 loopback-testing = ["private-read-quic"]
 # gRPC moderation-runner service hosted by the `sorafs_cli` binary. Library
 # consumers select `cli-orchestrator` alone and never compile tonic/prost.
-moderation-grpc = ["cli-orchestrator", "dep:tonic", "dep:prost", "dep:tonic-prost"]
+moderation-grpc = [
+  "cli-orchestrator",
+  "dep:tonic",
+  "dep:prost",
+  "dep:tonic-prost",
+]
 
 [dependencies]
 iroha_fs = { workspace = true }
 iroha_model_base = { workspace = true }
 iroha_service_model = { workspace = true }
 sorafs_car = { path = "../sorafs_car", features = ["manifest", "cli"] }
-norito = { path = "../norito", features = ["node-codec"], default-features = false }
+norito = { path = "../norito", features = [
+  "node-codec",
+], default-features = false }
 prost = { version = "0.14.3", optional = true }
 thiserror = "2.0.17"
 iroha_telemetry = { path = "../iroha_telemetry" }
 tracing = { workspace = true }
-iroha_data_model = { path = "../iroha_data_model", default-features = false, features = ["application-model"] }
+iroha_data_model = { path = "../iroha_data_model", default-features = false, features = [
+  "application-model",
+] }
 iroha_primitives = { path = "../iroha_primitives" }
 soranet_incentives = { workspace = true }
 blake3 = "1.8.2"
@@ -54,16 +63,33 @@ hex = { workspace = true }
 base64 = { workspace = true }
 ed25519-dalek = { version = "3.0.0", default-features = false, features = [] }
 rand = { workspace = true }
-tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "time", "sync", "net", "io-util", "fs"] }
-tonic = { version = "0.14.6", default-features = false, features = ["server", "router", "codegen"], optional = true }
+tokio = { workspace = true, features = [
+  "macros",
+  "rt",
+  "rt-multi-thread",
+  "time",
+  "sync",
+  "net",
+  "io-util",
+  "fs",
+] }
+tonic = { version = "0.14.6", default-features = false, features = [
+  "server",
+  "router",
+  "codegen",
+], optional = true }
 tonic-prost = { version = "0.14.6", optional = true }
 reqwest = { workspace = true, features = ["rustls", "blocking"] }
 quinn = { workspace = true, optional = true }
 rcgen = { version = "=0.14.10", optional = true }
 futures = { workspace = true }
 tempfile = "3.23.0"
-sha2 = { version = "0.11.1", default-features = false, features = ["alloc"], optional = true }
-sha3 = { version = "0.12.0", default-features = false, features = ["alloc"], optional = true }
+sha2 = { version = "0.11.1", default-features = false, features = [
+  "alloc",
+], optional = true }
+sha3 = { version = "0.12.0", default-features = false, features = [
+  "alloc",
+], optional = true }
 url = { workspace = true }
 zeroize = { workspace = true }
 iroha_version = { workspace = true, optional = true }
@@ -71,7 +97,9 @@ iroha_version = { workspace = true, optional = true }
 # even when the CLI and its default features are disabled.
 sorafs_chunker = { path = "../sorafs_chunker" }
 sorafs_manifest = { path = "../sorafs_manifest", features = ["pqc"] }
-iroha_crypto = { path = "../iroha_crypto", default-features = false, features = ["application"] }
+iroha_crypto = { path = "../iroha_crypto", default-features = false, features = [
+  "application",
+] }
 iroha_torii_shared = { workspace = true, optional = true }
 toml = { workspace = true, optional = true }
 
@@ -80,8 +108,15 @@ rustix = { version = "1.1.4", features = ["fs"] }
 
 [dev-dependencies]
 quinn = { workspace = true }
-iroha_data_model = { workspace = true, default-features = false, features = ["application-model", "test-fixtures", "transparent_api"] }
-rcgen = { version = "=0.14.10", default-features = false, features = ["crypto", "ring"] }
+iroha_data_model = { workspace = true, default-features = false, features = [
+  "application-model",
+  "test-fixtures",
+  "transparent_api",
+] }
+rcgen = { version = "=0.14.10", default-features = false, features = [
+  "crypto",
+  "ring",
+] }
 tokio = { workspace = true, features = ["test-util"] }
 tokio-rustls = { workspace = true }
 iroha_logger = { workspace = true }

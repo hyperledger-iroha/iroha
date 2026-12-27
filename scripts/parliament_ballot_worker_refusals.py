@@ -22,14 +22,11 @@ else:
     from parliament_ballot_envelope_accounting import PROOF
 
 
-def cases(original: probe.Case, peak: int) -> tuple[probe.Case, ...]:
-    """Rebuild heap boundaries, exact proof length controls and semantic refusals."""
+def semantic_cases(original: probe.Case) -> tuple[probe.Case, ...]:
+    """Derive single-field refusals independently of heap limits and journals."""
     envelope, context = original.envelope, original.context
     if original.code != 0 or original.stage != "complete" or not envelope or not context:
         raise ValueError("expected an accepted whole input")
-    first, second = (block_bytes(n, 1) for n in original.lengths)
-    if type(peak) is not int or not first + second < peak <= 32 << 20 or peak % 64:
-        raise ValueError("inconsistent accepted heap peak")
 
     def change(field: bytes) -> bytes:
         return bytes([field[0] ^ 1]) + field[1:]
@@ -50,11 +47,6 @@ def cases(original: probe.Case, peak: int) -> tuple[probe.Case, ...]:
     fields[3] = change(fields[3])  # derived list digest
     wrong_context = wire.frame("AuthenticatedBallotContextV1", wire.join(fields))
     return (
-        *(probe.Case(name, envelope, context, ("--heap-limit", str(limit - 1)),
-                     73, "resource_exhausted", None)
-          for name, limit in (("short_envelope_copy", first), ("short_context_copy", first + second),
-                              ("short_peak", peak))),
-        probe.Case("exact_peak", envelope, context, ("--heap-limit", str(peak)), 0, "accepted", "complete"),
         probe.Case("other_network", encode(change(network), ballot), context, (), 1, "rejected", "envelope_network"),
         probe.Case("other_profile", encode(network, wrong_profile), context, (), 1, "rejected", "envelope_profile"),
         probe.Case("bad_list_digest", envelope, wrong_context, (), 4, "worker_error", "context_check"),
@@ -62,6 +54,23 @@ def cases(original: probe.Case, peak: int) -> tuple[probe.Case, ...]:
         # all enclosing lengths and the checksum so only the field is invalid.
         *(probe.Case(name, encode(network, [*ballot[:6], proof]), context, (), 1, "rejected", "envelope_decode")
           for name, proof in (("short_proof", ballot[6][:-1]), ("long_proof", ballot[6] + b"\0"))),
+    )
+
+
+def cases(original: probe.Case, peak: int) -> tuple[probe.Case, ...]:
+    """Rebuild heap boundaries, exact proof length controls and semantic refusals."""
+    semantic = semantic_cases(original)
+    envelope, context = original.envelope, original.context
+    first, second = (block_bytes(n, 1) for n in original.lengths)
+    if type(peak) is not int or not first + second < peak <= 32 << 20 or peak % 64:
+        raise ValueError("inconsistent accepted heap peak")
+    return (
+        *(probe.Case(name, envelope, context, ("--heap-limit", str(limit - 1)),
+                     73, "resource_exhausted", None)
+          for name, limit in (("short_envelope_copy", first), ("short_context_copy", first + second),
+                              ("short_peak", peak))),
+        probe.Case("exact_peak", envelope, context, ("--heap-limit", str(peak)), 0, "accepted", "complete"),
+        *semantic,
         # Both retrieval orders matter. A failed context read follows a successful
         # envelope read, but neither failure may enter the charged interval.
         *(probe.Case(f"{part}_{kind}", b"" if part == "envelope" else envelope,
