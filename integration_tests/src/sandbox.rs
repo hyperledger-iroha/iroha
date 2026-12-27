@@ -424,30 +424,56 @@ pub fn start_network_blocking_or_skip(
     builder: NetworkBuilder,
     context: &str,
 ) -> Result<Option<(SerializedNetwork, Runtime)>> {
-    let guard = serial_guard();
-    let builder = builder
-        .with_base_seed_if_unset(context)
-        .with_auto_populated_trusted_peers()
-        .with_min_peers(MIN_NETWORK_PEERS);
-    let (network, runtime) = match panic::catch_unwind(AssertUnwindSafe(|| {
-        builder.build_blocking()
-    })) {
-        Ok(tuple) => tuple,
-        Err(panic) => {
-            if let Some(reason) = panic_reason(panic.as_ref())
-                && is_sandbox_message(&reason)
-            {
-                eprintln!(
-                    "sandboxed network restriction detected while running {context}; skipping network startup ({reason})"
-                );
-                return Ok(None);
-            }
-            panic::resume_unwind(panic);
-        }
+    start_blocking_with_retries(builder, None, context)
+}
+
+/// Start a blocking network with fresh ports and storage on each startup retry.
+///
+/// # Errors
+///
+/// Returns the startup or readiness error if the network cannot become ready.
+#[allow(dead_code)] // Shared helper: not every integration binary uses it.
+pub fn start_network_blocking_from_factory_or_skip(
+    build: fn() -> NetworkBuilder,
+    context: &str,
+) -> Result<Option<(SerializedNetwork, Runtime)>> {
+    start_blocking_with_retries(build(), Some(build), context)
+}
+
+fn start_blocking_with_retries(
+    builder: NetworkBuilder,
+    rebuild: Option<fn() -> NetworkBuilder>,
+    context: &str,
+) -> Result<Option<(SerializedNetwork, Runtime)>> {
+    let started = retry_blocking_start(
+        context,
+        build_network_blocking_or_skip(builder, context),
+        rebuild.map(|build| move || build_network_blocking_or_skip(build(), context)),
+        |(network, runtime)| runtime.block_on(network.start_all()).map(|_| ()),
+    )?;
+    let Some((network, runtime)) = started else {
+        return Ok(None);
     };
+    runtime
+        .block_on(network.ensure_blocks(1))
+        .map_err(|err| sandbox_error(err.wrap_err("reach block 1"), context))?;
+    get_status_with_retry(&network.client())
+        .map_err(|err| sandbox_error(err.wrap_err("wait for /status"), context))?;
+    Ok(Some((network, runtime)))
+}
+
+fn retry_blocking_start<T>(
+    context: &str,
+    mut current: Option<T>,
+    mut rebuild: Option<impl FnMut() -> Option<T>>,
+    mut start: impl FnMut(&T) -> Result<()>,
+) -> Result<Option<T>> {
     for attempt in 1..=NETWORK_START_ATTEMPTS {
-        match runtime.block_on(async { network.start_all().await }) {
-            Ok(_) => break,
+        let Some(candidate) = current.as_ref() else {
+            return Ok(None);
+        };
+        match start(candidate) {
+            Ok(()) => return Ok(current),
             Err(err)
                 if attempt < NETWORK_START_ATTEMPTS && is_retryable_network_startup_error(&err) =>
             {
@@ -456,19 +482,16 @@ pub fn start_network_blocking_or_skip(
                     NETWORK_START_RETRY_DELAY
                 );
                 std::thread::sleep(NETWORK_START_RETRY_DELAY);
+                if let Some(build) = &mut rebuild {
+                    // Release the failed network and its serial guard before rebuilding.
+                    drop(current.take());
+                    current = build();
+                }
             }
             Err(err) => return Err(sandbox_error(err, context)),
         }
     }
-    runtime
-        .block_on(async { network.ensure_blocks(1).await })
-        .map_err(|err| sandbox_error(err.wrap_err("reach block 1"), context))?;
-    get_status_with_retry(&network.client())
-        .map_err(|err| sandbox_error(err.wrap_err("wait for /status"), context))?;
-    Ok(Some((
-        SerializedNetwork::new_with_handle(network, guard, runtime.handle().clone()),
-        runtime,
-    )))
+    unreachable!("at least one network start attempt is configured")
 }
 
 /// Build a blocking test network without starting peers; skip when the sandbox forbids binding.
@@ -804,6 +827,37 @@ mod tests {
             panic_reason(panic_payload.as_ref()),
             Some("operation not permitted".to_string())
         );
+    }
+
+    #[test]
+    fn startup_retry_releases_the_busy_network_before_rebuilding() {
+        use std::cell::Cell;
+        let active = Cell::new(false);
+        let calls = Cell::new(0);
+        struct Candidate<'a>(&'a Cell<bool>);
+        impl Drop for Candidate<'_> {
+            fn drop(&mut self) {
+                self.0.set(false);
+            }
+        }
+        let build = || {
+            assert!(!active.replace(true));
+            calls.set(calls.get() + 1);
+            Some(Candidate(&active))
+        };
+        let selected = retry_blocking_start("port conflict", build(), Some(build), |_| {
+            if calls.get() == 1 {
+                return Err(Report::msg(
+                    "peer startup failed; startup snapshot: Address already in use",
+                ));
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert!(selected.is_some() && active.get());
+        assert_eq!(calls.get(), 2);
+        drop(selected);
+        assert!(!active.get());
     }
 
     #[test]

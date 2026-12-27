@@ -1725,7 +1725,7 @@ fn cross_dataspace_atomic_swap_is_all_or_nothing() -> Result<()> {
     let (network, rt) = {
         let _phase = phase_timings.phase("start 12-peer localnet");
         let Some((network, rt)) =
-            sandbox::start_network_blocking_or_skip(localnet_builder(), context)?
+            sandbox::start_network_blocking_from_factory_or_skip(localnet_builder, context)?
         else {
             return Ok(());
         };
