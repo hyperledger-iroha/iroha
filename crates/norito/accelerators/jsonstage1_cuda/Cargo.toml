@@ -1,5 +1,8 @@
 [package]
 name = "jsonstage1_cuda"
+description = "CUDA acceleration for Norito JSON structural indexing"
+license.workspace = true
+repository.workspace = true
 version.workspace = true
 edition = "2024"
 build = "build.rs"

@@ -1,5 +1,8 @@
 [package]
 name = "gpuzstd_metal"
+description = "Metal backend for Norito Zstandard compression"
+license.workspace = true
+repository.workspace = true
 version.workspace = true
 edition = "2024"
 

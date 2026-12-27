@@ -1,5 +1,6 @@
 [package]
-name = "iroha_kagami"     # Translates to teacher, the exemplar, the looking glass.
+name = "iroha_kagami"       # Translates to teacher, the exemplar, the looking glass.
+repository.workspace = true
 autobins = false
 
 edition.workspace = true
@@ -21,10 +22,17 @@ iroha_contract_deploy = { path = "../iroha_contract_deploy" }
 musubi = { path = "../musubi" }
 iroha_core_privacy = { workspace = true, default-features = false }
 iroha_model_base = { workspace = true }
-norito = { workspace = true, default-features = false, features = ["node-codec"] }
+norito = { workspace = true, default-features = false, features = [
+  "node-codec",
+] }
 iroha_executor_data_model.workspace = true
-iroha_data_model = { workspace = true, default-features = false, features = ["application-model", "privacy-exact12-conformance"] }
-iroha_crypto = { workspace = true, default-features = false, features = ["node-crypto"] }
+iroha_data_model = { workspace = true, default-features = false, features = [
+  "application-model",
+  "privacy-exact12-conformance",
+] }
+iroha_crypto = { workspace = true, default-features = false, features = [
+  "node-crypto",
+] }
 iroha_schema_gen.workspace = true
 iroha_primitives.workspace = true
 iroha_genesis.workspace = true
@@ -45,7 +53,10 @@ blake3.workspace = true
 hex = { workspace = true }
 rand = { workspace = true }
 tempfile = { workspace = true }
-zeroize = { version = "1.8.2", default-features = false, features = ["alloc", "std"] }
+zeroize = { version = "1.8.2", default-features = false, features = [
+  "alloc",
+  "std",
+] }
 inquire = "0.9.1"
 
 [target.'cfg(unix)'.dependencies]
@@ -54,9 +65,11 @@ rustix = { version = "1.1.4", features = ["fs", "process"] }
 
 [dev-dependencies]
 # Synthetic release constructors are test-only; shipping operator builds never enable them.
-iroha_data_model = { workspace = true, default-features = false, features = ["test-fixtures"] }
+iroha_data_model = { workspace = true, default-features = false, features = [
+  "test-fixtures",
+] }
 iroha_core = { workspace = true, default-features = false, features = [
-    "iroha-core-tests",
+  "iroha-core-tests",
 ] }
 
 [features]
@@ -64,10 +77,10 @@ default = ["gost", "sm"]
 dev-tools = []
 gost = ["iroha_config/gost", "iroha_crypto/gost", "iroha_data_model/gost"]
 sm = [
-    "iroha_config/sm",
-    "iroha_crypto/sm",
-    "iroha_data_model/sm",
-    "iroha_genesis/sm",
+  "iroha_config/sm",
+  "iroha_crypto/sm",
+  "iroha_data_model/sm",
+  "iroha_genesis/sm",
 ]
 
 [[bin]]

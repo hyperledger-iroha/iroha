@@ -1,4 +1,4 @@
-error: expected `env` to be set as `env = "VARIABLE_NAME"`
+error: [derive(ReadConfig)]: expected `env` to be set as `env = "VARIABLE_NAME"`
  --> tests/config_base_ui_fail/invalid_attrs_env_without_var.rs:4:14
   |
 4 |     #[config(env)] // without `= "VAR"`

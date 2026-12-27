@@ -4933,7 +4933,7 @@ fn initial_executor_denies_chain_and_foreign_controller_takeover_paths() {
         iroha_data_model::isi::SetParameter::new(iroha_data_model::parameter::Parameter::Custom(
             CustomParameter::new(custom_id, Json::new(1_u32)),
         ));
-    let upgrade = iroha_data_model::isi::Upgrade::new(data_model_executor::Executor::new(
+    let upgrade = iroha_data_model::isi::Upgrade::executor(data_model_executor::Executor::new(
         IvmBytecode::from_compiled(generate_denied_program("attacker executor")),
     ));
     let foreign_signatory = checked_keypair().public_key().clone();

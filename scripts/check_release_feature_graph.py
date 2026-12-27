@@ -136,7 +136,7 @@ AUTOLOADED_BUILD_CONTROL_PATHSPECS = (
     ":(top,icase)csharp/NuGet.Config",
 )
 TRUSTED_RELEASE_SURFACE_SHA256 = (
-    "eb66c3570527c976c5424886f8b5e11cab7ada907f3cc8bd4da332c769955c65"
+    "c4ebeaec3e90fcbaea0650d57fe31616feeaab78a330b3f7e8d44df3fd0ecc1e"
 )
 HOSTILE_CARGO_ENVIRONMENT = frozenset(
     {
@@ -452,6 +452,8 @@ def trusted_release_surface_paths(repo: Path) -> tuple[Path, ...]:
             ":(top,glob)IrohaSwift/**",
             ":(top,glob)ci/**",
             ":(top,glob)codec/rans/tables/**",
+            # The CLI owns build.rs and delegates Git metadata to this library.
+            ":(top,glob)crates/build-support/**",
             ":(top,glob)configs/soranexus/taira/**",
             ":(top,glob)configs/sorafs/external_software_signer/**",
             ":(top,glob)configs/sorafs/runtime_provider_broker/**",

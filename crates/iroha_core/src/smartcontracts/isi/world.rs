@@ -18934,7 +18934,7 @@ pub mod isi {
                     "not permitted: CanUpgradeExecutor".into(),
                 ));
             }
-            let raw_executor = self.executor();
+            let raw_executor = self.replacement_executor();
             // Cloning executor to avoid multiple mutable borrows of `state_transaction`.
             let mut upgraded_executor = state_transaction.world.executor.clone();
             upgraded_executor

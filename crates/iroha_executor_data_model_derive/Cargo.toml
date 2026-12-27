@@ -1,5 +1,7 @@
 [package]
 name = "iroha_executor_data_model_derive"
+description = "Derive macros for the Iroha executor data model"
+repository.workspace = true
 
 edition.workspace = true
 version.workspace = true
@@ -26,9 +28,13 @@ trybuild = { workspace = true, optional = true }
 [dev-dependencies]
 iroha_model_base = { workspace = true }
 iroha_executor_data_model.workspace = true
-iroha_data_model = { workspace = true, default-features = false, features = ["application-model"] }
+iroha_data_model = { workspace = true, default-features = false, features = [
+  "application-model",
+] }
 iroha_schema.workspace = true
-norito = { workspace = true, default-features = false, features = ["base-codec"] }
+norito = { workspace = true, default-features = false, features = [
+  "base-codec",
+] }
 
 [[test]]
 name = "ui"

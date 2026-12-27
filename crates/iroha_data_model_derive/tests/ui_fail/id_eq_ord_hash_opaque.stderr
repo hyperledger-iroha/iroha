@@ -1,0 +1,5 @@
+error: cannot find attribute `opaque` in this scope
+  --> tests/ui_fail/id_eq_ord_hash_opaque.rs:10:3
+   |
+10 | #[opaque]
+   |   ^^^^^^

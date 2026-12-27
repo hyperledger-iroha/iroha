@@ -1,4 +1,4 @@
-error: expected a valid expression within `default = "<expr>"`, but couldn't parse it: unexpected token
+error: [derive(ReadConfig)]: expected a valid expression within `default = "<expr>"`, but couldn't parse it: unexpected token
  --> tests/config_base_ui_fail/invalid_attrs_default_invalid_expr.rs:4:24
   |
 4 |     #[config(default = "not an expression I guess")]

@@ -1,12 +1,15 @@
 [package]
 name = "connect_norito_bridge"
+description = "Native Norito and Connect bindings for Iroha mobile SDKs"
+license.workspace = true
+repository.workspace = true
 autobins = false
 version.workspace = true
 edition = "2024"
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = [
-    'cfg(feature, values("schema-structural"))',
+  'cfg(feature, values("schema-structural"))',
 ] }
 
 [lib]
@@ -39,22 +42,38 @@ cuda = ["ivm/cuda"]
 iroha_parliament_ballot = { workspace = true }
 iroha_mobile_payment = { workspace = true }
 iroha_allocation = { workspace = true }
-p256 = { version = "0.14.0", default-features = false, features = ["std", "ecdsa"] }
+p256 = { version = "0.14.0", default-features = false, features = [
+  "std",
+  "ecdsa",
+] }
 iroha_core_privacy = { workspace = true, default-features = false }
 iroha_model_base = { workspace = true }
-norito = { path = "../norito", version = "2.0.0-rc.2.0", default-features = false, features = ["node-codec"] }
+norito = { path = "../norito", version = "2.0.0-rc.2.0", default-features = false, features = [
+  "node-codec",
+] }
 # The production bridge selects the complete Halo2/IPA circuit-parameter and
 # STARK/FRI verifier paths explicitly on the proof and privacy owner crates.
-iroha_core_zk = { path = "../iroha_core_zk", default-features = false, features = ["zk-preverify"] }
+iroha_core_zk = { path = "../iroha_core_zk", default-features = false, features = [
+  "zk-preverify",
+] }
 iroha_genesis = { workspace = true }
 iroha_fs = { workspace = true }
 iroha_pasta = { workspace = true }
 iroha_plonk = { workspace = true }
 iroha_torii_shared = { workspace = true }
-iroha_crypto = { workspace = true, default-features = false, features = ["consensus", "gost", "pqc", "sm"] }
+iroha_crypto = { workspace = true, default-features = false, features = [
+  "consensus",
+  "gost",
+  "pqc",
+  "sm",
+] }
 # The bridge ships the exact-12 KAT generator/validator, but must not expose the
 # data model's general fixture constructors or block-tampering helpers.
-iroha_data_model = { workspace = true, features = ["application-model", "sm", "privacy-exact12-conformance"], default-features = false }
+iroha_data_model = { workspace = true, features = [
+  "application-model",
+  "sm",
+  "privacy-exact12-conformance",
+], default-features = false }
 iroha_executor_data_model = { workspace = true }
 iroha_js_codec = { workspace = true }
 iroha_primitives = { workspace = true }
@@ -68,18 +87,31 @@ hex = "0.4"
 sorafs_car = { workspace = true, features = ["manifest"] }
 sorafs_manifest = { workspace = true }
 tracing.workspace = true
-zeroize = { version = "1.8.2", default-features = false, features = ["alloc", "std"] }
+zeroize = { version = "1.8.2", default-features = false, features = [
+  "alloc",
+  "std",
+] }
 tempfile = { workspace = true }
 
 [build-dependencies]
 cc = "1"
 
 [dev-dependencies]
-iroha_core_zk = { workspace = true, default-features = false, features = ["test-utils"] }
-iroha_core_privacy = { workspace = true, default-features = false, features = ["test-utils"] }
+iroha_core_zk = { workspace = true, default-features = false, features = [
+  "test-utils",
+] }
+iroha_core_privacy = { workspace = true, default-features = false, features = [
+  "test-utils",
+] }
 # Synthetic portable-proof fixtures remain test-only; production exports no fixture constructors.
-iroha_data_model = { workspace = true, default-features = false, features = ["test-fixtures", "transparent_api"] }
-iroha_core = { path = "../iroha_core", default-features = false, features = ["node", "iroha-core-tests"] }
+iroha_data_model = { workspace = true, default-features = false, features = [
+  "test-fixtures",
+  "transparent_api",
+] }
+iroha_core = { path = "../iroha_core", default-features = false, features = [
+  "node",
+  "iroha-core-tests",
+] }
 sorafs_chunker = { workspace = true }
 
 [target.'cfg(any(target_os = "android", target_os = "linux", target_os = "macos", target_os = "windows"))'.dependencies]
