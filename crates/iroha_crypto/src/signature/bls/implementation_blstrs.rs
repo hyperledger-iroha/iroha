@@ -5,12 +5,12 @@ use std::{
     vec::Vec,
 };
 
+#[cfg(feature = "rand")]
+use crate::rng::os_rng;
 use blstrs::{G1Affine, G1Projective, G2Affine, G2Prepared, G2Projective};
 use group::{Curve, Group as _, prime::PrimeCurveAffine};
 use pairing::{MillerLoopResult as _, MultiMillerLoop};
 use parking_lot::Mutex;
-#[cfg(feature = "rand")]
-use rand::rngs::OsRng;
 use w3f_bls::SerializableToBytes as _;
 use zeroize::Zeroize as _;
 
@@ -68,9 +68,9 @@ impl<C: BlsConfiguration> BlsImpl<C> {
             #[cfg(feature = "rand")]
             KeyGenOption::Random => {
                 let bytes = if C::NORMAL {
-                    w3f_bls::SecretKeyVT::<w3f_bls::ZBLS>::generate(OsRng).to_bytes()
+                    w3f_bls::SecretKeyVT::<w3f_bls::ZBLS>::generate(os_rng()).to_bytes()
                 } else {
-                    w3f_bls::SecretKeyVT::<w3f_bls::TinyBLS381>::generate(OsRng).to_bytes()
+                    w3f_bls::SecretKeyVT::<w3f_bls::TinyBLS381>::generate(os_rng()).to_bytes()
                 };
                 let mut arr = [0u8; 32];
                 arr.copy_from_slice(&bytes);
@@ -509,7 +509,7 @@ fn to_g1(bytes: &[u8]) -> Option<G1Affine> {
     let mut arr = [0u8; 48];
     arr.copy_from_slice(bytes);
     let ct = G1Affine::from_compressed(&arr);
-    if !ct.is_some().into() {
+    if !bool::from(ct.is_some()) {
         return None;
     }
     let point = ct.unwrap();
@@ -528,7 +528,7 @@ fn to_g2(bytes: &[u8]) -> Option<G2Affine> {
     let mut arr = [0u8; 96];
     arr.copy_from_slice(bytes);
     let ct = G2Affine::from_compressed(&arr);
-    if !ct.is_some().into() {
+    if !bool::from(ct.is_some()) {
         return None;
     }
     let point = ct.unwrap();
