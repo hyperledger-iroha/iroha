@@ -552,6 +552,15 @@ fn ensure_crypto_snapshot_matches_config(
     Ok(())
 }
 
+/// A manifest may omit the fingerprint. A supplied value must encode exactly 32 bytes.
+fn manifest_fingerprint_matches(raw: Option<&str>, expected: [u8; 32]) -> bool {
+    raw.is_none_or(|value| {
+        let digits = value.strip_prefix("0x").unwrap_or(value);
+        let mut actual = [0; 32];
+        hex::decode_to_slice(digits, &mut actual).is_ok() && actual == expected
+    })
+}
+
 fn read_genesis_manifest(path: &Path) -> ReportResult<RawGenesisTransaction, StartError> {
     let bytes = std::fs::read(path)
         .change_context(StartError::InitKura)
@@ -4073,17 +4082,14 @@ impl Iroha {
                 )));
             }
 
-            if let Some(fp_s) = manifest.consensus_fingerprint() {
-                let fp_clean = fp_s.trim_start_matches("0x");
-                if let Ok(bytes) = hex::decode(fp_clean)
-                    && bytes.len() == 32
-                    && bytes[..] != consensus_caps.consensus_fingerprint
-                {
-                    return Err(
-                        Report::new(GenesisManifestError::ConsensusFingerprintMismatch)
-                            .change_context(StartError::InitKura),
-                    );
-                }
+            if !manifest_fingerprint_matches(
+                manifest.consensus_fingerprint(),
+                consensus_caps.consensus_fingerprint,
+            ) {
+                return Err(
+                    Report::new(GenesisManifestError::ConsensusFingerprintMismatch)
+                        .change_context(StartError::InitKura),
+                );
             }
         }
 
@@ -9456,6 +9462,31 @@ mod tests {
         }
 
         #[test]
+        fn manifest_fingerprint_is_optional_but_must_match_when_present() {
+            let expected = [0xab; 32];
+            let encoded = hex::encode(expected);
+            assert!(manifest_fingerprint_matches(None, expected));
+            assert!(manifest_fingerprint_matches(Some(&encoded), expected));
+            assert!(manifest_fingerprint_matches(
+                Some(&format!("0x{encoded}")),
+                expected
+            ));
+            for invalid in [
+                String::new(),
+                "zz".repeat(32),
+                "ab".repeat(31),
+                "ab".repeat(33),
+                "cd".repeat(32),
+                format!("0x0x{encoded}"),
+            ] {
+                assert!(
+                    !manifest_fingerprint_matches(Some(&invalid), expected),
+                    "accepted {invalid:?}"
+                );
+            }
+        }
+
+        #[test]
         fn manifest_crypto_matches_config() {
             let manifest = sample_manifest();
             let config = sample_config();
@@ -9894,7 +9925,10 @@ mod tests {
                 PathBuf::from("."),
             )
             .with_crypto(manifest_crypto)
-            .build_raw();
+            .build_raw()
+            .with_consensus_mode(
+                iroha_data_model::parameter::system::SumeragiConsensusMode::Permissioned,
+            );
 
             let temp_dir = tempfile::tempdir()?;
             let config_path = temp_dir.path().join("config.toml");
