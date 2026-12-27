@@ -26,6 +26,18 @@ impl NativeFinalityFixture {
         Self::short_npos_boundary_chain_parameters(seats, false)
     }
 
+    /// Reproduce the SDK schedule with the captured global fee policy.
+    #[cfg(test)]
+    pub(crate) fn short_npos_capture(seats: usize) -> (Self, Vec<SumeragiFinalityProof>) {
+        Self::short_npos_boundary_chain_built(
+            seats,
+            false,
+            None,
+            Some(CAPTURE_NEXUS_AMX_CONTEXT),
+            |fixture, header| fixture.block_with_submitted_work(header),
+        )
+    }
+
     /// Certify the short retention boundary from an explicitly parameterized signed genesis.
     /// Native adapters can derive their complete selected anchor from this same root;
     /// execution roots and beacon output remain synthetic fixture data.
@@ -73,7 +85,7 @@ impl NativeFinalityFixture {
     ) -> (Self, Vec<SumeragiFinalityProof>) {
         let build = |fixture: &Self, header| fixture.block_with_submitted_work(header);
         let (mut fixture, mut chain) =
-            Self::short_npos_boundary_chain_built(incumbent, true, Some(next), build);
+            Self::short_npos_boundary_chain_built(incumbent, true, Some(next), None, build);
         Self::append_short_epoch(
             &mut fixture,
             &mut chain,
@@ -94,7 +106,7 @@ impl NativeFinalityFixture {
         seats: usize,
         build: impl FnOnce(&Self, BlockHeader) -> SignedBlock,
     ) -> (Self, Vec<SumeragiFinalityProof>) {
-        Self::short_npos_boundary_chain_built(seats, true, None, build)
+        Self::short_npos_boundary_chain_built(seats, true, None, None, build)
     }
 
     fn short_npos_boundary_chain_parameters(
@@ -105,6 +117,7 @@ impl NativeFinalityFixture {
             seats,
             explicit_parameters,
             None,
+            None,
             |fixture, header| fixture.block_with_submitted_work(header),
         )
     }
@@ -113,6 +126,7 @@ impl NativeFinalityFixture {
         seats: usize,
         explicit_parameters: bool,
         prepare_seats: Option<usize>,
+        nexus_amx_context_hash: Option<[u8; 32]>,
         build: impl FnOnce(&Self, BlockHeader) -> SignedBlock,
     ) -> (Self, Vec<SumeragiFinalityProof>) {
         let parameters = short_epoch_parameters();
@@ -124,6 +138,7 @@ impl NativeFinalityFixture {
             explicit_parameters,
             parameters,
             seats,
+            nexus_amx_context_hash,
         );
         let mut chain = vec![fixture.genesis_proof().clone()];
         Self::append_short_epoch(

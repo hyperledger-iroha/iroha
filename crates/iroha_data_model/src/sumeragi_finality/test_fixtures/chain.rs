@@ -310,6 +310,7 @@ impl NativeFinalityFixture {
             explicit_parameters,
             model::parameter::system::SumeragiNposParameters::default(),
             4,
+            None,
         )
     }
 
@@ -344,6 +345,7 @@ impl NativeFinalityFixture {
         explicit_parameters: bool,
         npos_parameters: model::parameter::system::SumeragiNposParameters,
         committee_seats: usize,
+        nexus_amx_context_hash: Option<[u8; 32]>,
     ) -> Self {
         Self::start_with_genesis_inputs(
             chain_id,
@@ -352,7 +354,7 @@ impl NativeFinalityFixture {
             explicit_parameters.then(|| SumeragiParameters::default().epoch_length_blocks),
             npos_parameters,
             committee_seats,
-            None,
+            nexus_amx_context_hash,
             Vec::new(),
             1,
             Algorithm::BlsNormal,
