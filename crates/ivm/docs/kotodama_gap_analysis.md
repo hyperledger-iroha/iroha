@@ -299,12 +299,31 @@ Rust 1.99.1 diagnoses the original `manyhow::bail!` expansion in
 wrapper verifies the revision, package tree and compiler, then reports
 each diagnostic as a warning in the affected crate.
 
+The five typed-query measurements use an **adjusted baseline**. The wrapper
+grants the fixture reader ledger-wide access during setup. In the frozen
+`iroha_core` library built with both query benchmark features, it also
+charges the decode budget for the temporary buffer Norito uses when a
+canonical predicate or selector is shorter than its in-memory representation.
+The original guard rejects these values before either the raw query or the
+timed projection can complete. Both paths still decode the original logical
+bytes and require an exact re-encoding.
+
+Only the frozen query build uses the external source copy. The wrapper
+checks both decoder digests, compares the other inputs with the tracked
+sources and binds the compiler dependency records and library digest to
+the measured executable. CI archives the original and effective sources
+and the receipt. Timed benchmark bodies and regression limits are unchanged.
+Interpret query results relative to that corrected decoder. The original
+anchor alone cannot produce query samples.
+
 ```console
 # Set CRITERION_HOME to the same absolute path for both checkouts.
 # In the base checkout with Rust 1.99.1:
 export KOTODAMA_BASELINE_ROOT="$PWD"
 export RUSTC_WRAPPER=/path/to/candidate/scripts/kotodama_baseline_rustc.py
 export CARGO_TARGET_DIR=/path/to/base/build
+export KOTODAMA_BASELINE_QUERY_FIXTURE="$(mktemp -d)/queries.rs"
+python3 -B "$RUSTC_WRAPPER" --prepare-query-fixture "$PWD" "$KOTODAMA_BASELINE_QUERY_FIXTURE"
 cargo bench --locked -p ivm --bench bench_kotodama -- --save-baseline base
 cargo bench --locked -p iroha_core --bench kotodama_runtime_cache -- --save-baseline base
 cargo bench --locked -p iroha_core --features bench,iroha-core-tests --bench queries -- \
@@ -314,7 +333,7 @@ cargo bench --locked -p iroha_core --features bench,iroha-core-tests --bench que
 find "$CRITERION_HOME" -type d -name new -prune -exec rm -rf {} +
 
 # In the candidate checkout:
-unset KOTODAMA_BASELINE_ROOT RUSTC_WRAPPER
+unset KOTODAMA_BASELINE_ROOT KOTODAMA_BASELINE_QUERY_FIXTURE RUSTC_WRAPPER
 export CARGO_TARGET_DIR=/path/to/candidate/build
 cargo bench --locked -p ivm --bench bench_kotodama -- --save-baseline candidate
 cargo bench --locked -p iroha_core --bench kotodama_runtime_cache -- --save-baseline candidate

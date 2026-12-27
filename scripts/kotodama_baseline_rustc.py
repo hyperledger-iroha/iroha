@@ -36,6 +36,109 @@ AUTHORIZED_SETUP = b"""    let mut world = World::with_assets(domains, accounts,
 """
 
 
+CORE_SOURCE = Path("crates/iroha_core/src")
+DECODER = Path("smartcontracts/isi/query/fast_iter_decode.rs")
+ORIGINAL_DECODER_SHA256 = "d61fadc844838eb991607eab663b7a21489d0f68ae0a370b423d06ed8f35710a"
+EFFECTIVE_DECODER_SHA256 = "cb9615d722c551a295186efb139e70a11ffe7b711701f871cc01e05279e421ba"
+ORIGINAL_GUARD = b"""    // `decode_adaptive` pads undersized archives in an owned buffer. Reject
+    // before that branch so every allocation belongs to the measured scope.
+    if bytes.len() < norito::core::archived_payload_size::<T>() {
+        return Err(Error::Conversion(
+            "iterable query component is shorter than its archived layout".to_owned(),
+        ));
+    }
+"""
+MEASURED_GUARD = b"""    // Charge the backing storage that decode_adaptive allocates for compact
+    // values. Decode and check the original logical bytes below.
+    let minimum = norito::core::archived_payload_size::<T>();
+    if !bytes.is_empty() && bytes.len() < minimum {
+        norito::core::reserve_decode_allocation(minimum).map_err(|_| Error::CapacityLimit)?;
+    }
+"""
+
+
+def query_core_source(root: Path, fixture: Path, *, create: bool) -> Path:
+    """Mirror only the pinned core source tree, changing one verified decoder guard."""
+    mirror = fixture.with_suffix(".core")
+    if not mirror.is_absolute() or mirror.resolve() != mirror or mirror.is_relative_to(root):
+        raise SystemExit("expected a regular query core directory outside the checkout")
+    # Cargo may retry a failed compile. A previously created tree must still
+    # match every input before it can be used again.
+    create = create and not mirror.exists()
+    if create:
+        mirror.mkdir(mode=0o700)
+    tracked = subprocess.check_output(
+        ["git", "-C", str(root), "ls-files", "-z", "--", str(CORE_SOURCE)]
+    )
+    paths = {Path(os.fsdecode(path)).relative_to(CORE_SOURCE) for path in tracked.split(b"\0") if path}
+    if not {DECODER, Path("lib.rs")} <= paths:
+        raise SystemExit("incomplete frozen query core source tree")
+    for path in paths:
+        source = root / CORE_SOURCE / path
+        if source.is_symlink() or not source.is_file():
+            raise SystemExit(f"expected regular frozen core source: {path}")
+        content = source.read_bytes()
+        if path == DECODER:
+            if (hashlib.sha256(content).hexdigest() != ORIGINAL_DECODER_SHA256
+                    or content.count(ORIGINAL_GUARD) != 1):
+                raise SystemExit("original query decoder mismatch")
+            content = content.replace(ORIGINAL_GUARD, MEASURED_GUARD, 1)
+            if hashlib.sha256(content).hexdigest() != EFFECTIVE_DECODER_SHA256:
+                raise SystemExit("effective query decoder mismatch")
+        target = mirror / path
+        if create:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with target.open("xb") as output:
+                output.write(content)
+        elif target.resolve() != target or not target.is_file() or target.read_bytes() != content:
+            raise SystemExit(f"frozen query core input drift: {path}")
+    if any(path.is_symlink() or (not path.is_dir() and path.relative_to(mirror) not in paths)
+           for path in mirror.rglob("*")):
+        raise SystemExit("unexpected frozen query core input")
+    return mirror / "lib.rs"
+
+
+def query_library_identity(records: list[dict], root: Path, fixture: Path,
+                           deps: Path, fresh: bool) -> dict[str, str]:
+    """Require the measured library's dep-info to include the adjusted decoder."""
+    from check_kotodama_perf import _sha256_regular_file
+
+    libraries = [
+        record for record in records
+        if record.get("reason") == "compiler-artifact"
+        and record["target"]["name"] == "iroha_core"
+        and record["target"]["kind"] == ["lib"]
+        and record["target"]["src_path"] == str(root / CORE_SOURCE / "lib.rs")
+        and record.get("manifest_path") == str(root / CORE_SOURCE.parent / "Cargo.toml")
+        and {"bench", "iroha-core-tests"}.issubset(record["features"])
+    ]
+    if len(libraries) != 1 or libraries[0]["fresh"] is not fresh:
+        raise SystemExit("stale or mismatched frozen query library")
+    files = [Path(name) for name in libraries[0]["filenames"] if name.endswith(".rlib")]
+    if (len(files) != 1 or files[0].parent != deps
+            or not re.fullmatch(r"libiroha_core-[0-9a-f]{16}\.rlib", files[0].name)):
+        raise SystemExit("incorrect frozen query library path")
+    library = files[0]
+    dep_info = deps / (library.stem.removeprefix("lib") + ".d")
+    dep_hash = _sha256_regular_file(dep_info, "frozen query library dep-info")
+    source = query_core_source(root, fixture, create=False)
+    rules = [line for line in dep_info.read_text().splitlines() if line.startswith(f"{library}: ")]
+    if len(rules) != 1:
+        raise SystemExit("missing unique frozen query library dep-info rule")
+    # rustc escapes spaces in Make prerequisites. Compare complete paths, including
+    # the crate root and the reviewed module, even for a runner path with spaces.
+    inputs = re.split(r"(?<!\\) ", rules[0].removeprefix(f"{library}: "))
+    for path in (source, source.parent / DECODER):
+        if inputs.count(str(path).replace(" ", r"\ ")) != 1:
+            raise SystemExit("query library dep-info missing required compiler input")
+    return {
+        "library_sha256": _sha256_regular_file(library, "frozen query library"),
+        "library_dep_info_sha256": dep_hash,
+        "original_decoder_sha256": ORIGINAL_DECODER_SHA256,
+        "compiled_decoder_sha256": EFFECTIVE_DECODER_SHA256,
+    }
+
+
 def prepare_query_fixture(root: Path, destination: Path) -> None:
     """Materialize the frozen query bench with the candidate's untimed reader grant."""
     from check_kotodama_perf import (
@@ -127,6 +230,7 @@ def query_benchmark_artifact(
     if source_hash != EFFECTIVE_QUERY_SHA256:
         raise SystemExit("effective frozen query input digest mismatch")
     return {
+        **query_library_identity(records, root, fixture, binary.parent, fresh),
         "executable": str(binary),
         "executable_sha256": _sha256_regular_file(binary, "frozen query executable"),
         "dep_info_sha256": dep_hash,
@@ -191,6 +295,12 @@ def compiler_args(rustc: str, args: list[str]) -> list[str]:
         if _sha256_regular_file(fixture, "effective baseline query fixture") != EFFECTIVE_QUERY_SHA256:
             raise SystemExit("effective query fixture mismatch at compilation")
         return [str(fixture) if arg.endswith(".rs") else arg for arg in args]
+    if name == "iroha_core" and all(
+        ("--cfg", f'feature="{feature}"') in options for feature in ("bench", "iroha-core-tests")
+    ):
+        fixture = Path(os.environ["KOTODAMA_BASELINE_QUERY_FIXTURE"])
+        source = query_core_source(root, fixture, create=True)
+        args = [str(source) if arg.endswith(".rs") else arg for arg in args]
     return [*args, warning]
 
 

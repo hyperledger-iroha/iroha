@@ -1,11 +1,31 @@
-//! Strict startup journal scans and canonical storage of an originally executed native chain.
-use criterion::{BatchSize, Criterion, Throughput};
+//! Kura restart, journal scans and native block storage.
+//!
+//! Run `cargo bench -p iroha_core --features bench,iroha-core-tests --bench kura -- kura_restart`.
+//! Compare the Strict and Fast medians in Criterion's `new/estimates.json` on the same machine.
+//! These are warm filesystem cache measurements of Kura open only. They exclude snapshot
+//! verification, State replay and the rest of node startup. Fast defers work done by Strict.
+use criterion::{BatchSize, BenchmarkId, Criterion, Throughput};
+use iroha_config::{
+    base::WithOrigin,
+    kura::{FsyncMode, InitMode},
+    parameters::{
+        actual::{Kura as KuraConfig, LaneConfig},
+        defaults::kura as defaults,
+    },
+};
 use iroha_core::{
     kura::{BlockIndex, BlockStore, Kura},
-    state::World,
+    query::store::LiveQueryStore,
+    state::{State, World},
     sumeragi::test_chain::{CertifiedTestChain, TestChainConfig},
 };
-use std::hint::black_box;
+use iroha_data_model::nexus::LaneCatalog;
+use std::{
+    hint::black_box,
+    num::NonZeroUsize,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 fn startup_index_scan(c: &mut Criterion) {
     const HEIGHTS: usize = 100_000;
@@ -73,6 +93,80 @@ fn native_canonical_storage(c: &mut Criterion) {
             BatchSize::SmallInput,
         );
     });
+    restart_modes(c, chain);
+}
+
+fn restart_modes(c: &mut Criterion, mut chain: CertifiedTestChain) {
+    // Five cache windows of originally executed, certified blocks including genesis.
+    const HEIGHT: u64 = 20;
+    let height = NonZeroUsize::new(HEIGHT as usize).expect("positive fixture height");
+    let directory = tempfile::tempdir().expect("restart journal");
+    let mut config = KuraConfig {
+        init_mode: InitMode::Strict,
+        store_dir: WithOrigin::inline(directory.path().to_owned()),
+        max_disk_usage_bytes: defaults::MAX_DISK_USAGE_BYTES,
+        blocks_in_memory: NonZeroUsize::new(4).unwrap(),
+        debug_output_new_blocks: false,
+        fsync_mode: FsyncMode::Always,
+        fsync_interval: defaults::FSYNC_INTERVAL,
+        native_context_archive_max_bytes: defaults::NATIVE_CONTEXT_ARCHIVE_MAX_BYTES,
+        history_checkpoint_cache_capacity: defaults::HISTORY_CHECKPOINT_CACHE_CAPACITY,
+        block_hash_history_bytes: defaults::BLOCK_HASH_HISTORY_BYTES,
+        transaction_history_bytes: defaults::TRANSACTION_HISTORY_BYTES,
+        membership_storage: defaults::MEMBERSHIP_STORAGE_POLICY,
+        fastpq_artifacts: defaults::FASTPQ_ARTIFACT_POLICY,
+    };
+    let catalog = LaneCatalog::default();
+    let lanes = LaneConfig::from_catalog(&catalog);
+    let open =
+        |settings: &KuraConfig| Kura::new_with_configured_lane_catalog(settings, &lanes, &catalog);
+    let (writer, initial) = open(&config).expect("initialize empty Strict store");
+    assert_eq!(initial.0, 0);
+    // Let State establish the authenticated primary lane for this exact genesis.
+    drop(State::new_with_chain_and_network_id_for_testing(
+        World::default(),
+        Arc::clone(&writer),
+        LiveQueryStore::start_test(),
+        chain.state().chain_id_ref().clone(),
+        chain.network_id(),
+    ));
+    for h in 1..=HEIGHT {
+        if h > chain.height() {
+            chain.commit(Vec::new());
+        }
+        writer
+            .store_block(chain.committed(h).block().clone())
+            .expect("persist native block");
+    }
+    let tip = chain.committed(HEIGHT).block().hash();
+    assert_eq!(writer.exact_durable_blocks_count().unwrap(), height.get());
+    assert_eq!(writer.get_durable_block_hash(height), Some(tip));
+    drop(writer);
+    drop(chain);
+
+    // Each sample reopens the same populated journal. Release the exclusive lock
+    // before the next open and exclude post-open assertions and teardown from elapsed time.
+    let mut group = c.benchmark_group("kura_restart");
+    for mode in [InitMode::Strict, InitMode::Fast] {
+        config.init_mode = mode;
+        group.bench_function(BenchmarkId::new(mode.as_str(), HEIGHT), |b| {
+            b.iter_custom(|iterations| {
+                let mut elapsed = Duration::ZERO;
+                for _ in 0..iterations {
+                    let start = Instant::now();
+                    let opened = open(&config);
+                    elapsed += start.elapsed();
+                    let (kura, count) = opened.expect("reopen native block journal");
+                    assert_eq!(count.0, height.get());
+                    assert_eq!(kura.exact_durable_blocks_count().unwrap(), count.0);
+                    assert_eq!(kura.get_block_hash(height), Some(tip));
+                    drop(kura);
+                }
+                elapsed
+            });
+        });
+    }
+    group.finish();
 }
 
 fn main() {
