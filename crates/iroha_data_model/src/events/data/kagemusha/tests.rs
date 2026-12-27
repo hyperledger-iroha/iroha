@@ -187,7 +187,7 @@ fn native_capture_for(
         },
         transaction::{FeePaymentIntent, TransactionBuilder},
     };
-    let mut fixture = NativeFinalityFixture::start_with_explicit_parameters(chain_label);
+    let mut fixture = NativeFinalityFixture::start_capture(chain_label, true);
     let header = fixture.next_header();
     let instruction = KagemushaWalletLedgerV1::new(
         receipt.scheme_id,
@@ -408,7 +408,7 @@ fn npos_schedule_capture() -> norito::json::Value {
     let cases: Vec<_> = [4, 31]
         .into_iter()
         .map(|seats| {
-            let (fixture, chain) = NativeFinalityFixture::short_npos_boundary_chain(seats);
+            let (fixture, chain) = NativeFinalityFixture::short_npos_capture(seats);
             let verifier = fixture.verifier();
             let blocks: Vec<_> = chain
                 .iter()

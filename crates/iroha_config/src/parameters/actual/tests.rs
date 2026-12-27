@@ -1355,6 +1355,34 @@ mod tests {
         );
     }
     #[test]
+    fn native_capture_uses_the_signed_global_fee_schedule() {
+        use iroha_data_model::{
+            block::{consensus::SumeragiRootScope, decode_framed_signed_block},
+            sumeragi_finality::authenticated_genesis,
+        };
+        let nexus = Nexus::default();
+        let mut fees = nexus.fees.clone();
+        fees.base_fee = Quantity::zero();
+        fees.per_byte_fee = Quantity::zero();
+        fees.per_instruction_fee = "0.001".parse().unwrap();
+        fees.per_gas_unit_fee = "0.00005".parse().unwrap();
+        fees.validate_for_scope(&SumeragiRootScope::Global).unwrap();
+        let expected =
+            sumeragi_nexus_amx_context_hash(&nexus, Some(&fees), &Pipeline::default(), &[], &[]);
+        let signed = decode_framed_signed_block(include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/sumeragi/native-finality/c10-mixed/signed-genesis.nrt"
+        )))
+        .unwrap();
+        let context = authenticated_genesis(&signed)
+            .unwrap()
+            .metadata()
+            .sumeragi_context;
+        assert_eq!(context.root_scope, SumeragiRootScope::Global);
+        assert_eq!(context.nexus_amx_context_hash, <[u8; 32]>::from(expected));
+    }
+
+    #[test]
     fn sumeragi_nexus_amx_hash_canonicalizes_dataspace_catalog_order() {
         let universal = DataSpaceMetadata::default();
         let settlement = DataSpaceMetadata {
