@@ -188,7 +188,7 @@ SOURCES = (
     ),
     SourceSpec(
         'crates/kotodama_toolchain/src/koto_test_driver_tests.rs',
-        '574ec709a9c2bb8f14733da3358ecaeb8494b284177b375fcc58376a76991ee5',
+        '23d1e908c4a2c8087dd3efba866804ef37d2e6ab2dc640dab2b205284b433a67',
         (
             AssetSpec('001.ko', 'e005c7a50dbd95fc718ff68174019a8313a923d497efe1eab9dbfb3f161e9d52', 892, True),
             AssetSpec('002.ko', '63961644f937f1cc2e56f76506f3578fc93067ce0da0da17203855519f13394d', 217, True),
@@ -342,6 +342,12 @@ SOURCE_REQUIRED_FRAGMENTS = {
     ),
     'crates/kotodama_toolchain/src/koto_test_driver_tests.rs': (
         b'vm.load_koto_test_harness(',
+        # The split-file chain must preserve literal and dynamic calls through helpers and entrypoints.
+        b'fn a_literal_argument_in_one_file_does_not_replace_a_value_passed_in_another()',
+        b'test::assert_eq(actual: twice(0), expected: 4);',
+        b'test::assert_eq(actual: twice(40), expected: 164);',
+        b'test::assert_eq(actual: test::invoke_kotoage(kotoage: "zero", arguments: {}), expected: 2);',
+        b'test::assert_eq(actual: test::invoke_kotoage(kotoage: "any", arguments: { x: 40 }), expected: 82);',
         b'fn typed_argument_records_are_checked_against_the_target_schema_at_compile_time()',
         b'"{ until: 12, extra: false }",',
         b'assert_eq!(diagnostic.code, "E_TEST_ARGUMENT_RECORD", "{diagnostic:?}");',
