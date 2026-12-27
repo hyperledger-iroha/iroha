@@ -16,13 +16,19 @@ use ivm_abi::state_value::{
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ValidationProfile {
-    Production,
+    /// The caller has already checked the header and CNTR against this exact policy.
+    Production(ivm_abi::SyscallPolicy),
     KotoTest,
 }
 impl ValidationProfile {
     fn allows_syscall(self, number: u32) -> bool {
-        ivm_abi::syscalls::is_syscall_allowed(ivm_abi::SyscallPolicy::AbiV1, number)
-            || (self == Self::KotoTest && ivm_abi::syscalls::is_koto_test_syscall(number))
+        match self {
+            Self::Production(policy) => ivm_abi::syscalls::is_syscall_allowed(policy, number),
+            Self::KotoTest => {
+                ivm_abi::syscalls::is_syscall_allowed(ivm_abi::SyscallPolicy::AbiV1, number)
+                    || ivm_abi::syscalls::is_koto_test_syscall(number)
+            }
+        }
     }
 }
 /// Validate the embedded interface against the canonical IVM instruction stream.
@@ -78,6 +84,18 @@ pub fn validate_contract_interface(
     validate_access_set_hints(contract_interface.access_set_hints.as_ref())?;
     validate_kotoba_entries(&contract_interface.kotoba)?;
     validate_state_descriptors(contract_interface)?;
+    // Every dynamic state hint must resolve to a declared top-level map. Keep the
+    // compiler-owned name out of both read and write hints on the oracle profile.
+    if profile == ValidationProfile::Production(ivm_abi::SyscallPolicy::AbiV1Oracle)
+        && contract_interface
+            .states
+            .iter()
+            .any(|state| state.name == "OracleReading")
+    {
+        return Err(ContractArtifactError::invalid(
+            "OracleReading is reserved for the oracle host profile",
+        ));
+    }
     validate_dynamic_access_hint_state_maps(
         contract_interface.access_set_hints.as_ref(),
         &contract_interface.states,
@@ -92,7 +110,7 @@ pub fn validate_contract_interface(
             "CNTR error_messages must be sorted, unique, bounded text for declared error variants",
         ));
     }
-    if profile == ValidationProfile::Production && contract_interface.entrypoints.is_empty() {
+    if profile != ValidationProfile::KotoTest && contract_interface.entrypoints.is_empty() {
         return Err(ContractArtifactError::invalid(
             "CNTR must declare at least one entrypoint",
         ));

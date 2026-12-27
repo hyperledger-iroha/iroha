@@ -54,6 +54,7 @@ mod native_events;
 #[cfg(test)]
 #[path = "host/native_fi_waterfall_tests.rs"]
 mod native_fi_waterfall_tests;
+mod oracle_reading;
 mod point_state;
 pub use point_state::ExpectedPointState;
 mod prepared_verifying_key_memo;
@@ -956,7 +957,8 @@ pub struct CoreHostImpl<'run, 'tx, QS> {
     entrypoint_argument_record: Option<ivm::PreparedArgumentRecord>,
     // Trigger identifier for the current execution (time/by-call triggers).
     current_trigger_id: Option<TriggerId>,
-    // Block creation timestamp (UTC ms) for the current execution.
+    // Logical execution time (UTC ms), which may be the signed transaction creation time.
+    // Oracle block time comes from the authenticated query state.
     current_block_time_ms: Option<u64>,
     // Current block height for the execution context.
     current_block_height: Option<u64>,
@@ -1740,6 +1742,16 @@ pub struct SubscriptionContext {
 }
 /// Helpers for accessing subscription data through a query-state reference.
 pub trait QueryStateRefOps {
+    /// Time anchored in the ledger snapshot. A missing header has no fallback.
+    fn oracle_block_time_ms(&self) -> Option<u64>;
+    /// The most recent event, even if it failed, and the current feed version.
+    fn latest_oracle_event(
+        &self,
+        feed: &iroha_data_model::oracle::FeedId,
+    ) -> Option<(
+        iroha_data_model::oracle::FeedConfigVersion,
+        &iroha_data_model::events::data::oracle::FeedEventRecord,
+    )>;
     /// Check the exact carried finality, native receipts and transfer proof.
     /// This query does not consume an issuer nonce or authorize an invocation.
     ///
@@ -2485,6 +2497,23 @@ fn visit_storage_positions(
     Ok(std::ops::ControlFlow::Continue(()))
 }
 impl QueryStateRefOps for QueryStateRef<'_, '_, '_> {
+    fn oracle_block_time_ms(&self) -> Option<u64> {
+        match *self {
+            Self::View(view) => view.authenticated_query_ledger_time_ms(),
+            Self::QueryView(view) => view.authenticated_query_ledger_time_ms(),
+            Self::Block(block) => u64::try_from(block._curr_block.creation_time().as_millis()).ok(),
+            Self::Transaction(transaction) => Some(transaction.block_unix_timestamp_ms()),
+        }
+    }
+    fn latest_oracle_event(
+        &self,
+        feed: &iroha_data_model::oracle::FeedId,
+    ) -> Option<(
+        iroha_data_model::oracle::FeedConfigVersion,
+        &iroha_data_model::events::data::oracle::FeedEventRecord,
+    )> {
+        self.read_latest_oracle_event(feed)
+    }
     fn check_axt_source_proof(&self, spend: &AxtAnchoredSpendV1) -> Result<(), ivm::VMError> {
         use crate::state::{FinalizedAxtSourceTransferErrorV1, State};
         match *self {
@@ -10558,7 +10587,7 @@ impl<QS> CoreHostImpl<'_, '_, QS> {
     pub(crate) fn set_trigger_id(&mut self, id: TriggerId) {
         self.current_trigger_id = Some(id);
     }
-    /// Set the current block creation timestamp (UTC ms).
+    /// Set the logical execution time (UTC ms) supplied by the executor or trigger.
     pub(crate) fn set_block_time_ms(&mut self, time_ms: u64) {
         self.current_block_time_ms = Some(time_ms);
     }
@@ -10944,6 +10973,7 @@ impl<QS: QueryStateAccess + Default> IVMHost for CoreHostImpl<'_, '_, QS> {
                 | ivm::syscalls::SYSCALL_QUERY_GET_PARAMETER
                 | ivm::syscalls::SYSCALL_QUERY_GET_CONTRACT_MANIFEST
                 | ivm::syscalls::SYSCALL_QUERY_GET_CONTRACT_INSTANCE
+                | ivm::syscalls::SYSCALL_ORACLE_LATEST_READING
                 | ivm::syscalls::SYSCALL_RESOLVE_ACCOUNT_ALIAS
                 | ivm::syscalls::SYSCALL_GET_ACCOUNT_BALANCE
                 | ivm::syscalls::SYSCALL_ASSET_UID_HOLDING_QUOTE
@@ -10957,6 +10987,21 @@ impl<QS: QueryStateAccess + Default> IVMHost for CoreHostImpl<'_, '_, QS> {
             // entire budget is therefore a tight upper bound even when the
             // world-state cardinality is not available without running a query.
             return vm.reserve_available_syscall_gas_at_least(metering.minimum_gas);
+        }
+        if metering.formula == ivm::host::HostSyscallGasFormula::NativeInstruction {
+            let gas = crate::gas::queued_instruction_gas(number)
+                .ok_or(ivm::VMError::Trap(VmTrap::UnknownSyscall(number)))?;
+            let extra = match gas.document {
+                Some((register, per_byte)) => match vm.public_register(register)? {
+                    0 => 0,
+                    pointer => {
+                        let (_, bytes) = vm.quote_any_tlv_at(pointer)?;
+                        per_byte.saturating_mul(u64::try_from(bytes).unwrap_or(u64::MAX))
+                    }
+                },
+                None => 0,
+            };
+            return Ok(gas.price.saturating_add(extra));
         }
         match metering.quote_strategy {
             ivm::host::HostSyscallQuoteStrategy::ReserveAvailable => {
@@ -11349,6 +11394,9 @@ impl<QS: QueryStateAccess + Default> IVMHost for CoreHostImpl<'_, '_, QS> {
                 }
                 ivm::syscalls::SYSCALL_ASSET_UID_HOLDING_QUOTE => {
                     self.execute_uid_holding_quote(vm, number)
+                }
+                ivm::syscalls::SYSCALL_ORACLE_LATEST_READING => {
+                    self.execute_oracle_latest_reading(vm, number)
                 }
                 ivm::syscalls::SYSCALL_TRANSFER_TO_LINKED_FI => self.transfer_to_linked_fi(vm),
                 ivm::syscalls::SYSCALL_ASSET_LOCK_DRAWDOWN_WATERFALL
@@ -12468,7 +12516,30 @@ impl<QS: QueryStateAccess + Default> IVMHost for CoreHostImpl<'_, '_, QS> {
                 }
                 ivm::syscalls::SYSCALL_CURRENT_TIME_MS
                 | ivm::syscalls::SYSCALL_SYSVAR_BLOCK_TIME_MS => {
-                    vm.write_register(10, self.current_block_time_ms.unwrap_or(0))?;
+                    // All existing policies retain their original logical clock. Only
+                    // the dedicated profile reads consensus time from the attached state.
+                    let time = if vm.quote().syscall_policy() == ivm::SyscallPolicy::AbiV1Oracle {
+                        // A nested view shares its caller's host and therefore retains the
+                        // transaction time. Views and triggers must read the header for both
+                        // clocks, even if the host already has a logical time.
+                        let use_signed_time = number == ivm::syscalls::SYSCALL_CURRENT_TIME_MS
+                            && self.current_trigger_id.is_none()
+                            && !matches!(
+                                self.execution_class,
+                                HostExecutionClass::View | HostExecutionClass::LocalViewDebug
+                            );
+                        let signed_time = use_signed_time
+                            .then_some(self.current_block_time_ms)
+                            .flatten();
+                        signed_time
+                            .or_else(|| self.query_state.get()?.oracle_block_time_ms())
+                            .ok_or(ivm::VMError::Trap(VmTrap::NotImplemented {
+                                syscall: number,
+                            }))?
+                    } else {
+                        self.current_block_time_ms.unwrap_or(0)
+                    };
+                    vm.write_register(10, time)?;
                     Ok(Self::sysvar_gas(0))
                 }
                 ivm::syscalls::SYSCALL_SYSVAR_CHAIN_ID => {

@@ -767,6 +767,16 @@ seiyaku DedicatedQueryContract {
     };
     let artifact =
         ContractArtifactId::for_address(&contract_address, code_hash).expect("artifact identity");
+    let artifact_bytes = norito::encode_canonical(&artifact).expect("canonical artifact ID");
+    let artifact_ptr = store_tlv(&mut vm, PointerType::NoritoBytes, &artifact_bytes);
+    vm.set_register(10, artifact_ptr);
+    host.syscall(ivm_sys::SYSCALL_QUERY_GET_CONTRACT_MANIFEST, &mut vm)
+        .expect("get contract manifest by artifact ID");
+    let manifest_tlv = vm
+        .memory
+        .validate_tlv(vm.register(10))
+        .expect("contract manifest output");
+    assert_eq!(manifest_tlv.type_id, PointerType::NoritoBytes);
     let program = kotodama_lang::compiler::Compiler::new()
         .compile_source(&format!(
             r#"seiyaku QueryKeys {{
@@ -790,7 +800,7 @@ seiyaku DedicatedQueryContract {
                 }}
             }}"#,
             address = literal(&norito::encode_canonical(&contract_address).unwrap()),
-            artifact = literal(&norito::encode_canonical(&artifact).unwrap()),
+            artifact = literal(&artifact_bytes),
             encoded_alias = literal(&norito::encode_canonical(&alias_name).unwrap()),
         ))
         .expect("compile specialist query keys");
@@ -815,8 +825,10 @@ seiyaku DedicatedQueryContract {
         run("by_name").unwrap(),
         norito::encode_canonical(&parameter_out).unwrap()
     );
+    let manifest_bytes = run("by_artifact").expect("compiled manifest query");
+    assert_eq!(manifest_bytes, manifest_tlv.payload);
     let manifest: iroha_data_model::smart_contract::manifest::ContractManifest =
-        decode_canonical_norito(&run("by_artifact").unwrap()).expect("manifest by artifact ID");
+        decode_canonical_norito(&manifest_bytes).expect("manifest by artifact ID");
     assert_eq!(manifest.code_hash, Some(code_hash));
     assert!(matches!(
         run("invalid_address").unwrap_err().as_unmetered(),

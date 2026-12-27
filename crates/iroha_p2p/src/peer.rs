@@ -3667,7 +3667,7 @@ pub mod handles {
             let priority = msg.priority();
             let progress =
                 crate::network::is_reliable_progress_route(topic, msg.subscriber_route());
-            let class = msg.admission_class();
+            let class = crate::TransportAdmissionClass::ordinary_for_topic(topic);
             let sender = &self.senders.classes[class.index()];
             let lengths = match run::checked_data_message_lengths(&msg) {
                 Ok(lengths) => lengths,
@@ -4246,19 +4246,6 @@ mod run {
             }
         }
     }
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    enum MalformedPayloadFrameReason {
-        HeaderTruncated,
-        MagicMismatch,
-        VersionMismatch,
-        SchemaMismatch,
-        CompressionUnsupported,
-        LengthMissing,
-        LengthTooLarge,
-        LengthOverflow,
-        FrameTruncated,
-    }
-
     const INBOUND_PING_BURST: u8 = 2;
     /// Remote Ping requests own this budget; correlated Pongs retire local probes.
     #[derive(Clone, Copy, Debug)]
@@ -4481,29 +4468,6 @@ mod run {
                 Self::Ping | Self::Pong => Topic::Health,
             }
         }
-        fn admission_class(&self) -> crate::network::message::TransportAdmissionClass {
-            use crate::network::message::TransportAdmissionClass;
-            match self {
-                Self::Data(payload) => payload.admission_class(),
-                Self::Ping | Self::Pong => TransportAdmissionClass::Low,
-            }
-        }
-        fn inbound_admission_class(
-            payload: &[u8],
-            flags: u8,
-        ) -> Result<crate::network::message::TransportAdmissionClass, ncore::Error> {
-            use crate::network::message::TransportAdmissionClass;
-            match inbound_message_discriminant(payload)? {
-                0 => T::inbound_admission_class(inbound_data_message_field(payload, flags)?, flags),
-                1 | 2 if payload.len() == core::mem::size_of::<u32>() => {
-                    Ok(TransportAdmissionClass::Low)
-                }
-                1 | 2 => Err(ncore::Error::LengthMismatch),
-                _ => Err(ncore::Error::Message(
-                    "unknown inbound P2P message discriminant".to_owned(),
-                )),
-            }
-        }
         fn subscriber_route(&self) -> crate::network::message::SubscriberRoute {
             match self {
                 Self::Data(payload) => payload.subscriber_route(),
@@ -4652,58 +4616,38 @@ mod run {
     ) -> Result<(), Error> {
         receive_credit_encode_with_prefix(message, output, &[])
     }
-    fn copy_to_aligned_scratch<'a>(scratch: &'a mut Vec<u8>, src: &[u8], align: usize) -> &'a [u8] {
-        debug_assert!(align.is_power_of_two());
-        let len = src.len();
-        if len == 0 || align <= 1 {
-            scratch.clear();
-            scratch.extend_from_slice(src);
-            return scratch.as_slice();
-        }
-        let extra = align.saturating_sub(1);
-        let needed = len.saturating_add(extra);
-        if scratch.len() < needed {
-            scratch.resize(needed, 0);
-        }
-        let base = scratch.as_ptr() as usize;
-        let misalignment = base % align;
-        let offset = if misalignment == 0 {
-            0
-        } else {
-            align - misalignment
-        };
-        let end = offset.saturating_add(len);
-        scratch[offset..end].copy_from_slice(src);
-        &scratch[offset..end]
-    }
     pub(super) fn receive_credit_decode<T: Pload + ClassifyTopic>(
         frame: &[u8],
         admitted: crate::TransportAdmissionClass,
         caps: crate::network::TopicFrameCaps,
         required_topic: Option<Topic>,
     ) -> Result<T, Error> {
+        use crate::ClassifyAdmission;
         let alignment = ncore::archived_payload_align::<T>();
         if !alignment.is_power_of_two() || alignment > super::receive_credit::ENVELOPE_BYTES {
             return Err(Error::Format);
         }
-        let padding = (alignment - ncore::Header::SIZE % alignment) % alignment;
-        let length =
-            framed_message_len(frame, norito::schema::identity::frame_hash::<T>(), padding)
-                .map_err(|_| Error::Format)?;
-        if length != frame.len() {
-            return Err(Error::Format);
-        } // exactly one inner frame
-        let flags = *frame.get(ncore::Header::SIZE - 1).ok_or(Error::Format)?;
-        let payload = frame
-            .get(ncore::Header::SIZE + padding..)
-            .ok_or(Error::Format)?;
-        if T::inbound_admission_class(payload, flags).map_err(Error::NoritoCodec)? != admitted {
+        // Parse exactly one uncompressed minor-0 frame. Reject invalid layout
+        // flags, lengths and padding before handing bytes to application hooks.
+        let mut body = frame;
+        let header = ncore::Header::read(&mut body).map_err(|_| Error::Format)?;
+        if header.minor != ncore::VERSION_MINOR
+            || header.compression != ncore::Compression::None
+            || header.schema != norito::schema::identity::frame_hash::<T>()
+            || header.length > ncore::max_archive_len()
+        {
             return Err(Error::Format);
         }
-        let raw_topic = T::inbound_topic(payload, flags)
-            .map_err(Error::NoritoCodec)?
-            .ok_or(Error::Format)?;
-        if required_topic.is_some_and(|expected| expected != raw_topic) {
+        let padding = ncore::payload_padding_for_layout::<T>(header.layout());
+        let (pad, payload) = body.split_at_checked(padding).ok_or(Error::Format)?;
+        if usize::try_from(header.length) != Ok(payload.len()) || pad.iter().any(|&byte| byte != 0)
+        {
+            return Err(Error::Format);
+        }
+        let flags = header.flags;
+        let (raw_topic, raw_class) =
+            T::inbound_classification(payload, flags).map_err(Error::NoritoCodec)?;
+        if raw_class != admitted || required_topic.is_some_and(|expected| expected != raw_topic) {
             return Err(Error::Format);
         }
         // The authenticated raw topic already selected the cap. Re-parsing
@@ -4721,18 +4665,14 @@ mod run {
         } else {
             None
         };
-        // The credit reader places every decrypted payload at an aligned
-        // address, so the archive is decoded in place. Only an unaligned
-        // caller pays for one aligned scratch copy.
-        let mut scratch = Vec::new();
-        let aligned = if (frame.as_ptr() as usize).is_multiple_of(alignment) {
-            frame
-        } else {
-            copy_to_aligned_scratch(&mut scratch, frame, alignment)
-        };
+        // The slice decoder validates the checksum and exact typed layout.
+        // It borrows the frame independently of the buffer's address.
         let decoded =
-            decode_inbound_frame_with_limits::<T>(aligned, limits).map_err(Error::NoritoCodec)?;
-        if decoded.admission_class() != admitted || decoded.topic() != raw_topic {
+            decode_inbound_frame_with_limits::<T>(frame, limits).map_err(Error::NoritoCodec)?;
+        let decoded_topic = decoded.topic();
+        if decoded_topic != raw_topic
+            || crate::TransportAdmissionClass::ordinary_for_topic(decoded_topic) != admitted
+        {
             return Err(Error::Format);
         }
         Ok(decoded)
@@ -4746,74 +4686,8 @@ mod run {
             |limits| ncore::decode_from_bytes_with_limits::<T>(frame, limits),
         )
     }
-    fn framed_message_len(
-        bytes: &[u8],
-        expected_schema: [u8; 16],
-        padding: usize,
-    ) -> Result<usize, MalformedPayloadFrameReason> {
-        const LEN_OFF: usize = 4 + 1 + 1 + 16 + 1;
-        if bytes.len() < ncore::Header::SIZE {
-            return Err(MalformedPayloadFrameReason::HeaderTruncated);
-        }
-        if bytes[..4] != ncore::MAGIC {
-            return Err(MalformedPayloadFrameReason::MagicMismatch);
-        }
-        if bytes.get(4) != Some(&ncore::VERSION_MAJOR)
-            || bytes.get(5) != Some(&ncore::VERSION_MINOR)
-        {
-            return Err(MalformedPayloadFrameReason::VersionMismatch);
-        }
-        // schema hash: bytes[6..22]
-        let schema = bytes
-            .get(6..22)
-            .ok_or(MalformedPayloadFrameReason::HeaderTruncated)?;
-        if schema != expected_schema.as_slice() {
-            return Err(MalformedPayloadFrameReason::SchemaMismatch);
-        }
-        // compression: bytes[22]
-        if bytes.get(22) != Some(&(ncore::Compression::None as u8)) {
-            return Err(MalformedPayloadFrameReason::CompressionUnsupported);
-        }
-        // payload length u64 LE: bytes[23..31]
-        let len_bytes = bytes
-            .get(LEN_OFF..LEN_OFF + 8)
-            .ok_or(MalformedPayloadFrameReason::LengthMissing)?;
-        let mut b = [0u8; 8];
-        b.copy_from_slice(len_bytes);
-        let payload_len_u64 = u64::from_le_bytes(b);
-        if payload_len_u64 > ncore::max_archive_len() {
-            return Err(MalformedPayloadFrameReason::LengthTooLarge);
-        }
-        let payload_len = usize::try_from(payload_len_u64)
-            .map_err(|_| MalformedPayloadFrameReason::LengthTooLarge)?;
-        let total = ncore::Header::SIZE
-            .checked_add(padding)
-            .and_then(|x| x.checked_add(payload_len))
-            .ok_or(MalformedPayloadFrameReason::LengthOverflow)?;
-        if total > bytes.len() {
-            return Err(MalformedPayloadFrameReason::FrameTruncated);
-        }
-        Ok(total)
-    }
     #[cfg(test)]
     mod tests {
-        #[test]
-        fn aligned_decode_scratch_preserves_bytes_and_reuses_storage() {
-            let mut scratch = Vec::new();
-            for alignment in [1, 2, 4, 8, 16, 32, 64, 128] {
-                for length in [0, 1, 7, 257, 1024, 3] {
-                    let payload = (0..length)
-                        .map(|index| u8::try_from(index % 251).unwrap())
-                        .collect::<Vec<_>>();
-                    let decoded = super::copy_to_aligned_scratch(&mut scratch, &payload, alignment);
-                    assert_eq!(decoded, payload);
-                    if !decoded.is_empty() {
-                        assert_eq!((decoded.as_ptr() as usize) % alignment, 0);
-                    }
-                }
-            }
-        }
-
         use super::*;
         use crate::Priority;
         use iroha_crypto::encryption::ChaCha20Poly1305;
@@ -5531,23 +5405,33 @@ mod run {
         }
         static PREDECODE_TOPIC_CALLS: std::sync::atomic::AtomicUsize =
             std::sync::atomic::AtomicUsize::new(0);
+        static DECODED_TOPIC_CALLS: std::sync::atomic::AtomicUsize =
+            std::sync::atomic::AtomicUsize::new(0);
         static PREDECODE_POLICY_CALLS: std::sync::atomic::AtomicUsize =
             std::sync::atomic::AtomicUsize::new(0);
         #[derive(norito::NoritoSchema)]
         #[norito_schema(name = "iroha_p2p::peer::run::tests::PredecodeGuardedBlob")]
         #[derive(Encode, Decode, Clone, Debug, PartialEq, Eq)]
+        #[repr(align(16))]
         struct PredecodeGuardedBlob(Vec<u8>);
         impl ClassifyTopic for PredecodeGuardedBlob {
             const HAS_INBOUND_DECODE_LIMITS: bool = true;
             fn topic(&self) -> Topic {
-                Topic::ConsensusSafety
+                DECODED_TOPIC_CALLS.fetch_add(1, Ordering::SeqCst);
+                // Deliberately disagree with the raw classifier for the
+                // same-class substitution case.
+                if self.0.first() == Some(&0) {
+                    Topic::TxGossipRestricted
+                } else {
+                    Topic::TxGossip
+                }
             }
             fn inbound_topic(payload: &[u8], _flags: u8) -> Result<Option<Topic>, ncore::Error> {
                 if payload.is_empty() {
                     return Err(ncore::Error::LengthMismatch);
                 }
                 PREDECODE_TOPIC_CALLS.fetch_add(1, Ordering::SeqCst);
-                Ok(Some(Topic::ConsensusSafety))
+                Ok(Some(Topic::TxGossip))
             }
             fn inbound_decode_limits(
                 _payload: &[u8],
@@ -5767,23 +5651,95 @@ mod run {
             let message = PredecodeGuardedBlob(vec![7; 64]);
             let mut frame = Vec::new();
             receive_credit_encode(&message, &mut frame).unwrap();
-            let decode = |cap| {
+            let decode = |bytes: &[u8], cap, class, required| {
+                PREDECODE_TOPIC_CALLS.store(0, Ordering::SeqCst);
+                PREDECODE_POLICY_CALLS.store(0, Ordering::SeqCst);
+                DECODED_TOPIC_CALLS.store(0, Ordering::SeqCst);
                 receive_credit_decode::<PredecodeGuardedBlob>(
-                    &frame,
-                    crate::TransportAdmissionClass::Safety,
+                    bytes,
+                    class,
                     crate::network::TopicFrameCaps::uniform(cap),
-                    Some(Topic::ConsensusSafety),
+                    required,
                 )
             };
-            PREDECODE_TOPIC_CALLS.store(0, Ordering::SeqCst);
-            PREDECODE_POLICY_CALLS.store(0, Ordering::SeqCst);
-            assert!(matches!(decode(frame.len() - 1), Err(Error::Format)));
-            assert_eq!(PREDECODE_POLICY_CALLS.load(Ordering::SeqCst), 0);
-            assert_eq!(decode(frame.len()).unwrap(), message);
-            assert_eq!(PREDECODE_POLICY_CALLS.load(Ordering::SeqCst), 1);
-            // Each attempt reads the topic once for default admission and
-            // once for the independent raw/decoded topic comparison.
-            assert_eq!(PREDECODE_TOPIC_CALLS.load(Ordering::SeqCst), 4);
+            let calls = || {
+                (
+                    PREDECODE_TOPIC_CALLS.load(Ordering::SeqCst),
+                    PREDECODE_POLICY_CALLS.load(Ordering::SeqCst),
+                    DECODED_TOPIC_CALLS.load(Ordering::SeqCst),
+                )
+            };
+            let low = crate::TransportAdmissionClass::Low;
+            let required = Some(Topic::TxGossip);
+            let len = frame.len();
+            let dense =
+                norito::encode_canonical_with_layout(&message, ncore::WireLayout::Dense).unwrap();
+            assert!(matches!(
+                decode(&dense, usize::MAX, low, required),
+                Err(Error::Format)
+            ));
+            assert_eq!(calls(), (0, 0, 0));
+            for index in [ncore::Header::SIZE - 1, ncore::Header::SIZE] {
+                let mut invalid = frame.clone();
+                invalid[index] = 0xff; // reserved flags or non-zero padding
+                assert!(matches!(
+                    decode(&invalid, len, low, required),
+                    Err(Error::Format)
+                ));
+                assert_eq!(calls(), (0, 0, 0));
+            }
+            for (cap, class, topic) in [
+                (len - 1, low, required),
+                (len, crate::TransportAdmissionClass::Safety, None),
+                (len, low, Some(Topic::TxGossipRestricted)),
+            ] {
+                assert!(matches!(
+                    decode(&frame, cap, class, topic),
+                    Err(Error::Format)
+                ));
+                assert_eq!(calls(), (1, 0, 0));
+            }
+            assert_eq!(decode(&frame, len, low, required).unwrap(), message);
+            assert_eq!(calls(), (1, 1, 1));
+
+            receive_credit_encode(&PredecodeGuardedBlob(vec![0; 64]), &mut frame).unwrap();
+            assert!(matches!(
+                decode(&frame, len, low, required),
+                Err(Error::Format)
+            ));
+            assert_eq!(calls(), (1, 1, 1));
+        }
+        #[test]
+        fn grant_decodes_unaligned_frames_and_validates_exact_extent_and_checksum() {
+            let message = Blob(vec![9; 1024]);
+            let mut frame = Vec::new();
+            receive_credit_encode(&message, &mut frame).unwrap();
+            let decode = |bytes: &[u8]| {
+                receive_credit_decode::<Blob>(
+                    bytes,
+                    crate::TransportAdmissionClass::Low,
+                    crate::network::TopicFrameCaps::uniform(usize::MAX),
+                    None,
+                )
+            };
+            let mut storage = vec![0; frame.len() + ncore::archived_payload_align::<Blob>()];
+            for offset in 0..ncore::archived_payload_align::<Blob>() {
+                let span = &mut storage[offset..][..frame.len()];
+                span.copy_from_slice(&frame);
+                assert_eq!(decode(span).unwrap().0, message.0);
+            }
+            assert!(matches!(
+                decode(&frame[..frame.len() - 1]),
+                Err(Error::Format)
+            ));
+            frame.push(0);
+            assert!(matches!(decode(&frame), Err(Error::Format)));
+            frame.pop();
+            *frame.last_mut().unwrap() ^= 1;
+            assert!(matches!(
+                decode(&frame),
+                Err(Error::NoritoCodec(ncore::Error::ChecksumMismatch))
+            ));
         }
         #[test]
         fn data_envelope_applies_nested_decode_limits_before_sequence_allocation() {

@@ -197,10 +197,12 @@ impl IvmProfileId {
         static ABI_V1: OnceLock<[u8; 32]> = OnceLock::new();
         static RUNTIME_LIFECYCLE: OnceLock<[u8; 32]> = OnceLock::new();
         static GENERIC_CARRIER: OnceLock<[u8; 32]> = OnceLock::new();
+        static ORACLE: OnceLock<[u8; 32]> = OnceLock::new();
         let cached = match self.policy {
             SyscallPolicy::AbiV1 => &ABI_V1,
             SyscallPolicy::AbiV1RuntimeLifecycle => &RUNTIME_LIFECYCLE,
             SyscallPolicy::AbiV1GenericCarrier => &GENERIC_CARRIER,
+            SyscallPolicy::AbiV1Oracle => &ORACLE,
         };
         *cached.get_or_init(|| crate::syscalls::hash_abi_descriptor(self.policy))
     }

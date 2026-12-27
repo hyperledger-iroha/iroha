@@ -505,6 +505,92 @@ fn sccp_instruction_gas(any: &dyn core::any::Any) -> Option<u64> {
     }
     None
 }
+/// Reserve of a contract syscall that only queues native instructions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct QueuedInstructionGas {
+    /// Largest sum that [`meter_instruction`] charges for the queued instructions, without the
+    /// bytes of an attached document.
+    pub(crate) price: u64,
+    /// Argument register of an attached document, and the gas reserved per payload byte.
+    ///
+    /// The byte is charged for a stored metadata value. The other documents are priced flat, so
+    /// their bytes are reserved to keep the decoding work in proportion to the limit, and refunded.
+    pub(crate) document: Option<(usize, u64)>,
+}
+/// Return the reserve of a syscall whose queued native instructions have a known price.
+///
+/// The arms must stay an upper bound of [`meter_instruction`] for the instructions that the
+/// contract host builds: the VM treats a charge above its reserve as a local fault, not as an
+/// exhausted limit. The oracle registry test checks which syscalls have a price.
+///
+/// TODO: Before enabling the oracle profile, compare each reserve with the actual
+/// queued instruction charges, including document sizes and conditional transfers.
+/// Bind these prices and per-byte rates to the profile's gas schedule identity.
+pub(crate) fn queued_instruction_gas(number: u32) -> Option<QueuedInstructionGas> {
+    use ivm::{gas::CONSERVATIVE_SYSCALL_INPUT_MULTIPLIER as FLAT, syscalls as sys};
+    let (price, document) = match number {
+        sys::SYSCALL_REGISTER_DOMAIN | sys::SYSCALL_REGISTER_ASSET => (BASE_REGISTER, None),
+        // A contract registers an account by its identifier alone, so no controller is revealed.
+        sys::SYSCALL_REGISTER_ACCOUNT => (BASE_REGISTER + KAIGI_RECORD_READ_ESCROW, None),
+        sys::SYSCALL_UNREGISTER_DOMAIN | sys::SYSCALL_UNREGISTER_ACCOUNT => {
+            (BASE_UNREGISTER + KAIGI_RECORD_READ_ESCROW, None)
+        }
+        sys::SYSCALL_REGISTER_PEER => (BASE_REGISTER + 20, Some((10, FLAT))),
+        sys::SYSCALL_UNREGISTER_PEER => (BASE_UNREGISTER, Some((10, FLAT))),
+        sys::SYSCALL_CREATE_ROLE => (BASE_REGISTER, Some((11, FLAT))),
+        sys::SYSCALL_CREATE_TRIGGER => (BASE_REGISTER + 50, Some((10, FLAT))),
+        sys::SYSCALL_UNREGISTER_ASSET
+        | sys::SYSCALL_DELETE_ROLE
+        | sys::SYSCALL_REMOVE_TRIGGER
+        | sys::SYSCALL_NFT_BURN_ASSET => (BASE_UNREGISTER, None),
+        sys::SYSCALL_TRANSFER_DOMAIN => (BASE_TRANSFER + 20, None),
+        sys::SYSCALL_TRANSFER_V1
+        | sys::SYSCALL_TRANSFER_ASSET_SCOPED
+        | sys::SYSCALL_NFT_TRANSFER_ASSET => (BASE_TRANSFER, None),
+        // Registration, then a transfer when the owner is not the issuer.
+        sys::SYSCALL_NFT_MINT_ASSET => (BASE_REGISTER + BASE_TRANSFER, None),
+        sys::SYSCALL_MINT_ASSET => (BASE_MINT, None),
+        sys::SYSCALL_BURN_ASSET => (BASE_BURN, None),
+        sys::SYSCALL_ADD_SIGNATORY | sys::SYSCALL_REMOVE_SIGNATORY => {
+            (BASE_CUSTOM + KAIGI_RECORD_READ_ESCROW, Some((11, FLAT)))
+        }
+        sys::SYSCALL_SET_ACCOUNT_QUORUM => (BASE_CUSTOM + KAIGI_RECORD_READ_ESCROW, None),
+        sys::SYSCALL_SET_ACCOUNT_DETAIL | sys::SYSCALL_NFT_SET_METADATA => {
+            (BASE_SET_KV, Some((12, PER_BYTE_JSON)))
+        }
+        // The stored value is the JSON word `true` or `false`.
+        sys::SYSCALL_SET_TRIGGER_ENABLED => (BASE_SET_KV + 5 * PER_BYTE_JSON, None),
+        sys::SYSCALL_GRANT_ROLE | sys::SYSCALL_GRANT_CONTRACT_PERMISSION => (BASE_GRANT, None),
+        sys::SYSCALL_REVOKE_ROLE | sys::SYSCALL_REVOKE_CONTRACT_PERMISSION => (BASE_REVOKE, None),
+        sys::SYSCALL_GRANT_PERMISSION => (BASE_GRANT, Some((11, FLAT))),
+        sys::SYSCALL_REVOKE_PERMISSION => (BASE_REVOKE, Some((11, FLAT))),
+        sys::SYSCALL_REGISTER_SMART_CONTRACT_CODE => {
+            (BASE_REGISTER_SMART_CONTRACT, Some((10, FLAT)))
+        }
+        sys::SYSCALL_REGISTER_SMART_CONTRACT_BYTES
+        | sys::SYSCALL_ACTIVATE_CONTRACT_INSTANCE
+        | sys::SYSCALL_DEACTIVATE_CONTRACT_INSTANCE
+        | sys::SYSCALL_REMOVE_SMART_CONTRACT_BYTES => (BASE_CUSTOM, Some((10, FLAT))),
+        sys::SYSCALL_ESCROW_ACCEPT
+        | sys::SYSCALL_ESCROW_MARK_PAYMENT_SENT
+        | sys::SYSCALL_ESCROW_RELEASE
+        | sys::SYSCALL_ESCROW_CANCEL
+        | sys::SYSCALL_ASSET_LOCK_DRAWDOWN
+        | sys::SYSCALL_ASSET_LOCK_CANCEL
+        | sys::SYSCALL_ASSET_LOCK_EXPIRE
+        | sys::SYSCALL_ASSET_LOCK_DRAWDOWN_WATERFALL
+        | sys::SYSCALL_ASSET_LOCK_CANCEL_WATERFALL
+        | sys::SYSCALL_ASSET_LOCK_EXPIRE_WATERFALL
+        | sys::SYSCALL_TRANSFER_TO_LINKED_FI => (BASE_CUSTOM, None),
+        // The evidence hashes are optional; a call without them has no document.
+        sys::SYSCALL_ESCROW_OPEN_OFFER | sys::SYSCALL_ESCROW_RESOLVE_DISPUTE => {
+            (BASE_CUSTOM, Some((13, FLAT)))
+        }
+        sys::SYSCALL_ESCROW_OPEN_DISPUTE => (BASE_CUSTOM, Some((11, FLAT))),
+        _ => return None,
+    };
+    Some(QueuedInstructionGas { price, document })
+}
 /// Compute gas for a single instruction using a simple schedule.
 ///
 /// `zk_gas` is the verification gas schedule of the block that executes the

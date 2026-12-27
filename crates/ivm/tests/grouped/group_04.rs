@@ -10,6 +10,8 @@ mod ivm_cache_artifact;
 mod ivm_header_doc_sync;
 #[path = "../kotodama.rs"]
 mod kotodama;
+#[path = "../kotodama_call_facts.rs"]
+mod kotodama_call_facts;
 #[path = "../kotodama_call_user.rs"]
 mod kotodama_call_user;
 #[path = "../kotodama_calls.rs"]

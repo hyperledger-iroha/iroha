@@ -146,12 +146,12 @@ async fn dispatch<T: Pload + ClassifyTopic>(
     overflow: &mut [Option<mpsc::UnboundedSender<PeerMessage<T>>>; Class::COUNT],
     workers: &mut InboundDispatchWorkers,
 ) -> bool {
-    let class = message.payload.admission_class();
+    let topic = message.payload.topic();
+    let class = Class::ordinary_for_topic(topic);
     if message.granted_admission_class() != Some(class) {
         iroha_logger::error!(?class, "Granted semantic dispatch ownership mismatch");
         return false;
     }
-    let topic = message.payload.topic();
     let priority = message.payload.priority();
     // A granted message already holds dispatch bytes and count. This path
     // checks the topic cap and attaches the connection's delivery-drain guard.
@@ -433,6 +433,7 @@ pub(super) async fn run<T: Pload + ClassifyTopic, E: Enc, P: Entrypoint<E>>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ClassifyAdmission;
     use crate::network::admission_class_tests::AdmissionFixture as Fixture;
     #[tokio::test]
     async fn established_stream_waits_for_a_stop_even_when_the_watch_closes() {

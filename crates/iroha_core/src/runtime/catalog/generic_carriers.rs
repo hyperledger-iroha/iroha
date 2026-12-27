@@ -82,6 +82,7 @@ impl ReleaseCatalog {
         // original CoreHost effects/rollback path, scoped generic storage and keyed commitment.
         // Presence in the review catalog alone must not produce a support attestation.
         self.definitions.contains_key(id)
+            && self.oracle_candidate.as_ref() != Some(id)
             && !self.additions.iter().any(|addition| {
                 addition.module == additions::GENERIC_CARRIER_ARTIFACTS.module
                     && (addition.implementation == *id

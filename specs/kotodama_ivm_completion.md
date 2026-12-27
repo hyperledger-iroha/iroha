@@ -885,8 +885,11 @@ supplies durable recovery or activates the publication runner.
 ### G8 release evidence still required
 
 The [local acceptance runner](../scripts/qualify_kotodama.py) builds the three
-executables with the bundle's Cargo `deploy` profile. A passing report covers
-its selected scenarios on one host. Close the following work against one
+executables with the bundle's Cargo `deploy` profile. It checks private calls
+across declaration orders and source files using the Rust test harnesses.
+Native bundle checks separately exercise the packaged compiler with two
+distinct callers. A passing local report covers the selected scenarios on
+one host. Close the following work against one
 reviewed revision and lockfile. Retain each binary digest with its evidence.
 
 - **Release engineering** — TODO: Review changes to the full release source

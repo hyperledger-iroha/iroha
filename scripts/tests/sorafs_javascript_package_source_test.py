@@ -36,6 +36,18 @@ def verify(raw, sources, lock, checksum=CHECKSUM):
     return package.verify_package_content(raw, sources=sources, checksum_manifest=checksum, lock=lock)
 
 
+def test_required_members_match_the_pinned_dist_builder(captured):
+    sources, _, _ = captured
+    recipe = sources[package.BUILD_RECIPE].decode("utf-8")
+    # Read the literal file list without executing the candidate build script.
+    assert recipe.count("const REQUIRED_OUTPUTS = [") == 1
+    contents, end, _ = recipe.split("const REQUIRED_OUTPUTS = [", 1)[1].partition("];")
+    assert end
+    names = json.loads("[" + contents.strip().removesuffix(",") + "]")
+    assert names == list(REQUIRED_OUTPUTS)
+    assert frozenset(names) == package.REQUIRED_OUTPUTS
+
+
 def test_actual_candidate_sources_have_the_complete_reviewed_projection(captured):
     sources, lock, _ = captured
     projected = project(sources, lock)
@@ -162,7 +174,8 @@ def test_missing_fixed_source_input_rejects(captured, name):
 def test_every_pinned_build_required_output_is_required_in_source(captured, relative):
     sources, lock, _ = captured
     changed = dict(sources); changed.pop("src/" + relative)
-    with pytest.raises(package.ArchiveError): project(changed, lock)
+    with pytest.raises(package.ArchiveError, match="omits a required build output"):
+        project(changed, lock)
 
 
 @pytest.mark.parametrize("name", ("dist/foreign.js", package.CHECKSUM_MEMBER, "scripts/foreign.mjs", "recipes/foreign.mjs"))

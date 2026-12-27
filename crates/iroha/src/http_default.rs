@@ -537,6 +537,19 @@ impl HttpTransport for ReqwestHttpTransport {
     }
 }
 
+// Retain the typed cause for retry classification. The outer context and the
+// reqwest error itself must both omit credentials and request-specific URLs.
+fn dispatch_error(method: &Method, error: reqwest::Error) -> Error {
+    let context = match error.url() {
+        Some(url) => format!(
+            "Failed to send http {method} request to {}",
+            url.origin().ascii_serialization()
+        ),
+        None => format!("Failed to send http {method} request"),
+    };
+    Error::new(error.without_url()).wrap_err(context)
+}
+
 fn dispatch_blocking(
     client: &BlockingClient,
     request: TransportRequest,
@@ -551,19 +564,20 @@ fn dispatch_blocking(
         max_response_bytes,
         ..
     } = request;
-    let mut builder = client.request(method.clone(), url.clone());
-    for (name, value) in &headers {
-        builder = builder.header(name.clone(), value.clone());
+    let body = (!body.is_empty()).then(|| blocking_body(&method, &url, body));
+    let mut builder = client.request(method.clone(), url);
+    for (name, value) in headers {
+        builder = builder.header(name, value);
     }
-    if !body.is_empty() {
-        builder = builder.body(blocking_body(&method, &url, body));
+    if let Some(body) = body {
+        builder = builder.body(body);
     }
     if let Some(timeout) = remaining_request_timeout(timeout, started)? {
         builder = builder.timeout(timeout);
     }
     let response = builder
         .send()
-        .wrap_err_with(|| format!("Failed to send http {method} request to {url}"))?;
+        .map_err(|error| dispatch_error(&method, error))?;
     ClientResponse {
         response,
         max_response_bytes,
@@ -599,7 +613,7 @@ impl ReqwestHttpTransport {
         let client = pool
             .get_or_try_init(|| async move { initialize(direct_loopback) })
             .await?;
-        let mut builder = client.request(method.clone(), url.clone());
+        let mut builder = client.request(method.clone(), url);
         for (name, value) in headers {
             builder = builder.header(name, value);
         }
@@ -612,8 +626,8 @@ impl ReqwestHttpTransport {
         let response = builder
             .send()
             .await
-            .wrap_err_with(|| format!("Failed to send http {method} request to {url}"))?;
-        crate::client::bounded_async_response::into_response(response, max_response_bytes).await
+            .map_err(|error| dispatch_error(&method, error))?;
+        bounded_async_response(response, max_response_bytes).await
     }
 }
 
@@ -871,6 +885,58 @@ struct ClientResponse {
     response: reqwest::blocking::Response,
     max_response_bytes: usize,
 }
+
+async fn bounded_async_response(
+    mut response: reqwest::Response,
+    maximum: usize,
+) -> Result<Response<Bytes>> {
+    if maximum == 0 {
+        return Err(eyre!("HTTP response byte limit must be positive"));
+    }
+    if let Some(length) = response.content_length()
+        && length > u64::try_from(maximum).unwrap_or(u64::MAX)
+    {
+        return Err(crate::Error::ResponseTooLarge {
+            maximum,
+            actual: usize::try_from(length).ok(),
+        }
+        .into());
+    }
+    // Reqwest supplies the chunks. Reserve only as bytes arrive, with the
+    // same fallible, capped growth as the blocking reader.
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(reqwest::Error::without_url)
+        .wrap_err("Failed to read bounded async response bytes")?
+    {
+        let actual = body.len().checked_add(chunk.len());
+        let Some(required) = actual.filter(|&length| length <= maximum) else {
+            return Err(crate::Error::ResponseTooLarge { maximum, actual }.into());
+        };
+        reserve_response_body_capacity(&mut body, required, maximum)?;
+        body.extend_from_slice(&chunk);
+    }
+    Ok(response_with_body(
+        response.status(),
+        response.headers_mut(),
+        body,
+    ))
+}
+
+fn response_with_body(
+    status: http::StatusCode,
+    headers: &mut http::HeaderMap,
+    body: Bytes,
+) -> Response<Bytes> {
+    let mut result = Response::new(body);
+    *result.status_mut() = status;
+    // Move the whole map so singleton validation sees every received value.
+    *result.headers_mut() = std::mem::take(headers);
+    result
+}
+
 fn read_bounded_response_body(
     reader: &mut impl std::io::Read,
     advertised_length: Option<u64>,
@@ -967,25 +1033,14 @@ impl TryFrom<ClientResponse> for Response<Bytes> {
             mut response,
             max_response_bytes,
         } = response;
-        let status = response.status();
         let advertised_length = response.content_length();
-        let headers: Vec<(HeaderName, HeaderValue)> = response
-            .headers()
-            .iter()
-            .map(|(name, value)| (name.clone(), value.clone()))
-            .collect();
         let body =
             read_bounded_response_body(&mut response, advertised_length, max_response_bytes)?;
-        let mut builder = Response::builder().status(status);
-        let headers_map = builder
-            .headers_mut()
-            .ok_or_else(|| eyre!("Failed to get headers map reference."))?;
-        for (key, value) in headers {
-            headers_map.append(key, value);
-        }
-        builder
-            .body(body)
-            .wrap_err("Failed to construct response bytes body")
+        Ok(response_with_body(
+            response.status(),
+            response.headers_mut(),
+            body,
+        ))
     }
 }
 #[cfg(test)]
@@ -1826,6 +1881,33 @@ mod tests {
     }
 
     #[test]
+    fn request_dispatch_errors_keep_typed_causes_without_private_urls() {
+        // The unsupported scheme fails inside reqwest before network I/O.
+        let request = || {
+            let url = Url::parse(
+                "invalid://test-user:private-pass@example.invalid/private-path?q=private-query#private-fragment",
+            )
+            .unwrap();
+            owned_request_builder(Method::GET, url).build().unwrap()
+        };
+        let blocking = request().send_blocking().unwrap_err();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let asynchronous = runtime.block_on(request().send()).unwrap_err();
+        for error in [blocking, asynchronous] {
+            let cause = error.downcast_ref::<reqwest::Error>().unwrap();
+            assert!(cause.is_builder());
+            assert!(cause.url().is_none());
+            assert!(!transport_failure_is_transient(&error));
+            let diagnostic = format!("{error:#} {error:?}");
+            assert!(diagnostic.contains("GET"));
+            assert!(!diagnostic.contains("test-user"));
+            assert!(!diagnostic.contains("private-"));
+        }
+    }
+    #[test]
     fn request_debug_redacts_credentials_url_details_and_body() {
         const PASSWORD: &str = "transport-password-secret";
         const PATH_SECRET: &str = "private-account-42";
@@ -1947,6 +2029,107 @@ mod tests {
         .expect_err("zero response limit must be rejected");
         assert!(error.to_string().contains("must be positive"));
     }
+
+    #[test]
+    fn bounded_response_moves_repeated_headers_and_caps_growth_on_both_transports() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        // Use a non-power-of-two limit so geometric growth must stop at the cap.
+        let limit = RESPONSE_READ_BUFFER_BYTES + 7;
+        for asynchronous in [false, true] {
+            let mut input = Response::builder()
+                .status(http::StatusCode::CONFLICT)
+                .header("x-test", "first")
+                .header("x-test", "second")
+                .body(vec![7_u8; limit])
+                .unwrap();
+            // A fresh map built by reinserting each value loses this reservation.
+            input.headers_mut().reserve(64);
+            let capacity = input.headers().capacity();
+            let response: Response<Bytes> = if asynchronous {
+                runtime
+                    .block_on(bounded_async_response(input.into(), limit))
+                    .unwrap()
+            } else {
+                ClientResponse {
+                    response: input.into(),
+                    max_response_bytes: limit,
+                }
+                .try_into()
+                .unwrap()
+            };
+            assert_eq!(response.status(), http::StatusCode::CONFLICT);
+            assert_eq!(response.headers().capacity(), capacity);
+            let values: Vec<_> = response.headers().get_all("x-test").iter().collect();
+            assert_eq!(values, ["first", "second"]);
+            assert_eq!(response.body(), &vec![7_u8; limit]);
+            assert_eq!(response.body().capacity(), limit);
+        }
+    }
+
+    #[tokio::test]
+    async fn bounded_response_async_reserves_from_chunks_and_reports_overruns() {
+        use hyper::body::{Body, Frame, SizeHint};
+        use std::{
+            convert::Infallible,
+            pin::Pin,
+            task::{Context, Poll},
+        };
+
+        struct Chunks {
+            hint: Option<u64>,
+            data: std::vec::IntoIter<bytes::Bytes>,
+        }
+        impl Body for Chunks {
+            type Data = bytes::Bytes;
+            type Error = Infallible;
+
+            fn size_hint(&self) -> SizeHint {
+                self.hint.map(SizeHint::with_exact).unwrap_or_default()
+            }
+
+            fn poll_frame(
+                mut self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+            ) -> Poll<Option<std::result::Result<Frame<Self::Data>, Self::Error>>> {
+                Poll::Ready(self.data.next().map(|bytes| Ok(Frame::data(bytes))))
+            }
+        }
+        let input = |hint, sizes: &[usize]| {
+            let chunks = Chunks {
+                hint,
+                data: sizes
+                    .iter()
+                    .map(|&n| bytes::Bytes::from(vec![0; n]))
+                    .collect::<Vec<_>>()
+                    .into_iter(),
+            };
+            reqwest::Response::from(Response::new(reqwest::Body::wrap(chunks)))
+        };
+
+        let large = 1024 * 1024;
+        let tiny = bounded_async_response(input(Some(large as u64), &[3]), large)
+            .await
+            .unwrap();
+        assert_eq!(tiny.body().capacity(), 3);
+        let exact = bounded_async_response(input(None, &[7, 2]), 9)
+            .await
+            .unwrap();
+        assert_eq!(exact.body().len(), 9);
+        assert_eq!(exact.body().capacity(), 9);
+        for response in [input(Some(10), &[]), input(None, &[7, 3])] {
+            let error = bounded_async_response(response, 9).await.unwrap_err();
+            assert!(matches!(
+                error.downcast_ref::<crate::Error>(),
+                Some(crate::Error::ResponseTooLarge {
+                    maximum: 9,
+                    actual: Some(10)
+                })
+            ));
+        }
+    }
+
     #[test]
     fn bounded_response_rejects_zero_limit_without_reading() {
         struct PanicReader;

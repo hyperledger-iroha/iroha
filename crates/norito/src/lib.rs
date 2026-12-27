@@ -4713,7 +4713,7 @@ where
     let _guard = core::DecodeFlagsGuard::enter(header.layout_code());
     core::reserve_decode_allocation(payload_len)?;
     let padding = core::payload_padding_for::<T>(header.layout_code());
-    let payload = core::stream::read_payload(reader, &header, padding, None, u64::MAX)?;
+    let payload = core::stream::read_payload(reader, &header, padding)?;
     core::decode_canonical_value(&payload)
 }
 

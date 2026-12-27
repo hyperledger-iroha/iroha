@@ -60,8 +60,8 @@ Symbol 5 represents the candidate registration binding for nomination-weighted e
 Symbol 6 represents the validator registration binding for commission-only terms.
 Symbols 7 and 8 are the lifecycle and native AMX implementations after projection onto
 the AXT source receipt service. The service has no instruction of its own.
-Symbol 9 is the shared Ironwood implementation identified by the pool bootstrap
-binding. The disposable recipe also selects trigger lifecycle, which is not its owner. -/
+Symbol 9 represents the shared Ironwood implementation identified by
+`BootstrapPrivacyIronwoodPoolV1`, the sole owner of the local Time and Ironwood marker. -/
 def recipes : List Recipe :=
   [⟨"runtime_private_swap_foundation_v1", 1, [1]⟩,
    ⟨"runtime_sccp_foundation_v1", 2, [2]⟩,
@@ -189,7 +189,7 @@ theorem baseline_owns_none {release : List Recipe} {baseline : Nat} {s : Root} {
     obtain ⟨_, hf, _⟩ := originally_within h hr ho hn
     cases hf
 
-/-- Each founded root owns exactly its signed recipe in this release. -/
+/-- Each founded root owns exactly its own recipe among the nine in this release. -/
 theorem release_owns_signed_only {baseline : Nat} {s : Root} {f r : Recipe}
     (h : Founded recipes baseline (some f) s) (hf : f ∈ recipes) (hr : r ∈ recipes) :
     owns recipes baseline s r = true ↔ r = f :=
@@ -212,17 +212,18 @@ endpoints. A child with the same implementations owns no global marker. -/
 theorem receipt_ownership :
     let signed : Root := ⟨false, fun i => [7, 8].contains i, []⟩
     let partialRoot : Root := ⟨false, fun i => [7].contains i, []⟩
-    let later := adopt partialRoot ⟨10, 11, [8]⟩
+    let later := adopt partialRoot ⟨9, 10, [8]⟩
     (recipes.filter (owns recipes 0 signed)).map Recipe.name =
         ["runtime_axt_source_receipts_foundation_v1"] ∧
       recipes.filter (owns recipes 0 partialRoot) = [] ∧
       recipes.filter (owns recipes 0 later) = [] ∧
       recipes.filter (owns recipes 0 { signed with child := true }) = [] := by decide
 
-/-- Only original publication on a global root owns the disposable Ironwood marker. -/
-theorem ironwood_ownership :
+/-- After genesis admission on the disposable chain, the shared Ironwood implementation
+identifies the local marker. Publishing it later or on a child root grants no ownership. -/
+theorem local_time_ironwood_ownership :
     let signed : Root := ⟨false, fun i => [9].contains i, []⟩
-    let later := adopt ⟨false, fun _ => false, []⟩ ⟨0, 9, [9]⟩
+    let later := adopt ⟨false, fun _ => false, []⟩ ⟨10, 11, [9]⟩
     (recipes.filter (owns recipes 0 signed)).map Recipe.name =
         ["runtime_local_time_ironwood_foundation_v1"] ∧
       recipes.filter (owns recipes 0 later) = [] ∧

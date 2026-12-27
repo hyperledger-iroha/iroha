@@ -22,7 +22,10 @@ Each tarball contains:
   The prebuilt provenance binds `koto` to `kotodama_toolchain` without developer
   features. After inventory validation, native smoke checks require `koto --version`
   to report the bundle version, the matching compiler, IVM 1.1 and Core's ABI V1
-  hash. Inventory reports retain all four lines for matching hosts.
+  hash. The bundled compiler must also compile and execute two callers of a
+  private function. Passing 0 and 40 must yield 2 and 82 respectively. The
+  native inventory retains all four version lines and both measured gas
+  charges in `argument_probe_gas`.
   Linux and macOS include `sorafs_external_software_signer` and an identical
   `libexec/iroha-runtime-provider-broker-v1`.
 - `config/` contains the Nexus templates `client.toml` and `config.toml`.

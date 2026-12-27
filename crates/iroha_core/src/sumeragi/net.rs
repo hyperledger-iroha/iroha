@@ -988,7 +988,7 @@ pub fn spawn_ingress(
 mod tests {
     use iroha_crypto::{Algorithm, KeyPair};
     use iroha_model_base::peer::Peer;
-    use iroha_p2p::network::message::ClassifyTopic;
+    use iroha_p2p::network::message::{ClassifyAdmission, ClassifyTopic};
     use iroha_sumeragi::availability::{AvailabilityFrame, RowBytes};
     use iroha_sumeragi::{
         message::{

@@ -2,7 +2,7 @@
 
 use super::{
     RelayMessage, RelayTarget,
-    message::{ClassifyTopic, Topic, TransportAdmissionClass as A},
+    message::{ClassifyAdmission, ClassifyTopic, Topic, TransportAdmissionClass as A},
 };
 use iroha_crypto::{Algorithm, KeyPair};
 use norito::{Decode, Encode, core as ncore};
@@ -43,16 +43,6 @@ impl ClassifyTopic for AdmissionFixture {
         }
     }
     fn inbound_topic(payload: &[u8], flags: u8) -> Result<Option<Topic>, ncore::Error> {
-        Ok(Some(match Self::inbound_admission_class(payload, flags)? {
-            A::Safety => Topic::ConsensusSafety,
-            A::Lane => Topic::Consensus,
-            A::Payload => Topic::ConsensusPayload,
-            A::Control => Topic::Control,
-            A::BlockSync => Topic::BlockSync,
-            A::Low => Topic::Health,
-        }))
-    }
-    fn inbound_admission_class(payload: &[u8], flags: u8) -> Result<A, ncore::Error> {
         ncore::validate_header_flags(flags)?;
         let tag = u32::from_le_bytes(
             payload
@@ -66,10 +56,19 @@ impl ClassifyTopic for AdmissionFixture {
         if len != 1 || prefix.checked_add(len) != Some(remaining.len()) {
             return Err(ncore::Error::LengthMismatch);
         }
-        A::ALL
-            .get(tag as usize)
-            .copied()
-            .ok_or_else(|| ncore::Error::Message("unknown admission fixture tag".to_owned()))
+        Ok(Some(match tag {
+            0 => Topic::ConsensusSafety,
+            1 => Topic::Consensus,
+            2 => Topic::ConsensusPayload,
+            3 => Topic::Control,
+            4 => Topic::BlockSync,
+            5 => Topic::Health,
+            _ => {
+                return Err(ncore::Error::Message(
+                    "unknown admission fixture tag".to_owned(),
+                ));
+            }
+        }))
     }
 }
 

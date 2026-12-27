@@ -2148,6 +2148,25 @@ fn initial_genesis_instruction_is_explicitly_admitted(instruction: &InstructionB
         iroha_data_model::isi::staking::SlashPublicLaneValidator,
     )
 }
+/// The existing reference feed needs registration and signed observations
+/// after genesis. Only aggregation needs the governed oracle host. Consult
+/// the current root lazily and never cache activation across root changes.
+fn initial_oracle_input(
+    instruction: &InstructionBox,
+    is_genesis: bool,
+    oracle_selected: impl FnOnce() -> bool,
+) -> bool {
+    use iroha_data_model::isi::oracle::{
+        AggregateOracleFeed, RegisterOracleFeed, SubmitOracleObservation,
+    };
+
+    let any = instruction.as_any();
+    !is_genesis
+        && (any.is::<RegisterOracleFeed>()
+            || any.is::<SubmitOracleObservation>()
+            || (any.is::<AggregateOracleFeed>() && oracle_selected()))
+}
+
 #[allow(clippy::too_many_lines)]
 fn validate_initial_native_instruction_authority(
     state_transaction: &StateTransaction<'_, '_>,
@@ -2728,14 +2747,22 @@ fn validate_initial_native_instruction_authority(
         )
         .into());
     }
-    // The validation-fee ledger registers its reference feed and publishes
-    // signed observations after genesis. Core checks CanRegisterOracleFeed,
-    // provider membership, the signer and the observation window. Keep the
-    // other oracle operations and the genesis surface closed.
-    let reference_feed_input = !is_genesis
-        && (any.is::<iroha_data_model::isi::oracle::RegisterOracleFeed>()
-            || any.is::<iroha_data_model::isi::oracle::SubmitOracleObservation>());
-    if !(reference_feed_input
+    // Aggregate is a separate operation. Preserve the old root's admission
+    // rules until the named oracle host is both implemented and selected.
+    // The handler still checks feed membership, the window and quorum.
+    let oracle_input = initial_oracle_input(instruction, is_genesis, || {
+        static ABI: std::sync::OnceLock<Option<[u8; 32]>> = std::sync::OnceLock::new();
+        ABI.get_or_init(ivm_abi::syscalls::oracle_reading_abi_hash)
+            .as_ref()
+            .is_some_and(|hash| {
+                crate::smartcontracts::ivm::profile::resolve_abi_hash(
+                    &state_transaction.world,
+                    hash,
+                )
+                .is_some_and(|profile| !profile.is_implicit())
+            })
+    });
+    if !(oracle_input
         || initial_native_instruction_is_explicitly_admitted(instruction)
         || is_genesis && initial_genesis_instruction_is_explicitly_admitted(instruction))
     {
@@ -4091,6 +4118,33 @@ mod stable_rejection_text_tests {
             assert!(
                 text.contains(&format!("\\u{{{:x}}}", u32::from(character))),
                 "{text}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod oracle_profile_admission_tests {
+    use super::initial_oracle_input;
+    use iroha_crypto::Hash;
+    use iroha_data_model::isi::{InstructionBox, oracle::AggregateOracleFeed};
+
+    #[test]
+    fn aggregation_tracks_the_current_root_and_never_runs_at_genesis() {
+        let aggregate: InstructionBox = AggregateOracleFeed {
+            feed_id: "price_dai_usd".parse().expect("feed id"),
+            slot: 10,
+            request_hash: Hash::new(b"oracle profile test"),
+            evidence_hashes: Vec::new(),
+        }
+        .into();
+        assert!(!initial_oracle_input(&aggregate, true, || panic!(
+            "genesis"
+        )));
+        for selected in [false, true, false] {
+            assert_eq!(
+                initial_oracle_input(&aggregate, false, || selected),
+                selected
             );
         }
     }

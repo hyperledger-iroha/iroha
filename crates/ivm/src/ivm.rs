@@ -102,6 +102,7 @@ fn resolve_syscall_metering(
     if registered.is_some()
         || crate::syscalls::is_syscall_allowed(policy, number)
         || crate::syscalls::is_syscall_allowed(SyscallPolicy::AbiV1, number)
+        || number == crate::syscalls::SYSCALL_ORACLE_LATEST_READING
     {
         return require_registered_syscall_metering(number, registered);
     }
@@ -127,6 +128,22 @@ struct HostRegisterLogIsolation {
     detached_log: zk::SharedRegLog,
 }
 include!(concat!(env!("OUT_DIR"), "/syscall_signatures.rs"));
+// The generated ABI V1 register table stays byte-identical. Named-only calls
+// must declare both input and output windows before privacy checks run.
+fn public_inputs(number: u32) -> &'static [usize] {
+    if number == crate::syscalls::SYSCALL_ORACLE_LATEST_READING {
+        SYSCALL_ARGS_1
+    } else {
+        syscall_public_input_registers(number)
+    }
+}
+fn public_outputs(number: u32) -> &'static [usize] {
+    if number == crate::syscalls::SYSCALL_ORACLE_LATEST_READING {
+        SYSCALL_ARGS_1
+    } else {
+        syscall_public_output_registers(number)
+    }
+}
 fn isqrt_u64(mut n: u64) -> u64 {
     // Shift to the highest power-of-four <= n.
     let mut bit = 1u64 << 62;
@@ -3312,7 +3329,7 @@ impl IVM {
             return Ok(());
         }
         if self.zk_mode {
-            for &register in syscall_public_input_registers(number) {
+            for &register in public_inputs(number) {
                 if self.registers.tag(register)
                     || self
                         .syscall_argument_references_private_memory(self.syscall_argument(register))
@@ -3333,8 +3350,8 @@ impl IVM {
         if !self.zk_mode {
             return saved;
         }
-        let inputs = syscall_public_input_registers(number);
-        for &register in syscall_public_output_registers(number) {
+        let inputs = public_inputs(number);
+        for &register in public_outputs(number) {
             if !inputs.contains(&register) {
                 debug_assert!(saved.len < saved.registers.len());
                 saved.registers[saved.len] = register;
@@ -3371,7 +3388,7 @@ impl IVM {
             self.registers.set_tag(10, false);
             return Ok(());
         }
-        for &register in syscall_public_output_registers(number) {
+        for &register in public_outputs(number) {
             if self.registers.tag(register) {
                 return Err(VMError::Trap(VmTrap::PrivacyViolation));
             }

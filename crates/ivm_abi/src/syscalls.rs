@@ -879,11 +879,11 @@ pub fn is_generic_program_syscall_allowed(policy: crate::SyscallPolicy, number: 
     is_syscall_allowed(policy, number)
         && match policy {
             crate::SyscallPolicy::AbiV1GenericCarrier => true,
-            crate::SyscallPolicy::AbiV1 | crate::SyscallPolicy::AbiV1RuntimeLifecycle => {
-                GENERIC_PROGRAM_DENIED_SYSCALLS_V1
-                    .binary_search(&number)
-                    .is_err()
-            }
+            crate::SyscallPolicy::AbiV1
+            | crate::SyscallPolicy::AbiV1RuntimeLifecycle
+            | crate::SyscallPolicy::AbiV1Oracle => GENERIC_PROGRAM_DENIED_SYSCALLS_V1
+                .binary_search(&number)
+                .is_err(),
         }
 }
 /// Host-state access conservatively implied by an ABI syscall.
@@ -951,6 +951,7 @@ pub const fn registered_syscall_access(number: u32) -> Option<SyscallAccess> {
             | SYSCALL_QUERY_GET_PARAMETER
             | SYSCALL_QUERY_GET_CONTRACT_MANIFEST
             | SYSCALL_QUERY_GET_CONTRACT_INSTANCE
+            | SYSCALL_ORACLE_LATEST_READING
             | SYSCALL_GET_ACCOUNT_BALANCE
             | SYSCALL_ASSET_UID_HOLDING_QUOTE
             | SYSCALL_ASSET_FI_LINK_REVISION
@@ -1501,6 +1502,7 @@ pub fn syscalls_for_policy(policy: crate::SyscallPolicy) -> &'static [u32] {
             &ABI_V1_SYSCALL_NUMBERS
         }
         crate::SyscallPolicy::AbiV1GenericCarrier => generic_carrier::SYSCALLS,
+        crate::SyscallPolicy::AbiV1Oracle => oracle_reading::syscalls(),
     }
 }
 /// Return a symbolic name for a syscall number, when known.
@@ -1983,6 +1985,7 @@ struct AbiSurface {
     core_query_projections: Vec<AbiCoreQueryProjectionSurface>,
     query_page: AbiQueryPageSurface,
     entrypoint: AbiEntrypointSurface,
+    oracle_reading: Option<oracle_reading::OracleSemantics>,
     numeric: AbiNumericSurface,
     private_input: AbiPrivateInputSurface,
     indexed_literals: Vec<AbiIndexedLiteralSurface>,
@@ -2549,6 +2552,10 @@ fn encode_abi_surface(surface: &AbiSurface) -> Result<Vec<u8>, AbiSurfaceError> 
         entrypoint.text("unit_layout", surface.entrypoint.unit_layout)?;
         entrypoint.text("struct_identity", surface.entrypoint.struct_identity)?;
         entrypoint.text("vrf_epoch_seed", surface.entrypoint.vrf_epoch_seed)?;
+        if let Some(oracle) = surface.oracle_reading {
+            entrypoint.text("block_time", oracle.block_time)?;
+            entrypoint.text("oracle_latest_reading", oracle.latest_reading)?;
+        }
         entrypoint.text("error_layout", surface.entrypoint.error_layout)?;
         entrypoint.text("enum_layout", surface.entrypoint.enum_layout)?;
         entrypoint.text("sum_json", surface.entrypoint.sum_json)?;
@@ -3226,6 +3233,7 @@ fn collect_abi_surface(policy: crate::SyscallPolicy) -> Result<AbiSurface, AbiSu
         core_query_projections,
         query_page,
         entrypoint,
+        oracle_reading: None,
         numeric,
         private_input,
         indexed_literals,
@@ -3234,8 +3242,10 @@ fn collect_abi_surface(policy: crate::SyscallPolicy) -> Result<AbiSurface, AbiSu
     })
 }
 mod generic_carrier;
+mod oracle_reading;
 mod runtime_lifecycle;
 pub use generic_carrier::GENERIC_CARRIER_HOST_PROFILE;
+pub use oracle_reading::{SYSCALL_ORACLE_LATEST_READING, oracle_reading_abi_hash};
 pub use runtime_lifecycle::{
     RUNTIME_LIFECYCLE_HOST_PROFILE, SMARTCONTRACT_INSTRUCTION_TAG_COMPLETE_RUNTIME_OBLIGATION,
     SMARTCONTRACT_INSTRUCTION_TAG_REGISTER_RUNTIME_OBLIGATION,
@@ -3246,6 +3256,7 @@ fn build_abi_surface_descriptor(policy: crate::SyscallPolicy) -> Result<Vec<u8>,
         crate::SyscallPolicy::AbiV1 => encode_abi_surface(&collect_abi_surface(policy)?),
         crate::SyscallPolicy::AbiV1RuntimeLifecycle => runtime_lifecycle::descriptor(),
         crate::SyscallPolicy::AbiV1GenericCarrier => generic_carrier::descriptor(),
+        crate::SyscallPolicy::AbiV1Oracle => oracle_reading::descriptor(),
     }
 }
 fn abi_surface_descriptor(policy: crate::SyscallPolicy) -> Result<&'static [u8], AbiSurfaceError> {
@@ -3253,10 +3264,12 @@ fn abi_surface_descriptor(policy: crate::SyscallPolicy) -> Result<&'static [u8],
     static ABI_V1: OnceLock<Result<Vec<u8>, AbiSurfaceError>> = OnceLock::new();
     static RUNTIME_LIFECYCLE: OnceLock<Result<Vec<u8>, AbiSurfaceError>> = OnceLock::new();
     static GENERIC_CARRIER: OnceLock<Result<Vec<u8>, AbiSurfaceError>> = OnceLock::new();
+    static ORACLE: OnceLock<Result<Vec<u8>, AbiSurfaceError>> = OnceLock::new();
     let cached = match policy {
         crate::SyscallPolicy::AbiV1 => &ABI_V1,
         crate::SyscallPolicy::AbiV1RuntimeLifecycle => &RUNTIME_LIFECYCLE,
         crate::SyscallPolicy::AbiV1GenericCarrier => &GENERIC_CARRIER,
+        crate::SyscallPolicy::AbiV1Oracle => &ORACLE,
     };
     match cached.get_or_init(|| build_abi_surface_descriptor(policy)) {
         Ok(descriptor) => Ok(descriptor.as_slice()),

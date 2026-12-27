@@ -5584,9 +5584,10 @@ struct SwapOutputFloor {
 impl SwapOutputFloor {
     fn check(self, world: &impl WorldReadOnly) -> Result<(), ValidationFail> {
         let closing = world.assets().get(&self.asset);
-        if closing.map_or(!self.opening.is_zero(), |balance| {
-            balance.as_ref() < &self.opening
-        }) {
+        if closing.map_or_else(
+            || !self.opening.is_zero(),
+            |balance| balance.as_ref() < &self.opening,
+        ) {
             return Err(ValidationFail::NotPermitted(
                 "swap output does not cover the network fee".to_owned(),
             ));

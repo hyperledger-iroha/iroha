@@ -6656,7 +6656,15 @@ impl Header {
         window_log_max: Option<u32>,
     ) -> Result<Vec<u8>, Error> {
         let body = frame.get(Self::SIZE..).ok_or(Error::LengthMismatch)?;
-        stream::read_payload(body, self, 0, window_log_max, max_archive_len())
+        #[cfg(feature = "compression")]
+        {
+            stream::expand_slice(body, self, window_log_max, max_archive_len())
+        }
+        #[cfg(not(feature = "compression"))]
+        {
+            let _ = (body, window_log_max);
+            Err(std::io::Error::other("compression support disabled").into())
+        }
     }
 
     fn verified_payload<'a>(
