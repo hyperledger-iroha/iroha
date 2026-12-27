@@ -1561,9 +1561,21 @@ impl Builtin {
             | Self::QueryPageAssetDefinitions
             | Self::QueryPageDomains
             | Self::QueryPageNfts => &[s::SYSCALL_CORE_QUERY_PAGE],
-            Self::QueryGetParameter => &[s::SYSCALL_QUERY_GET_PARAMETER],
-            Self::QueryGetContractManifest => &[s::SYSCALL_QUERY_GET_CONTRACT_MANIFEST],
-            Self::QueryGetContractInstance => &[s::SYSCALL_QUERY_GET_CONTRACT_INSTANCE],
+            Self::QueryGetParameter => &[
+                s::SYSCALL_QUERY_GET_PARAMETER,
+                s::SYSCALL_STATE_VALUE_ENCODE,
+                s::SYSCALL_STATE_VALUE_DECODE,
+            ],
+            Self::QueryGetContractManifest => &[
+                s::SYSCALL_QUERY_GET_CONTRACT_MANIFEST,
+                s::SYSCALL_STATE_VALUE_ENCODE,
+                s::SYSCALL_STATE_VALUE_DECODE,
+            ],
+            Self::QueryGetContractInstance => &[
+                s::SYSCALL_QUERY_GET_CONTRACT_INSTANCE,
+                s::SYSCALL_STATE_VALUE_ENCODE,
+                s::SYSCALL_STATE_VALUE_DECODE,
+            ],
             Self::ScExecuteSubmitBallot
             | Self::RegisterRuntimeObligation
             | Self::CompleteRuntimeObligation
@@ -1826,6 +1838,9 @@ impl Builtin {
         if matches!(
             self,
             Self::PointerConstructor(PointerConstructor::AccountId)
+                | Self::QueryGetParameter
+                | Self::QueryGetContractManifest
+                | Self::QueryGetContractInstance
                 | Self::Contains
                 | Self::GetOrInsert
                 | Self::StateMapRemove
@@ -3466,6 +3481,30 @@ mod tests {
     }
     #[test]
     fn lowering_registry_is_fail_closed_and_gas_classified() {
+        use ivm_abi::syscalls as s;
+        for (builtin, query) in [
+            (Builtin::QueryGetParameter, s::SYSCALL_QUERY_GET_PARAMETER),
+            (
+                Builtin::QueryGetContractManifest,
+                s::SYSCALL_QUERY_GET_CONTRACT_MANIFEST,
+            ),
+            (
+                Builtin::QueryGetContractInstance,
+                s::SYSCALL_QUERY_GET_CONTRACT_INSTANCE,
+            ),
+        ] {
+            assert_eq!(builtin.signature().return_type, "bytes");
+            assert_eq!(builtin.lowering(), BuiltinLowering::DerivedSyscalls);
+            assert_eq!(builtin.syscall(), None);
+            assert_eq!(
+                builtin.operation_syscalls(),
+                &[
+                    query,
+                    s::SYSCALL_STATE_VALUE_ENCODE,
+                    s::SYSCALL_STATE_VALUE_DECODE,
+                ]
+            );
+        }
         for (builtin, spec) in Builtin::registry() {
             match spec.lowering {
                 BuiltinLowering::Instructions => {

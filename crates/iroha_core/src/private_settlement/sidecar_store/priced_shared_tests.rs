@@ -447,6 +447,17 @@ fn priced_journal_fixture_v1() -> (
 }
 
 #[test]
+fn reconciliation_page_keeps_priced_only_retention_active() {
+    let (evidence, _, audits) = priced_evidence_v1();
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let store = open_default(&tmp.path().join("priced-only"));
+    retain_payment_v1(&store, &evidence, &audits, 0).expect("retain priced leg");
+    let page = store.reconciliation_page(None, 1).expect("priced page");
+    assert!(page.candidates.is_empty());
+    assert!(!page.store_empty);
+}
+
+#[test]
 fn priced_inventory_refuses_missing_untracked_and_rolled_back_records() {
     use crate::private_swap::committee_tests::three_proof_tests::with_missing_record;
 

@@ -40,7 +40,8 @@ occurrence, deployment and issuer authority. The destination records each
 nonce and physical transfer once with the handle and budget updates.
 
 Offline verification alone grants no authority. Core rejects unanchored
-`RemoteSpend` and standalone non-null `AXT_VERIFY_DS_PROOF` promotion.
+`RemoteSpend`. A non-null `VERIFY_DS_PROOF` must match the staged spend's
+inline proof and pass the source checks even on a cache hit.
 Native relay and fee-vault paths retain separate authorization and source-state
 checks. Opaque metadata carriers cannot acquire transfer authority. Catalogued
 mint, burn and other operations need their own complete relations.

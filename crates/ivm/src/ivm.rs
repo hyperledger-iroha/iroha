@@ -1154,6 +1154,14 @@ fn completed_instruction_cycles(opcode: u8) -> u64 {
         _ => 1,
     }
 }
+/// Scoped to a single host call. The response stays private until the host,
+/// metering and register observation have all completed successfully.
+struct CompactRequest {
+    number: u32,
+    arguments: [u64; 4],
+    response: Option<crate::merkle_utils::CompactPath>,
+}
+
 pub struct IVM {
     pub registers: Registers,
     // The vector register file has been folded into `registers`. Vector
@@ -1178,7 +1186,7 @@ pub struct IVM {
     syscall_gas_reserve: u64,
     // Public ABI arguments for the duration of a metered embedding request.
     // These must never be part of the register tree the caller asked us to prove.
-    compact_arguments: Option<[u64; 4]>,
+    compact_request: Option<CompactRequest>,
     /// Active per-phase accounting for a staged syscall.
     staged_syscall: Option<StagedSyscallContext>,
     /// Most recently completed staged syscall, retained for diagnostics and
@@ -1504,7 +1512,7 @@ impl IVM {
             gas_limit,
             gas_remaining: gas_limit,
             syscall_gas_reserve: 0,
-            compact_arguments: None,
+            compact_request: None,
             staged_syscall: None,
             last_staged_syscall: None,
             argument_decode_prepaid_gas: None,
@@ -3279,8 +3287,8 @@ impl IVM {
     }
     #[inline]
     pub(crate) fn syscall_argument(&self, index: usize) -> u64 {
-        if let (Some(args), 10..=13) = (&self.compact_arguments, index) {
-            return args[index - 10];
+        if let (Some(request), 10..=13) = (&self.compact_request, index) {
+            return request.arguments[index - 10];
         }
         self.register(index)
     }
@@ -3666,22 +3674,23 @@ impl IVM {
     }
     /// Return the same host on both ordinary errors and unwinds, including for
     /// metered proof requests made outside an interpreter run.
-    fn with_owned_host(
+    fn with_owned_host<T>(
         &mut self,
-        temporary_args: Option<[u64; 4]>,
-        invoke: impl FnOnce(&mut Self, &mut dyn IVMHost) -> Result<(), VMError>,
-    ) -> Result<(), VMError> {
+        request: Option<CompactRequest>,
+        invoke: impl FnOnce(&mut Self, &mut dyn IVMHost) -> Result<T, VMError>,
+    ) -> Result<T, VMError> {
         let Some(mut host) = self.host.take() else {
             return Err(crate::error::VmDeferral::HostUnavailable.into());
         };
         // Keep the guest tree intact during the quote and proof. A host can
         // still write result registers, including the returned depth in r10.
-        let saved = temporary_args
+        let saved = request
+            .as_ref()
             .map(|_| [10, 11, 12, 13].map(|i| (self.registers.get(i), self.registers.tag(i))));
-        self.compact_arguments = temporary_args;
+        self.compact_request = request;
         let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| invoke(self, host.as_mut())));
         self.host = Some(host);
-        self.compact_arguments = None;
+        self.compact_request = None;
         if let Some(saved) = saved {
             for (i, (value, tag)) in saved.into_iter().enumerate() {
                 self.set_register(10 + i, value);
@@ -5101,6 +5110,35 @@ impl IVM {
         )
     }
 
+    /// Preserve the individual guest SCALL stores. An embedding request
+    /// publishes the same fields together after the host returns successfully.
+    pub(crate) fn write_compact_proof(
+        &mut self,
+        number: u32,
+        destination: u64,
+        root_destination: u64,
+        path: crate::merkle_utils::CompactPath,
+    ) -> Result<usize, VMError> {
+        let depth = usize::from(path.proof.depth());
+        if let Some(request) = &mut self.compact_request {
+            if request.number != number || request.response.is_some() {
+                return Err(VMError::Trap(VmTrap::DecodeError));
+            }
+            request.response = Some(path);
+        } else {
+            let mut next = destination;
+            path.emit_proof(|bytes| {
+                self.memory.store_bytes(next, bytes)?;
+                next += bytes.len() as u64;
+                Ok(())
+            })?;
+            if root_destination != 0 {
+                self.memory.store_bytes(root_destination, &path.root)?;
+            }
+        }
+        Ok(depth)
+    }
+
     fn request_compact_bundle(
         &mut self,
         number: u32,
@@ -5121,36 +5159,38 @@ impl IVM {
             return Err(VMError::Trap(VmTrap::MemoryOutOfBounds));
         }
         let out_ptr = Memory::OUTPUT_START + offset as u64;
-        let args = [key, out_ptr, cap, out_ptr + proof_len as u64];
-        self.with_owned_host(Some(args), |vm, host| vm.execute_syscall(host, number))?;
-        if self.output_used_len() as usize != offset + proof_len + 32 {
+        let request = CompactRequest {
+            number,
+            arguments: [key, out_ptr, cap, out_ptr + proof_len as u64],
+            response: None,
+        };
+        let path = self.with_owned_host(Some(request), |vm, host| {
+            vm.execute_syscall(host, number)?;
+            vm.compact_request
+                .as_mut()
+                .and_then(|request| request.response.take())
+                .ok_or(VMError::Trap(VmTrap::DecodeError))
+        })?;
+        if self.output_used_len() as usize != offset
+            || usize::from(path.proof.depth()) != depth
+            || path.proof.siblings().len() != depth
+        {
             return Err(VMError::Trap(VmTrap::DecodeError));
         }
-        // The canonical format permits up to 32 siblings. Read only the
-        // exact returned range through the normal diagnostic memory path.
+        // Construct the return value before the sole fallible append. No
+        // diagnostic read of guest memory is needed to recover the result.
         let mut buffer = [0u8; 9 + 32 * 32 + 32];
-        let bytes = &mut buffer[..proof_len + 32];
-        self.memory.load_bytes(out_ptr, bytes)?;
-        let (proof, root) = bytes.split_at(proof_len);
-        let (cp, consumed) = crate::merkle_utils::decode_compact_proof_bytes(proof)
-            .map_err(|_| VMError::Trap(VmTrap::DecodeError))?;
-        if consumed != proof_len {
-            return Err(VMError::Trap(VmTrap::DecodeError));
-        }
-        let root = root
-            .try_into()
-            .map_err(|_| VMError::Trap(VmTrap::DecodeError))?;
-        let siblings: Vec<[u8; 32]> = cp
-            .siblings()
-            .iter()
-            .map(|opt| opt.map(|h| *h.as_ref()).unwrap_or([0u8; 32]))
-            .collect();
-        Ok(crate::merkle_utils::CompactProofBundle {
-            depth: cp.depth(),
-            dirs: cp.dirs(),
-            siblings,
-            root,
-        })
+        let mut cursor = 0;
+        path.emit_proof(|bytes| {
+            buffer[cursor..cursor + bytes.len()].copy_from_slice(bytes);
+            cursor += bytes.len();
+            Ok(())
+        })?;
+        buffer[proof_len..proof_len + 32].copy_from_slice(&path.root);
+        let bundle = path.into_bundle()?;
+        self.memory
+            .store_bytes(out_ptr, &buffer[..proof_len + 32])?;
+        Ok(bundle)
     }
 }
 #[cfg(test)]

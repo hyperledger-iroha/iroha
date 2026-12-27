@@ -58,6 +58,9 @@ use crate::{automorphism, constant_time::FixedModulus, ntt_plan::NegacyclicPlan}
 use std::collections::BTreeMap;
 use zeroize::Zeroizing;
 
+mod decryption_witness;
+pub use decryption_witness::{CenteredPhase, DecryptionKeyWitness};
+
 /// Bytes of a key frame before anything else: the profile identity.
 const KEY_FRAME_IDENTITY_BYTES: usize = 32;
 /// Bytes of the kind tag and the Galois element of a switching-key frame.
@@ -336,6 +339,14 @@ impl PublicKey {
         secret: &SecretKey,
         entropy: &mut dyn EntropySource,
     ) -> Result<Self, BgvError> {
+        Self::generate_retaining_error(profile, secret, entropy).map(|(key, _)| key)
+    }
+
+    fn generate_retaining_error(
+        profile: &BgvProfile,
+        secret: &SecretKey,
+        entropy: &mut dyn EntropySource,
+    ) -> Result<(Self, Zeroizing<Vec<i64>>), BgvError> {
         secret.check_profile(profile)?;
         let mut coins = Coins::draw(entropy)?;
         let degree = profile.degree();
@@ -348,7 +359,8 @@ impl PublicKey {
         coins
             .stream(profile.identity(), CoinPurpose::PublicKeyError, 0, 0)
             .centered_binomial(profile.parameters().error_eta, &mut error);
-        Self::from_coins(profile, secret, mask, &error)
+        let key = Self::from_coins(profile, secret, mask, &error)?;
+        Ok((key, error))
     }
 
     /// Build the key from an explicit mask (coefficient form) and error.
@@ -1116,17 +1128,45 @@ impl KeySet {
         galois_elements: &[u32],
         entropy: &mut dyn EntropySource,
     ) -> Result<Self, BgvError> {
+        Self::generate_keys(profile, galois_elements, entropy, drop).map(|(keys, ())| keys)
+    }
+
+    /// Generate a key set and retain its sampled public-key error for a local
+    /// decryption witness. Keep the witness in the secret key's custody.
+    ///
+    /// # Errors
+    /// As for [`Self::generate`].
+    pub fn generate_with_decryption_witness(
+        profile: &BgvProfile,
+        galois_elements: &[u32],
+    ) -> Result<(Self, DecryptionKeyWitness), BgvError> {
+        Self::generate_keys(profile, galois_elements, &mut OsEntropy, |error| {
+            DecryptionKeyWitness::new(profile, error)
+        })
+    }
+
+    fn generate_keys<W>(
+        profile: &BgvProfile,
+        galois_elements: &[u32],
+        entropy: &mut dyn EntropySource,
+        consume_error: impl FnOnce(Zeroizing<Vec<i64>>) -> W,
+    ) -> Result<(Self, W), BgvError> {
         for &element in galois_elements {
             galois_power(profile, element)?;
         }
         let secret = SecretKey::generate_with(profile, entropy)?;
-        let public = PublicKey::generate_with(profile, &secret, entropy)?;
+        let (public, error) = PublicKey::generate_retaining_error(profile, &secret, entropy)?;
+        // Ordinary generation drops the error before sampling any switching keys.
+        let witness = consume_error(error);
         let evaluation = EvaluationKeys::generate_with(profile, &secret, galois_elements, entropy)?;
-        Ok(Self {
-            secret,
-            public,
-            evaluation,
-        })
+        Ok((
+            Self {
+                secret,
+                public,
+                evaluation,
+            },
+            witness,
+        ))
     }
 }
 

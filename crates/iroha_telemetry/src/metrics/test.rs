@@ -29,6 +29,56 @@ fn quantity_micro_projection_preserves_fractional_xor() {
     );
 }
 #[test]
+fn text_exposition_matches_prometheus_bytes_with_escaped_utf8() {
+    use prometheus::Encoder as _;
+
+    let mut metrics = Metrics::default();
+    // Keep the comparison independent of clocks and process-wide collectors.
+    metrics.registry = Registry::new();
+    let counter =
+        IntCounterVec::new(Opts::new("scrape_test", "Résumé\nline"), &["label"]).expect("counter");
+    counter.with_label_values(&["東京\"\\\n"]).inc_by(17);
+    metrics.register_collector(Box::new(counter)).unwrap();
+    let mut expected = Vec::new();
+    prometheus::TextEncoder::new()
+        .encode(&metrics.registry.gather(), &mut expected)
+        .unwrap();
+    assert!(!expected.is_empty());
+    assert_eq!(
+        metrics.try_to_string().unwrap().as_bytes(),
+        expected.as_slice()
+    );
+}
+#[test]
+fn text_exposition_matches_prometheus_for_the_whole_registry_and_live_values() {
+    let metrics = Metrics::default();
+    let gauge = Gauge::new("plain_sample", "A quoted \"value\" in 東京").unwrap();
+    let escaped = Gauge::new("escaped_sample", "A line\nwith a backslash \\").unwrap();
+    metrics.register_collector(Box::new(gauge.clone())).unwrap();
+    metrics.register_collector(Box::new(escaped)).unwrap();
+    let encoder = prometheus::TextEncoder::new();
+    for value in [0.0, -0.0, -1.23, f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+        gauge.set(value);
+        metrics.block_height.inc();
+        // Both encoders must see precisely the same sample, including
+        // any clock-dependent or process-wide collectors.
+        let families = metrics.registry.gather();
+        assert_eq!(
+            encode_prometheus_text(&families).unwrap(),
+            encoder.encode_to_string(&families).unwrap()
+        );
+    }
+
+    let mut family = gauge.collect().remove(0);
+    family.mut_metric()[0].set_timestamp_ms(42);
+    let families = [family];
+    assert_eq!(
+        encode_prometheus_text(&families).unwrap(),
+        encoder.encode_to_string(&families).unwrap()
+    );
+    assert!(encode_prometheus_text(&[proto::MetricFamily::default()]).is_err());
+}
+#[test]
 fn metrics_lifecycle() {
     let metrics = Metrics::default();
     println!(

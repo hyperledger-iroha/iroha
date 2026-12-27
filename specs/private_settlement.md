@@ -1674,9 +1674,12 @@ more and marks it again. Only a receipt whose projected manifest equals the
 record's makes that pass read the record; any other receipt is set aside
 from the index alone. A row that names the record's manifest must match it
 exactly, and any other inconsistency fails closed. Torii's supervised
-finality worker runs each reconciliation page as one blocking job: the page
-read, the committed rows at one authoritative height, reconciliation, and
-pruning at that height, including on an empty page.
+finality worker runs each reconciliation page as one blocking job. If the
+locked store is healthy and holds no certified, provisional or priced records
+(including shared evidence), the worker ends the tick without reading State.
+An insertion after that observation enters the next scan. Otherwise the job
+reads committed rows at one authoritative height, reconciles and prunes at
+that height, including when the page contains no candidates.
 
 The page holds no store lock between its snapshot and a record's
 reconciliation, so an authorized writer (an audit approval, a certificate)

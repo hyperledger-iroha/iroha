@@ -23,6 +23,32 @@ fn optional_child_keeps_first_absence_required_error_and_exact_present_identity(
 
 #[cfg(unix)]
 #[test]
+fn reader_and_owner_can_open_a_shared_child_without_granting_private_access() {
+    let temporary = tempfile::tempdir().unwrap();
+    let private = PrivateDirectory::open_or_create(temporary.path().join("parent")).unwrap();
+    let owner = OwnerDirectory::open(private.path()).unwrap();
+    let reader = ReaderDirectory::open(private.path()).unwrap();
+    let child = private.create_child("child").unwrap();
+    let expected = child.identity().unwrap();
+    std::fs::set_permissions(child.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let read = reader.open_child_optional("child").unwrap().unwrap();
+    let owned = owner.open_child_optional("child").unwrap().unwrap();
+    for identity in [
+        reader.open_child("child").unwrap().identity(),
+        owner.open_child("child").unwrap().identity(),
+        read.identity(),
+        owned.identity(),
+    ] {
+        assert_eq!(identity.unwrap(), expected);
+    }
+    assert!(owner.open_private_child_optional("child").is_err());
+    assert!(private.open_child_optional("child").is_err());
+    assert!(private.open_child("child").is_err());
+}
+
+#[cfg(unix)]
+#[test]
 fn optional_child_refuses_post_open_disappearance_and_parent_loss_then_original_retry() {
     for attack in ["child", "parent", "replacement"] {
         let temporary = tempfile::tempdir().unwrap();

@@ -474,6 +474,8 @@ def check_module_wiring():
     for path, declaration in [
         ("crates/iroha_core/src/lib.rs", "pub mod runtime;"),
         ("crates/iroha_core/src/runtime.rs", "pub(crate) mod change_set;"),
+        ("crates/iroha_core/src/runtime.rs", "pub mod catalog;"),
+        ("crates/iroha_core/src/runtime/catalog.rs", "pub(crate) mod private_sponsorship;"),
         ("crates/iroha_data_model/src/lib.rs", "pub mod runtime;"),
         ("crates/iroha_data_model/src/runtime/mod.rs", "pub mod lifecycle;"),
     ]:

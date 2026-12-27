@@ -263,6 +263,7 @@
     "\"actor_public_key actor must be a literal string\"",
     "\"actor_sign actor must be a literal string\"",
     "\"aggregate return word types checked\"",
+    "\"cannot lower a specialist query result to bytes\"",
     "\"canonical utility value schema\"",
     "\"canonical value table exceeds the V1 byte limit\"",
     "\"checked state parameter\"",
@@ -1963,7 +1964,7 @@
   "map_fallback_routes": [],
   "take2_routing_sha256": "b1650954f4a7561a74585cf95f8896cbf504b7a828e957ddb4caaf2cc2d06c11",
   "source": {
-    "bytes": 443616,
-    "sha256": "72503eb2069b1f86094406e27cd94dc831fe2f31996a13b5b120f664a71eb0de"
+    "bytes": 444229,
+    "sha256": "e3c02083e48b7b08e7f08dd3115f81b6daf0df558a5276fbddf99498cf763783"
   }
 }

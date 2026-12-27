@@ -1,8 +1,8 @@
 //! Operations available to the host body after the VM reserves syscall gas.
 
 use crate::error::VmTrap;
+use crate::merkle_utils::CompactPath;
 use crate::{IVM, Memory, VMError};
-use iroha_crypto::{CompactMerkleProof, HashOf, MerkleTree};
 use ivm_abi::{
     pointer_abi::{PointerType, Tlv},
     private_input::PrivateInputKindV1,
@@ -540,7 +540,15 @@ impl SyscallContext for IVM {
         };
         let root_out = self.syscall_quote().public_register(13)?;
         let (proof, root) = self.memory.merkle_compact(addr, depth_cap)?;
-        let depth = write_compact_proof(&mut self.memory, dest, root_out, proof, root)?;
+        let depth = self.write_compact_proof(
+            crate::syscalls::SYSCALL_GET_MERKLE_COMPACT,
+            dest,
+            root_out,
+            CompactPath {
+                proof,
+                root: *root.as_ref(),
+            },
+        )?;
         self.set_register(10, depth as u64);
         Ok(depth)
     }
@@ -561,33 +569,18 @@ impl SyscallContext for IVM {
         };
         let root_out = self.syscall_quote().public_register(13)?;
         let (proof, root) = self.registers.merkle_compact(idx, depth_cap)?;
-        let depth = write_compact_proof(&mut self.memory, dest, root_out, proof, root)?;
+        let depth = self.write_compact_proof(
+            crate::syscalls::SYSCALL_GET_REGISTER_MERKLE_COMPACT,
+            dest,
+            root_out,
+            CompactPath {
+                proof,
+                root: *root.as_ref(),
+            },
+        )?;
         self.set_register(10, depth as u64);
         Ok(depth)
     }
-}
-
-fn write_compact_proof(
-    memory: &mut Memory,
-    destination: u64,
-    root_destination: u64,
-    proof: CompactMerkleProof<[u8; 32]>,
-    root: HashOf<MerkleTree<[u8; 32]>>,
-) -> Result<usize, VMError> {
-    let depth = proof.depth();
-    memory.store_bytes(destination, &[depth])?;
-    memory.store_bytes(destination + 1, &proof.dirs().to_le_bytes())?;
-    memory.store_bytes(destination + 5, &u32::from(depth).to_le_bytes())?;
-    let mut next = destination + 9;
-    for sibling in proof.siblings() {
-        let bytes = sibling.map(|hash| *hash.as_ref()).unwrap_or([0u8; 32]);
-        memory.store_bytes(next, &bytes)?;
-        next += 32;
-    }
-    if root_destination != 0 {
-        memory.store_bytes(root_destination, root.as_ref())?;
-    }
-    Ok(usize::from(depth))
 }
 
 #[cfg(test)]

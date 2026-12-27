@@ -168,6 +168,90 @@ async fn link_local_frame_from_authenticated_sender_is_delivered_without_signatu
     assert!(!network.protocol_rejected_connections.contains(&47_001));
 }
 
+#[tokio::test(start_paused = true)]
+async fn direct_delivery_reuses_the_endpoint_until_the_address_book_overrides_it() {
+    let_test_network!(network, DummyMsg);
+    let peer = test_peer(socket_addr!(127.0.0.1:47_101));
+    let _receivers = connect_link_test_peer(&mut network, &peer, 47_101, RelayRole::Disabled);
+    let (tx, mut rx) = mpsc::channel(1);
+    network.subscribe_to_peers_messages(Subscriber::new(tx, SubscriberFilter::All, 1));
+    let replacement = socket_addr!(127.0.0.1:47_102);
+    for address in [None, Some(peer.address().clone()), Some(replacement)] {
+        if let Some(address) = &address {
+            network
+                .address_book
+                .insert(peer.id().clone(), address.clone());
+        }
+        let via = peer.clone();
+        let origin = peer.id().clone();
+        let expected_address = address.as_ref().unwrap_or(peer.address());
+        let expected_key = if via.address() == expected_address {
+            via.id()
+        } else {
+            &origin
+        };
+        let allocation = expected_key.public_key().to_bytes().1.as_ptr();
+        let frame =
+            RelayMessage::new_link(origin, RelayTarget::Broadcast, DEFAULT_RELAY_TTL, DummyMsg);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        network.peer_message(PeerMessage::new_for_connection(via, frame, 1, 47_101));
+        let delivered = rx.try_recv().expect("current direct delivery");
+        assert_eq!(delivered.peer.address(), expected_address);
+        assert_eq!(delivered.peer.id(), peer.id());
+        assert_eq!(delivered.authenticated_via(), peer.id());
+        assert_eq!(
+            delivered.peer.id().public_key().to_bytes().1.as_ptr(),
+            allocation
+        );
+        assert_eq!(network.last_active[peer.id()], tokio::time::Instant::now());
+    }
+}
+
+#[test]
+fn relayed_backlog_keeps_the_authenticated_hop_and_the_origin_address() {
+    let_test_network!(network, SafetyMsg);
+    network.relay_mode = iroha_config::parameters::actual::RelayMode::Spoke;
+    let hub = test_peer(socket_addr!(127.0.0.1:47_103));
+    let _receivers = connect_link_test_peer(&mut network, &hub, 47_103, RelayRole::Hub);
+    network.relay_hub_peer = Some(hub.id().clone());
+    let tenure = test_reply_tenure(&network.reply_route_owner, hub.id().clone(), 47_103, 1);
+    network.reply_route_tenures.insert(47_103, tenure);
+    let key = random_node_key_pair();
+    let origin = PeerId::from(key.public_key().clone());
+    let address = socket_addr!(127.0.0.1:47_104);
+    network.address_book.insert(origin.clone(), address.clone());
+    let frame = RelayMessage::new_signed(
+        &key,
+        RelayTarget::Direct(network.self_id.clone()),
+        DEFAULT_RELAY_TTL,
+        SafetyMsg(17),
+    );
+    let allocation = frame.origin.public_key().to_bytes().1.as_ptr();
+    network.peer_message(PeerMessage::new_for_connection(
+        hub.clone(),
+        frame,
+        1,
+        47_103,
+    ));
+    assert_eq!(
+        &network.unrouted_reliable_deliveries[0].admission_peer_id,
+        hub.id()
+    );
+    let (tx, mut rx) = mpsc::channel(1);
+    network.subscribe_to_peers_messages(Subscriber::new(tx, SubscriberFilter::All, 1));
+    let delivered = rx.try_recv().expect("recovered relay delivery");
+    assert_eq!(delivered.peer.address(), &address);
+    assert_eq!(delivered.peer.id(), &origin);
+    assert_eq!(
+        delivered.peer.id().public_key().to_bytes().1.as_ptr(),
+        allocation
+    );
+    assert_eq!(delivered.authenticated_via(), hub.id());
+    let route = delivered.reply_route().expect("active reply tenure");
+    assert_eq!(route.semantic_target(), &origin);
+    assert!(route.is_authenticated_via(hub.id()));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unsigned_frame_claiming_another_origin_is_rejected_even_from_the_hub() {
     let_test_network!(network, DummyMsg);

@@ -5278,8 +5278,12 @@ impl Compiler {
                             normalize_bytes,
                             syscall,
                         } => {
-                            let r = src_reg(key, scratch1, &mut code)?;
-                            push_word(&mut code, isa::encode_addi(10, r, 0)?);
+                            let kind = if *normalize_bytes {
+                                DRK::Blob
+                            } else {
+                                DRK::Name
+                            };
+                            load_pointer(key, 10, scratch1, kind, &mut code)?;
                             code.extend_from_slice(&publish_tlv);
                             // Preserve the payload for Core's strict ContractAddress or
                             // ContractArtifactId decoder, including runtime byte arguments.

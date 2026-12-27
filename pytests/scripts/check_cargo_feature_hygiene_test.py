@@ -585,13 +585,13 @@ def test_xtask_only_selects_torii_profiling_on_unix() -> None:
     """Workspace feature unification must keep the Unix sampler off Windows."""
     document = FEATURE_HYGIENE._load_toml(ROOT / "xtask" / "Cargo.toml")
     workspace = FEATURE_HYGIENE._load_toml(ROOT / "Cargo.toml")["workspace"]
-    selections = FEATURE_HYGIENE._non_dev_explicit_opt_in_dependency_selections(
+    dependencies = FEATURE_HYGIENE._non_dev_dependencies(
         document, workspace["dependencies"]
     )
     assert [
-        section
-        for section, _, package, feature in selections
-        if package == "iroha_torii" and feature == "profiling"
+        edge.section
+        for edge in dependencies
+        if edge.package == "iroha_torii" and "profiling" in edge.selected_opt_ins
     ] == ["target.cfg(unix).dependencies"]
 
 
@@ -833,6 +833,28 @@ def test_rejects_feature_forward_through_a_renamed_dependency(tmp_path: Path) ->
 
     assert len(errors) == 1
     assert "dependency `core` (package `iroha_core`)" in errors[0]
+
+
+def test_repeated_alias_checks_both_selections_and_one_forward(tmp_path: Path) -> None:
+    _write_fixture(tmp_path)
+    _write_consumer(
+        tmp_path,
+        """[target.'cfg(unix)'.dependencies]
+core = { package = "iroha_core", optional = true, features = ["bench"] }
+[target.'cfg(windows)'.dependencies]
+core = { package = "iroha_core", optional = true, features = ["quic"] }
+[features]
+probe = ["core?/profiling"]
+""",
+        normal_rows=[],
+    )
+
+    unix, windows, forward = FEATURE_HYGIENE.check_repository(tmp_path)
+    assert "[target.cfg(unix).dependencies]" in unix and "feature `bench`" in unix
+    assert "[target.cfg(windows).dependencies]" in windows and "feature `quic`" in windows
+    assert "forwards `core?/profiling`" in forward
+    for error in (unix, windows, forward):
+        assert "dependency `core` (package `iroha_core`)" in error
 
 
 @pytest.mark.parametrize(
@@ -1252,15 +1274,23 @@ def test_rejects_implicit_defaults_in_non_default_member_with_local_features(
     )
 
 
+def _model_storage_errors(documents: dict, workspace_dependencies: dict) -> list[str]:
+    packages = {
+        name: FEATURE_HYGIENE._non_dev_dependencies(document, workspace_dependencies)
+        for name, document in documents.items()
+    }
+    return FEATURE_HYGIENE._check_model_storage_boundary(packages)
+
+
 def test_model_storage_boundary_rejects_direct_and_transitive_engines() -> None:
     for engine in ("mv", "concread"):
         direct = {"iroha_model_base": {"dependencies": {engine: "1"}}}
-        assert FEATURE_HYGIENE._check_model_storage_boundary(direct, {})
+        assert _model_storage_errors(direct, {})
         indirect = {
             "iroha_data_model": {"dependencies": {"iroha_crypto": {"path": "../iroha_crypto"}}},
             "iroha_crypto": {"dependencies": {"engine": {"package": engine, "optional": True}}},
         }
-        errors = FEATURE_HYGIENE._check_model_storage_boundary(indirect, {})
+        errors = _model_storage_errors(indirect, {})
         assert errors == [
             f"model storage dependency boundary: iroha_data_model -> iroha_crypto -> {engine}; "
             "model codecs must not depend on runtime storage"
@@ -1271,7 +1301,7 @@ def test_model_storage_boundary_resolves_workspace_aliases_and_targets() -> None
     documents = {"iroha_model_base": {"target": {"cfg(unix)": {
         "dependencies": {"storage": {"workspace": True, "optional": True}}
     }}}}
-    errors = FEATURE_HYGIENE._check_model_storage_boundary(
+    errors = _model_storage_errors(
         documents, {"storage": {"package": "mv", "path": "crates/mv"}}
     )
     assert any("iroha_model_base -> mv" in error for error in errors)
@@ -1285,7 +1315,7 @@ def test_model_storage_boundary_allows_real_dev_storage_tests() -> None:
                              "target": {"cfg(unix)": {"dev-dependencies": {"concread": "1"}}}},
         "norito": {},
     }
-    assert FEATURE_HYGIENE._check_model_storage_boundary(documents, {}) == []
+    assert _model_storage_errors(documents, {}) == []
 
 
 def test_model_storage_boundary_includes_build_dependencies_and_terminates_cycles() -> None:
@@ -1294,7 +1324,7 @@ def test_model_storage_boundary_includes_build_dependencies_and_terminates_cycle
         "codec": {"dependencies": {"iroha_model_base": "1"},
                   "build-dependencies": {"mv": "1"}},
     }
-    errors = FEATURE_HYGIENE._check_model_storage_boundary(documents, {})
+    errors = _model_storage_errors(documents, {})
     assert len(errors) == 1
     assert "iroha_model_base -> codec -> mv" in errors[0]
 
@@ -1305,7 +1335,7 @@ def test_repository_model_dependency_closure_excludes_storage() -> None:
     for manifest in FEATURE_HYGIENE.workspace_member_manifests(ROOT, workspace):
         document = FEATURE_HYGIENE._load_toml(manifest)
         documents[document["package"]["name"]] = document
-    assert FEATURE_HYGIENE._check_model_storage_boundary(
+    assert _model_storage_errors(
         documents, workspace.get("dependencies", {})
     ) == []
 

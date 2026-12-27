@@ -24,7 +24,7 @@ import re
 import sys
 from collections import Counter, defaultdict
 from pathlib import Path
-from typing import Dict, Iterable, List, Sequence
+from typing import Iterable, List, Sequence
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -124,41 +124,31 @@ def classify_scope(path: Path) -> str:
 
 
 def extract_references(path: Path) -> List[EnvReference]:
-    refs: List[EnvReference] = []
-    scope = classify_scope(path)
-
     try:
         lines = path.read_text(encoding="utf-8").splitlines()
     except UnicodeDecodeError:
-        return refs
+        return []
 
-    # Most Rust files contain no literal reads. Preserve the inventory's existing
-    # literal-only scope without tokenizing sources that cannot contribute rows.
-    if not any(pattern.search(line) for line in lines for pattern in ENV_PATTERNS):
-        return refs
+    # Every literal lookup contains "env". Record matches once in line and
+    # pattern order, then skip the scope scan for files with no report rows.
+    matches = [
+        (index, match.group(1))
+        for index, line in enumerate(lines)
+        if "env" in line
+        for pattern in ENV_PATTERNS
+        for match in pattern.finditer(line)
+    ]
+    if not matches:
+        return []
 
-    cfg_masks = compute_cfg_masks(lines)
-
-    for idx, line in enumerate(lines, start=1):
-        is_test, is_debug = cfg_masks[idx - 1]
-        if is_test:
-            local_scope = "test"
-        elif is_debug:
-            local_scope = "debug"
-        else:
-            local_scope = scope
-        for pattern in ENV_PATTERNS:
-            for match in pattern.finditer(line):
-                name = match.group(1)
-                refs.append(
-                    EnvReference(
-                        name=name,
-                        path=path.relative_to(REPO_ROOT),
-                        line=idx,
-                        scope=local_scope,
-                        context=line.strip(),
-                    )
-                )
+    masks = compute_cfg_masks(lines)
+    base_scope = classify_scope(path)
+    relative = path.relative_to(REPO_ROOT)
+    refs = []
+    for index, name in matches:
+        is_test, is_debug = masks[index]
+        scope = "test" if is_test else "debug" if is_debug else base_scope
+        refs.append(EnvReference(name, relative, index + 1, scope, lines[index].strip()))
     return refs
 
 
@@ -367,58 +357,50 @@ def compute_cfg_masks(lines: Sequence[str]) -> List[tuple[bool, bool]]:
     return [mask if mask is not None else (False, False) for mask in masks]
 
 
-def build_summary(refs: Sequence[EnvReference]) -> Dict[str, Dict[str, object]]:
-    summary: Dict[str, Dict[str, object]] = {}
-    by_name: Dict[str, List[EnvReference]] = defaultdict(list)
+def build_report(refs: Sequence[EnvReference]) -> dict:
+    """Group references once for both the machine-readable and human-readable reports."""
+    by_name: dict[str, list[EnvReference]] = defaultdict(list)
     for ref in refs:
         by_name[ref.name].append(ref)
 
+    variables = {}
     for name, entries in sorted(by_name.items()):
-        scope_counts = Counter(ref.scope for ref in entries)
-        summary[name] = {
-            "counts": dict(sorted(scope_counts.items())),
+        counts = Counter(ref.scope for ref in entries)
+        variables[name] = {
+            "counts": dict(sorted(counts.items())),
             "paths": [
-                {
-                    "path": str(ref.path),
-                    "scope": ref.scope,
-                    "context": ref.context,
-                }
+                {"path": str(ref.path), "scope": ref.scope, "context": ref.context}
                 for ref in entries
             ],
         }
-    return summary
-
-
-def write_json(output: Path, refs: Sequence[EnvReference]) -> None:
-    data = {
-        "command": "python3 scripts/inventory_env_toggles.py --json specs/agents/env_var_inventory.json --md specs/agents/env_var_inventory.md",
+    return {
+        "command": (
+            "python3 scripts/inventory_env_toggles.py --json specs/agents/env_var_inventory.json "
+            "--md specs/agents/env_var_inventory.md"
+        ),
         "total_refs": len(refs),
-        "unique_vars": len({ref.name for ref in refs}),
-        "variables": build_summary(refs),
+        "unique_vars": len(variables),
+        "variables": variables,
     }
+
+
+def write_json(output: Path, report: dict) -> None:
     output.parent.mkdir(parents=True, exist_ok=True)
-    output.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    output.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 
-def write_markdown(output: Path, refs: Sequence[EnvReference]) -> None:
-    summary = build_summary(refs)
-    lines: List[str] = []
-    lines.append("# Environment toggle inventory")
-    lines.append("")
-    lines.append(
-        "_Last refreshed via `python3 scripts/inventory_env_toggles.py --json specs/agents/env_var_inventory.json --md specs/agents/env_var_inventory.md`_"
-    )
-    lines.append("")
-    lines.append(
-        f"Total references: **{len(refs)}** · Unique variables: **{len(summary)}**"
-    )
-    lines.append("")
-
-    for name, data in summary.items():
-        counts = data["counts"]
-        counts_str = ", ".join(f"{scope}: {count}" for scope, count in counts.items())
-        lines.append(f"## {name} ({counts_str})")
-        lines.append("")
+def write_markdown(output: Path, report: dict) -> None:
+    lines = [
+        "# Environment toggle inventory",
+        "",
+        f"_Last refreshed via `{report['command']}`_",
+        "",
+        f"Total references: **{report['total_refs']}** · Unique variables: **{report['unique_vars']}**",
+        "",
+    ]
+    for name, data in report["variables"].items():
+        counts = ", ".join(f"{scope}: {count}" for scope, count in data["counts"].items())
+        lines.extend([f"## {name} ({counts})", ""])
         for entry in data["paths"]:
             lines.append(f"- {entry['scope']}: {entry['path']} — `{entry['context']}`")
         lines.append("")
@@ -456,14 +438,16 @@ def main(argv: Sequence[str]) -> int:
     args = parse_args(argv)
     refs = collect_inventory(args.root)
 
-    if args.json_path:
-        write_json(args.json_path, refs)
-    if args.md_path:
-        write_markdown(args.md_path, refs)
-
     if not args.json_path and not args.md_path:
         for ref in refs:
             print(f"{ref.name}\t{ref.scope}\t{ref.path}:{ref.line}\t{ref.context}")
+        return 0
+
+    report = build_report(refs)
+    if args.json_path:
+        write_json(args.json_path, report)
+    if args.md_path:
+        write_markdown(args.md_path, report)
     return 0
 
 

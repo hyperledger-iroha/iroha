@@ -3,36 +3,25 @@ import Iroha.Isi.Account.AliasReachable
 /-! Agreement checks for primary-label scope caches and the independently held SNS lease. -/
 namespace Iroha.Isi.Account.Alias
 
-/-- Changing or clearing the primary writes a fresh directory entry. Replacing the
-alias history after a successful reassignment does not affect the derived scope. -/
-theorem Primary.finish_scope_refreshed {s v : Bindings} {a old next}
-    (h : Primary.finish s a old next = .ok v) (changed : old ≠ next) :
-    v.scopeDirectory a = some (deriveEntry v a) := by
-  cases next with
-  | none =>
-    simp [Primary.finish,changed] at h
-    subst v
-    exact Primary.setLabel_scope s a none
-  | some k =>
-    cases hm : reassigned (Primary.setLabel s a (some k)) k a with
-    | error e => simp [Primary.finish,changed,hm] at h
-    | ok row =>
-      simp [Primary.finish,changed,hm] at h
-      subst v
-      exact Primary.setLabel_scope s a (some k)
+/-- The successful no-op branch returns before refreshing any directory row. -/
+theorem Primary.noop (a id expected next) (w v : World Bindings)
+    (h : (Primary.exec a id expected next).run w = .ok ((),v))
+    (same : w.fam.primaryLabel id = next.map Resolved.label) : v = w := by
+  obtain ⟨_,_,_,_,_,_,_,s,hf,rfl⟩ := (Primary.exec_ok ..).mp h
+  simp [Primary.finish,same] at hf
+  subst s
+  rfl
 
-/-- A successful compare-and-set preserves agreement with the live scope directory.
-A no-op keeps its original entry. -/
+/-- A change refreshes both spaces and domain keys. An unchanged label preserves
+the existing entry, so initial agreement suffices for either successful path. -/
 theorem Primary.scope_cache_agrees (a id expected next) (w v : World Bindings)
     (h : (Primary.exec a id expected next).run w = .ok ((),v))
     (aligned : w.fam.scopeDirectory id = some (deriveEntry w.fam id)) :
     v.fam.scopeDirectory id = some (deriveEntry v.fam id) := by
-  obtain ⟨_,_,_,_,_,_,_,s,hf,rfl⟩ := (Primary.exec_ok ..).mp h
   by_cases same : w.fam.primaryLabel id = next.map Resolved.label
-  · simp [Primary.finish,same] at hf
-    subst s
+  · rw [Primary.noop _ _ _ _ _ _ h same]
     exact aligned
-  · exact Primary.finish_scope_refreshed hf same
+  · exact Primary.scope_after_change _ _ _ _ _ _ h same
 
 theorem Rebind.lease_kept (a alias old next) (w v : World Bindings)
     (h : (Rebind.exec a alias old next).run w = .ok ((),v)) :

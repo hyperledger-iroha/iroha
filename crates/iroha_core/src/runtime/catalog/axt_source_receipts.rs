@@ -15,7 +15,7 @@ impl ReleaseCatalog {
             },
             None,
         )?;
-        Ok(())
+        self.compose_native_amx_after_receipts()
     }
 
     /// Determine whether this compiled profile captures AXT source receipts.
@@ -41,7 +41,16 @@ impl ReleaseCatalog {
         if !crate::runtime::keyed_state::selected(current) {
             return Err(CatalogError::Addition {
                 module: receipts::MODULE.into(),
-                reason: "source receipts require keyed State".into(),
+                reason: format!(
+                    "source receipts require keyed State. Govern the remaining {} adoption steps first",
+                    iroha_data_model::runtime::keyed_state::PROFILE_NAME
+                ),
+            });
+        }
+        if self.axt_source_receipts_enabled(current)? {
+            return Err(CatalogError::Addition {
+                module: receipts::MODULE.into(),
+                reason: "AXT source receipts are already selected".into(),
             });
         }
         let projection = self
@@ -97,7 +106,12 @@ mod tests {
         let draft = |world: &World| {
             runtime::draft_addition(&world.view(), network(), receipts::MODULE, 5, [0x83; 32])
         };
-        assert!(draft(&world).is_err());
+        assert!(
+            draft(&world)
+                .unwrap_err()
+                .to_string()
+                .contains(iroha_data_model::runtime::keyed_state::PROFILE_NAME)
+        );
         runtime::keyed_state::install_for_test(&mut world);
         let change = draft(&world).unwrap();
         let view = world.view();
@@ -143,7 +157,12 @@ mod tests {
         assert!(!change.publish.is_empty());
         let mut next = change.apply(current, &published).unwrap().selection;
         assert!(catalog.axt_source_receipts_enabled(&next).unwrap());
-        assert!(draft(&next).is_err());
+        assert!(
+            draft(&next)
+                .unwrap_err()
+                .to_string()
+                .contains("already selected")
+        );
         assert_eq!(next.installed_storage, current.installed_storage);
         assert_eq!(next.commitment_profile, current.commitment_profile);
         assert_eq!(next.kernel, current.kernel);
@@ -152,6 +171,159 @@ mod tests {
         assert!(next.check_closure(known).is_err());
         assert!(catalog.axt_source_receipts_enabled(&next).is_err());
         assert_eq!(catalog.unsupported(&next), Some(next.services_profile));
+    }
+
+    #[test]
+    fn axt_governed_adoption_reaches_the_signed_global_selection() {
+        use iroha_data_model::runtime::keyed_state::PROFILE_NAME;
+
+        let catalog = release_catalog().unwrap();
+        let mut current = catalog.baseline.clone();
+        let mut published: BTreeMap<_, _> = catalog
+            .baseline_definitions
+            .iter()
+            .map(|id| (*id, catalog.definitions[id].clone()))
+            .collect();
+        let steps = [
+            PROFILE_NAME,
+            PROFILE_NAME,
+            additions::RUNTIME_LIFECYCLE.module,
+            additions::NATIVE_AMX_CAPTURE.module,
+            receipts::MODULE,
+        ];
+        for (height, module) in (100_u64..).step_by(100).zip(steps) {
+            let qualification = iroha_crypto::Hash::new(height.to_le_bytes()).into();
+            let change = if module == PROFILE_NAME {
+                crate::runtime::keyed_state::next_change_set(
+                    network(),
+                    &current,
+                    &published,
+                    height,
+                    qualification,
+                )
+                .unwrap()
+            } else {
+                catalog
+                    .activation(
+                        module,
+                        &current,
+                        &published,
+                        network(),
+                        height,
+                        qualification,
+                    )
+                    .unwrap()
+            };
+            assert!(!receipts::selected(&current, &published).unwrap());
+            let applied = change.apply(&current, &published).unwrap();
+            published.extend(applied.published);
+            current = applied.selection;
+            current.check_closure(&published).unwrap();
+            assert_eq!(catalog.unsupported(&current), None);
+        }
+        let marker = axt_source_receipts_genesis_parameter_v1().unwrap();
+        let original = catalog.global_foundation(marker.id()).unwrap();
+        assert_eq!(current, original.selection);
+        assert!(receipts::selected(&current, &published).unwrap());
+    }
+
+    #[test]
+    fn native_amx_after_axt_source_receipts_selects_the_same_published_owners() {
+        let catalog = release_catalog().unwrap();
+        let foundation = catalog.keyed_genesis_foundation().unwrap();
+        let amx = additions::NATIVE_AMX_CAPTURE.module;
+        let select = |prefix: &[&str], order: [&str; 2]| {
+            // This root has only its original definitions and each actual publication.
+            let mut published: BTreeMap<_, _> = foundation
+                .definition_ids
+                .iter()
+                .map(|id| (*id, catalog.definitions[id].clone()))
+                .collect();
+            let mut current = foundation.selection.clone();
+            for (height, module) in (2_u64..).zip(prefix.iter().copied().chain(order)) {
+                let change = catalog
+                    .activation(module, &current, &published, network(), height, [0x52; 32])
+                    .unwrap();
+                if module == amx && receipts::selected(&current, &published).unwrap() {
+                    assert!(crate::runtime::change_set::needs_disable_notice(&change));
+                    assert!(!crate::runtime::native_amx_capture::enabled(&current).unwrap());
+                    assert!(!change.publish.is_empty());
+                }
+                let applied = change.apply(&current, &published).unwrap();
+                if module == receipts::MODULE && prefix.contains(&additions::CHILD_ADMIN.module) {
+                    // The child retains its exact lifecycle interfaces. Its old
+                    // implementation is no longer a valid witness for this profile.
+                    assert!(catalog.supports_lifecycle_bindings(&current));
+                    let mut wrong = applied.selection.clone();
+                    let wire = additions::RUNTIME_LIFECYCLE.instructions[0];
+                    let before = current
+                        .bindings
+                        .iter()
+                        .find(|binding| binding.wire_id == wire)
+                        .unwrap();
+                    let after = wrong
+                        .bindings
+                        .iter_mut()
+                        .find(|binding| binding.wire_id == wire)
+                        .unwrap();
+                    assert_eq!(after.interface, before.interface);
+                    assert_ne!(after.implementation, before.implementation);
+                    after.implementation = before.implementation;
+                    assert!(!catalog.supports_lifecycle_bindings(&wrong));
+                }
+                published.extend(applied.published);
+                current = applied.selection;
+                current.check_closure(&published).unwrap();
+            }
+            assert!(receipts::selected(&current, &published).unwrap());
+            assert!(crate::runtime::native_amx_capture::enabled(&current).unwrap());
+            assert!(
+                current
+                    .installed_storage
+                    .contains(&catalog.world_storage["world.runtime_amx_captures"])
+            );
+            for wire in additions::NATIVE_AMX_CAPTURE.rebinds {
+                let binding = current
+                    .bindings
+                    .iter()
+                    .find(|binding| binding.wire_id == *wire)
+                    .unwrap();
+                assert_eq!(catalog.native_module(&binding.implementation), Some(amx));
+            }
+            assert_eq!(catalog.unsupported(&current), None);
+            assert!(
+                catalog.supports_lifecycle_bindings(&current),
+                "{prefix:?} then {order:?}"
+            );
+            assert!(
+                catalog
+                    .activation(amx, &current, &published, network(), 50, [0x53; 32])
+                    .is_err()
+            );
+            current
+        };
+        let (verifier, _, _) = catalog
+            .sccp_verifiers()
+            .find(|(_, services, _)| *services == foundation.selection.services_profile)
+            .expect("compiled SCCP verifier");
+        let prefixes: &[&[&str]] = &[
+            &[],
+            &[
+                additions::RUNTIME_LIFECYCLE.module,
+                additions::CHILD_ADMIN.module,
+            ],
+            &[
+                additions::RUNTIME_LIFECYCLE.module,
+                additions::PARLIAMENT_ANONYMOUS.module,
+                additions::IVM_C10.module,
+                verifier,
+            ],
+        ];
+        for prefix in prefixes {
+            let amx_first = select(prefix, [amx, receipts::MODULE]);
+            let receipts_first = select(prefix, [receipts::MODULE, amx]);
+            assert_eq!(receipts_first, amx_first, "{prefix:?}");
+        }
     }
 
     #[test]

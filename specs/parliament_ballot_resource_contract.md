@@ -237,8 +237,12 @@ fixsliced path uses a local schedule. Neither requests a provider box.
 The historical 960-byte box, dispatch and drop counts do not apply.
 At 1,000 seats the alternative scalar and vector bounds are 12,259,988
 and 13,909,439 carry-less word products respectively. Each includes its
-own reduction schedule. Only the vector kernel's PMULL operations are
-directly countable on Apple silicon.
+own reduction schedule. The Apple silicon counter records vector PMULL
+separately from [scalar loop sites](../scripts/parliament_ballot_scalar_sites.py).
+The scalar reader checks the invariant operand, both 16-MUL halves,
+their masks, reduction trees and reversed high word before counting one
+product per observed inner iteration. It does not infer a trip count or
+verify the array indices. Unreviewed loop forms require a new audit.
 
 Applying G to the gate heads takes 2,824,992 byte XORs at the fixed
 table weight. The [CRT lift](../crates/iroha_zkp_vole/src/crt/matrix.rs)
@@ -354,8 +358,20 @@ feature records, raw campaigns, shape journals and instrumented site
 counts. It evaluates 13 rows across two terms. Both require executable
 identity. The schedule also requires kernel inventory, measured counts,
 maxima and exceptional control flow. Canonical envelope site counts cover
-votes. Registration and portable scalar work still need independent compiled
-evidence. The control-flow audit checks direct entries, address references,
+votes. A [separate registration counter](../scripts/parliament_ballot_registration_sites.py)
+replays seven candidate standalone cases per mode on the release reservation
+workers. It distinguishes both compiled verifier entries and checks the
+profile-only prefix for malformed record lengths. The standalone records
+use test framing. Both campaigns require exact scalar counts on portable
+images and zero scalar counts on accelerated images. The separate
+[signed registration campaign](../scripts/parliament_ballot_signed_sites.py)
+requires five matching public transaction fixtures across the two builds.
+The valid and re-signed coefficient cases must consume the typed V1
+schedule, including the authority binding. The admission-only calls and
+the signer, body and wire refusals must consume zero proof kernels. This
+diagnostic cannot establish chain admission, registered membership or
+the one-use authorization of a State execution. The control-flow audit
+checks direct entries, address references,
 thread creation and cleanup. Unresolved entries into a kernel path prevent
 closure. Workspace requires system-interface
 review, native storage, heap and stack containment, refusal coverage,
@@ -420,14 +436,14 @@ uses six public fixtures shared by both modes. Each 3-, 500- and
 1,000-seat valid vote has 17 controls. Each seat count also has one
 separately stamped late-invalid vote. Both largest contexts exercise the
 maximum policy. This gives **57 cases per mode**. The separate
-[boundary checks](../scripts/parliament_ballot_worker_refusals.py) add 13
-calls per accepted fixture, or 39 per mode. Three calls reserve one byte
+[boundary checks](../scripts/parliament_ballot_worker_refusals.py) add 15
+calls per accepted fixture, or 45 per mode. Three calls reserve one byte
 less than the rounded envelope copy, both live input copies and the
 observed live heap peak, respectively. Each must exhaust the arena with
 the debit intact. At the peak the accepted result and complete journal
-must repeat. Three calls reframe a changed network, unknown
-profile and incorrect derived list digest with valid checksums and must
-reach their distinct refusal stages. Two more calls encode a proof one
+must repeat. Five calls reframe a changed network, unknown profile
+and individual body, list and policy digest mismatches with valid
+checksums. Two more calls encode a proof one
 byte short or long with consistent enclosing lengths and checksums.
 Both must fail envelope decoding before any stamp or proof check.
 The final four calls exercise missing paths and directories separately
@@ -438,17 +454,19 @@ For every charged journal the original nonempty input copies must
 remain live until the final drops in reverse order. Freeing an input
 and reusing its address for an identical layout fails this check.
 The ledger checks the ordered layouts through the trusted-network
-refusal, derived list digest mismatch and network, scope and profile
-refusals after envelope decoding. These five controls use the original
-fixture's allocation shape. The list digest mutation changes a fixed-width
-field and must stop before encoding the policy. These prefixes cover only
-their named controls.
-The separate site counter replays all 57 primary cases and the five
-reframed refusals for each of the three valid fixtures, for 72 cases
+refusal, three derived-field mismatches and network, scope and profile
+refusals after envelope decoding. These seven controls use the original
+fixture's allocation shape. Each derived-field mismatch changes a single
+fixed-width field. Body mismatch stops before copying the sealed list,
+list mismatch before encoding the policy and policy mismatch before
+constructing scope inputs. These prefixes cover only their named controls.
+The separate site counter replays all 57 primary cases and the seven
+reframed refusals for each of the three valid fixtures, for 78 cases
 per mode. It reconstructs each mutation from the accepted bytes. A
 list digest mismatch stops before the policy and scope hashes, so its
 count excludes those 14 permutations from the maximum context check.
-That subtraction applies only to this exact mutation. For calls that
+Body mismatch also excludes the entire list hash. Policy mismatch
+excludes just the five scope permutations. For calls that
 reach the policy hash the site counts use the actual policy frame.
 Only calls that reach the stamp also use the actual context width in the
 stamp payload. With nine bodies and a two-byte bond the policy hash

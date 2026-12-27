@@ -790,6 +790,12 @@ still required. No complete GPU proof qualification follows from these slices.
 
 ### ZK-AUDIT-30: AXT source-state and ordered-set authority were incomplete
 
+The assessment below records the audited version. The subsequent
+[Core authorization path](amx.md#remote-spend-availability) checks a certified
+source execution, its keyed State receipt, the ordinary quantity statement
+and the issuer's deployed invocation. It consumes the issuer nonce and physical
+transfer together. Independent proof and release qualification remain open.
+
 Severity: Critical release qualification blocker at the state-authorization boundary.
 
 Status: Ordered-wire producers and an anchor-bound verifier are corrected in

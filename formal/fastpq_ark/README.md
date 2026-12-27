@@ -26,13 +26,27 @@ The [main project](../lean/README.md#fastpq-security-reductions) uses Lean 4.30.
 | `adaptive` | A finite sequence of requests. The next statement and state may depend on history. `RawOperations.LayoutTests` fixes a witness per history across all Boolean decisions. |
 | `circuit` | For observers with finite classical control, `Observer.Source` and `Observer.Verified` supply the sample layouts, program and checks on register wiring. Lean derives the adaptive bound for this program. [ObserverRouting](../lean/Fastpq/Security/ObserverRouting.lean) constructs the intermediate wiring from the encodings at each operation and at measurement. |
 
-The check prints theorem types and audits their axioms. It exports 59
-theorems from the combined project. Four standard-library exports cover
-four trace results, five measurement results, seventeen decision and
-reporting results and six wiring results. [check_export.py](check_export.py)
-checks each name component and permits only `propext`, `Classical.choice`
-and `Quot.sound`. For each export, `leanchecker --from-export` replays
-the proofs and their dependencies in a fresh kernel.
+[CompiledBounds.lean](CompiledBounds.lean) states the soundness bounds
+for the projected return and the privacy bound for a measured circuit.
+[Linked.lean](Linked.lean) specializes them to the loaded AIR program,
+the verifier's return payload and the generated observer operations.
+The soundness theorems take a successful `ConcreteAir.load` as input.
+They count a win when `RustLib.committed` returns a row root and receipt
+and the submitted statement fails `ConcreteAir.Pointwise`.
+
+| Theorem in `Fastpq.Security.Linked` | Result at the q77 query budget of $2^{40}$ |
+| --- | --- |
+| `classical` | The win probability is below $2^{-157}$ for an adaptive player. |
+| `quantum` | The win probability is at most $2^{-114}$ in the copied-log experiment. |
+| `coherent` | For $m$ adaptive requests, the absolute difference between the real and simulated history scores is at most $\min(1,m2^{-72})$. |
+
+The script prints theorem types and audits their axioms. Its final
+exports cover the supporting results imported by
+[MirChecked](../lean/Fastpq/Security/MirChecked.lean) and the three
+`Linked` theorems. [check_export.py](check_export.py) checks each name
+component and permits only `propext`, `Classical.choice` and `Quot.sound`.
+For each export, `leanchecker --from-export` replays the proofs and
+their dependencies in a fresh kernel.
 
 ## Correspondence with Rust
 
@@ -66,17 +80,55 @@ Boolean tests from one circuit description per history when the output
 has a definite classical label on each sample.
 
 The [source checks](../lean/README.md#fastpq-and-native-amx-safety-and-liveness)
-compare the transcript, array layout, Merkle traversal, fold walk,
-payloads, frames, masks, query composition and verifier policy. The
-[MIR comparison](../../scripts/formal/fastpq_verifier_mir.py) checks the
-default library's normal control flow. The checks rely on the translators,
-Rust name resolution, library behavior, the context and public statement
-mapping, host resource accounting and the compiler. Lean has no general
-semantics for the generated native instructions in this project.
+compare the compiled artifacts with the Lean inputs separately from
+kernel replay. Run the MIR and AIR comparisons from the repository root
+with the main project's pinned toolchain.
 
-[ObserverCompiler](../lean/Fastpq/Security/ObserverCompiler.lean) covers
-reversible operations on computational basis states. The broader coherent
-model still requires a circuit realization. Rust sends a work report
-or rejection to a process observer. That callback is separate from
-the experiment's adversary. The probability bounds use ideal oracles
-and independent uniform input words.
+```sh
+python3 -B scripts/formal/fastpq_verifier_mir.py --check
+python3 -B scripts/formal/fastpq_concrete_air_replay.py
+```
+
+[MirExtract](../lean/Fastpq/Security/MirExtract.lean) parses the
+[captured instructions](../lean/Fastpq/Security/MirCapture.lean).
+`MirChecked.projected` identifies their normal control flow with the
+projection of the typed register execution for each reviewed function
+and its supplied call data. [RustLibVerifier](../lean/Fastpq/Security/RustLibVerifier.lean)
+carries the parsed proof and context into verification. It preserves the
+original result across the reporting callback and proves agreement with
+[Implementation.returned](../lean/Fastpq/Security/Implementation.lean)
+after converting the result to an option.
+
+[ConcreteAir](../lean/Fastpq/Security/ConcreteAir.lean) checks predecessor
+references, maximum degree and every phase selection at import. It
+equates satisfiability with zero residues on the base-field subgroup
+for a trace of 301 columns. The [AIR replay](../../scripts/formal/fastpq_concrete_air_replay.py)
+compares the Rust graph, mask pool and term order, then compares every
+register and hash slot on three inputs. The caller supplies the
+authenticated public source. Identifying the loaded constraints with
+the intended hash and ledger rules remains a separate obligation.
+
+The [AArch64 image comparison](../../scripts/formal/fastpq_native.py)
+uses an unlinked arm64 Mach-O object or a single-object library archive.
+The [native proof](../lean/Fastpq/Security/NativeReturn.lean) covers
+payload accounting, limit construction and return through the selected
+wrappers. It assumes the modeled ABI, live disjoint buffers and normal
+callee returns. The capture of the compiler output, call-site semantics,
+target layout and native execution beyond these routines remain trusted.
+
+## Observer requirements
+
+[ObserverReal.Generated.sequential](../lean/Fastpq/Security/ObserverRealDevices.lean)
+derives the controlled swap and XOR gates on the nonzero support of the
+prefix. It extends the resulting address assignments to permutations,
+applies the chosen real isometries and measures the final state. One
+draw may yield several classical histories. Each conditional circuit
+must agree with one global program on supported draws. The observer
+supplies sample layouts, injective register routes and isometries.
+The prefix and output labels are fixed by the branch. The suffix may
+depend on the operand.
+
+The Rust process callback receives a work report or rejection. The
+observer circuit is an input to the privacy experiment. The bounds
+assume ideal oracles, and the sampling argument assumes independent
+uniform words.

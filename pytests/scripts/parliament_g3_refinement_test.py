@@ -2,14 +2,65 @@
 
 import importlib
 from pathlib import Path
+from types import MappingProxyType
 
 import pytest
 
 
-def test_g3_translation_tracks_transaction_order_and_failure_recovery(monkeypatch):
+@pytest.fixture(scope="module")
+def original_g3():
+    """All lowering mutations share the same unmodified production source."""
+    with pytest.MonkeyPatch.context() as patch:
+        patch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "scripts/formal"))
+        g3 = importlib.import_module("parliament_g3_refinement")
+        return g3, MappingProxyType(g3.source_items(g3.ROOT))
+
+
+@pytest.mark.parametrize(("path", "before", "after", "error"), [
+    ("STORAGE", '"storage/deferred_transaction.rs"', '"storage/other.rs"', "wrong G3 module owner"),
+    ("STATE", "pub(crate) mod parliament_anonymous_tables;",
+     '#[path = "different.rs"] pub(crate) mod parliament_anonymous_tables;', "must be unconditional"),
+    ("STATE", "DeferredTransaction as WorldMap", "ValueTransaction as WorldMap", "expected one declaration"),
+    ("STATE", "WorldMap<'block, 'world, GovernanceAttemptId, RuntimeEnactmentReceiptV1>",
+     "OtherMap<'block, 'world, GovernanceAttemptId, RuntimeEnactmentReceiptV1>", "unexpected G3 WorldMap"),
+    ("DEFERRED", "#[inline(never)]\n    #[expect(", "#[cfg(test)]\n    #[inline(never)]\n    #[expect(",
+     "must be unconditional"),
+])
+def test_g3_requires_the_original_deferred_storage_owner(monkeypatch, path, before, after, error):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "scripts/formal"))
     g3 = importlib.import_module("parliament_g3_refinement")
-    source = g3.source_items(g3.ROOT)
+    file = g3.ROOT / getattr(g3, path)
+    original = file.read_text()
+    assert original.count(before) == 1
+    read = Path.read_text
+
+    def substitute(self, *args, **kwargs):
+        if self == file:
+            return original.replace(before, after)
+        return read(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", substitute)
+    with pytest.raises(ValueError, match=error):
+        g3.source_items(g3.ROOT)
+
+
+@pytest.mark.parametrize(("method", "before", "after"), [
+    ("open_journal", "parent.transaction()", "other.transaction()"),
+    ("insert_row", "self.journal_mut().insert(key, value)", "None"),
+    ("drain_slot", "self.parent.take()", "self.parent.as_mut()"),
+    ("drain_slot", "Self::apply_initialized(", "drop("),
+    ("commit_journal", "journal.apply();", "drop(journal);"),
+    ("world", "self.runtime_change_sets.apply_in_place();", "self.runtime_change_sets.apply();"),
+])
+def test_g3_requires_deferred_commit_before_projecting_a_write(original_g3, method, before, after):
+    g3, source = original_g3
+    assert source[method].count(before) == 1
+    with pytest.raises(ValueError, match="outside the checked lowering grammar"):
+        g3.lower({**source, method: source[method].replace(before, after)})
+
+
+def test_g3_translation_tracks_transaction_order_and_failure_recovery(original_g3):
+    g3, source = original_g3
     checked = g3.lower(source)
     assert checked == g3.OUTPUT.read_text()
 
@@ -30,14 +81,18 @@ def test_g3_translation_tracks_transaction_order_and_failure_recovery(monkeypatc
     assert "let tx := { tx with record := dirty }" in changes
     assert "let tx := before\n        guard h.markingAllowed" not in changes
 
-    missing = source["world"].replace("self.parliament_anonymous_attempts.apply();", "")
+    terminal = "self.parliament_anonymous_attempts.apply_in_place();"
+    assert source["world"].count(terminal) == 1
+    missing = source["world"].replace(terminal, "")
     changes = g3.lower({**source, "world": missing})
     assert "let world := { world with terminal := tx.terminal }" not in changes
+    with pytest.raises(ValueError, match="outside the checked lowering grammar"):
+        g3.lower({**source, "world": source["world"].replace(terminal, "self.parliament_anonymous_attempts.clear();")})
 
     # Neither a nonempty transfer nor a second commit hidden in a scratch branch
     # is a permitted, unprojected effect after table publication.
     for mutation in ("self.event_scratch.internal = self.external_event_buf;",
-                     "self.parliament_anonymous_runtime_enactments.apply();"):
+                     "self.parliament_anonymous_runtime_enactments.apply_in_place();"):
         recycling = "self.event_scratch.internal = self.internal_event_buf;"
         assert source["world"].count(recycling) == 1
         with pytest.raises(ValueError, match="outside the checked lowering grammar"):
@@ -69,10 +124,8 @@ def test_g3_translation_tracks_transaction_order_and_failure_recovery(monkeypatc
     ("*next = after.next();", "*next = before.next();"),
     ("*next = after.next();", "*next = after.next(); world.apply();"),
 ])
-def test_prepared_requires_exact_block_counter_projection(monkeypatch, before, after):
-    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "scripts/formal"))
-    g3 = importlib.import_module("parliament_g3_refinement")
-    source = g3.source_items(g3.ROOT)
+def test_prepared_requires_exact_block_counter_projection(original_g3, before, after):
+    g3, source = original_g3
     assert source["prepared"].count(before) == 1
     with pytest.raises(ValueError, match="outside the checked lowering grammar"):
         g3.lower({**source, "prepared": source["prepared"].replace(before, after)})
@@ -86,10 +139,8 @@ def test_prepared_requires_exact_block_counter_projection(monkeypatch, before, a
     ("prepare", "tx.network_id,", "other_network,"),
 ])
 def test_bootstrap_requires_both_recognition_and_the_deployments_exact_authority(
-        monkeypatch, item, before, after):
-    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "scripts/formal"))
-    g3 = importlib.import_module("parliament_g3_refinement")
-    source = g3.source_items(g3.ROOT)
+        original_g3, item, before, after):
+    g3, source = original_g3
     assert source[item].count(before) == 1
     with pytest.raises(ValueError, match="outside the checked lowering grammar"):
         g3.lower({**source, item: source[item].replace(before, after)})
@@ -104,10 +155,8 @@ def test_bootstrap_requires_both_recognition_and_the_deployments_exact_authority
     ("sccp_enact", "governance::require_parliament_attempt(tx)", "Ok(())"),
     ("sccp_enact", "tx.ensure_execution_ready().map_err(PassError::Execution)?;", ""),
 ])
-def test_sccp_branch_requires_exact_original_authority(monkeypatch, item, before, after):
-    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "scripts/formal"))
-    g3 = importlib.import_module("parliament_g3_refinement")
-    source = g3.source_items(g3.ROOT)
+def test_sccp_branch_requires_exact_original_authority(original_g3, item, before, after):
+    g3, source = original_g3
     assert source[item].count(before) == 1
     with pytest.raises(ValueError, match="outside the checked lowering grammar"):
         g3.lower({**source, item: source[item].replace(before, after)})

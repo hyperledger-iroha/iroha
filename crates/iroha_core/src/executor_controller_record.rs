@@ -201,29 +201,47 @@ pub(super) fn quoted_controller_record_gas(
     subject: FeeQuoteSubject<'_>,
     now_ms: u64,
 ) -> Result<u64, crate::runtime::CatalogError> {
+    use iroha_data_model::{asset::instructions::TransferAsset, isi::TransferBox};
+
     let payload = subject.payload();
-    let mut records = QuotedRecords::new(
-        world,
-        now_ms,
-        payload.network_id().copied(),
-        crate::state::gas_limit_from_parameters(world.parameters()),
-    );
-    if !super::prices_declared_gas_limit(world.runtime_selection(), &payload.instructions)? {
-        match &payload.instructions {
-            Executable::Instructions(instructions) => {
-                records.instructions(instructions.iter(), &payload.authority, 0);
-            }
-            Executable::Batch(items) => records.instructions(
-                items.iter().filter_map(|item| match item {
-                    ExecutableBatchItem::Instruction(instruction) => Some(instruction),
-                    ExecutableBatchItem::ContractCall(_) => None,
-                }),
-                &payload.authority,
-                0,
-            ),
-            // The fee bound prices the declared gas limit, which also bounds these writes.
-            Executable::ContractCall(_) | Executable::Ivm(_) | Executable::IvmProved(_) => {}
+    let network = payload.network_id().copied();
+    // Preserve the parameter decode before catalog resolution, including any
+    // active codec budget, even if there are no record writes to simulate.
+    let limit = crate::state::gas_limit_from_parameters(world.parameters());
+    if super::prices_declared_gas_limit(world.runtime_selection(), &payload.instructions)? {
+        return Ok(quoted_authority_record_gas(world, subject));
+    }
+    // A single native asset transfer cannot register, rekey, recover or
+    // invoke a multisig. Keep the catalog lookup above and charge a first
+    // authority record even when the instruction simulation is empty.
+    if let Executable::Instructions(rows) = &payload.instructions
+        && let [row] = rows.as_ref()
+    {
+        let value = row.as_any();
+        if value.is::<TransferAsset>()
+            || matches!(
+                value.downcast_ref::<TransferBox>(),
+                Some(TransferBox::Asset(_))
+            )
+        {
+            return Ok(quoted_authority_record_gas(world, subject));
         }
+    }
+    let mut records = QuotedRecords::new(world, now_ms, network, limit);
+    match &payload.instructions {
+        Executable::Instructions(instructions) => {
+            records.instructions(instructions.iter(), &payload.authority, 0);
+        }
+        Executable::Batch(items) => records.instructions(
+            items.iter().filter_map(|item| match item {
+                ExecutableBatchItem::Instruction(instruction) => Some(instruction),
+                ExecutableBatchItem::ContractCall(_) => None,
+            }),
+            &payload.authority,
+            0,
+        ),
+        // The declared gas limit bounds any controller writes for these calls.
+        Executable::ContractCall(_) | Executable::Ivm(_) | Executable::IvmProved(_) => {}
     }
     Ok(quoted_authority_record_gas(world, subject).saturating_add(records.quoted_gas()))
 }

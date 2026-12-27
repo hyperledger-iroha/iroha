@@ -417,6 +417,9 @@ impl Client {
 
     /// Build, submit, and wait for instructions to reach `Applied` finality.
     ///
+    /// For a batch containing different instruction types, import
+    /// [`crate::client::IntoIsiExt`] and call `into_isi()` on each element.
+    ///
     /// # Errors
     /// Returns building, fee, signing, submission, finality, or
     /// [`BlockingCallError`] failures.

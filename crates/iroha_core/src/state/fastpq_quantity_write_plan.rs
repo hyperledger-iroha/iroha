@@ -54,10 +54,10 @@ pub(super) enum QuantityWritePlanError {
 }
 
 // An ordinary transfer or supply change has at most two physical ports.
-// Keep its order and lifecycle indexes next to the cursor. Retain the same
-// exact two layout charges, including across a partial construction failure.
-// Larger operations still install the original prepaid vectors.
-enum PortIndex<T> {
+// Keep the expected writes and both indexes next to the cursor. Retain the
+// same three layout charges through any partial construction failure. Larger
+// operations still install the original prepaid vectors.
+enum PortRows<T> {
     Inline {
         rows: arrayvec::ArrayVec<T, 2>,
         charge: AllocationCharge,
@@ -65,7 +65,7 @@ enum PortIndex<T> {
     Many(ChargedBuffer<T>),
 }
 
-impl<T> PortIndex<T> {
+impl<T> PortRows<T> {
     fn reserve(
         count: usize,
         reservation: &mut AllocationReservation,
@@ -84,14 +84,21 @@ impl<T> PortIndex<T> {
         })
     }
 
-    fn push_reserved(&mut self, item: T) {
+    fn try_push(&mut self, item: T) -> Result<(), T> {
         match self {
             Self::Inline { rows, charge } => {
-                assert!(rows.len() * size_of::<T>() < charge.layout().size());
+                if rows.len() * size_of::<T>() >= charge.layout().size() {
+                    return Err(item);
+                }
                 rows.push(item);
+                Ok(())
             }
-            Self::Many(rows) => rows.push_reserved(item),
+            Self::Many(rows) => rows.try_push(item),
         }
+    }
+
+    fn push_reserved(&mut self, item: T) {
+        assert!(self.try_push(item).is_ok(), "reserved port capacity");
     }
 
     fn as_slice(&self) -> &[T] {
@@ -111,10 +118,10 @@ impl<T> PortIndex<T> {
 
 /// Prepared sequence whose cursor advances only through the original write owner.
 pub(super) struct QuantityWritePlan<K, Q> {
-    writes: ChargedBuffer<ExpectedQuantityWrite<K, Q>>,
-    key_order: PortIndex<usize>,
+    writes: PortRows<ExpectedQuantityWrite<K, Q>>,
+    key_order: PortRows<usize>,
     lifecycles: Option<
-        PortIndex<(
+        PortRows<(
             AssetDefinitionId,
             iroha_data_model::nexus::AxtAssetIncarnationV1,
         )>,
@@ -204,8 +211,8 @@ impl<K: Ord, Q: Eq> QuantityWritePlan<K, Q> {
                 .then(left.cmp(right))
         });
         Ok(Self {
-            writes: owned,
-            key_order: PortIndex::Many(key_order),
+            writes: PortRows::Many(owned),
+            key_order: PortRows::Many(key_order),
             lifecycles: None,
             _nested_charges: ChargedBuffer::new(0, &budget)
                 .map_err(|_| QuantityWritePlanError::Capacity)?,
@@ -258,7 +265,7 @@ impl<K: Ord, Q: Eq> QuantityWritePlan<K, Q> {
         AssetDefinitionId,
         iroha_data_model::nexus::AxtAssetIncarnationV1,
     )] {
-        self.lifecycles.as_ref().map_or(&[], PortIndex::as_slice)
+        self.lifecycles.as_ref().map_or(&[], PortRows::as_slice)
     }
 
     /// Borrow all projections in canonical key/occurrence order without cloning or allocation.
@@ -544,10 +551,9 @@ impl QuantityWritePlan<QuantityWriteKey, Quantity> {
         // Local declaration order retains charges until every partially constructed port drops.
         let mut charges = ChargedBuffer::from_reservation(nested_count, &mut reservation)
             .map_err(prepaid_refusal)?;
-        let mut writes =
-            ChargedBuffer::from_reservation(ports, &mut reservation).map_err(prepaid_refusal)?;
-        let mut key_order = PortIndex::reserve(ports, &mut reservation)?;
-        let mut lifecycles = PortIndex::reserve(ports, &mut reservation)?;
+        let mut writes = PortRows::reserve(ports, &mut reservation)?;
+        let mut key_order = PortRows::reserve(ports, &mut reservation)?;
+        let mut lifecycles = PortRows::reserve(ports, &mut reservation)?;
         fn retain(
             reservation: &mut AllocationReservation,
             charges: &mut ChargedBuffer<AllocationCharge>,
@@ -713,12 +719,13 @@ mod tests {
             let bytes = size_of::<usize>() * count;
             let budget = AllocationBudget::new(bytes.max(1));
             let mut reservation = budget.try_reserve_bytes(bytes).unwrap();
-            let mut index = PortIndex::<usize>::reserve(count, &mut reservation).unwrap();
+            let mut index = PortRows::<usize>::reserve(count, &mut reservation).unwrap();
             assert_eq!(reservation.remaining_bytes(), 0);
-            assert_eq!(matches!(index, PortIndex::Inline { .. }), count <= 2);
+            assert_eq!(matches!(index, PortRows::Inline { .. }), count <= 2);
             for i in 0..count {
                 index.push_reserved(i);
             }
+            assert_eq!(index.try_push(count), Err(count));
             index.as_mut_slice().reverse();
             assert!(index.as_slice().iter().copied().eq((0..count).rev()));
             assert_eq!(budget.reserved_bytes(), bytes);
@@ -726,7 +733,7 @@ mod tests {
             assert_eq!(budget.reserved_bytes(), 0);
             if count != 0 {
                 let mut short = budget.try_reserve_bytes(bytes - 1).unwrap();
-                assert!(PortIndex::<usize>::reserve(count, &mut short).is_err());
+                assert!(PortRows::<usize>::reserve(count, &mut short).is_err());
                 assert_eq!(short.remaining_bytes(), bytes - 1);
             }
         }
@@ -881,6 +888,88 @@ mod tests {
         )
         .unwrap();
         (plan, id)
+    }
+
+    #[test]
+    fn transfer_rows_preserve_exact_credit_and_original_order_across_the_inline_boundary() {
+        use super::super::fastpq_quantity_archive::QuantityTransferInput;
+        use iroha_data_model::nexus::AxtAssetIncarnationV1;
+
+        let (_, debit) = removal_plan(1);
+        let credit = AssetId::of(
+            debit.definition().clone(),
+            iroha_test_samples::ALICE_ID.clone(),
+        );
+        let incarnation =
+            AxtAssetIncarnationV1::try_from_bytes(iroha_crypto::Hash::new([1]).into()).unwrap();
+        let source = QuantityBalanceInput {
+            definition: debit.definition(),
+            incarnation,
+            account: debit.account(),
+            scope: *debit.scope(),
+        };
+        let destination = QuantityBalanceInput {
+            account: credit.account(),
+            ..source
+        };
+        let zero = Quantity::zero();
+        let one = Quantity::one();
+        let before = "18446744073709551617".parse::<Quantity>().unwrap();
+        let after = "18446744073709551616".parse::<Quantity>().unwrap();
+        let transfer = QuantityKindInput::Transfer(QuantityTransferInput {
+            source,
+            destination,
+            amount: &one,
+            source_before: &before,
+            source_after: &after,
+            destination_before: &zero,
+            destination_after: &one,
+        });
+        let reverse = QuantityKindInput::Transfer(QuantityTransferInput {
+            source: destination,
+            destination: source,
+            amount: &one,
+            source_before: &one,
+            source_after: &zero,
+            destination_before: &after,
+            destination_after: &before,
+        });
+        let row = size_of::<ExpectedQuantityWrite<QuantityWriteKey, Quantity>>()
+            + size_of::<usize>()
+            + size_of::<(AssetDefinitionId, AxtAssetIncarnationV1)>();
+        let nested = 2 * size_of::<AllocationCharge>()
+            + before.admission_clone_layout().unwrap().size()
+            + after.admission_clone_layout().unwrap().size();
+        for count in [1, 2] {
+            let bytes = count * (2 * row + nested);
+            let inputs = [transfer, reverse].into_iter().take(count).map(Ok);
+            let short = AllocationBudget::new(bytes - 1);
+            assert!(matches!(
+                QuantityWritePlan::from_inputs(inputs.clone(), count * 2, &short),
+                Err(QuantityWritePlanError::Deferred(_))
+            ));
+            assert_eq!(short.reserved_bytes(), 0);
+            let budget = AllocationBudget::new(bytes);
+            let mut plan = QuantityWritePlan::from_inputs(inputs, count * 2, &budget).unwrap();
+            assert_eq!(matches!(plan.writes, PortRows::Inline { .. }), count == 1);
+            plan.consume_balance(&debit, &before, &after)
+                .unwrap()
+                .applied();
+            plan.consume_balance(&credit, &zero, &one)
+                .unwrap()
+                .applied();
+            if count == 2 {
+                plan.consume_balance(&credit, &one, &zero)
+                    .unwrap()
+                    .applied();
+                plan.consume_balance(&debit, &after, &before)
+                    .unwrap()
+                    .applied();
+            }
+            assert_eq!(budget.reserved_bytes(), bytes);
+            plan.finish().unwrap();
+            assert_eq!(budget.reserved_bytes(), 0);
+        }
     }
 
     #[test]

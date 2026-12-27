@@ -155,7 +155,10 @@ fn check_maximum_tapes(profile: BgvProfile) {
     assert!(plan.output_shape().level() < full.output_shape().level());
     let encoding = SlotEncoding::new(&profile, profile.master_plaintext()).expect("F257 encoding");
     assert_eq!(plan.galois_applications(), 22);
-    assert_eq!(plan.routing.plaintext_products(), 126);
+    let AffineSchedule::Packed(routing) = &plan.schedule else {
+        panic!("packed routing expected");
+    };
+    assert_eq!(routing.plaintext_products(), 126);
     let setup_ms = started.elapsed().as_millis();
     let key_started = Instant::now();
     let keys = fixtures::key_set(
@@ -172,7 +175,7 @@ fn check_maximum_tapes(profile: BgvProfile) {
         encoding.slots(),
         RAM_LFE_V1_MAX_OUTPUTS,
         plan.galois_applications(),
-        plan.routing.coefficient_bytes() + MEMORY_COEFFICIENTS * size_of::<u16>(),
+        routing.coefficient_bytes() + MEMORY_COEFFICIENTS * size_of::<u16>(),
         setup_ms,
         key_started.elapsed().as_millis(),
     );

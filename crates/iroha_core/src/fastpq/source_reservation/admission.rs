@@ -677,7 +677,7 @@ impl PreparedSourceQuota {
     ) -> Result<(), String> {
         use iroha_data_model::fastpq::FastpqSourceExecutionKindV1;
         let mut identities = BTreeSet::new();
-        let mut ordinary = BTreeSet::new();
+        let mut matched_bundles = 0usize;
         let mut mandatory = BTreeSet::new();
         let mut native = BTreeSet::new();
         let mut ordinary_usage = FastpqSourceLimitsV1::ZERO;
@@ -689,8 +689,12 @@ impl PreparedSourceQuota {
             if !identities.insert(entry.entry_hash) {
                 return Err("FASTPQ source inventory repeats an entry".into());
             }
+            // Inventory identities are unique, so each map key (even one with an
+            // empty bundle) can contribute at most one hit to the final count.
+            let bundle = transcripts.get(&entry.entry_hash);
+            matched_bundles += usize::from(bundle.is_some());
             let measured = crate::fastpq::source_prefix_lengths::entry::measure_fastpq_source_entry_frame_usage(
-                entry.entry_hash, transcripts.get(&entry.entry_hash).into_iter().flatten(), construction(self.profile.block)?,
+                entry.entry_hash, bundle.into_iter().flatten(), construction(self.profile.block)?,
             ).map_err(|error| error.to_string())?;
             let measured = FastpqSourceLimitsV1 {
                 max_executed_entries: 1,
@@ -717,7 +721,6 @@ impl PreparedSourceQuota {
             };
             match entry.execution_kind {
                 FastpqSourceExecutionKindV1::ExecutionCall => {
-                    ordinary.insert(entry.entry_hash);
                     ordinary_usage = ordinary_usage.checked_add_entries(measured)?;
                 }
                 FastpqSourceExecutionKindV1::ProtocolPurpose => {
@@ -744,8 +747,13 @@ impl PreparedSourceQuota {
                 }
             }
         }
-        if transcripts.keys().any(|hash| !identities.contains(hash))
-            || !self.ordinary.entry_hashes().eq(ordinary)
+        // Keep every identity through duplicate detection, then remove the two
+        // disjoint purpose sets to leave exactly the ordinary invocations.
+        for purpose in mandatory.iter().chain(&native) {
+            identities.remove(purpose);
+        }
+        if matched_bundles != transcripts.len()
+            || !self.ordinary.entry_hashes().eq(identities)
             || owned_mandatory != mandatory
             || owned_native != native
             || usage(ordinary_usage) != self.ordinary.usage()

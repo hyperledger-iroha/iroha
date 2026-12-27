@@ -1580,6 +1580,104 @@ fn transfer_rejects_when_account_is_blacklisted_for_asset() {
     assert!(record.usages.is_empty());
 }
 #[test]
+fn transfer_precheck_preserves_receiver_policy_order_and_reads_live_controls() {
+    let (state, definition, source) = build_asset_transfer_control_test_state(10);
+    let receiver = AssetId::new(definition.clone(), BOB_ID.clone());
+    let header = BlockHeader::new(nonzero!(1_u64), None, None, 0, 0);
+    let mut block = state.block(header);
+    let mut stx = block.transaction();
+    let check = |stx: &StateTransaction<'_, '_>, amount: u32| {
+        stx.world.precheck_numeric_asset_transfer_delta_exact(
+            &source,
+            &receiver,
+            &Quantity::from(amount),
+        )
+    };
+    SetAssetHoldingLimit::new(
+        BOB_ID.clone(),
+        definition.clone(),
+        Some(Quantity::from(5_u32)),
+    )
+    .execute(&ALICE_ID, &mut stx)
+    .expect("set receiver limit");
+    assert_eq!(
+        check(&stx, 5).expect("credit at limit").to_balance_after,
+        Quantity::from(5_u32)
+    );
+    assert!(matches!(
+        check(&stx, 6),
+        Err(InstructionExecutionError::AssetTransferAdmission(
+            AssetTransferAdmissionError::HoldingLimitExceeded(_)
+        ))
+    ));
+    assert!(matches!(
+        check(&stx, 11),
+        Err(InstructionExecutionError::Math(
+            MathError::NotEnoughQuantity
+        ))
+    ));
+    SetAssetTransferAvailability::new(
+        BOB_ID.clone(),
+        definition,
+        0,
+        AssetTransferAvailability::Disabled,
+        AssetTransferAvailability::Enabled,
+        Some("receiver hold".to_owned()),
+    )
+    .execute(&ALICE_ID, &mut stx)
+    .expect("close receiver");
+    assert!(matches!(
+        check(&stx, 11),
+        Err(InstructionExecutionError::AssetTransferAdmission(
+            AssetTransferAdmissionError::IncomingDisabled(_)
+        ))
+    ));
+    let zero = check(&stx, 0).expect("zero skips availability");
+    assert_eq!(zero.from_balance_after, Quantity::from(10_u32));
+    assert_eq!(zero.to_balance_after, Quantity::zero());
+    assert_eq!(asset_balance_or_zero(&stx, &source), Quantity::from(10_u32));
+    assert!(stx.world.assets.get(&receiver).is_none());
+}
+#[test]
+fn ordinary_transfer_then_burn_preserves_exact_debit_events_and_supply() {
+    let (state, definition, source) = build_asset_transfer_control_test_state(10);
+    let receiver = AssetId::new(definition.clone(), BOB_ID.clone());
+    let header = BlockHeader::new(nonzero!(1_u64), None, None, 0, 0);
+    let mut block = state.block(header);
+    let mut stx = block.transaction_for_fastpq_testing(Hash::prehashed([0xC7; Hash::LENGTH]));
+    Transfer::asset_quantity(source.clone(), 3_u32, BOB_ID.clone())
+        .execute(&ALICE_ID, &mut stx)
+        .expect("transfer principal");
+    assert_eq!(asset_balance_or_zero(&stx, &source), Quantity::from(7_u32));
+    assert!(stx.world.internal_event_buf.iter().any(|event| matches!(
+        event.as_ref(),
+        DataEvent::Asset(AssetEvent::Transferred(transfer)) if transfer.source() == &source
+            && transfer.destination() == &receiver
+            && transfer.amount() == &Quantity::from(3_u32)
+    )));
+    stx.world.internal_event_buf.clear();
+    Burn::asset_quantity(7_u32, source.clone())
+        .execute(&ALICE_ID, &mut stx)
+        .expect("burn remaining balance");
+    assert!(stx.world.assets.get(&source).is_none());
+    assert_eq!(
+        asset_balance_or_zero(&stx, &receiver),
+        Quantity::from(3_u32)
+    );
+    assert_eq!(
+        stx.world
+            .asset_definition(&definition)
+            .expect("definition")
+            .total_quantity(),
+        &Quantity::from(3_u32)
+    );
+    assert!(stx.world.internal_event_buf.iter().any(|event| matches!(
+        event.as_ref(),
+        DataEvent::Asset(AssetEvent::Removed(change)) if change.asset() == &source
+            && change.amount() == &Quantity::from(7_u32)
+    )));
+}
+#[test]
 fn holding_limit_applies_to_transfer_and_mint_credit_paths() {
     let (state, asset_definition_id, source_asset_id) = build_asset_transfer_control_test_state(10);
     let destination_asset_id = AssetId::new(asset_definition_id.clone(), BOB_ID.clone());

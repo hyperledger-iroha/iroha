@@ -89,7 +89,7 @@ def identity(root: Path, mode: str) -> tuple[dict, list[sites.Site]]:
     image = sites.worker_image.Image.load(binary)
     require(image.sha256 == timing.read(folder / "build.json")["binaries"][mode]["sha256"],
             "registration image differs from the release build")
-    table = sites.inventory(image, mode)
+    table = sites.inventory(image, mode, registration_worker=True)
     return {"schema": SCHEMA, "mode": mode, "worker_sha256": image.sha256, "counter_sha256": counter,
             "build_sha256": timing.hash_file(folder / "build.json"), "source_sha256": source,
             "sites": sites.site_rows(table), "profile_qualified": False}, table
@@ -148,7 +148,7 @@ def campaign(root: Path, mode: str, *, collect: bool = False) -> dict:
         probe.save_json(base / "identity.json", header)
     else:
         require(base.resolve() == base, "linked registration folder")
-        original = manifest.read_bytes()
+        original = timing.ledger.evidence_member(manifest).read_bytes()
         timing.ledger.checked_manifest(original, base, exhaustive=True)
     require(sites.canonical(header) == sites.canonical(timing.read(base / "identity.json")),
             "registration build, counter or site table differs")
@@ -178,8 +178,8 @@ def campaign(root: Path, mode: str, *, collect: bool = False) -> dict:
                 stream.write(f"{timing.hash_file(base / name)}  {name}\n")
     else:
         require(original == manifest.read_bytes(), "registration manifest changed during replay")
-    listed = timing.ledger.checked_manifest(manifest.read_bytes(), base, exhaustive=True)
-    require(listed.keys() == members and all((base / name).stat().st_nlink == 1 for name in members),
+    listed = timing.ledger.checked_manifest(timing.ledger.evidence_member(manifest).read_bytes(), base, exhaustive=True)
+    require(listed.keys() == members,
             "unexpected or linked registration files")
     require(identity(root, mode)[0] == header, "registration inputs changed during campaign")
     return facts
@@ -191,7 +191,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--workers", type=Path, required=True)
     parser.add_argument("--mode", choices=timing.ledger.MODES, required=True)
     args = parser.parse_args(argv)
-    root = args.workers.resolve(strict=True)
+    root = timing.ledger.evidence_root(args.workers)
     os.umask(0o077)
     require(not root.is_relative_to(timing.ROOT) and root.stat().st_uid == os.geteuid()
             and not root.stat().st_mode & 0o077 and (root / args.mode).resolve() == root / args.mode,

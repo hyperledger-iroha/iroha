@@ -15,6 +15,8 @@ use iroha_primitives::numeric::Quantity;
 use std::sync::OnceLock;
 
 const MAX_ACCOUNTS: usize = 256;
+const ACCOUNT_HINTS: usize = 4 * MAX_ACCOUNTS;
+const _: () = assert!(MAX_ACCOUNTS <= u8::MAX as usize + 1 && ACCOUNT_HINTS.is_power_of_two());
 const PATH_CAPACITY: usize = 128;
 // Regardless of alignment, a 32-byte call and the delimiter close five words.
 const CALL_WORDS: usize = 5;
@@ -103,18 +105,24 @@ struct AccountRow {
 }
 
 #[derive(Default)]
-pub(super) struct Accounts(Option<ChargedBuffer<AccountRow>>);
+pub(super) struct Accounts {
+    rows: Option<ChargedBuffer<AccountRow>>,
+    hints: Option<ChargedBuffer<u8>>,
+}
 
 impl Accounts {
     pub(super) fn new(count: usize, budget: &AllocationBudget) -> Self {
         if count < 8 || !norito::core::unmetered_encode_root() {
             return Self::default();
         }
-        Self(ChargedBuffer::new(count.min(MAX_ACCOUNTS), budget).ok())
+        Self {
+            rows: ChargedBuffer::new(count.min(MAX_ACCOUNTS), budget).ok(),
+            hints: None,
+        }
     }
 
     fn observe(&mut self, id: &AccountId) -> Option<&mut AccountRow> {
-        let rows = self.0.as_mut()?;
+        let rows = self.rows.as_mut()?;
         let index = match rows.as_slice().binary_search_by(|row| row.id.cmp(id)) {
             Ok(index) => return rows.as_mut_slice().get_mut(index),
             Err(index) if rows.as_slice().len() < rows.capacity() => index,
@@ -125,6 +133,7 @@ impl Accounts {
         let mut path = [0; PATH_CAPACITY];
         let dst = path.get_mut(..bytes.len())?;
         dst.copy_from_slice(bytes);
+        self.hints = None;
         rows.insert_reserved(
             index,
             AccountRow {
@@ -175,11 +184,47 @@ impl Accounts {
         .then_some(prefix)
     }
 
+    // Skip the class and curve bytes. A shared slot is harmless because the
+    // actual selection below compares the complete account identity.
+    fn slot(id: &AccountId) -> usize {
+        let bytes = id.id_bytes().as_bytes();
+        usize::from(u16::from_le_bytes([bytes[2], bytes[3]])) & (ACCOUNT_HINTS - 1)
+    }
+
+    /// Build only after all sorted insertions and both payment run admissions.
+    /// A single byte points at one of at most 256 rows. Unfilled slots suggest
+    /// row zero. Collisions and misses still use the original ordered search.
+    pub(super) fn index(&mut self, budget: &AllocationBudget) {
+        let Some(rows) = self.rows.as_ref().map(|rows| rows.as_slice()) else {
+            return;
+        };
+        if rows.len() < 8 {
+            return;
+        }
+        let Ok(mut hints) = ChargedBuffer::new(ACCOUNT_HINTS, budget) else {
+            return;
+        };
+        for _ in 0..ACCOUNT_HINTS {
+            hints.push_reserved(0);
+        }
+        for (index, row) in rows.iter().enumerate() {
+            hints.as_mut_slice()[Self::slot(&row.id)] =
+                u8::try_from(index).expect("bounded account projection");
+        }
+        self.hints = Some(hints);
+    }
+
     fn find(&self, id: &AccountId) -> Option<&AccountRow> {
         if !norito::core::unmetered_encode_root() {
             return None;
         }
-        let rows = self.0.as_ref()?.as_slice();
+        let rows = self.rows.as_ref()?.as_slice();
+        if let Some(hints) = &self.hints {
+            let row = &rows[usize::from(hints.as_slice()[Self::slot(id)])];
+            if &row.id == id {
+                return Some(row);
+            }
+        }
         let pos = rows.binary_search_by(|row| row.id.cmp(id)).ok()?;
         Some(&rows[pos])
     }
@@ -224,7 +269,67 @@ impl PreparedTransferDigests {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use iroha_data_model::account::commitment::AccountIdBytes;
     use iroha_test_samples::{ALICE_ID, BOB_ID};
+
+    #[test]
+    fn account_hints_keep_colliding_identities_exact_and_respect_scratch_limits() {
+        let account = |slot: u8, tag: u8| {
+            let mut bytes = ALICE_ID.id_bytes().to_array();
+            bytes[2] = slot;
+            bytes[49] = tag;
+            AccountId::from_id_bytes(AccountIdBytes::parse(&bytes).unwrap())
+        };
+        let rows = MAX_ACCOUNTS * size_of::<AccountRow>();
+        for extra in [0, ACCOUNT_HINTS] {
+            let budget = AllocationBudget::new(rows + extra);
+            let mut accounts = Accounts::new(MAX_ACCOUNTS, &budget);
+            for slot in (0..=u8::MAX).rev() {
+                accounts.observe(&account(slot, 0)).unwrap();
+            }
+            accounts.index(&budget);
+            assert_eq!(budget.reserved_bytes(), rows + extra);
+            if let Some(hints) = &accounts.hints {
+                assert_eq!(
+                    hints.as_slice()[Accounts::slot(&account(u8::MAX, 0))],
+                    u8::MAX
+                );
+            }
+            for slot in 0..=u8::MAX {
+                let id = account(slot, 0);
+                assert_eq!(
+                    accounts.find(&id).unwrap().digest,
+                    crate::fastpq::authority_digest(&id)
+                );
+                assert!(accounts.find(&account(slot, 1)).is_none());
+            }
+            {
+                let _nested = norito::core::EncodeValueDepthGuard::enter().unwrap();
+                assert!(accounts.find(&account(0, 0)).is_none());
+            }
+            drop(accounts);
+            assert_eq!(budget.reserved_bytes(), 0);
+        }
+    }
+
+    #[test]
+    fn colliding_registered_accounts_fall_back_to_the_ordered_projection() {
+        let budget = AllocationBudget::new(1 << 20);
+        let mut accounts = Accounts::new(8, &budget);
+        let ids = (0..8).map(|tag| {
+            let mut bytes = ALICE_ID.id_bytes().to_array();
+            bytes[49] = tag;
+            AccountId::from_id_bytes(AccountIdBytes::parse(&bytes).unwrap())
+        });
+        for id in ids.clone() {
+            accounts.observe(&id).unwrap();
+        }
+        accounts.index(&budget);
+        assert!(accounts.hints.is_some());
+        for id in ids {
+            assert_eq!(accounts.find(&id).unwrap().id, id);
+        }
+    }
 
     #[test]
     fn only_original_accounts_reuse_projections_without_mutable_state() {
@@ -234,13 +339,14 @@ mod tests {
             budget.reserved_bytes(),
             MAX_ACCOUNTS * size_of::<AccountRow>()
         );
-        let full_plan_bytes =
-            20_000 * (size_of::<PaymentDigest>() + 4 * size_of::<u16>()) + budget.reserved_bytes();
+        let full_plan_bytes = 20_000 * (size_of::<PaymentDigest>() + 4 * size_of::<u16>())
+            + budget.reserved_bytes()
+            + ACCOUNT_HINTS;
         assert!(2 * full_plan_bytes <= PREPARATION_BUDGET.limit_bytes());
         for _ in 0..400 {
             plan.1.observe(&ALICE_ID).unwrap();
         }
-        assert_eq!(plan.1.0.as_ref().unwrap().as_slice().len(), 1);
+        assert_eq!(plan.1.rows.as_ref().unwrap().as_slice().len(), 1);
         assert!(plan.multisig_path(&BOB_ID).is_none());
         assert!(plan.direct_frame(&BOB_ID).is_none());
         assert!(plan.burn_frame(&BOB_ID).is_none());
@@ -275,6 +381,6 @@ mod tests {
         }
         drop(plan);
         assert_eq!(budget.reserved_bytes(), 0);
-        assert!(Accounts::new(100, &AllocationBudget::new(1)).0.is_none());
+        assert!(Accounts::new(100, &AllocationBudget::new(1)).rows.is_none());
     }
 }

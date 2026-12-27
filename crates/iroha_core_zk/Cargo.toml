@@ -59,6 +59,10 @@ kagemusha-simulator = ["test-utils"]
 zk-tests = ["test-utils"]
 
 [dependencies]
+iroha_fhe = { path = "../iroha_fhe", default-features = false }
+iroha_zkp_vole = { workspace = true }
+iroha_parliament_ballot_proof = { workspace = true }
+sha3 = { version = "0.12.0", default-features = false, features = ["alloc", "zeroize"] }
 zk-spartan = { path = "../../experiments/kagemusha-spartan" }
 # Genuine wallet sigma/Q/A/W producers; this crate adds the G1/native custody adapter.
 iroha_kagemusha_proof = { path = "../iroha_kagemusha_proof", default-features = false }

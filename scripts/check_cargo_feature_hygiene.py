@@ -9,8 +9,9 @@ environment variables.
 from __future__ import annotations
 
 import argparse
+from collections import deque
 from pathlib import Path, PurePosixPath
-from typing import Any, Iterable
+from typing import Any, Iterable, NamedTuple
 
 try:
     import tomllib
@@ -835,12 +836,27 @@ def workspace_member_manifests(
     return tuple(sorted(included - excluded))
 
 
-def _dependency_target_and_features(
+class _Dependency(NamedTuple):
+    """One resolved non-dev declaration, including its local alias."""
+
+    section: str
+    key: str
+    package: str
+    selected_opt_ins: tuple[str, ...]
+
+    @property
+    def label(self) -> str:
+        alias = "" if self.key == self.package else f" (package `{self.package}`)"
+        return f"dependency `{self.key}`{alias}"
+
+
+def _resolve_dependency(
+    section: str,
     dependency: str,
     specification: Any,
     workspace_dependencies: dict[str, Any],
-) -> tuple[str, frozenset[str]]:
-    """Resolve a dependency alias and its locally selected Cargo features."""
+) -> _Dependency:
+    """Merge workspace features with the member's own selections."""
 
     inherited: Any = None
     if isinstance(specification, dict) and specification.get("workspace") is True:
@@ -862,60 +878,35 @@ def _dependency_target_and_features(
                 if isinstance(feature, str) and feature
             )
 
-    return target_package, frozenset(selected_features)
+    opt_ins = selected_features.intersection(
+        EXPLICIT_OPT_IN_FEATURES.get(target_package, ())
+    )
+    return _Dependency(section, dependency, target_package, tuple(sorted(opt_ins)))
 
 
-def _non_dev_explicit_opt_in_dependency_selections(
+def _non_dev_dependencies(
     document: dict[str, Any], workspace_dependencies: dict[str, Any]
-) -> tuple[tuple[str, str, str, str], ...]:
-    """Return non-dev dependency selections of classified explicit opt-ins.
+) -> list[_Dependency]:
+    """Keep all declarations, including build, optional and target-specific edges."""
 
-    Rows contain the dependency table, local dependency key, resolved package,
-    and selected feature. Workspace dependency features are inherited when the
-    member uses ``workspace = true``; ``package`` keys resolve aliases.
-    """
-
-    selections: list[tuple[str, str, str, str]] = []
-    for section, dependencies in _dependency_tables(document):
-        if _is_dev_dependency_section(section):
-            continue
-        for dependency, specification in dependencies.items():
-            target_package, selected_features = _dependency_target_and_features(
-                dependency, specification, workspace_dependencies
-            )
-            opt_ins = EXPLICIT_OPT_IN_FEATURES.get(target_package)
-            if opt_ins is None:
-                continue
-            for feature in sorted(selected_features & frozenset(opt_ins)):
-                selections.append((section, dependency, target_package, feature))
-    return tuple(selections)
+    return [
+        _resolve_dependency(section, key, spec, workspace_dependencies)
+        for section, table in _dependency_tables(document)
+        if not _is_dev_dependency_section(section)
+        for key, spec in table.items()
+    ]
 
 
 def _explicit_opt_in_feature_forwards(
-    document: dict[str, Any], workspace_dependencies: dict[str, Any]
-) -> tuple[tuple[str, str, str, str, str], ...]:
-    """Return `[features]` forwards of explicit opt-ins through non-dev dependencies.
-
-    Rows contain the consumer feature, the forwarded member, the local
-    dependency key, the resolved package, and the forwarded opt-in feature.
-    Weak forwards (`crate?/feature`) count: they select the opt-in whenever the
-    optional dependency is on. A dependency key declared only in dev-dependency
-    tables is not a non-dev edge, so forwards to it are not returned.
-    """
-
-    non_dev_packages: dict[str, str] = {}
-    for section, dependencies in _dependency_tables(document):
-        if _is_dev_dependency_section(section):
-            continue
-        for dependency, specification in dependencies.items():
-            non_dev_packages[dependency] = _dependency_target_and_features(
-                dependency, specification, workspace_dependencies
-            )[0]
+    document: dict[str, Any], dependencies: list[_Dependency]
+) -> list[tuple[str, str, _Dependency, str]]:
+    """Find forwards to non-dev dependencies, including weak `crate?/feature` edges."""
 
     raw_features = document.get("features", {})
-    if not isinstance(raw_features, dict):
-        return ()
-    forwards: list[tuple[str, str, str, str, str]] = []
+    if not isinstance(raw_features, dict) or not raw_features:
+        return []
+    by_key = {edge.key: edge for edge in dependencies}
+    forwards = []
     for feature, members in raw_features.items():
         if not isinstance(members, list):
             continue
@@ -925,15 +916,12 @@ def _explicit_opt_in_feature_forwards(
             dependency, separator, dependency_feature = member.partition("/")
             if not separator:
                 continue
-            dependency = dependency.removesuffix("?")
-            target_package = non_dev_packages.get(dependency)
-            if target_package is None:
+            edge = by_key.get(dependency.removesuffix("?"))
+            if edge is None:
                 continue
-            if dependency_feature in EXPLICIT_OPT_IN_FEATURES.get(target_package, ()):
-                forwards.append(
-                    (feature, member, dependency, target_package, dependency_feature)
-                )
-    return tuple(sorted(forwards))
+            if dependency_feature in EXPLICIT_OPT_IN_FEATURES.get(edge.package, ()):
+                forwards.append((feature, member, edge, dependency_feature))
+    return sorted(forwards)
 
 
 def _unclassified_forward_errors(
@@ -1254,31 +1242,17 @@ def _check_expected_features(
     return errors
 
 
-def _check_model_storage_boundary(
-    documents: dict[str, dict[str, Any]], workspace_dependencies: dict[str, Any]
-) -> list[str]:
-    """Reject storage engines in the model's declared non-dev dependency closure.
+def _check_model_storage_boundary(packages: dict[str, list[_Dependency]]) -> list[str]:
+    """Reject storage engines in the model's declared non-dev dependency closure."""
 
-    Include optional and target-specific dependencies and build dependencies:
-    no supported feature or platform may reconnect model compilation to storage.
-    Dependency aliases and workspace inheritance use the same resolution as
-    the feature guard. Development dependencies intentionally stay outside it.
-    """
-
-    graph: dict[str, set[str]] = {}
-    for package, document in documents.items():
-        graph[package] = {
-            _dependency_target_and_features(name, spec, workspace_dependencies)[0]
-            for section, dependencies in _dependency_tables(document)
-            if not _is_dev_dependency_section(section)
-            for name, spec in dependencies.items()
-        }
     errors: list[str] = []
     for origin in ("iroha_model_base", "iroha_data_model"):
-        pending = [(origin,)] if origin in graph else []
+        if origin not in packages:
+            continue
+        pending: deque[tuple[str, ...]] = deque([(origin,)])
         seen: set[str] = set()
         while pending:
-            path = pending.pop(0)
+            path = pending.popleft()
             package = path[-1]
             if package in seen:
                 continue
@@ -1289,7 +1263,8 @@ def _check_model_storage_boundary(
                     "model codecs must not depend on runtime storage"
                 )
                 continue
-            pending.extend((*path, child) for child in sorted(graph.get(package, ())))
+            children = {edge.package for edge in packages.get(package, ())}
+            pending.extend((*path, child) for child in sorted(children))
     return errors
 
 
@@ -1388,42 +1363,28 @@ def check_repository(root: Path) -> list[str]:
         )
     observed_forwards: set[tuple[str, str, str]] = set()
 
-    model_boundary_documents: dict[str, dict[str, Any]] = {}
-    workspace_package_names: set[str] = set()
+    packages: dict[str, list[_Dependency]] = {}
     observed_allowlist_entries: set[tuple[str, str, str]] = set()
     for manifest_path in member_manifests:
         document = _load_toml(manifest_path)
         package = document.get("package", {})
         package_name = package.get("name") if isinstance(package, dict) else None
         if isinstance(package_name, str) and package_name:
-            workspace_package_names.add(package_name)
-            model_boundary_documents[package_name] = document
-            for section, dependency_key, target_package, feature in (
-                _non_dev_explicit_opt_in_dependency_selections(
-                    document, workspace_dependencies
-                )
-            ):
-                entry = (package_name, target_package, feature)
-                if entry in valid_allowlist:
-                    observed_allowlist_entries.add(entry)
-                    continue
-                alias = (
-                    ""
-                    if dependency_key == target_package
-                    else f" (package `{target_package}`)"
-                )
-                errors.append(
-                    f"{manifest_path}: package `{package_name}` [{section}] "
-                    f"dependency `{dependency_key}`{alias} selects explicit opt-in "
-                    f"feature `{feature}` from a non-dev dependency declaration"
-                )
-            for (
-                feature,
-                member,
-                dependency_key,
-                target_package,
-                dependency_feature,
-            ) in _explicit_opt_in_feature_forwards(document, workspace_dependencies):
+            edges = _non_dev_dependencies(document, workspace_dependencies)
+            packages[package_name] = edges
+            for edge in edges:
+                for feature in edge.selected_opt_ins:
+                    entry = (package_name, edge.package, feature)
+                    if entry in valid_allowlist:
+                        observed_allowlist_entries.add(entry)
+                        continue
+                    errors.append(
+                        f"{manifest_path}: package `{package_name}` [{edge.section}] "
+                        f"{edge.label} selects explicit opt-in feature `{feature}` "
+                        "from a non-dev dependency declaration"
+                    )
+            forwards = _explicit_opt_in_feature_forwards(document, edges)
+            for feature, member, edge, dependency_feature in forwards:
                 entry = (package_name, feature, member)
                 if entry in EXISTING_OPT_IN_TO_OPT_IN_FORWARDS:
                     observed_forwards.add(entry)
@@ -1444,15 +1405,10 @@ def check_repository(root: Path) -> list[str]:
                         )
                     )
                     continue
-                alias = (
-                    ""
-                    if dependency_key == target_package
-                    else f" (package `{target_package}`)"
-                )
                 errors.append(
                     f"{manifest_path}: package `{package_name}` feature `{feature}` "
                     f"forwards `{member}`, explicit opt-in feature "
-                    f"`{dependency_feature}` of dependency `{dependency_key}`{alias}, "
+                    f"`{dependency_feature}` of {edge.label}, "
                     "through a non-dev dependency declaration; select it from a "
                     "dev-dependency edge instead"
                 )
@@ -1468,12 +1424,12 @@ def check_repository(root: Path) -> list[str]:
                         "`default-features = false` and select features locally"
                     )
 
-    errors.extend(_check_model_storage_boundary(model_boundary_documents, workspace_dependencies))
+    errors.extend(_check_model_storage_boundary(packages))
 
     for consumer, dependency, feature in sorted(
         valid_allowlist - observed_allowlist_entries
     ):
-        if dependency not in workspace_package_names:
+        if dependency not in packages:
             continue
         errors.append(
             f"{root_manifest_path}: stale non-shipping explicit opt-in dependency "
@@ -1483,7 +1439,7 @@ def check_repository(root: Path) -> list[str]:
 
     for label, rows in forward_lists:
         for consumer, feature, member in sorted(set(rows) - observed_forwards):
-            if consumer not in workspace_package_names:
+            if consumer not in packages:
                 continue
             errors.append(
                 f"{root_manifest_path}: stale {label} `{consumer}` feature "

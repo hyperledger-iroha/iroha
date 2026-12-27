@@ -45,6 +45,51 @@ impl Composition {
 }
 
 impl ReleaseCatalog {
+    /// A keyed root may enable source receipts before native AMX capture. Reuse
+    /// the AMX-first implementations, including their declared capture storage.
+    /// The reverse path adds only an index, never another services profile.
+    pub(super) fn compose_native_amx_after_receipts(&mut self) -> Result<(), CatalogError> {
+        let missing = || CatalogError::Addition {
+            module: additions::NATIVE_AMX_CAPTURE.module.into(),
+            reason: "missing compiled native AMX and AXT source receipt composition".into(),
+        };
+        let mut successors = BTreeMap::new();
+        for (profile, amx) in &self.native_amx_capture_compositions {
+            let receipts = self
+                .axt_receipt_compositions
+                .get(profile)
+                .ok_or_else(missing)?;
+            let combined = self
+                .axt_receipt_compositions
+                .get(&amx.services)
+                .ok_or_else(missing)?;
+            let mut replacements = BTreeMap::new();
+            for (original, receipt_owner) in &receipts.replacements {
+                let amx_owner = amx.replacements.get(original).ok_or_else(missing)?;
+                let owner = combined.replacements.get(amx_owner).ok_or_else(missing)?;
+                replacements.insert(*receipt_owner, *owner);
+            }
+            // The Begin and Prepare rebinds belong to the AMX addition itself.
+            // Neither is an implementation active in the receipt-only predecessor.
+            let mut addition = amx.addition.clone();
+            addition.implementation = *combined
+                .replacements
+                .get(&addition.implementation)
+                .ok_or_else(missing)?;
+            successors.insert(
+                receipts.services,
+                Composition {
+                    services: combined.services,
+                    replacements,
+                    active: amx.active.clone(),
+                    addition,
+                },
+            );
+        }
+        self.native_amx_capture_compositions.extend(successors);
+        Ok(())
+    }
+
     /// Parliament can propose C10 only after the root selects its result owner. Reuse the
     /// exact descriptors compiled for the other order (C10 followed by Parliament). Both
     /// compositions preserve the predecessor interfaces, and only C10 widens storage.
@@ -100,8 +145,8 @@ impl ReleaseCatalog {
         if self.unsupported_stock(selection).is_some() {
             return false;
         }
-        // Source receipt ownership changes only the services dependency of
-        // each auxiliary implementation. Match the same immutable interfaces.
+        // Recover the family before receipt and child service projection. Both
+        // keep the auxiliary interfaces. The child also widens storage access.
         let (profile, receipts) = match self.axt_source_receipts_enabled(selection) {
             Ok(false) => (selection.services_profile, None),
             Ok(true) => {
@@ -112,10 +157,19 @@ impl ReleaseCatalog {
                 else {
                     return false;
                 };
-                (*prior, Some(projection))
+                (*prior, Some(&projection.replacements))
             }
             Err(_) => return false,
         };
+        // A child is founded with lifecycle already installed. Its exact
+        // replacements are compiled without a separate lifecycle draft.
+        let (profile, child) = self
+            .child_admin_compositions
+            .iter()
+            .find(|(_, composition)| composition.services == profile)
+            .map_or((profile, None), |(prior, composition)| {
+                (*prior, Some(&composition.replacements))
+            });
         let matches = |family: additions::Addition,
                        compiled: Option<&AdditionDefinitions>,
                        required: bool| {
@@ -127,8 +181,8 @@ impl ReleaseCatalog {
                         return false;
                     };
                     let mut owner = expected.implementation;
-                    if let Some(projection) = receipts {
-                        let Some(&projected) = projection.replacements.get(&owner) else {
+                    for replacements in [child, receipts].into_iter().flatten() {
+                        let Some(&projected) = replacements.get(&owner) else {
                             return false;
                         };
                         owner = projected;

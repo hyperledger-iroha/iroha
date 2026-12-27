@@ -94,21 +94,11 @@ function toBase64Url(buffer) {
     .replace(/=+$/u, "");
 }
 
-function allowEnvOverride(options) {
-  return Boolean(options?.allowEnvOverride);
-}
-
 function connectQueueRootFromConfig(connectConfig) {
-  if (!connectConfig) {
-    return null;
-  }
-  if (typeof connectConfig === "string") {
-    const trimmed = connectConfig.trim();
-    return trimmed.length > 0 ? path.resolve(trimmed) : null;
-  }
-  if (typeof connectConfig !== "object") {
-    return null;
-  }
+  if (typeof connectConfig === "string") return connectConfig.trim();
+  if (!connectConfig || typeof connectConfig !== "object") return null;
+
+  // Structured config preserves path whitespace, but a blank value is unset.
   const candidate =
     connectConfig.connect?.queue?.root ??
     connectConfig.connect?.queue?.queue_root ??
@@ -116,52 +106,37 @@ function connectQueueRootFromConfig(connectConfig) {
     connectConfig.connect?.queueRoot ??
     connectConfig.connect_queue_root ??
     connectConfig.connectQueueRoot;
-  if (typeof candidate === "string" && candidate.trim().length > 0) {
-    return path.resolve(candidate);
-  }
-  return null;
-}
-
-function envConnectQueueRoot(allowEnv) {
-  if (!allowEnv) {
-    return null;
-  }
-  const override = process.env[CONNECT_QUEUE_ROOT_ENV];
-  if (!override) {
-    return null;
-  }
-  const trimmed = override.trim();
-  return trimmed.length > 0 ? path.resolve(trimmed) : null;
-}
-
-function resolveConnectQueueRoot(options = {}) {
-  if (options.rootDir) {
-    return path.resolve(options.rootDir);
-  }
-  const configRoot = connectQueueRootFromConfig(options.connectConfig);
-  if (configRoot) {
-    return configRoot;
-  }
-  const envRoot = envConnectQueueRoot(allowEnvOverride(options));
-  if (envRoot) {
-    return envRoot;
-  }
-  return DEFAULT_CONNECT_QUEUE_ROOT;
+  return typeof candidate === "string" && candidate.trim() ? candidate : null;
 }
 
 export function defaultConnectQueueRoot(options = {}) {
-  return resolveConnectQueueRoot(options);
+  if (options.rootDir) return path.resolve(options.rootDir);
+  const root =
+    connectQueueRootFromConfig(options.connectConfig) ||
+    (options.allowEnvOverride && process.env[CONNECT_QUEUE_ROOT_ENV]?.trim());
+  return root ? path.resolve(root) : DEFAULT_CONNECT_QUEUE_ROOT;
 }
 
 function sessionPaths(sid, options) {
   const bytes = bufferFromSessionId(sid);
   const key = createHash("sha256").update(bytes).digest("hex");
-  const directory = path.join(resolveConnectQueueRoot(options), key);
+  const directory = path.join(defaultConnectQueueRoot(options), key);
   return { id: toBase64Url(bytes), directory, statePath: path.join(directory, "state.json") };
 }
 
 export function deriveConnectSessionDirectory(options) {
   return sessionPaths(options.sid, options).directory;
+}
+
+function emptyQueueStats() {
+  return {
+    depth: 0,
+    bytes: 0,
+    oldest_sequence: null,
+    newest_sequence: null,
+    oldest_timestamp_ms: null,
+    newest_timestamp_ms: null,
+  };
 }
 
 function createDefaultSnapshot(id, options) {
@@ -173,22 +148,8 @@ function createDefaultSnapshot(id, options) {
     warning_watermark: options.warningWatermark ?? 0.6,
     drop_watermark: options.dropWatermark ?? 0.85,
     last_updated_ms: Date.now(),
-    app_to_wallet: {
-      depth: 0,
-      bytes: 0,
-      oldest_sequence: null,
-      newest_sequence: null,
-      oldest_timestamp_ms: null,
-      newest_timestamp_ms: null,
-    },
-    wallet_to_app: {
-      depth: 0,
-      bytes: 0,
-      oldest_sequence: null,
-      newest_sequence: null,
-      oldest_timestamp_ms: null,
-      newest_timestamp_ms: null,
-    },
+    app_to_wallet: emptyQueueStats(),
+    wallet_to_app: emptyQueueStats(),
   };
 }
 

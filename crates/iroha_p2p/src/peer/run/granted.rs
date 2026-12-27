@@ -53,10 +53,9 @@ enum PeerEvent<T, R> {
     Io(R),
 }
 
-/// Avoid registering every idle post FIFO between ready I/O fragments.
-/// A queued post keeps its weighted priority on every poll. If the socket
-/// stalls, poll the FIFOs even when the snapshot was empty so a racing send
-/// either wins this turn or wakes the task.
+/// Avoid registering idle FIFOs while either a post or I/O can make progress.
+/// Before parking, poll all eligible FIFOs so a racing send either wins this
+/// turn or wakes the task.
 async fn next_event<T, R>(
     receivers: &mut [post_channel::Receiver<RetainedPost<T>>; Class::COUNT],
     eligible: [bool; Class::COUNT],
@@ -69,18 +68,33 @@ async fn next_event<T, R>(
     }
     tokio::pin!(step);
     std::future::poll_fn(|cx| {
-        let queued = receivers
+        let first_queued = receivers
             .iter()
             .zip(eligible)
-            .any(|(rx, allowed)| allowed && !rx.is_empty());
-        if !queued && let Poll::Ready(result) = step.as_mut().poll(cx) {
+            .position(|(rx, allowed)| allowed && !rx.is_empty());
+        if let Some(first) = first_queued {
+            // The scan ruled out indices below first. Check the rest in
+            // weighted order, registering no wakers on empty channels.
+            for (rank, i) in post_poll_ranks(*cursor) {
+                if i < first || !eligible[i] || (i > first && receivers[i].is_empty()) {
+                    continue;
+                }
+                if let Poll::Ready(Some(post)) = receivers[i].poll_recv(cx) {
+                    *cursor = (rank + 1) % Class::SCHEDULE.len();
+                    return Poll::Ready(PeerEvent::Post(Some(post)));
+                }
+                // A snapshot does not guarantee readiness. In particular,
+                // poll_recv can yield for Tokio's cooperative budget.
+                break;
+            }
+        } else if let Poll::Ready(result) = step.as_mut().poll(cx) {
             return Poll::Ready(PeerEvent::Io(result));
         }
         let posts = std::pin::pin!(next_post(receivers, eligible, cursor));
         if let Poll::Ready(post) = posts.poll(cx) {
             return Poll::Ready(PeerEvent::Post(post));
         }
-        if queued {
+        if first_queued.is_some() {
             step.as_mut().poll(cx).map(PeerEvent::Io)
         } else {
             Poll::Pending
@@ -486,6 +500,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ready_post_uses_weighted_order_and_skips_ineligible_heads() {
+        for start in 0..Class::SCHEDULE.len() {
+            let (senders, mut receivers) = handles::class_channels(1);
+            for payload in [Fixture::Safety(1), Fixture::Payload(2), Fixture::Low(3)] {
+                let i = payload.admission_class().index();
+                assert!(senders.classes[i].try_send(post(payload)).is_ok());
+            }
+            let mut eligible = [true; Class::COUNT];
+            eligible[Class::Payload.index()] = false;
+            let mut cursor = start;
+            let rank = (start..Class::SCHEDULE.len())
+                .chain(0..start)
+                .find(|&rank| matches!(Class::SCHEDULE[rank], Class::Safety | Class::Low))
+                .unwrap();
+            let PeerEvent::Post(Some(next)) = next_event(
+                &mut receivers,
+                eligible,
+                &mut cursor,
+                true,
+                std::future::ready(()),
+            )
+            .await
+            else {
+                panic!("a ready post must win before I/O");
+            };
+            assert_eq!(
+                next.message.as_ref().unwrap().admission_class(),
+                Class::SCHEDULE[rank]
+            );
+            assert_eq!(cursor, (rank + 1) % Class::SCHEDULE.len());
+            assert_eq!(receivers[Class::Payload.index()].len(), 1);
+        }
+    }
+
+    #[tokio::test]
     async fn post_arriving_during_a_pending_io_poll_cannot_lose_its_wakeup() {
         let (senders, mut receivers) = handles::class_channels(1);
         let mut cursor = 0;
@@ -607,7 +656,7 @@ mod tests {
     }
 
     #[test]
-    fn idle_post_poll_wakes_and_rechecks_the_ready_class() {
+    fn idle_fifos_only_register_for_wakeups_when_the_peer_must_park() {
         use std::{
             sync::{
                 Arc,
@@ -624,14 +673,40 @@ mod tests {
         }
 
         let (senders, mut receivers) = handles::class_channels(1);
-        let mut cursor = 1;
+        let mut cursor = 0;
         let woken = Arc::new(Woken(AtomicBool::new(false)));
         let waker = Waker::from(woken.clone());
         let mut cx = Context::from_waker(&waker);
+        // Low comes last. Consuming it must leave no stale waiters on
+        // earlier empty FIFOs, even if they become ready immediately.
+        assert!(
+            senders.classes[Class::Low.index()]
+                .try_send(post(Fixture::Low(1)))
+                .is_ok()
+        );
+        {
+            let mut ready = std::pin::pin!(next_event(
+                &mut receivers,
+                [true; Class::COUNT],
+                &mut cursor,
+                true,
+                std::future::ready(()),
+            ));
+            assert!(matches!(
+                ready.as_mut().poll(&mut cx),
+                Poll::Ready(PeerEvent::Post(Some(_)))
+            ));
+        }
+        let sender = &senders.classes[Class::Safety.index()];
+        assert!(sender.try_send(post(Fixture::Safety(1))).is_ok());
+        assert!(!woken.0.load(Ordering::Relaxed));
+        receivers[Class::Safety.index()].try_recv().unwrap();
+
+        // An idle poll still registers and rechecks Safety from rank one.
+        cursor = 1;
         let mut waiting =
             std::pin::pin!(next_post(&mut receivers, [true; Class::COUNT], &mut cursor));
         assert!(waiting.as_mut().poll(&mut cx).is_pending());
-        let sender = &senders.classes[Class::Safety.index()];
         assert!(sender.try_send(post(Fixture::Safety(1))).is_ok());
         assert!(woken.0.load(Ordering::Relaxed));
         assert!(matches!(

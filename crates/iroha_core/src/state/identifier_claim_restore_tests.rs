@@ -1,4 +1,4 @@
-//! Restored phone claims enforce the same signed native policy as registration.
+//! Restored identifier claims retain their original policy and bounded lease.
 
 use super::*;
 use iroha_crypto::{Algorithm, KeyPair, PolicyCommitment, RamLfeBackend, RamLfeVerificationMode};
@@ -88,6 +88,113 @@ fn change_policy(world: &mut World, mutate: impl FnOnce(&mut IdentifierPolicy)) 
     let mut policies = world.identifier_policies.block();
     mutate(policies.get_mut(&policy_id()).unwrap());
     policies.commit();
+}
+
+fn change_claim(world: &mut World, mutate: impl FnOnce(&mut IdentifierClaimRecord)) {
+    let mut claims = world.identifier_claims.block();
+    let opaque = *claims.iter().next().unwrap().0;
+    mutate(claims.get_mut(&opaque).unwrap());
+    claims.commit();
+}
+
+#[test]
+fn restored_claim_requires_original_bounded_lease_without_clock_checks() {
+    let mut source = world();
+    for (start, end) in [
+        (0, Some(1)),
+        (100, None),
+        (100, Some(100)),
+        (100, Some(99)),
+        (100, Some(120_101)),
+    ] {
+        change_claim(&mut source, |claim| {
+            claim.verified_at_ms = start;
+            claim.expires_at_ms = end;
+        });
+        let error = source.validate_identifier_claims().unwrap_err();
+        assert!(error.contains("bounded lease"), "{error}");
+    }
+    let error = deserialize::decode_world_component_for_testing(&source)
+        .err()
+        .expect("oversized lease must fail snapshot restoration");
+    assert!(error.to_string().contains("bounded lease"), "{error}");
+    change_claim(&mut source, |claim| claim.expires_at_ms = Some(120_100));
+    let restored = deserialize::decode_world_component_for_testing(&source).unwrap();
+    assert_eq!(
+        restored
+            .identifier_claims
+            .view()
+            .iter()
+            .next()
+            .unwrap()
+            .1
+            .expires_at_ms,
+        Some(120_100)
+    );
+}
+
+#[test]
+fn both_identifier_lookups_exclude_expired_and_future_records() {
+    let source = world();
+    let view = source.view();
+    let claim = view.identifier_claims().iter().next().unwrap().1.clone();
+    for (now, live) in [
+        (0, false),
+        (99, false),
+        (100, true),
+        (199, true),
+        (200, false),
+    ] {
+        let expected = live.then_some(&claim);
+        assert_eq!(
+            view.resolve_identifier_claim(&claim.policy_id, &claim.opaque_id, now)
+                .as_ref(),
+            expected
+        );
+        assert_eq!(
+            view.resolve_identifier_claim_by_receipt_hash(&claim.receipt_hash, now)
+                .as_ref(),
+            expected
+        );
+    }
+    assert!(
+        view.resolve_identifier_claim(&"email#retail".parse().unwrap(), &claim.opaque_id, 100)
+            .is_none()
+    );
+    assert!(
+        view.resolve_identifier_claim_by_receipt_hash(&Hash::new(b"other"), 100)
+            .is_none()
+    );
+}
+
+#[test]
+fn restored_non_phone_claim_requires_registered_policy_program_and_owner() {
+    let id: IdentifierPolicyId = "email#retail".parse().unwrap();
+    let program: RamLfeProgramId = "email_retail".parse().unwrap();
+    let mut source = world_with_program(program.clone());
+    change_claim(&mut source, |claim| {
+        claim.policy_id = id.clone();
+        claim.phone_retail_nullifier = None;
+    });
+    source.identifier_policies = Storage::default();
+    let error = source.validate_identifier_claims().unwrap_err();
+    assert!(error.contains("pinned policy"), "{error}");
+    let policy = IdentifierPolicy::new(
+        id.clone(),
+        ALICE_ID.clone(),
+        IdentifierNormalization::Exact,
+        program.clone(),
+    );
+    source.identifier_policies = [(id, policy)].into_iter().collect();
+    source.validate_identifier_claims().unwrap();
+    let mut programs = source.ram_lfe_program_policies.block();
+    programs.get_mut(&program).unwrap().owner = BOB_ID.clone();
+    programs.commit();
+    let error = source.validate_identifier_claims().unwrap_err();
+    assert!(error.contains("program or owner"), "{error}");
+    source.ram_lfe_program_policies = Storage::default();
+    let error = source.validate_identifier_claims().unwrap_err();
+    assert!(error.contains("registered program"), "{error}");
 }
 
 #[test]

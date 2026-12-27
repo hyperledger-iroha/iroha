@@ -229,6 +229,8 @@ pub struct StackStatus {
     Clone,
     Debug,
     Default,
+    PartialEq,
+    Eq,
     IntoSchema,
     norito::derive::NoritoSerialize,
     norito::derive::NoritoDeserialize,

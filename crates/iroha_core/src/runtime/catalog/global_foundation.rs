@@ -378,13 +378,13 @@ pub fn commission_only_genesis_parameter() -> Result<CustomParameter, CatalogErr
 mod tests {
     use super::*;
 
-    /// The seven genesis commitments derived from the pinned foundation catalog.
+    /// The genesis commitments derived from the pinned foundation catalog.
     ///
     /// A founded network checks the recomputed selection against its signed parameter
     /// on every start. Each new composition needs its own recipe.
     #[test]
     fn a_published_recipe_keeps_its_signed_bytes() {
-        let recipes: [(fn() -> Result<CustomParameter, CatalogError>, &str, &str); 7] = [
+        let recipes: [(fn() -> Result<CustomParameter, CatalogError>, &str, &str); 8] = [
             (
                 private_swap_genesis_parameter_v1,
                 "runtime_private_swap_foundation_v1",
@@ -420,8 +420,13 @@ mod tests {
                 "runtime_commission_only_foundation_v1",
                 "4927902b1e7f997ae9328677c333a4c6531235e8d25e2e96729c14a87968a323",
             ),
+            (
+                axt_source_receipts_genesis_parameter_v1,
+                "runtime_axt_source_receipts_foundation_v1",
+                "3721db57df98e733b6f93ae470b186cc8af313168152ef92e3edf396a4835065",
+            ),
         ];
-        assert_eq!(recipes.len() + 1, RECIPES.len());
+        assert_eq!(recipes.len(), RECIPES.len());
         let signed = recipes.map(|(parameter, _, _)| {
             let parameter = parameter().expect("compiled recipe");
             (

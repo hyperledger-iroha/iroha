@@ -14436,11 +14436,18 @@ impl<T: Pload + message::ClassifyTopic + Sync, E: Enc> NetworkBase<T, E> {
         frame.sign_in_place(&self.key_pair);
         true
     }
-    fn resolve_origin_peer(&self, origin: &PeerId, via: &Peer) -> Peer {
-        self.address_book.get(origin).map_or_else(
-            || Peer::new(via.address().clone(), origin.clone()),
-            |addr| Peer::new(addr.clone(), origin.clone()),
-        )
+    /// Keep the authenticated endpoint for a direct delivery unless the
+    /// address book overrides it. A relay supplies its own decoded origin.
+    fn resolve_origin_peer(&self, origin: PeerId, via: Peer) -> Peer {
+        let address = self
+            .address_book
+            .get(&origin)
+            .unwrap_or_else(|| via.address());
+        if via.id() == &origin && via.address() == address {
+            via
+        } else {
+            Peer::new(address.clone(), origin)
+        }
     }
     fn record_trust_gossip_skip(peer_id: &PeerId, direction: TrustDirection, reason: &'static str) {
         inc_trust_gossip_skipped(direction.as_label(), reason);
@@ -16404,10 +16411,10 @@ impl<T: Pload + message::ClassifyTopic + Sync, E: Enc> NetworkBase<T, E> {
         let topic = msg.payload.payload.topic();
         let route = msg.payload.payload.subscriber_route();
         let size_bytes = msg.payload_bytes;
-        let peer_id = msg.peer.id().clone();
+        let peer_id = msg.peer.id();
         let replaced_connection = msg.connection_id().is_some_and(|connection_id| {
             self.peers
-                .get(&peer_id)
+                .get(peer_id)
                 .is_none_or(|peer| peer.conn_id != connection_id)
         });
         if replaced_connection && !is_reliable_progress_route(topic, route) {
@@ -16417,7 +16424,7 @@ impl<T: Pload + message::ClassifyTopic + Sync, E: Enc> NetworkBase<T, E> {
             iroha_logger::debug!(
                 peer = %peer_id,
                 connection_id,
-                current_connection_id = ?self.peers.get(&peer_id).map(|peer| peer.conn_id),
+                current_connection_id = ?self.peers.get(peer_id).map(|peer| peer.conn_id),
                 "Dropping best-effort message queued by a replaced peer connection"
             );
             return;
@@ -16426,7 +16433,7 @@ impl<T: Pload + message::ClassifyTopic + Sync, E: Enc> NetworkBase<T, E> {
             iroha_logger::debug!(
                 peer = %peer_id,
                 connection_id = ?msg.connection_id(),
-                current_connection_id = ?self.peers.get(&peer_id).map(|peer| peer.conn_id),
+                current_connection_id = ?self.peers.get(peer_id).map(|peer| peer.conn_id),
                 ?topic,
                 "Accepting authenticated reliable progress from a draining transport tenure"
             );
@@ -16434,15 +16441,15 @@ impl<T: Pload + message::ClassifyTopic + Sync, E: Enc> NetworkBase<T, E> {
         if matches!(topic, message::Topic::TrustGossip) {
             if !self.trust_gossip {
                 Self::record_trust_gossip_skip(
-                    &peer_id,
+                    peer_id,
                     TrustDirection::Inbound,
                     "local_capability_off",
                 );
                 return;
             }
-            if !self.peers.get(&peer_id).is_some_and(|p| p.trust_gossip) {
+            if !self.peers.get(peer_id).is_some_and(|p| p.trust_gossip) {
                 Self::record_trust_gossip_skip(
-                    &peer_id,
+                    peer_id,
                     TrustDirection::Inbound,
                     "peer_capability_off",
                 );
@@ -16465,7 +16472,7 @@ impl<T: Pload + message::ClassifyTopic + Sync, E: Enc> NetworkBase<T, E> {
         if size_bytes > cap {
             iroha_logger::warn!(peer=%msg.peer, topic=?topic, size=size_bytes, cap=cap, "Dropping inbound message exceeding topic cap");
             record_inbound_cap_violation(topic);
-            self.reject_protocol_tenure(&peer_id, msg.connection_id(), "topic frame cap exceeded");
+            self.reject_protocol_tenure(peer_id, msg.connection_id(), "topic frame cap exceeded");
             return;
         }
         let incoming_peer = &msg.peer;
@@ -16493,7 +16500,7 @@ impl<T: Pload + message::ClassifyTopic + Sync, E: Enc> NetworkBase<T, E> {
                 "dropping relay frame with mismatched origin"
             );
             self.reject_protocol_tenure(
-                &peer_id,
+                peer_id,
                 msg.connection_id(),
                 "unauthorized relay origin mismatch",
             );
@@ -16515,7 +16522,7 @@ impl<T: Pload + message::ClassifyTopic + Sync, E: Enc> NetworkBase<T, E> {
                     "dropping relay frame with invalid end-to-end origin signature"
                 );
                 self.reject_protocol_tenure(
-                    &peer_id,
+                    peer_id,
                     msg.connection_id(),
                     "invalid relay origin signature",
                 );
@@ -16531,7 +16538,7 @@ impl<T: Pload + message::ClassifyTopic + Sync, E: Enc> NetworkBase<T, E> {
                 "dropping unsigned frame that claims another origin or another target"
             );
             self.reject_protocol_tenure(
-                &peer_id,
+                peer_id,
                 msg.connection_id(),
                 "unsigned relay frame outside its authenticated link",
             );
@@ -16571,8 +16578,12 @@ impl<T: Pload + message::ClassifyTopic + Sync, E: Enc> NetworkBase<T, E> {
             iroha_logger::debug!(peer=%incoming_peer, "Dropping relay frame with expired ttl");
             return;
         }
-        self.last_active
-            .insert(peer_id.clone(), tokio::time::Instant::now());
+        let now = tokio::time::Instant::now();
+        if let Some(last_active) = self.last_active.get_mut(peer_id) {
+            *last_active = now;
+        } else {
+            self.last_active.insert(peer_id.clone(), now);
+        }
         let deliver_local = matches!(target, RelayTarget::Broadcast)
             || matches!(target, RelayTarget::Direct(id) if id == &self.self_id);
         // Forward first (only borrows `payload`) so we can move it into the local-delivery
@@ -16601,7 +16612,6 @@ impl<T: Pload + message::ClassifyTopic + Sync, E: Enc> NetworkBase<T, E> {
             }
         }
         if deliver_local {
-            let origin_peer = self.resolve_origin_peer(origin, incoming_peer);
             let reply_tenure = msg
                 .connection_id()
                 .and_then(|connection_id| self.reply_route_tenures.get(&connection_id))
@@ -16614,7 +16624,9 @@ impl<T: Pload + message::ClassifyTopic + Sync, E: Enc> NetworkBase<T, E> {
                     .expect("reply-route delivery ordinal cannot wrap while the actor is live");
                 NetworkReplyRoute::new(origin.clone(), tenure, delivery_ordinal)
             });
-            let mut deliver = msg.map_payload(origin_peer, |relay| relay.payload);
+            let mut deliver = msg.map_payload(|via, relay| {
+                (self.resolve_origin_peer(relay.origin, via), relay.payload)
+            });
             if let Some(reply_route) = reply_route {
                 deliver.set_reply_route(reply_route);
             }
@@ -16641,7 +16653,7 @@ impl<T: Pload + message::ClassifyTopic + Sync, E: Enc> NetworkBase<T, E> {
                     "delivering consensus frame to subscribers"
                 );
             }
-            self.dispatch_to_subscribers_from(deliver, peer_id);
+            self.dispatch_to_subscribers(deliver);
         }
     }
     fn subscribe_to_peers_messages(&mut self, subscriber: Subscriber<T>) {
@@ -16678,7 +16690,7 @@ impl<T: Pload + message::ClassifyTopic + Sync, E: Enc> NetworkBase<T, E> {
             admission_peer_id,
         } in pending
         {
-            self.dispatch_to_subscribers_from(message, admission_peer_id);
+            self.dispatch_to_subscribers_from(message, Some(admission_peer_id));
         }
     }
     fn flush_safety_subscribers(&mut self) {
@@ -16696,17 +16708,26 @@ impl<T: Pload + message::ClassifyTopic + Sync, E: Enc> NetworkBase<T, E> {
             false
         });
     }
-    #[cfg(test)]
     fn dispatch_to_subscribers(&mut self, msg: PeerMessage<T>) {
-        let admission_peer_id = msg.peer.id().clone();
-        self.dispatch_to_subscribers_from(msg, admission_peer_id);
+        self.dispatch_to_subscribers_from(msg, None);
     }
-    fn dispatch_to_subscribers_from(&mut self, msg: PeerMessage<T>, admission_peer_id: PeerId) {
+    fn dispatch_to_subscribers_from(
+        &mut self,
+        msg: PeerMessage<T>,
+        mut recovered_source: Option<PeerId>,
+    ) {
         use tokio::sync::mpsc::error::TrySendError;
         let topic = msg.payload.topic();
         let route = msg.payload.subscriber_route();
         let admission_class = msg.payload.admission_class();
+        // Only reliable deliveries own a source-keyed backlog. A recovered
+        // delivery keeps its original admission key even across relay mapping.
         let reliable_class = reliable_progress_class(topic, route);
+        let mut take_source = |message: &PeerMessage<T>| {
+            recovered_source
+                .take()
+                .unwrap_or_else(|| message.authenticated_via().clone())
+        };
         if self.subscribers_to_peers_messages.is_empty() {
             if reliable_class.is_some() {
                 iroha_logger::debug!(
@@ -16717,8 +16738,8 @@ impl<T: Pload + message::ClassifyTopic + Sync, E: Enc> NetworkBase<T, E> {
                 );
                 self.unrouted_reliable_deliveries
                     .push_back(UnroutedReliableDelivery {
+                        admission_peer_id: take_source(&msg),
                         message: msg,
-                        admission_peer_id,
                     });
                 return;
             }
@@ -16756,12 +16777,12 @@ impl<T: Pload + message::ClassifyTopic + Sync, E: Enc> NetworkBase<T, E> {
                 .count()
                 .saturating_sub(1)
         };
-        let mut original = Some((msg, admission_peer_id));
+        let mut original = Some(msg);
         self.subscribers_to_peers_messages.retain_mut(|subscriber| {
             if !subscriber.filter.matches(topic, route, admission_class) {
                 return true;
             }
-            let Some((message, source)) = original.take() else {
+            let Some(message) = original.take() else {
                 // Registration rejects overlapping reliable filters. If one
                 // slips through, only the first stable owner gets the frame.
                 iroha_logger::error!(
@@ -16773,6 +16794,7 @@ impl<T: Pload + message::ClassifyTopic + Sync, E: Enc> NetworkBase<T, E> {
                 return false;
             };
             if let Some(class) = reliable_class {
+                let source = take_source(&message);
                 if subscriber.deliver_reliable(message, source, class).is_ok() {
                     return true;
                 }
@@ -16822,7 +16844,7 @@ impl<T: Pload + message::ClassifyTopic + Sync, E: Enc> NetworkBase<T, E> {
             };
             if copies_left > 0 {
                 copies_left -= 1;
-                original = Some((message, source));
+                original = Some(message);
             }
             if !keep {
                 // A mixed filter may also own reliable frames.
@@ -16830,7 +16852,7 @@ impl<T: Pload + message::ClassifyTopic + Sync, E: Enc> NetworkBase<T, E> {
             }
             keep
         });
-        if let Some((message, admission_peer_id)) = original {
+        if let Some(message) = original {
             let misses = inc_subscriber_unrouted_for(topic);
             if misses == 1 || misses.is_multiple_of(1024) {
                 iroha_logger::warn!(
@@ -16843,8 +16865,8 @@ impl<T: Pload + message::ClassifyTopic + Sync, E: Enc> NetworkBase<T, E> {
             if reliable_class.is_some() {
                 self.unrouted_reliable_deliveries
                     .push_back(UnroutedReliableDelivery {
+                        admission_peer_id: take_source(&message),
                         message,
-                        admission_peer_id,
                     });
             }
         }

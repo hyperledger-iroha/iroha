@@ -16,7 +16,7 @@ import subprocess
 import sys
 import tempfile
 
-from sumeragi_rust_source import _declaration, _source_code, read_body
+from sumeragi_rust_source import _declaration, _source_code, _token_pattern, read_body
 
 ROOT = Path(__file__).resolve().parents[2]
 OUTPUT = ROOT / "formal/lean/ParliamentUpgrade/G3RustProgram.lean"
@@ -28,6 +28,9 @@ ATTEMPT = "crates/iroha_core/src/governance/parliament_anonymous.rs"
 CERT = "crates/iroha_data_model/src/governance/anonymous_ballot/governance_certificate.rs"
 PURPOSE = "crates/iroha_data_model/src/governance/anonymous_ballot/purpose.rs"
 EFFECT = "crates/iroha_core/src/runtime/change_set/anonymous.rs"
+STATE = "crates/iroha_core/src/state.rs"
+STORAGE = "crates/mv/src/storage.rs"
+DEFERRED = "crates/mv/src/storage/deferred_transaction.rs"
 
 MODULES = {
     "crates/iroha_core/src/governance/mod.rs": ("pub mod parliament_anonymous;",),
@@ -36,9 +39,58 @@ MODULES = {
     PASS: ("mod sccp;",),
     "crates/iroha_core/src/runtime.rs": ("pub(crate) mod change_set;",),
     "crates/iroha_core/src/runtime/change_set.rs": ("pub(crate) mod anonymous;",),
-    "crates/iroha_core/src/state.rs": ("pub(crate) mod governance_start;",),
+    STATE: ("pub(crate) mod governance_start;", "pub(crate) mod parliament_anonymous_tables;", """use mv::{
+        Key as MvKey, Value as MvValue,
+        cell::{Block as CellBlock, Cell, Transaction as CellTransaction, View as CellView},
+        storage::{Block as StorageBlock, DeferredTransaction as WorldMap, Storage,
+            Transaction as StorageTransaction, View as StorageView,},
+    };"""),
+    "crates/mv/src/lib.rs": ("pub mod storage;",),
+    STORAGE: ("pub use block::{Block, Transaction};",
+              '#[path = "storage/deferred_transaction.rs"] mod deferred_transaction;',
+              "pub use deferred_transaction::{DeferredTransaction, ValueIter, ValueScratch, ValueTransaction};"),
+    DEFERRED: ("""use super::{
+        Block, Key, StorageReadOnly, StorageWriterState, TouchedEntry, Transaction, Value, View,
+        advance_unopened_checked,
+    };""",),
     "crates/iroha_data_model/src/governance/mod.rs": ("pub mod anonymous_ballot;",),
     "crates/iroha_data_model/src/governance/anonymous_ballot.rs": ("mod purpose;", "mod governance_certificate;"),
+}
+
+# A WorldMap entry can remain unopened or own a rollback journal. Check the
+# forwarding code down to the ordinary transaction primitive. A change to the
+# private apply_initialized helper cannot be detected at World::apply alone.
+DEFERRED_IMPL = "impl <'block, 'store, K: Key, V: Value> DeferredTransaction<'block, 'store, K, V>"
+DEFERRED_METHODS = {
+    "open_journal": """pub fn journal_mut(&mut self) -> &mut Transaction<'block, K, V> {
+        self.journal.get_or_insert_with(|| {
+            let parent = self.parent.take().expect("original deferred map parent");
+            Box::new(parent.transaction())
+        })
+    }""",
+    "insert_row": """pub fn insert(&mut self, key: K, value: V) -> Option<V> {
+        self.journal_mut().insert(key, value)
+    }""",
+    "drain_slot": """#[inline(always)] pub fn apply_in_place(&mut self) {
+        if let Some(parent) = self.parent.take() {
+            advance_unopened_checked(parent.failed, &mut parent.failed, &mut parent.applied_transactions,);
+        } else {
+            Self::apply_initialized(self.journal.take().expect("original deferred map parent"));
+        }
+    }""",
+    "commit_journal": """#[inline(never)]
+        #[expect(clippy::boxed_local,
+            reason = "move the journal out of its box here to keep it off the inlined World caller's stack"
+        )]
+        fn apply_initialized(journal: Box<Transaction<'_, K, V>>) {
+            journal.apply();
+        }""",
+}
+WORLD_MAP_ROWS = {
+    "parliament_anonymous_attempts": "GovernanceAttemptId, AnonymousParliamentAttemptStateV1",
+    "parliament_anonymous_runtime_enactments": "GovernanceAttemptId, RuntimeEnactmentReceiptV1",
+    "runtime_change_sets": """iroha_data_model::runtime::lifecycle::ChangeSetId,
+        iroha_data_model::runtime::lifecycle::ChangeSetRecordV1,""",
 }
 
 # For each node the surrounding signature and the entire executable body are consumed.
@@ -367,14 +419,19 @@ rule("pub_stmt", "transaction.publish_parliament_enactment(selected, receipt, re
 
 # Unprojected State fields are opaque. The three G3 table commits are selected from
 # the actual ordered list of independent field applications in WorldTransaction::apply.
+# All three projected tables drain their deferred journals in place. Keep
+# both the table and terminal method in the grammar for every field.
 # The final transfers recycle the emptied event vectors in block-local scratch.
 # Match their conditions and destinations exactly, after all table publications.
+for method, body in DEFERRED_METHODS.items():
+    # These implement the existing journal observation. No extra Lean step.
+    rule(method, body, "")
 rule("world", """#[allow(clippy::too_many_lines)] pub fn apply(mut self: Box<Self>) {
     if self.execution_deferral.borrow().is_refused() || !self.triggers.lifecycle_allows_apply() {return;}
     let Self {$($fields:tt)*} = self.as_ref();
     self.dataspace_catalog.apply();
     if !self.external_event_buf.is_empty() {self.external_event_sink.append(&mut self.external_event_buf);}
-    $(self.$field:ident.apply();)*
+    $(self.$field:ident.$method:ident();)*
     if self.external_event_buf.capacity() <= MAX_RETAINED_EVENT_CAPACITY {
         self.event_scratch.external = self.external_event_buf;
     }
@@ -385,12 +442,16 @@ rule("world", """#[allow(clippy::too_many_lines)] pub fn apply(mut self: Box<Sel
 }""",
     """def rustWorldApply (h : Host) (world tx : Rows) : Rows := Id.run do
   if !h.executionReady || !h.triggerReady then return world
-""", ("table_sequence", "$($field)*"), "  return world\n\n")
+""", ("table_sequence", "$($field $method)*"), "  return world\n\n")
 # Rust macro repetition emits the projected reads in exactly their original order.
-rule("field", "runtime_change_sets", "  let world := { world with record := tx.record }\n")
-rule("field", "parliament_anonymous_attempts", "  let world := { world with terminal := tx.terminal }\n")
-rule("field", "parliament_anonymous_runtime_enactments", "  let world := { world with receipt := tx.receipt }\n")
-rule("field", "$other:ident", "")
+rule("field", "runtime_change_sets apply_in_place", "  let world := { world with record := tx.record }\n")
+rule("field", "parliament_anonymous_attempts apply_in_place", "  let world := { world with terminal := tx.terminal }\n")
+rule("field", "parliament_anonymous_runtime_enactments apply_in_place", "  let world := { world with receipt := tx.receipt }\n")
+# A projected table must never fall through to the unrelated-field rules.
+for table in WORLD_MAP_ROWS:
+    rule("field", f"{table} $other:ident", ("compile_error", '"unexpected G3 map operation"'))
+rule("field", "$other:ident apply", "")
+rule("field", "$other:ident apply_in_place", "")
 # Proof edits publish to the block dedup cache. The AXT loop reads the child's
 # counter changes and advances existing entries in the block's next-counter map.
 # Match both field bindings and the full loop before erasing that separate effect
@@ -724,9 +785,22 @@ def source_items(root: Path) -> dict[str, str]:
     code = {path: _source_code(source) for path, source in texts.items()}
     for path, declarations in MODULES.items():
         for declaration in declarations:
-            _declaration(code[path], declaration, None, path)
-    return {name: read_body(texts[path], code[path], decl, owner, path)
-            for name, (path, owner, decl) in ITEMS.items()}
+            hit = _declaration(code[path], _source_code(declaration), None, path)
+            # The locator masks strings. Check the actual path attribute before
+            # reading a method from a file that might have been redirected.
+            if '"' in declaration and texts[path][hit.start():hit.end()].split() != declaration.split():
+                raise ValueError(f"{path}: wrong G3 module owner for {declaration}")
+    world = read_body(code[STATE], code[STATE], "pub struct WorldTransaction<'block, 'world>", None, STATE)
+    for name, types in WORLD_MAP_ROWS.items():
+        field = _token_pattern(f"pub(crate) {name}: WorldMap<'block, 'world, {types}>,")
+        if not re.search(r"[,{]\s*" + field, world) or len(re.findall(rf"\b{name}\s*:", world)) != 1:
+            raise ValueError(f"{STATE}: unexpected G3 WorldMap binding for {name}")
+    items = {name: read_body(texts[path], code[path], decl, owner, path)
+             for name, (path, owner, decl) in ITEMS.items()}
+    for name, body in DEFERRED_METHODS.items():
+        signature = _source_code(body.partition("{")[0])
+        items[name] = read_body(texts[DEFERRED], code[DEFERRED], signature, DEFERRED_IMPL, DEFERRED)
+    return items
 
 
 def lower(items: dict[str, str], root: Path = ROOT) -> str:
@@ -736,7 +810,7 @@ def lower(items: dict[str, str], root: Path = ROOT) -> str:
                  r"parliament_anonymous_runtime_enactments)\b", prepared):
         raise ValueError("unexpected control transfer or G3 table access before State publication")
     parts = ["#![recursion_limit=\"512\"]"]
-    parts.append("macro_rules! table_sequence { ($($field:ident)*) => { concat!($(field!($field)),*) }; }")
+    parts.append("macro_rules! table_sequence { ($($field:ident $method:ident)*) => { concat!($(field!($field $method)),*) }; }")
     for category, rules in RULES.items():
         parts.append(f"macro_rules! {category} {{")
         for pattern, pieces in rules:
@@ -744,7 +818,7 @@ def lower(items: dict[str, str], root: Path = ROOT) -> str:
             parts.append(f"({pattern}) => {{ concat!({', '.join(emitted)}) }};")
         parts.append("}")
     parts.append("fn main() {")
-    for name in ITEMS:
+    for name in (*ITEMS, *DEFERRED_METHODS):
         parts.append('print!("{}", ' + name + "!{" + items[name] + "});")
     parts.append("}")
     with tempfile.TemporaryDirectory(prefix="parliament-g3-") as directory:
@@ -777,7 +851,7 @@ def main() -> int:
     except (ValueError, OSError, subprocess.SubprocessError) as error:
         print(error, file=sys.stderr)
         return 1
-    print(f"Checked {len(ITEMS)} source-level G3 Rust functions.")
+    print(f"Checked {len(ITEMS)} G3 Rust functions and {len(DEFERRED_METHODS)} deferred map methods.")
     return 0
 
 
