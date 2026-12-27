@@ -11284,7 +11284,16 @@ fn runtime_checkpoint_and_retirement_domains_keep_exact_owners() {
                 r"iroha/game-reserved-transfer/v1",
                 r"iroha:runtime:native-game-capture:v1:source-intent-destination-reservation-export-import-ack-preexport-certified-cancel",
                 r"iroha:runtime:retirement:v1:published-history-code-needed-highwater-permanent-exclusion-effective-floor-empty-live-closure-retained-readers",
+                r"iroha:taira:runtime-migration-authorization:v1\0",
             ],
+        ),
+        (
+            DomainOwner::Root("taira_outbound_owner_binding"),
+            &[r"iroha:taira:outbound-owner:v1\0"],
+        ),
+        (
+            DomainOwner::Root("taira_multisig_reservation_inventory"),
+            &[r"iroha:taira:multisig-reservations:v1\0"],
         ),
         (
             DomainOwner::Root("runtime_checkpoint_transfer_inventory"),

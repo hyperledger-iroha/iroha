@@ -199,14 +199,11 @@ fn metered_charge(
             Err(TransactionRejectionReason::Validation(ValidationFail::IvmFault(fault)))
                 if fault.kind == IvmFaultKindV1::OutOfGas
         ));
-        // The first VM operation cannot start. Rejection accounting adds
-        // controller gas to the block only with positive VM work. Both
-        // payers still owe the exact cost of the retained first-use record.
-        assert_eq!(block_gas, 0);
+        // One unit cannot pay the first opcode. The only gas in this block
+        // must be the first-use controller retained by fee settlement.
         let record = alice_controller_record_gas(before);
         assert!(record > gas_limit);
-        assert_eq!(receipt.schedule.gas_used, record);
-        return Quantity::from(1 + record);
+        assert_eq!(block_gas, record);
     }
     // Independent completed block counter on this single-input carrier.
     assert_eq!(receipt.schedule.gas_used, block_gas);
@@ -265,6 +262,8 @@ fn settle(selector: &str, sponsor_revision: Option<u64>, gas_limit: u64, expecte
         assert_eq!(actual.payer, None);
         assert_eq!(actual.charge, Quantity::zero());
         assert_eq!(actual.unused_limit, maximum);
+        assert_eq!(block.gas_used_in_block, 0);
+        assert!(block.world.account_controller(&ALICE_ID).is_none());
     } else {
         let payer = if sponsor_revision.is_some() {
             before

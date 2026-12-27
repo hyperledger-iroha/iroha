@@ -1666,9 +1666,12 @@ def test_native_library_roots_and_release_bundle_boundary_are_derived() -> None:
         "sorafs_governance_dag",
         "iroha",
         "kagami",
+        "koto",
         "attachment_sanitizer",
         "sorafs_external_software_signer",
     }
+    compiler = next(target for target in bundle_targets if target.binary == "koto")
+    assert compiler.package == "kotodama_toolchain" and not compiler.features
     signer = next(
         target
         for target in bundle_targets
@@ -1742,10 +1745,12 @@ validate_release_source
     bundle_snapshot_contract = """printf '%s\\n' '--prebuilt-bin-dir is required for deterministic release bundles'
 binary_root=""
 binary_root="$stage_parent/prebuilt-bin"
+--binary "$compiler_bin=kotodama_toolchain"
 stage_release_file "$binary_root/daemon" out 0755
 stage_release_file "$binary_root/dag" out 0755
 stage_release_file "$binary_root/cli" out 0755
 stage_release_file "$binary_root/utility" out 0755
+stage_release_file "$binary_root/$compiler_bin" "bin/$compiler_bin" 0755 1
 stage_release_file "$binary_root/sanitizer" out 0755
 stage_release_file "$binary_root/signer" out 0755
 stage_release_file "$binary_root/signer" broker 0755
@@ -1901,6 +1906,13 @@ image_command = [
 
     bundle_path = tmp_path / checker.RELEASE_BUNDLE_SCRIPT
     bundle_source = bundle_path.read_text(encoding="utf-8")
+    for original, replacement in (
+        ("$compiler_bin=kotodama_toolchain", "$compiler_bin=iroha_cli"),
+        ("$binary_root/$compiler_bin", "$binary_root/$utility_bin"),
+    ):
+        bundle_path.write_text(bundle_source.replace(original, replacement), encoding="utf-8")
+        with pytest.raises(RuntimeError, match="private prebuilt snapshot consumption"):
+            checker.canonical_release_bundle_policy(tmp_path)
     bundle_path.write_text(
         bundle_source.replace(
             'binary_root="$stage_parent/prebuilt-bin"',
@@ -2201,6 +2213,7 @@ def test_positive_shipping_feature_policy_rejects_dev_and_test_roots() -> None:
     allowed = (
         checker.ShippingProfile("irohad", ("daemon",)),
         checker.ShippingProfile("iroha_cli", ("cli",)),
+        checker.ShippingProfile("kotodama_toolchain"),
         checker.ShippingProfile(
             "connect_norito_bridge", ("privacy-production-enabled",)
         ),
@@ -2212,6 +2225,7 @@ def test_positive_shipping_feature_policy_rejects_dev_and_test_roots() -> None:
         checker.ShippingProfile("irohad", ("test-network-private-settlement-route-control",)),
         checker.ShippingProfile("irohad", ("test-network-parliament-signers",)),
         checker.ShippingProfile("iroha_cli", ("cli_integration_harness",)),
+        checker.ShippingProfile("kotodama_toolchain", ("dev-tools",)),
         checker.ShippingProfile("new_release_package"),
     )
     for profile in rejected_profiles:

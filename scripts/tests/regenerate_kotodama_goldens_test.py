@@ -7,6 +7,7 @@ import contextlib
 import hashlib
 import importlib.util
 import io
+import json
 import re
 import sys
 import tempfile
@@ -27,6 +28,64 @@ if SPEC is None or SPEC.loader is None:  # pragma: no cover - import machinery g
 MODULE = importlib.util.module_from_spec(SPEC)
 sys.modules[SPEC.name] = MODULE
 SPEC.loader.exec_module(MODULE)
+
+
+class ReviewFixtureTests(unittest.TestCase):
+    def test_review_fixtures_require_fresh_imports_and_specific_failure_reasons(self):
+        root = SCRIPT.parent.parent
+        review = sorted(p.relative_to(root) for p in (root / MODULE.REVIEW_ROOT).glob("*.ko"))
+        numeric = {"kind": "Numeric", "value": {"kind": "MantissaOverflow"}}
+        test = {"name": "next_price", "passed": False, "failure": {"fault": {"kind": numeric}}}
+        report = {"tests": [test], "failed": 1, "passed": 0}
+        calls = []
+        bad = {}
+
+        def invoke(command, cwd, **kwargs):
+            name = str(command[-1])
+            self.assertNotEqual(cwd, root)
+            calls.append(command)
+            if name in bad:
+                return bad[name]
+            if name in MODULE.REVIEW_DIAGNOSTICS:
+                diagnostic = MODULE.REVIEW_DIAGNOSTICS[name]
+                return mock.Mock(returncode=8, stderr=f"error[{diagnostic}] semantic: retained state")
+            if name == "step.test.ko":
+                return mock.Mock(returncode=11, stdout=json.dumps(report))
+            return mock.Mock(returncode=0, stdout="")
+
+        with tempfile.TemporaryDirectory() as temp, mock.patch.object(
+            MODULE.subprocess, "run", side_effect=invoke
+        ):
+            def check(paths):
+                MODULE.validate_review_sources(Path("koto"), root, paths, Path(temp))
+
+            check(review)
+            self.assertEqual([cmd[2:] for cmd in calls[:2]], [
+                ["--out", "prior.to", "old_rule.ko"], ["--out", "pool.to", "pool.ko"],
+            ])
+            self.assertEqual({cmd[-1] for cmd in calls[2:]}, {p.name for p in review})
+            self.assertEqual(list(Path(temp).iterdir()), [])
+            with mock.patch.object(MODULE, "run"), self.assertRaisesRegex(
+                MODULE.GoldenError, "missing CLI regression inputs"
+            ):
+                MODULE.validate_sources(Path("koto"), root, [MODULE.TEST_SOURCE], Path(temp))
+            for path in review:
+                with self.subTest(missing=path.name), self.assertRaises(MODULE.GoldenError):
+                    check([p for p in review if p != path])
+            for name, result in [
+                ("guard.ko", mock.Mock(returncode=0)),
+                ("guard.ko", mock.Mock(returncode=8, stderr="error[E_UNRELATED]")),
+                ("new_rule.test.ko", mock.Mock(returncode=8, stderr="error[E_VERIFY_REFUTED] other")),
+                ("step.test.ko", mock.Mock(returncode=0)),
+                ("step.test.ko", mock.Mock(returncode=11, stdout="{}")),
+                ("step.test.ko", mock.Mock(returncode=11, stdout=json.dumps({**report, "failed": True}))),
+                ("step.test.ko", mock.Mock(returncode=11, stdout=json.dumps(report).replace(
+                    "MantissaOverflow", "DivisionByZero"))),
+            ]:
+                bad.clear()
+                bad[name] = result
+                with self.subTest(name=name), self.assertRaises(MODULE.GoldenError):
+                    check(review)
 
 
 class RegistryOwnershipTests(unittest.TestCase):

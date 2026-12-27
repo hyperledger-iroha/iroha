@@ -287,8 +287,10 @@ internal object SignedAttachmentPayloadAssertions {
         for (wireId in listOf(
             "nexus::CreateFeeSponsorProgram",
             "soracloud::DeploySoracloudService",
+            "soracloud::SetSoracloudRuntimeState",
             "consensus::RegisterConsensusKey",
             "identity::ClaimIdentifier",
+            "iroha.governance.citizen_referendum.create.v1",
             "iroha.governance.parliament.anonymous.runtime_upgrade.create.v1",
             "iroha.runtime.child_admin.attest.v1",
             "iroha.runtime.child_admin.authorize.v1",

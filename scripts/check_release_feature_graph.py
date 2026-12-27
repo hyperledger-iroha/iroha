@@ -136,7 +136,7 @@ AUTOLOADED_BUILD_CONTROL_PATHSPECS = (
     ":(top,icase)csharp/NuGet.Config",
 )
 TRUSTED_RELEASE_SURFACE_SHA256 = (
-    "7184d91c42e72f0900e4ad38dc3aa99eb5b9ac17ed37228c240d622eb1f17ae7"
+    "f8ff0ab4f931196c3dcdf825ba7fcbac78a4a1889962fc6a36999c5884406937"
 )
 HOSTILE_CARGO_ENVIRONMENT = frozenset(
     {
@@ -228,6 +228,7 @@ SHIPPING_ROOT_FEATURE_ALLOWLIST = {
     # This permits their normal graph; physical-test gates and toolkit-coupled
     # aggregate helper features remain outside the shipping root policy.
     "ivm": frozenset({"cuda", "default", "metal"}),
+    "kotodama_toolchain": frozenset(),
     "sorafs_car": frozenset({"cli", "default", "manifest"}),
     "sorafs_node": frozenset(),
     "sorafs_orchestrator": frozenset(
@@ -2900,10 +2901,11 @@ def canonical_release_bundle_policy(repo: Path) -> str:
     if (
         bundle_binary_root_assignments
         != ('""', '"$stage_parent/prebuilt-bin"')
+        or bundle_source.count('stage_release_file "$binary_root/') != 8
+        or bundle_source.count('--binary "$compiler_bin=kotodama_toolchain"') != 1
         or bundle_source.count(
-        'stage_release_file "$binary_root/'
-        )
-        != 7
+            'stage_release_file "$binary_root/$compiler_bin" "bin/$compiler_bin" 0755 1'
+        ) != 1
         or bundle_source.count(
             "--prebuilt-bin-dir is required for deterministic release bundles"
         )
@@ -3041,7 +3043,7 @@ def release_bundle_targets(
     output_binaries = tuple(
         dict.fromkeys(
             re.findall(
-                r'(?m)^(?:daemon|governance_dag|cli|utility|sanitizer|signer)_bin="([^"]+)"$',
+                r'(?m)^(?:daemon|governance_dag|cli|utility|compiler|sanitizer|signer)_bin="([^"]+)"$',
                 source,
             )
         )

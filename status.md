@@ -542,8 +542,9 @@ signatures. These changes apply only to empty State. Neither the inventory
 nor the [account ID cutover](specs/account_id_commitment.md) authorizes a
 migration. Roots with installed definitions require [governed additions](specs/runtime_upgrades.md#release-additions).
 
-Core’s release identity test expects `acd9edb4…` with keyed AXT spend
-anchor roots and the first-release IVM ABI V1 hash `53704f53…`.
+Core’s release, snapshot and trigger checks pin the compiled wire identity
+`acd9edb4…` including the keyed AXT spend anchor roots and first-release
+IVM ABI V1 hash `53704f53…`.
 [Coordinated decoder rollout](specs/ironwood_runtime_transition.md#mandatory-decoder-rollout-gate)
 still requires qualification of the changed signature schemas, availability
 frame bound and certified result bounds. The recorded rollout pin is `89515a0c…`.

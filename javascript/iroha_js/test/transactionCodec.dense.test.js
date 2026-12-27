@@ -120,6 +120,19 @@ test("existing transfer builder and external signer reproduce dense fixture with
   assert.deepEqual(finalizeBrowserSignedTransaction(currentSignable, currentSignature, publicKey).signedTransaction, Buffer.concat([Buffer.of(1), currentSigned]));
 });
 
+test("transfer builders reject the fixture recipient under a different network prefix", () => {
+  const input = transferInput();
+  const recipient = AccountIdBytes.fromI105ForDiscriminant(input.destinationAccountId, input.networkPrefix);
+  const destinationAccountId = recipient.toI105(input.networkPrefix + 1);
+  for (const layout of ["current", "dense"]) {
+    assert.throws(() => buildBrowserTransferPayload({ ...input, destinationAccountId }, { layout }), {
+      name: "BrowserTransactionCodecError",
+      code: "invalid_account",
+      message: /destinationAccountId/,
+    });
+  }
+});
+
 test("single-key witnesses bind both layouts to the payload authority", () => {
   // AuthorityWitness::Single has a framed Algorithm and raw Vec<u8> key.
   // The compact prefix is pinned by account/witness/codec_tests.rs.

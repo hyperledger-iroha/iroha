@@ -8453,11 +8453,57 @@ mod tests {
         let _runtime = RUNTIME.enter();
         iroha_logger::test_logger()
     }
-    /// Collects one manifest's fetch events while the fetch runs, up to its success event. The
-    /// telemetry channel keeps 32 events for the whole process, so reading after the fetch can
-    /// miss them.
+    /// Parallel tests can fetch the same manifest. Select the start event by region, then
+    /// follow its job ID so a different fetch cannot complete this test's collection.
+    fn matches_fetch_job(
+        selected: &mut Option<String>,
+        region: &str,
+        target: &str,
+        fields: &Map,
+    ) -> bool {
+        let Some(job) = fields.get("job_id").and_then(Value::as_str) else {
+            return false;
+        };
+        if let Some(expected) = selected.as_deref() {
+            return job == expected;
+        }
+        if target != "sorafs.fetch.lifecycle"
+            || fields.get("status").and_then(Value::as_str) != Some("started")
+            || fields.get("region").and_then(Value::as_str) != Some(region)
+        {
+            return false;
+        }
+        *selected = Some(job.to_owned());
+        true
+    }
+
+    #[test]
+    fn concurrent_fetches_of_one_manifest_have_independent_completion_events() {
+        let mut selected = None;
+        let mut accept = |job: &str, region: &str, status: &str| {
+            let mut fields = Map::new();
+            fields.insert("job_id".to_owned(), Value::from(job));
+            fields.insert("region".to_owned(), Value::from(region));
+            fields.insert("status".to_owned(), Value::from(status));
+            matches_fetch_job(
+                &mut selected,
+                "stall-test",
+                "sorafs.fetch.lifecycle",
+                &fields,
+            )
+        };
+        assert!(!accept("other", "unspecified", "started"));
+        assert!(!accept("other", "stall-test", "success"));
+        assert!(accept("slow", "stall-test", "started"));
+        assert!(!accept("other", "unspecified", "success"));
+        assert!(!accept("other", "stall-test", "success"));
+        assert!(accept("slow", "stall-test", "success"));
+    }
+
+    /// Read during the fetch because the process-wide telemetry channel keeps only 32 events.
     async fn collect_fetch_events(
         manifest: String,
+        region: &'static str,
     ) -> tokio::task::JoinHandle<Vec<(&'static str, Map)>> {
         let mut receiver = tokio::time::timeout(
             Duration::from_secs(30),
@@ -8468,6 +8514,7 @@ mod tests {
         .expect("telemetry channel is available");
         tokio::spawn(async move {
             let mut events = Vec::new();
+            let mut selected = None;
             loop {
                 let TelemetryEvent { target, fields } = match receiver.recv().await {
                     Ok(event) => event,
@@ -8479,6 +8526,7 @@ mod tests {
                 };
                 if !target.starts_with("sorafs.fetch")
                     || fields.get("manifest").and_then(Value::as_str) != Some(manifest.as_str())
+                    || !matches_fetch_job(&mut selected, region, target, &fields)
                 {
                     continue;
                 }
@@ -8495,7 +8543,7 @@ mod tests {
     async fn fetch_emits_telemetry_events() {
         let payload = vec![0x33; 2048];
         let plan = CarBuildPlan::single_file(&payload).expect("plan");
-        let events = collect_fetch_events(manifest_id_hex(&plan)).await;
+        let events = collect_fetch_events(manifest_id_hex(&plan), "telemetry-test").await;
         let adverts = vec![provider_metadata("primary")];
         let telemetry = TelemetrySnapshot::default();
         let config = OrchestratorConfig::default().with_telemetry_region("telemetry-test");
@@ -8664,7 +8712,7 @@ mod tests {
             .sorafs_orchestrator_stalls_total
             .with_label_values(&[manifest_label.as_str(), "slow"])
             .get();
-        let events = collect_fetch_events(manifest_label.clone()).await;
+        let events = collect_fetch_events(manifest_label.clone(), "stall-test").await;
         let payload_arc = Arc::new(payload);
         let fetcher = {
             let payload = Arc::clone(&payload_arc);

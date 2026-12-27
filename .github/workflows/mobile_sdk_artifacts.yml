@@ -604,6 +604,7 @@ jobs:
             :client-android:publishReleasePublicationToMavenLocal \
             :kagemusha-wallet-android:publishReleasePublicationToMavenLocal \
             :core-jvm:publishReleasePublicationToMobileSdkRepository \
+            :core-jvm:verifyKotodamaJar \
             :client-android:publishReleasePublicationToMobileSdkRepository \
             :kagemusha-wallet-android:publishReleasePublicationToMobileSdkRepository
       - name: Collect canonical Kotlin runtime SBOMs

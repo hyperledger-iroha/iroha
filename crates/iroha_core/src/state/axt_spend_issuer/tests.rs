@@ -125,6 +125,12 @@ pub(in crate::state) fn fixture() -> Fixture {
     )
     .build(&issuer_account);
     let (mut world, manifest_root) = issuer_world(&issuer, vec![definition]);
+    // The standalone fixture has no signed genesis to supply the root scope.
+    world
+        .set_parameter_for_testing(crate::sumeragi::lanes::routing::test_support::metadata(
+            iroha_data_model::block::consensus::SumeragiRootScope::Global,
+        ))
+        .expect("commit the issuer's global artifact scope");
     world
         .axt_asset_incarnations
         .insert(asset.clone(), incarnation);
