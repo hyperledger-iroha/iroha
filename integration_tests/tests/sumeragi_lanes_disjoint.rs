@@ -178,10 +178,13 @@ fn ready_frontiers(network: &Network, peers: &[&NetworkPeer]) -> Result<[u64; 2]
                 .iter()
                 .find(|status| status.record.lane == lane)
                 .ok_or_else(|| eyre!("missing lane {lane}"))?;
-            let instance = status
-                .instance
-                .as_ref()
-                .ok_or_else(|| eyre!("lane is not running"))?;
+            let instance = status.instance.as_ref().ok_or_else(|| {
+                eyre!(
+                    "peer {} is not running lane {lane} active from global height {}",
+                    peer.id(),
+                    status.record.active_from
+                )
+            })?;
             ensure!(instance.halted.is_none(), "lane {lane} halted");
             let expected = network.committee_validators()
                 [ordinal * MEMBERS..(ordinal + 1) * MEMBERS]
@@ -493,6 +496,7 @@ fn disjoint_lane_committees_keep_progress_when_one_stops_and_all_restart() -> Re
                 && network.committee_validators().len() == 2 * MEMBERS,
             "global quorum must remain exactly four"
         );
+        wait_for_applied(&network, 1, Instant::now() + network.sync_timeout())?;
         register_account_everywhere(&network)?;
         register_account_everywhere(&network)?;
         wait_frontiers(&network, [0, 0])?;
@@ -592,7 +596,7 @@ fn disjoint_lane_committees_keep_progress_when_one_stops_and_all_restart() -> Re
         for peer in network.all_peers() {
             rt.block_on(restart_peer(&network, peer))?;
         }
-        wait_for_committed(&network, height, Duration::from_secs(120))?;
+        wait_for_applied(&network, height, Instant::now() + Duration::from_secs(120))?;
         ensure!(
             wait_frontiers(&network, recovered)? == recovered,
             "restart changed a certified lane frontier"
@@ -669,7 +673,8 @@ fn disjoint_original_genesis_funds_both_authorities_under_exact_paid_policy() {
         fees,
         iroha_config::parameters::defaults::nexus::fees::genesis_policy()
     );
-    assert!(!fees.per_instruction_fee.is_zero());
+    assert!(fees.per_instruction_fee.is_zero());
+    assert!(!fees.per_byte_fee.is_zero());
     assert!(!fees.per_gas_unit_fee.is_zero());
     let mut definitions = Vec::new();
     let mut balances = Vec::new();
