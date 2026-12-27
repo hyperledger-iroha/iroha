@@ -357,6 +357,12 @@ fn assert_selection(world: &impl WorldReadOnly, expected: Option<&str>) {
             additions::MULTISIG_REGISTRATION,
             multisig_registration::selected(selection),
         ),
+        (
+            additions::ACCOUNT_SIGNING_KEYS,
+            selection.active.iter().any(|id| {
+                catalog.native_module(id) == Some(additions::ACCOUNT_SIGNING_KEYS.module)
+            }),
+        ),
     ] {
         assert_eq!(
             selected,
@@ -484,6 +490,11 @@ fn check_governed_activation(module: &str) {
 #[test]
 fn universal_g3_multisig_schedule_needs_all_four_validators_after_restore() {
     on_snapshot_stack(|| check_governed_activation(additions::MULTISIG_REGISTRATION.module));
+}
+
+#[test]
+fn universal_g3_signing_keys_need_all_four_validators_after_restore() {
+    on_snapshot_stack(|| check_governed_activation(additions::ACCOUNT_SIGNING_KEYS.module));
 }
 
 #[test]

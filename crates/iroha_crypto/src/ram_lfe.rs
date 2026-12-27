@@ -1,28 +1,16 @@
-//! Reusable hidden-function commitment and evaluation plumbing.
+//! Hidden-function commitments, encrypted evaluation and local opening.
 //!
-//! Naming in this module is split deliberately:
-//! - `ram_lfe` covers the outer hidden-function abstraction: commitments,
-//!   public policy metadata, evaluation requests, outputs, and receipt-facing
-//!   verification metadata.
-//! - `BFV` names the Brakerski/Fan-Vercauteren homomorphic encryption backend
-//!   used by some evaluators to process encrypted input.
-//! - `ram_fhe`-prefixed profile/program names remain on the BFV side because
-//!   they describe the encrypted execution machine, not the outer LFE layer.
+//! The V1 contract defines three program classes and exact plaintext semantics
+//! (`class`), the function identity and query limit, policy and commitments
+//! (`canonical`), the reference interpreter (`reference`) and its normalizing
+//! lowering (`normal_form`). The BGV affine path binds evaluation to the
+//! registered keys and opens all 64 encrypted slots locally. The nonlinear
+//! compiler and evaluator share the packed arithmetic backend.
 //!
-//! The current evaluators are:
-//! - the historical committed `HKDF-SHA3-512` PRF backend,
-//! - a BFV-backed secret affine evaluator that consumes BFV-encrypted input,
-//! - and a BFV-backed secret programmed evaluator with an instruction-driven
-//!   RAM-style encrypted state machine.
-//!
-//! The canonical V1 contract lives beside them: the three program classes and
-//! exact plaintext semantics (`class`), the function identity with its query
-//! limit, the policy and the commitment owners (`canonical`), the cleartext
-//! reference interpreter (`reference`), the cleartext oracle of the normalizing
-//! lowering (`normal_form`) and the heap owner of their fixed-size secrets
-//! (`clearing`). `specs/ram_lfe_execution_proof.md` is its specification.
-//! The backends above keep their own superseded policy and receipt bindings
-//! until the tasks named at each `TODO` retire them.
+//! The owner PRF evaluates plaintext using HKDF-SHA3-512. The Taira BFV
+//! affine and programmed evaluators operate on synthetic inputs. Their signed
+//! receipts cannot establish V1 encrypted execution or decryption.
+//! See `specs/ram_lfe_execution_proof.md` for the proof requirements.
 use crate::{
     BFV_EXACT_EVALUATOR_MAX_MULTIPLICATIVE_DEPTH_U8, BfvAffineCircuit, BfvCiphertext, BfvError,
     BfvEvaluationKeyBundle, BfvIdentifierCiphertext, BfvIdentifierPublicParameters, BfvParameters,
@@ -72,7 +60,8 @@ mod trace;
 pub use bgv_affine::{
     RamLfeBgvAffineErrorV1, RamLfeBgvAffineEvaluationV1, RamLfeBgvAffineEvaluatorV1,
     RamLfeBgvAffineFunctionErrorV1, RamLfeBgvAffineFunctionV1, RamLfeBgvAffineInputV1,
-    RamLfeBgvAffinePlanV1, RamLfeBgvAffineProgramV1,
+    RamLfeBgvAffineOpeningKeyV1, RamLfeBgvAffineOpeningWitnessV1, RamLfeBgvAffinePlanV1,
+    RamLfeBgvAffineProgramV1, RamLfeBgvAffineProverV1, RamLfeBgvAffineResultV1,
 };
 pub use bgv_input::{RamLfeBgvInputErrorV1, RamLfeBgvPackedInputV1};
 pub use bgv_nonlinear::{
@@ -89,13 +78,13 @@ pub use bgv_nonlinear_refresh::{
 };
 pub use canonical::{
     RAM_LFE_V1_OUTPUT_LEAKAGE_BITS, RAM_LFE_V1_PRIVATE_CONTEXTS, RAM_LFE_V1_PUBLIC_DOMAINS,
-    RamLfeAssociatedDataHashV1, RamLfeEncryptionKeyCommitmentV1, RamLfeEvaluationKeyCommitmentV1,
-    RamLfeExecutionContextIdV1, RamLfeFunctionCommitmentV1, RamLfeFunctionIdV1,
-    RamLfeFunctionIdentityV1, RamLfeInitializedMemoryCommitmentV1, RamLfeInitializerCommitmentV1,
-    RamLfeInputCiphertextCommitmentV1, RamLfeOpeningKeyCommitmentV1, RamLfeOutputBlindingV1,
-    RamLfeOutputCiphertextCommitmentV1, RamLfeOutputCommitmentV1, RamLfePolicyCommitmentV1,
-    RamLfePolicyV1, RamLfePrfKeyCommitmentV1, RamLfeProfileIdV1, RamLfeProgramKeyV1,
-    RamLfeQueryLimitV1, RamLfeRelationIdV1,
+    RamLfeAffineFrameV1, RamLfeAssociatedDataHashV1, RamLfeEncryptionKeyCommitmentV1,
+    RamLfeEvaluationKeyCommitmentV1, RamLfeExecutionContextIdV1, RamLfeFunctionCommitmentV1,
+    RamLfeFunctionIdV1, RamLfeFunctionIdentityV1, RamLfeInitializedMemoryCommitmentV1,
+    RamLfeInitializerCommitmentV1, RamLfeInputCiphertextCommitmentV1, RamLfeOpeningKeyCommitmentV1,
+    RamLfeOutputBlindingV1, RamLfeOutputCiphertextCommitmentV1, RamLfeOutputCommitmentV1,
+    RamLfePolicyCommitmentV1, RamLfePolicyV1, RamLfePrfKeyCommitmentV1, RamLfeProfileIdV1,
+    RamLfeProgramKeyV1, RamLfeQueryLimitV1, RamLfeRelationIdV1,
 };
 pub use class::{
     RAM_LFE_V1_BOUNDED_MAX_RANK, RAM_LFE_V1_INPUT_SLOTS, RAM_LFE_V1_MAX_INPUT_BYTES,
@@ -586,7 +575,7 @@ pub struct ClientRequest {
 )]
 #[norito_schema(name = "iroha_crypto::ram_lfe::EvalResponse")]
 pub struct EvalResponse {
-    /// Backend output bytes; diagnostic programmed evaluation produces ciphertext.
+    /// The opaque PRF digest for HKDF or the encrypted output frame for diagnostic BFV.
     pub output: Vec<u8>,
     /// Opaque identifier derived by the hidden policy.
     pub opaque_id: Hash,
@@ -839,19 +828,6 @@ mod phone_retail_nullifier_tests {
         }
     }
 }
-/// Runtime evaluator interface for hidden-function services.
-pub trait Evaluator: Send + Sync {
-    /// Evaluate a request against the supplied policy commitment.
-    ///
-    /// # Errors
-    /// Returns [`RamLfeError`] when the request, commitment, or backend
-    /// evaluation fails validation.
-    fn evaluate(
-        &self,
-        commitment: &PolicyCommitment,
-        request: &ClientRequest,
-    ) -> Result<EvalResponse, RamLfeError>;
-}
 /// Construct the commitment record for the built-in HKDF-SHA3-512 backend.
 ///
 /// # Errors
@@ -902,11 +878,6 @@ pub fn default_bfv_programmed_hidden_program() -> HiddenRamFheProgram {
 #[must_use]
 pub fn ram_lfe_output_hash(output: &[u8]) -> Hash {
     Hash::new_from_chunks(&[RAM_FHE_OUTPUT_HASH_DOMAIN, output])
-}
-/// Derive the identifier-facing opaque id and receipt hash from engine output bytes.
-#[must_use]
-pub fn identifier_hashes_from_program_output(program_id: &[u8], output: &[u8]) -> (Hash, Hash) {
-    identifier_hashes_from_output_hash(program_id, &ram_lfe_output_hash(output))
 }
 /// Derive the identifier-facing opaque id and receipt hash from a precomputed output hash.
 #[must_use]
@@ -1104,6 +1075,8 @@ fn build_policy_commitment(
     })
 }
 /// Evaluate a request using the commitment-bound HKDF-SHA3-512 backend.
+/// The output bytes are the opaque identifier digest. The response contains
+/// no copy of the normalized input.
 ///
 /// # Errors
 /// Rejects both diagnostic BFV backends before inspecting private inputs.
@@ -1132,23 +1105,6 @@ fn evaluate_diagnostic_commitment(
         request,
         Some(&default_bfv_programmed_hidden_program()),
     )
-}
-/// Evaluate a request using an explicit hidden program for programmed policies.
-///
-/// For non-programmed backends, `program` is ignored.
-///
-/// # Errors
-/// Rejects both diagnostic BFV backends before inspecting private inputs.
-/// Returns [`RamLfeError`] when the secret, commitment, request, or backend
-/// transcript fails validation.
-pub fn evaluate_commitment_with_hidden_program(
-    secret: &[u8],
-    commitment: &PolicyCommitment,
-    request: &ClientRequest,
-    program: Option<&HiddenRamFheProgram>,
-) -> Result<EvalResponse, RamLfeError> {
-    commitment.backend.require_production_support()?;
-    evaluate_diagnostic_commitment_with_hidden_program(secret, commitment, request, program)
 }
 
 fn evaluate_diagnostic_commitment_with_hidden_program(
@@ -1217,7 +1173,7 @@ fn evaluate_hkdf_prf(
         opaque_id.as_ref(),
     ]);
     Ok(EvalResponse {
-        output: request.normalized_input.clone(),
+        output: opaque_id.as_ref().to_vec(),
         opaque_id,
         receipt_hash,
         backend: commitment.backend,
@@ -1339,24 +1295,8 @@ fn evaluate_bfv_programmed(
     evaluate_bfv_programmed_inner(secret, commitment, request, program, None)
 }
 
-/// Evaluate a programmed policy and return clearing private execution snapshots.
-///
-/// This runs the same interpreter as ordinary evaluation. The trace is sensitive
-/// witness material, not an execution proof or a receipt authorization.
-///
-/// # Errors
-/// Rejects the current diagnostic BFV profile before private work. No production
-/// programmed trace is available until the encryption profile is replaced.
-pub fn evaluate_programmed_with_trace(
-    secret: &[u8],
-    commitment: &PolicyCommitment,
-    request: &ClientRequest,
-    program: &HiddenRamFheProgram,
-) -> Result<(EvalResponse, RamLfeProgramExecutionTrace), RamLfeError> {
-    commitment.backend.require_production_support()?;
-    evaluate_diagnostic_programmed_with_trace(secret, commitment, request, program)
-}
-
+// Diagnostic tests compare private snapshots with the interpreter's ciphertext outputs.
+#[cfg(test)]
 fn evaluate_diagnostic_programmed_with_trace(
     secret: &[u8],
     commitment: &PolicyCommitment,

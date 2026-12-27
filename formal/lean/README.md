@@ -190,7 +190,15 @@ Block start also stops, without lapsing the row, when the successor does not fit
 
 The positive fixture exercises a successful schedule and activation. Its controls cover allocation refusal, missing validator support and separate lapses for failed SCCP verifier or accounting checks. Verifier retention applies to every successor. Only a release that supports the successor can assess its SCCP accounting through the local catalog. `sccp_missing_release_stops` demonstrates the final block refusal when the staged selection remains unsupported.
 
-The translation pins the SoraCloud, private sponsorship, private settlement and SoraFS guards and the activated branch’s replication-index write. The projected store covers selection and definitions. Native guard results are observations, and the proof makes no claim about replication-index contents. A separate replay compiles the production G3 publisher against instrumented callbacks. It checks the call order and original refusal cause, and compares the resulting World and receipts with Lean for all 64 callback combinations.
+The translation pins the SoraCloud, private sponsorship, private settlement and SoraFS guards and the activated branch’s replication-index write. The projected store covers selection and definitions. Native guard results are observations, and the proof makes no claim about replication-index contents.
+
+The G3 source check follows the change-set, attempt and receipt fields through their typed
+`WorldMap` bindings. It matches the deferred map's journal creation, insertion and in-place
+publication through the call to the ordinary transaction's `apply`. Journal isolation,
+rollback on drop, ordinary transaction semantics and the unopened-slot counter remain
+assumptions on normal returns. A separate replay compiles the production G3 publisher against
+instrumented callbacks. It checks the call order and original refusal cause, and compares
+the resulting World and receipts with Lean for all 64 callback combinations.
 
 `WorklistIdentity.sort_projects` proves that sorting the original fixed-width byte IDs at equal heights gives the same order as sorting their big-endian numeric projections, including IDs with leading zeros. The worklist replay compiles the production filter, projection and tuple sort. It compares every ordered pair of height and change-set ID with Lean for 36 input tables, including equal heights, terminal rows and the maximum `u64` height.
 
@@ -1461,6 +1469,7 @@ Run from the repository root with the pinned toolchain.
 python3 -B scripts/formal/fastpq_amx_contract.py --check
 python3 -B scripts/formal/fastpq_public_replay.py
 python3 -B scripts/formal/fastpq_degree_replay.py
+python3 -B scripts/formal/fastpq_concrete_air_replay.py
 python3 -B scripts/formal/fastpq_challenge_replay.py
 python3 -B scripts/formal/fastpq_decoder_refinement.py --check
 python3 -B scripts/formal/fastpq_schedule_refinement.py --check
@@ -1476,6 +1485,7 @@ export FASTPQ_TEST_MIR="$(mktemp -d)"
 python3 -B scripts/formal/fastpq_verifier_mir.py --emit "$FASTPQ_TEST_MIR"
 python3 -B scripts/formal/fastpq_verifier_mir.py --check --mir "$FASTPQ_TEST_MIR"
 python3 -B scripts/formal/fastpq_norito_replay.py
+python3 -B scripts/formal/fastpq_statement_replay.py
 python3 -B scripts/formal/fastpq_sampling_replay.py
 python3 -B scripts/formal/fastpq_composition_replay.py
 python3 -B scripts/formal/fastpq_transform_replay.py
@@ -1484,7 +1494,9 @@ python3 -B scripts/formal/amx_decision_replay.py
 python3 -B scripts/formal/amx_relay_replay.py
 pytest -q pytests/scripts/fastpq_amx_contract_test.py pytests/scripts/fastpq_*_refinement_test.py \
   pytests/scripts/fastpq_sampling_replay_test.py pytests/scripts/fastpq_composition_replay_test.py \
-  pytests/scripts/fastpq_norito_replay_test.py pytests/scripts/fastpq_verifier_mir_test.py pytests/scripts/fastpq_export_test.py
+  pytests/scripts/fastpq_norito_replay_test.py pytests/scripts/fastpq_statement_replay_test.py \
+  pytests/scripts/fastpq_concrete_air_replay_test.py pytests/scripts/fastpq_mir_extract_test.py \
+  pytests/scripts/fastpq_verifier_mir_test.py pytests/scripts/fastpq_export_test.py
 ```
 
 The MIR commands use the pinned compiler, Cargo’s development profile
@@ -1492,9 +1504,32 @@ and the default FASTPQ library without tests. The companion Norito build
 uses `base-codec,json,simd-accel`. The check reads the production call
 sites, checks result branches and compares the normal instructions of
 each reviewed function, including operands, with its stored digest.
+It also compares the [captured text](Fastpq/Security/MirCapture.lean)
+and the [register programs](Fastpq/Security/MirBlocks.lean) with the
+selected basic blocks from the same compiler run.
 The `FASTPQ_TEST_MIR` test variable selects this pair of files for the
 compiler mutation tests. Running the checker with just `--check` emits
 both libraries in a temporary directory.
+
+The [native comparison](../../scripts/formal/fastpq_native.py) takes an
+unlinked arm64 Mach-O object or a single-object FASTPQ library archive.
+On Apple silicon, use the pinned Rust 1.99.1 development profile to
+attempt to reproduce the [captured image](Fastpq/Security/NativeImage.lean).
+The comparison includes the mangled symbols and relocation targets.
+Build options that change the crate disambiguators can change these names.
+
+```sh
+native_dir="$(mktemp -d)"
+CARGO_PROFILE_DEV_CODEGEN_UNITS=1 CARGO_INCREMENTAL=0 CARGO_TARGET_DIR="$native_dir" \
+  python3 -B scripts/formal/fastpq_verifier_mir.py --emit "$native_dir/mir"
+export FASTPQ_TEST_RLIB="$native_dir/debug/libfastpq_prover.rlib"
+python3 -B scripts/formal/fastpq_native.py "$FASTPQ_TEST_RLIB"
+pytest -q pytests/scripts/fastpq_native_test.py
+```
+
+Set `FASTPQ_TEST_RLIB` to an existing artifact to run the last two
+commands against it. Without that variable, the native tests skip the
+compiler artifact comparison and exercise the Mach-O parser on fixtures.
 
 Each target audits its theorems' transitive axiom dependencies. The source checker follows imports from the two targets, checks every proof module is included, and pins the Rust items listed in its `-- Rust:` comments. After a relevant change, review the model and its assumptions, then record the review with `python3 -B scripts/formal/fastpq_amx_contract.py --refresh`.
 
@@ -1527,6 +1562,16 @@ and an independent verdict. It covers early blocks, missing or invalid boundarie
 the installed successor and conflicting successors. DM62 accepts any prior-epoch
 certificate as a stale replay. Certification and successor validation are inputs to
 these cases. The signed Rust tests exercise those checks with actual certificates.
+
+The [AIR replay](../../scripts/formal/fastpq_concrete_air_replay.py)
+captures the Rust compiler's 3,682 instructions and the expression selected
+for each of 680 hash slots in every one of 512 phases. It reconstructs
+the mask pool and ordered terms, then [loads the graph in Lean](tools/FastpqConcreteAirReplay.lean)
+and compares every register and slot on three Goldilocks inputs. It checks
+that the loader rejects invalid column, operand and phase references.
+Reversing the operands of a subtraction preserves its degree and passes
+the loader. The value comparison detects the change. Pass `--work DIR`
+to keep the emitter and its `graph.txt` in a dedicated directory.
 
 The degree replay compares 3,682 compiled Rust registers and 680 hash slots
 with Lean. It grades the honest masked trace, an arbitrary low-degree
@@ -1595,11 +1640,14 @@ budget. A whole raw tape counts as one oracle call.
 | Experiment | Bound | Lean theorem |
 | --- | --- | --- |
 | False AIR acceptance with ten independent challenges | $<2^{-198}$ | [`Concrete.indexed`](Fastpq/Security/ConcreteExecution.lean) |
-| Classical Fiat–Shamir, $t=2^{40}$ calls | $<2^{-157}$ | [`ByteVerifier.classical`](Fastpq/Security/ByteVerifier.lean) |
-| Quantum Fiat–Shamir, $t=2^{40}$ calls | $\le 2^{-114}$ | [`DeepEndToEnd.quantum`](Fastpq/Security/DeepEndToEnd.lean) |
+| Classical Fiat–Shamir, $t=2^{40}$ calls | $<2^{-157}$ | [`ByteVerifier.classical`](Fastpq/Security/ByteVerifier.lean), [`Linked.classical`](../fastpq_ark/Linked.lean) |
+| Quantum Fiat–Shamir, $t=2^{40}$ calls | $\le 2^{-114}$ | [`DeepEndToEnd.quantum`](Fastpq/Security/DeepEndToEnd.lean), [`Linked.quantum`](../fastpq_ark/Linked.lean) |
 | Sampling failure in one independent attempt | $<2^{-139}$ | [`SimulatorLaw.stream_bound`](Fastpq/Security/SimulatorLaw.lean) |
 | Absolute difference in output probabilities for one simulated reply at $t=2^{40}$ | $<2^{-72}$ | [`RawOperations.layout_request`](Fastpq/Security/RawLayouts.lean) |
-| Adaptive schedule of $m$ replies at $t=2^{40}$ | $\le\min(1,m2^{-72})$ | [`RawOperations.layout_sequential`](Fastpq/Security/RawLayouts.lean) |
+| Adaptive schedule of $m$ replies at $t=2^{40}$ | $\le\min(1,m2^{-72})$ | [`RawOperations.layout_sequential`](Fastpq/Security/RawLayouts.lean), [`Linked.coherent`](../fastpq_ark/Linked.lean) |
+
+The `Linked` results belong to the [combined ArkLib build](../fastpq_ark/README.md).
+The standalone Lean project exposes the coding premise separately.
 
 **Soundness.** [`Compiled.Satisfiable`](Fastpq/Security/Compiled.lean) asks for base-valued
 rows that make all 923 constraints vanish on the trace subgroup. When this
@@ -1697,22 +1745,96 @@ rows, quotient openings, FRI groups and all supplied sibling streams.
 reached hash outputs intact. [`VerifierPolicy.portable`](Fastpq/Security/VerifierPolicy.lean)
 shows that the segment admission arithmetic agrees on 32- and 64-bit hosts.
 
-[`CompiledVerifier.toGame`](Fastpq/Security/CompiledVerifier.lean) relates the
-normal-return control flow to the byte submission in both oracle games.
-The compiler comparison emits the block numbers and branch targets of the
-decoder and final decision. Lean’s `execute` follows these tables up to
-the first result write. `byte_control` and `query_control` prove totality
-and the verdict for every combination of the four decoder tests and
-the five final checks. The projection interprets call results using the
-separate codec, statement, transcript and opening models.
-`classical_win` and `quantum_event` rewrite the win predicate in each
-game as a false statement accepted by the projected verifier.
-`observed` gives the callback result in both branches and relates a
-successful work report to the typed log.
-`CompiledVerifier.accepted` identifies the returned row root and establishes
-the ordered query and callback conditions. [`VerifierReport.measured`](Fastpq/Security/VerifierReport.lean)
-accounts for at most 5,983 hash calls and exactly ten tape calls.
-A failed policy check or decode cannot win, even with a copied log.
+[`Implementation.Submission`](Fastpq/Security/Implementation.lean) supplies
+a sealed source, bytes, policy, hash registers, scheduler and decode
+environment. [StatementBinding](Fastpq/Security/StatementBinding.lean)
+encodes the bare statement, framed context and absorbed prefix. For a
+fixed profile, equal labels identify equal sources. [StatementVerifier](Fastpq/Security/StatementVerifier.lean)
+uses the same public roots and fixed SMT writes for the satisfiability
+predicate and both OOD openings. The mixture weights come from tape two.
+The [statement replay](../../scripts/formal/fastpq_statement_replay.py)
+compares all three encodings with Rust for absent, empty, 257-byte and
+16,384-byte caller contexts. Norito stores each fixed `[u8; 32]` digest
+as 32 consecutive bytes, with one length for the enclosing field.
+
+[`ConcreteAir.loaded`](Fastpq/Security/ConcreteAir.lean) proves that
+successful import preserves the ordered instructions and each phase's
+expression reference, and that the maximum register degree is two.
+`ConcreteAir.predicate` identifies satisfiability for the resulting
+program with `Pointwise`. This requires a trace with 301 base-field
+columns whose current and rotated rows make every residue zero at
+every point of the 65,536-element subgroup. The proof applies to
+any successful load. The AIR replay supplies the comparison with the
+graph emitted by this Rust checkout.
+
+[NoritoScope](Fastpq/Security/NoritoScope.lean) intersects the default,
+schema and enclosing budgets, with checked arithmetic and prior usage.
+[The typed charge trace](Fastpq/Security/NoritoScopeTrace.lean) counts
+each vector's metadata, spans, element payloads and destination storage.
+The 64-bit fixture charges 1,360,572 bytes and 6,182 elements at depth
+six. The Rust replay measures the counters and tests the exact thresholds
+and the first refusals. [NoritoScopeFrame](Fastpq/Security/NoritoScopeFrame.lean)
+proves the final comparison for every partition of the serialized bytes.
+[NoritoScopeVerifier](Fastpq/Security/NoritoScopeVerifier.lean) derives the
+two counters for the byte interface, including the archive limit.
+[NoritoScopeOrder](Fastpq/Security/NoritoScopeOrder.lean) visits distinct
+counters in protocol order for each charge. It proves that rotating the
+active layers preserves the admission decision. On refusal, earlier
+layers retain their debits. The `resumed` example checks the balances
+after the same four requests as the following Rust test.
+
+```sh
+cargo test -p norito --lib core::budget_context_tests::sequence_ceiling_and_cumulative_refusals_keep_each_original_charge -- --exact
+```
+
+[MirExtract](Fastpq/Security/MirExtract.lean) reads the captured normal
+MIR instructions. It recovers register numbers, branch destinations,
+result writes and the reviewed call sites. [`MirChecked.projected`](Fastpq/Security/MirChecked.lean)
+proves that running these parsed instructions agrees with erasing the
+values from the [typed interpreter](Fastpq/Security/RustLibMir.lean).
+The theorem quantifies over each modeled declaration and its call data.
+`MirChecked.operators` checks the operator spellings at all 48 transfers
+and the zipped iterator. `MirChecked.verdict` supplies the parsed bound
+routine with the actual modeled transcript and checks. Its decision is
+true exactly when the routine returns a row root and a receipt.
+[RustLib](Fastpq/Security/RustLib.lean) gives the result, option, iterator
+and borrowing operations their data semantics.
+
+[`MirTranslation.correct`](Fastpq/Security/MirTranslation.lean) proves
+that lowering the projected result registers to a decision tree preserves
+execution for every input and fuel bound. The [17 register programs](Fastpq/Security/MirBlocks.lean)
+retain 336 normal blocks through return, including the five-iteration
+loop, dispatch on result tags and normal drops. [MirDecision](Fastpq/Security/MirDecision.lean)
+checks those programs by reduction. [MirCodec](Fastpq/Security/MirCodec.lean)
+and [MirTranscript](Fastpq/Security/MirTranscript.lean) supply the
+canonical fields, ten tape decodes, nine commitment prefixes and five
+final checks. The two shorter guard tables in [CompiledVerifier](Fastpq/Security/CompiledVerifier.lean)
+remain independent checks up to the first result write.
+
+`Implementation.correspondence` identifies the result and observer output
+with the byte verifier's normal return. `classical_win` and `quantum_event`
+identify each win with acceptance of a false statement.
+[`CompiledBounds`](../fastpq_ark/CompiledBounds.lean) specializes both
+bounds to these returns. [VerifierReport](Fastpq/Security/VerifierReport.lean)
+counts at most 5,983 hash calls and exactly ten tape calls on acceptance.
+
+[`RustLib.committed`](Fastpq/Security/RustLibVerifier.lean) carries the
+parsed proof, bound context and row root into verification. The process
+callback receives a report computed from the borrowed result. The
+caller receives the original failure or the verified root and receipt.
+`RustLib.correspondence` connects both outputs to `Implementation.returned`
+after converting the result to an option. [`Linked.wins_iff`](../fastpq_ark/Linked.lean)
+uses this correspondence and the successful AIR load to identify a win
+with returning a root and receipt for a false pointwise statement.
+
+[NativeCharge](Fastpq/Security/NativeCharge.lean) executes the captured
+AArch64 payload calculation and proves agreement with the 64-bit
+preflight charge, including saturation. [NativeReturn](Fastpq/Security/NativeReturn.lean)
+checks the limit constructors and the committed wrappers for transfer
+and execution effect proofs. The symbolic execution tracks all fourteen
+result words through the observer call and the outer return. It assumes
+aligned, disjoint live buffers and the [modeled calling convention](Fastpq/Security/NativeCalls.lean).
+The verifier body and the observer supply symbolic results at call sites.
 
 [`VerifierTrace.Input`](Fastpq/Security/TraceData.lean) contains the
 preflighted openings, digests including siblings, statement label and
@@ -1854,6 +1976,29 @@ computational basis. The [Rust process callbacks](../../crates/fastpq_prover/src
 report admission, completion and rejection events. They supply no
 oracle circuit or wiring for this model.
 
+[`Coherent.sequential`](Fastpq/Security/CoherentPrivacy.lean) handles
+finite real-amplitude circuits with a measured history after each request.
+The [gate checks](Fastpq/Security/CoherentCuts.lean) act on columns.
+Linearity extends them to superpositions. A single draw may therefore
+produce several possible histories. [CoherentBorn](Fastpq/Security/CoherentBorn.lean)
+combines sample weights with squared amplitudes and proves that the
+switched operations preserve the report. [CoherentPhases](Fastpq/Security/CoherentPhases.lean)
+checks both branches of a two-path interference example.
+
+[`ObserverReal.Generated.sequential`](Fastpq/Security/ObserverRealDevices.lean)
+constructs the two oracle operations from their register layouts.
+The [preparation](Fastpq/Security/ObserverRealGates.lean) runs the selected
+prefix and retains its nonzero amplitudes. The batch operation allocates a
+blank spare and exchanges the addressed cells. A read XORs the selected
+answer into the response register. Transpositions extend each assignment
+on occupied coordinates to a permutation of the workspace. A real
+isometry after the operation can mix the amplitudes again.
+The [decoder and suffix](Fastpq/Security/ObserverRealWiring.lean) return
+the state to logical coordinates for measurement. [Compilation](Fastpq/Security/ObserverRealCompiler.lean)
+derives the two executions at each cut and uses the same output labels
+for every Boolean test of the next history. [`Linked.coherent`](../fastpq_ark/Linked.lean)
+specializes this result to the q77 fields and real probabilities.
+
 **Scope of the checks.** The main Lean project keeps the coding premise
 explicit. The [curve interface](Fastpq/Security/Curve.lean) and
 [`Agreement.correlated`](Fastpq/Security/MeasuredAgreement.lean) isolate
@@ -1871,25 +2016,30 @@ export for every requested theorem and permits only `propext`,
 `leanchecker --from-export` to replay the proofs and their mathematical
 dependencies in an empty kernel.
 
-* The combined classical and quantum bounds use the same generated
-  verifier. Neither theorem takes an accepted-receipt implication or a
-  supplied inclusion between the callback log and the charged table.
-  The verifier starts from a byte submission. Its environment supplies the
-  relation and its public AIR interpretation, the absorbed context label,
-  hash registers, allocation charges and remaining scope budget. The
-  [MIR comparison](../../scripts/formal/fastpq_verifier_mir.py) checks the
-  pinned compiler's normal-return paths. Rust name resolution, the
-  translation, library and allocator semantics and code generation remain
-  trusted. Applying the AIR result to ledger validity also requires a
-  proof of the ledger relation.
+* Both soundness proofs derive the receipt and the log checks from the
+  verifier. The [compiler comparison](../../scripts/formal/fastpq_verifier_mir.py)
+  selects the reviewed declarations and normal blocks. Lean parses the
+  captured text and checks its control flow. The capture, the call-site
+  interpretation and target layout remain trusted. The AArch64 results
+  apply to the selected routines under their call contracts. The compiler,
+  linker and the rest of the native verifier remain outside this proof.
+* The model concerns synchronous normal returns. Memory exhaustion,
+  unwinding, concurrent debits and the remaining budget after a verifier
+  error fall outside its scope. The caller authenticates the public
+  source and selects the AIR program. Identifying the emitted equations
+  with the ledger rules and the intended hash specification requires a
+  separate proof.
 * The quantum experiment uses a finite real-amplitude circuit with a copied
   verifier log. The observer is a mathematical input to the experiment.
   Rust implements the prover and verifier.
-* The privacy bounds require a packed sample layout, a representation
-  of each gate in the indicated bases and a report register for the
-  specified observer. The proof derives the cut equations, terminal
-  sampler and adjacent probabilities. Uniform independent input words
-  are a premise of the counting argument. It gives no probability law
+* The generated observer requires a packed sample layout at every batch
+  and read, injective input and output routes, and real isometries.
+  The workspace must hold the decoded physical output coordinates.
+  Each conditional history must select the same gates and labels as the
+  global circuit on its supported draws. The prefix and labels are fixed
+  before the operand is drawn. The suffix may use that operand. Each
+  request ends with a measured classical history. The counting argument
+  assumes independent uniform input words and supplies no distribution
   for allocator or entropy-source errors.
 
 The results concern ideal oracles. Concrete SHA3/SHAKE security, entropy,

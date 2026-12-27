@@ -101,6 +101,15 @@ def refresh (s : Bindings) (id : AccountId) (existsAccount : Bool) : Bindings :=
       else if insert k && !s.scopeAccounts k id then some ((s.scopeCounts k).getD 0 + 1)
       else s.scopeCounts k}
 
+/-- Both writers check that the account exists. Recompute its routing scope from the
+new primary, the current alias bindings and the account's UAID memberships. -/
+def setPrimaryLabel (s : Bindings) (id : AccountId) (next : Option Label) : Bindings :=
+  refresh {s with primaryLabel := put s.primaryLabel id next} id true
+
+theorem setPrimaryLabel_scope (s : Bindings) (id : AccountId) (next : Option Label) :
+    (setPrimaryLabel s id next).scopeDirectory id = some (deriveEntry (setPrimaryLabel s id next) id) := by
+  simp [setPrimaryLabel,refresh,put,deriveEntry]
+
 def bindLabel (l : Ledger) (s : Bindings) (k : Label) (a : AccountId) : Bindings := Id.run do
   let old := s.owner k
   let mut s := {s with owner := put s.owner k (some a)}

@@ -5778,9 +5778,18 @@ fn lower_surface_builtin_call(
                 dest,
                 key,
                 normalize_bytes: semantic::is_blob_like(&args[0].ty),
-                syscall: direct_builtin_syscall(builtin),
+                syscall: builtin.operation_syscalls()[0],
             });
-            dest
+            // These host calls return NoritoBytes. A Kotodama bytes value
+            // must be a Blob even across an internal function boundary.
+            // The metered Bytes codec preserves the payload and canonicalizes
+            // the carrier without reading or writing ledger state.
+            encode_aggregate_state_value(ctx, dest, &Type::Bytes)
+                .and_then(|record| decode_aggregate_state_value(ctx, record, &Type::Bytes))
+                .unwrap_or_else(|| {
+                    ctx.record_error("cannot lower a specialist query result to bytes".into());
+                    dest
+                })
         }
         Builtin::BuildSubmitBallotInline => {
             let election_id = lower_expr(ctx, &args[0], vars);

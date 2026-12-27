@@ -99,6 +99,7 @@ async fn already_queued_status_reads_share_only_their_original_classification() 
         })
         .unwrap_or_else(|_| panic!("classification barrier"));
     let first = request(&sut);
+    let same_build = request(&sut);
     let (reply, second) = oneshot::channel();
     sut.telemetry
         .actor
@@ -118,15 +119,31 @@ async fn already_queued_status_reads_share_only_their_original_classification() 
     let later = request(&sut);
     resume.send(()).unwrap();
     let first = first.await.unwrap().unwrap();
+    let same_build = same_build.await.unwrap().unwrap();
     let second = second.await.unwrap().unwrap();
     let later = later.await.unwrap().unwrap();
     assert!(Arc::ptr_eq(&first.sample, &second.sample));
     assert!(!Arc::ptr_eq(&first.sample, &later.sample));
+    let bytes = first.json_bytes().unwrap();
+    assert!(Arc::ptr_eq(&bytes, &same_build.json_bytes().unwrap()));
+    assert!(!Arc::ptr_eq(&bytes, &later.json_bytes().unwrap()));
+    let other_bytes = second.json_bytes().unwrap();
+    assert_ne!(bytes, other_bytes);
+    assert!(matches!(first.as_parts().0, std::borrow::Cow::Borrowed(_)));
+    assert!(matches!(second.as_parts().0, std::borrow::Cow::Owned(_)));
     let (first, height) = first.into_parts();
+    assert_eq!(
+        bytes.as_ref(),
+        norito::json::to_json(&first).unwrap().as_bytes()
+    );
     assert_eq!((height, first.blocks), (2, 2));
     let (second, height) = second.into_parts();
     assert_eq!((height, second.blocks), (2, 2));
     assert_eq!(second.build.version, "second");
+    assert_eq!(
+        other_bytes.as_ref(),
+        norito::json::to_json(&second).unwrap().as_bytes()
+    );
     assert_eq!(later.into_parts().1, 3);
 }
 

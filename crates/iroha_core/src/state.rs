@@ -1602,6 +1602,7 @@ macro_rules! with_world_overlay_fields {
             ram_lfe_program_policies,
             identifier_policies,
             fee_sponsor_programs,
+            fee_sponsor_activation_index,
             fee_sponsor_program_revisions,
             fee_sponsor_enrollments,
             fee_sponsor_vaults,
@@ -4674,6 +4675,9 @@ pub struct WorldData {
     pub(crate) identifier_policies: Storage<IdentifierPolicyId, IdentifierPolicy>,
     /// Sponsor-owned fee programs keyed by their stable on-chain identifier.
     pub(crate) fee_sponsor_programs: Storage<FeeSponsorProgramId, FeeSponsorProgram>,
+    /// Derived schedule membership by due height.
+    #[norito(skip)]
+    pub(crate) fee_sponsor_activation_index: Storage<(u64, FeeSponsorProgramId), ()>,
     /// Immutable sponsor-program revisions keyed by `(program, revision)`.
     pub(crate) fee_sponsor_program_revisions:
         Storage<FeeSponsorProgramRevisionKey, FeeSponsorProgramRevision>,
@@ -4999,10 +5003,9 @@ pub struct WorldData {
         Storage<AssetDefinitionId, AssetDefinitionDirectHomeV1>,
     /// Consensus-persisted replay ledger for unexpired AXT handles.
     pub(crate) axt_replay_ledger: Storage<AxtHandleReplayKey, AxtReplayRecord>,
-    // TODO: Consume this permanent nonce authority atomically with verified
-    // source execution, issuer authorization, handle budget, and effects.
-    // Nonempty remote spends remain rejected until that admission owner exists.
     /// Permanent once-only issuer nonces for authenticated source-anchored spends.
+    /// The transaction records each nonce with its verified source occurrence,
+    /// replay guard, handle counter and family budget in one overlay.
     pub(crate) axt_spend_nonce_ledger: Storage<AxtAnchoredSpendReplayKeyV1, u64>,
     /// Permanent once-only physical source transfer occurrences.
     pub(crate) axt_source_transfer_replay_ledger:
@@ -5847,6 +5850,9 @@ pub struct WorldBlockFields<'world> {
     pub(crate) identifier_policies: StorageField<'world, IdentifierPolicyId, IdentifierPolicy>,
     /// Sponsor-owned fee program registry.
     pub(crate) fee_sponsor_programs: StorageField<'world, FeeSponsorProgramId, FeeSponsorProgram>,
+    /// Derived schedule membership by due height.
+    #[norito(skip)]
+    pub(crate) fee_sponsor_activation_index: StorageField<'world, (u64, FeeSponsorProgramId), ()>,
     /// Immutable sponsor-program revision registry.
     pub(crate) fee_sponsor_program_revisions:
         StorageField<'world, FeeSponsorProgramRevisionKey, FeeSponsorProgramRevision>,
@@ -7338,6 +7344,7 @@ impl WorldBlock<'_> {
             ram_lfe_program_policies,
             identifier_policies,
             fee_sponsor_programs,
+            fee_sponsor_activation_index,
             fee_sponsor_program_revisions,
             fee_sponsor_enrollments,
             fee_sponsor_vaults,
@@ -7836,6 +7843,9 @@ pub struct WorldTransaction<'block, 'world> {
     /// Sponsor-owned fee program registry.
     pub(crate) fee_sponsor_programs:
         WorldMap<'block, 'world, FeeSponsorProgramId, FeeSponsorProgram>,
+    /// Derived schedule membership by due height.
+    pub(crate) fee_sponsor_activation_index:
+        WorldMap<'block, 'world, (u64, FeeSponsorProgramId), ()>,
     /// Immutable sponsor-program revision registry.
     pub(crate) fee_sponsor_program_revisions:
         WorldMap<'block, 'world, FeeSponsorProgramRevisionKey, FeeSponsorProgramRevision>,
@@ -10349,6 +10359,8 @@ pub struct WorldView<'world> {
     pub(crate) identifier_policies: StorageView<'world, IdentifierPolicyId, IdentifierPolicy>,
     /// Sponsor-owned fee program registry.
     pub(crate) fee_sponsor_programs: StorageView<'world, FeeSponsorProgramId, FeeSponsorProgram>,
+    /// Derived schedule membership by due height.
+    pub(crate) fee_sponsor_activation_index: StorageView<'world, (u64, FeeSponsorProgramId), ()>,
     /// Immutable sponsor-program revision registry.
     pub(crate) fee_sponsor_program_revisions:
         StorageView<'world, FeeSponsorProgramRevisionKey, FeeSponsorProgramRevision>,
@@ -16253,6 +16265,8 @@ pub struct StateTransaction<'block, 'state> {
     pub current_tx_hash: Option<HashOf<SignedTransaction>>,
     /// Sole payer-signed native payment in the original external carrier, never a callback.
     pub(crate) direct_payment_id: Option<SettlementId>,
+    /// Single-use scope for an admitted private sponsored self-registration.
+    pub(crate) private_sponsor_registration: Option<AccountId>,
     /// One-shot binding to the exact standalone ballot in the signed payload.
     governance_ballot_entrypoint_binding: Option<GovernanceBallotEntrypointBindingV1>,
     /// Immutable Load instructions from the exact external signed transaction.
@@ -20574,6 +20588,50 @@ where
     rebuilt
 }
 
+/// Never serialize a second source of activation authority. The predecessor
+/// cut must restore the same schedule as its canonical program records.
+pub(crate) fn fee_sponsor_activation_index_storage(
+    programs: &Storage<FeeSponsorProgramId, FeeSponsorProgram>,
+) -> Storage<(u64, FeeSponsorProgramId), ()> {
+    fn schedules(
+        programs: &impl StorageReadOnly<FeeSponsorProgramId, FeeSponsorProgram>,
+    ) -> BTreeMap<(u64, FeeSponsorProgramId), ()> {
+        programs
+            .iter()
+            .filter_map(|(id, program)| {
+                program
+                    .scheduled_activation
+                    .map(|a| ((a.activate_at_height, id.clone()), ()))
+            })
+            .collect()
+    }
+    rebuild_derived_storage_with_previous(
+        schedules(&programs.view()),
+        schedules(&programs.block_and_revert()),
+    )
+}
+
+impl WorldTransaction<'_, '_> {
+    /// Maintain the secondary index atomically through scheduling, rescheduling,
+    /// cancellation, closure and activation. Only the program is authoritative.
+    pub(crate) fn store_fee_sponsor_program(&mut self, program: FeeSponsorProgram) {
+        let id = &program.id;
+        if let Some(old) = self
+            .fee_sponsor_programs
+            .get(id)
+            .and_then(|p| p.scheduled_activation)
+        {
+            self.fee_sponsor_activation_index
+                .remove((old.activate_at_height, id.clone()));
+        }
+        if let Some(new) = program.scheduled_activation {
+            self.fee_sponsor_activation_index
+                .insert((new.activate_at_height, id.clone()), ());
+        }
+        self.fee_sponsor_programs.insert(id.clone(), program);
+    }
+}
+
 /// Rebuild both generations so replacing the last block restores its lock indexes too.
 pub(crate) fn private_settlement_lock_index_storage(
     locks: &Storage<PrivateSettlementStagedLockKeyV1, PrivateSettlementStagedLockRecordV1>,
@@ -20848,7 +20906,9 @@ fn parliament_derived_read_indexes_v1<'a>(
 }
 #[path = "state/network_xor.rs"]
 mod network_xor;
-pub(crate) use network_xor::{validate_network_xor_asset, validate_xor_custody_shape};
+pub(crate) use network_xor::{
+    validate_network_xor_asset, validate_xor_custody_shape, validate_xor_definition_shape,
+};
 #[cfg(test)]
 #[path = "state/custody_fixture.rs"]
 mod custody_fixture;
@@ -22610,6 +22670,16 @@ impl World {
                     "Identifier claim {opaque_id} carries an all-zero receipt hash"
                 ));
             }
+            // Expired records can persist until eviction. Restore the original
+            // interval without consulting a node clock or extending the lease.
+            if !claim.has_bounded_lease() {
+                return Err(format!(
+                    "Identifier claim {opaque_id} lacks a valid bounded lease"
+                ));
+            }
+            let policy = identifier_policies
+                .get(&claim.policy_id)
+                .ok_or_else(|| format!("Identifier claim {opaque_id} lacks its pinned policy"))?;
             if claim.policy_id.is_phone_retail() {
                 let nullifier = claim.phone_retail_nullifier.ok_or_else(|| {
                     format!("Phone retail claim {opaque_id} lacks a canonical nullifier")
@@ -22619,12 +22689,6 @@ impl World {
                         "Phone retail claim {opaque_id} has a zero nullifier"
                     ));
                 }
-                let policy = identifier_policies
-                    .get(&claim.policy_id)
-                    .cloned()
-                    .ok_or_else(|| {
-                        format!("Phone retail claim {opaque_id} lacks its pinned policy")
-                    })?;
                 let program_id_bytes = norito::encode_canonical(&policy.program_id)
                     .map_err(|err| format!("Phone retail program encoding failed: {err}"))?;
                 let (expected_id, expected_receipt_hash) =
@@ -22636,10 +22700,25 @@ impl World {
                         "Phone retail claim {opaque_id} diverges from its canonical nullifier index"
                     ));
                 }
-            } else if claim.phone_retail_nullifier.is_some() {
-                return Err(format!(
-                    "Non-phone claim {opaque_id} carries a phone nullifier"
-                ));
+            } else {
+                if claim.phone_retail_nullifier.is_some() {
+                    return Err(format!(
+                        "Non-phone claim {opaque_id} carries a phone nullifier"
+                    ));
+                }
+                // The phone policy check above already binds its program and owner.
+                // Other namespaces must retain the program used at admission too.
+                let program = programs.get(&policy.program_id).ok_or_else(|| {
+                    format!("Identifier claim {opaque_id} lacks its registered program")
+                })?;
+                if program.program_id != policy.program_id || program.owner != policy.owner {
+                    return Err(format!(
+                        "Identifier claim {opaque_id} differs from its program or owner"
+                    ));
+                }
+                crate::smartcontracts::isi::ram_lfe::validate_program_policy(program).map_err(
+                    |error| format!("Identifier claim {opaque_id} has an invalid program: {error}"),
+                )?;
             }
             let Some(bound_uaid) = opaque_uaids.get(opaque_id) else {
                 return Err(format!(
@@ -23199,6 +23278,8 @@ macro_rules! world_ro_accessors {
             storage identifier_policies: IdentifierPolicyId => IdentifierPolicy;
             /// Sponsor-owned fee program registry (read-only).
             storage fee_sponsor_programs: FeeSponsorProgramId => FeeSponsorProgram;
+            /// Height-keyed secondary rows for scheduled sponsor revisions.
+            storage fee_sponsor_activation_index: (u64, FeeSponsorProgramId) => ();
             /// Immutable sponsor-program revision registry (read-only).
             storage fee_sponsor_program_revisions:
                 FeeSponsorProgramRevisionKey => FeeSponsorProgramRevision;
@@ -24006,25 +24087,27 @@ pub trait WorldReadOnly {
     fn identifier_policies_iter(&self) -> impl Iterator<Item = &IdentifierPolicy> {
         self.identifier_policies().iter().map(|(_, policy)| policy)
     }
-    /// Resolve an opaque identifier within a specific policy namespace.
+    /// Resolve an opaque identifier within its policy and original lease.
     fn resolve_identifier_claim(
         &self,
         policy_id: &IdentifierPolicyId,
         opaque_id: &OpaqueAccountId,
+        now_ms: u64,
     ) -> Option<IdentifierClaimRecord> {
         self.identifier_claims()
             .get(opaque_id)
-            .filter(|claim| &claim.policy_id == policy_id)
+            .filter(|claim| &claim.policy_id == policy_id && claim.is_live_at(now_ms))
             .cloned()
     }
-    /// Resolve an identifier claim by the deterministic hidden-function receipt hash.
+    /// Resolve a live identifier claim by its deterministic hidden-function receipt hash.
     fn resolve_identifier_claim_by_receipt_hash(
         &self,
         receipt_hash: &Hash,
+        now_ms: u64,
     ) -> Option<IdentifierClaimRecord> {
-        self.identifier_claims()
-            .iter()
-            .find_map(|(_, claim)| (claim.receipt_hash == *receipt_hash).then(|| claim.clone()))
+        self.identifier_claims().iter().find_map(|(_, claim)| {
+            (claim.receipt_hash == *receipt_hash && claim.is_live_at(now_ms)).then(|| claim.clone())
+        })
     }
     world_ro_accessors!(assets, declaration);
     world_ro_accessors!(oracle_and_incentives, declaration);
@@ -27316,6 +27399,7 @@ impl WorldTransaction<'_, '_> {
             ram_lfe_program_policies: _,
             identifier_policies: _,
             fee_sponsor_programs: _,
+            fee_sponsor_activation_index: _,
             fee_sponsor_program_revisions: _,
             fee_sponsor_enrollments: _,
             fee_sponsor_vaults: _,
@@ -27668,361 +27752,369 @@ impl WorldTransaction<'_, '_> {
             self.external_event_sink
                 .append(&mut self.external_event_buf);
         }
+        // Drain ordinary maps in place. Moving hundreds of fields out
+        // separately makes unwinding track every remaining field after
+        // each apply. Empty slots can instead share the usual drop path.
         self.executor_data_model.apply();
         self.executor.apply();
         self.triggers.apply();
-        self.verifying_keys.apply();
-        self.verifying_keys_by_circuit.apply();
-        self.consensus_keys.apply();
-        self.consensus_keys_by_pk.apply();
+        self.verifying_keys.apply_in_place();
+        self.verifying_keys_by_circuit.apply_in_place();
+        self.consensus_keys.apply_in_place();
+        self.consensus_keys_by_pk.apply_in_place();
         self.sumeragi_lanes.apply();
         self.sumeragi_amx.apply();
         self.sumeragi_amx_participant.apply();
         self.private_dataspaces.apply();
-        self.pedersen_params.apply();
-        self.poseidon_params.apply();
-        self.runtime_change_sets.apply();
-        self.runtime_containments.apply();
-        self.runtime_definitions.apply();
+        self.pedersen_params.apply_in_place();
+        self.poseidon_params.apply_in_place();
+        self.runtime_change_sets.apply_in_place();
+        self.runtime_containments.apply_in_place();
+        self.runtime_definitions.apply_in_place();
         self.runtime_selection.apply();
         self.runtime_child_admin_state.apply();
         self.privacy_consensus_policy.apply();
-        self.privacy_protocol_policies.apply();
-        self.kagemusha_wallet_ledger.apply();
-        self.private_settlement_governance.apply();
-        self.private_settlement_pools.apply();
-        self.private_settlement_roots.apply();
-        self.private_settlement_nullifiers.apply();
-        self.private_settlement_outputs.apply();
-        self.private_settlement_recipient_index.apply();
-        self.private_settlement_staged_locks.apply();
-        self.private_settlement_lock_counts.apply();
-        self.private_settlement_lock_expiries.apply();
-        self.private_settlement_receipts.apply();
-        self.private_settlement_aborts.apply();
-        self.privacy_pgc_accounts.apply();
-        self.privacy_pgc_pool_invariants.apply();
-        self.privacy_nullifiers.apply();
-        self.privacy_commitments.apply();
-        self.privacy_roots.apply();
-        self.privacy_root_heads.apply();
-        self.proofs.apply();
-        self.proofs_by_status.apply();
-        self.proof_tags.apply();
-        self.proofs_by_tag.apply();
+        self.privacy_protocol_policies.apply_in_place();
+        self.kagemusha_wallet_ledger.apply_in_place();
+        self.private_settlement_governance.apply_in_place();
+        self.private_settlement_pools.apply_in_place();
+        self.private_settlement_roots.apply_in_place();
+        self.private_settlement_nullifiers.apply_in_place();
+        self.private_settlement_outputs.apply_in_place();
+        self.private_settlement_recipient_index.apply_in_place();
+        self.private_settlement_staged_locks.apply_in_place();
+        self.private_settlement_lock_counts.apply_in_place();
+        self.private_settlement_lock_expiries.apply_in_place();
+        self.private_settlement_receipts.apply_in_place();
+        self.private_settlement_aborts.apply_in_place();
+        self.privacy_pgc_accounts.apply_in_place();
+        self.privacy_pgc_pool_invariants.apply_in_place();
+        self.privacy_nullifiers.apply_in_place();
+        self.privacy_commitments.apply_in_place();
+        self.privacy_roots.apply_in_place();
+        self.privacy_root_heads.apply_in_place();
+        self.proofs.apply_in_place();
+        self.proofs_by_status.apply_in_place();
+        self.proof_tags.apply_in_place();
+        self.proofs_by_tag.apply_in_place();
         self.consensus_evidence.apply();
         self.merge_global_state_root.apply();
         self.merge_hint_roots.apply();
-        self.contract_manifests.apply();
-        self.contract_code.apply();
-        self.contract_code_uploads.apply();
-        self.contract_code_upload_chunks.apply();
-        self.contract_instances.apply();
-        self.contract_subject_bindings.apply();
-        self.contract_subject_addresses.apply();
-        self.smart_contract_state.apply();
-        self.musubi_namespace_bindings.apply();
-        self.musubi_domain_ownership_generations.apply();
-        self.musubi_packages.apply();
-        self.musubi_package_metadata.apply();
-        self.musubi_package_members.apply();
-        self.musubi_package_invitations.apply();
-        self.musubi_maintainer_directory.apply();
-        self.musubi_releases.apply();
-        self.musubi_archives.apply();
-        self.musubi_pin_outbox_high_waters.apply();
-        self.musubi_provider_bundle_attestations.apply();
-        self.musubi_archive_locations.apply();
-        self.musubi_locations_by_pin.apply();
-        self.musubi_locations_by_replication_order.apply();
-        self.musubi_locations_by_provider.apply();
-        self.musubi_archive_availability.apply();
-        self.musubi_archive_reverse_references.apply();
-        self.musubi_resolver_index.apply();
-        self.musubi_resolver_index_checkpoints.apply();
-        self.musubi_public_directory.apply();
-        self.musubi_aliases.apply();
-        self.musubi_alias_history.apply();
-        self.musubi_governance_decisions.apply();
+        self.contract_manifests.apply_in_place();
+        self.contract_code.apply_in_place();
+        self.contract_code_uploads.apply_in_place();
+        self.contract_code_upload_chunks.apply_in_place();
+        self.contract_instances.apply_in_place();
+        self.contract_subject_bindings.apply_in_place();
+        self.contract_subject_addresses.apply_in_place();
+        self.smart_contract_state.apply_in_place();
+        self.musubi_namespace_bindings.apply_in_place();
+        self.musubi_domain_ownership_generations.apply_in_place();
+        self.musubi_packages.apply_in_place();
+        self.musubi_package_metadata.apply_in_place();
+        self.musubi_package_members.apply_in_place();
+        self.musubi_package_invitations.apply_in_place();
+        self.musubi_maintainer_directory.apply_in_place();
+        self.musubi_releases.apply_in_place();
+        self.musubi_archives.apply_in_place();
+        self.musubi_pin_outbox_high_waters.apply_in_place();
+        self.musubi_provider_bundle_attestations.apply_in_place();
+        self.musubi_archive_locations.apply_in_place();
+        self.musubi_locations_by_pin.apply_in_place();
+        self.musubi_locations_by_replication_order.apply_in_place();
+        self.musubi_locations_by_provider.apply_in_place();
+        self.musubi_archive_availability.apply_in_place();
+        self.musubi_archive_reverse_references.apply_in_place();
+        self.musubi_resolver_index.apply_in_place();
+        self.musubi_resolver_index_checkpoints.apply_in_place();
+        self.musubi_public_directory.apply_in_place();
+        self.musubi_aliases.apply_in_place();
+        self.musubi_alias_history.apply_in_place();
+        self.musubi_governance_decisions.apply_in_place();
         self.musubi_registry_policy.apply();
         self.musubi_resolver_index_revision.apply();
         self.musubi_replication_shortfall_releases.apply();
         self.soracloud_sequence_watermark.apply();
-        self.soracloud_service_revisions.apply();
-        self.soracloud_service_deployments.apply();
-        self.soracloud_app_infra_states.apply();
-        self.soracloud_service_runtime.apply();
-        self.soracloud_inrou_replica_runtime.apply();
-        self.soracloud_service_audit_events.apply();
-        self.soracloud_app_infra_audit_events.apply();
-        self.soracloud_service_state_entries.apply();
-        self.soracloud_decryption_request_records.apply();
-        self.soracloud_agent_apartments.apply();
-        self.soracloud_agent_apartment_audit_events.apply();
-        self.soracloud_training_jobs.apply();
-        self.soracloud_training_job_audit_events.apply();
-        self.soracloud_model_registries.apply();
-        self.soracloud_model_weight_versions.apply();
-        self.soracloud_model_weight_audit_events.apply();
-        self.soracloud_model_artifacts.apply();
-        self.soracloud_model_artifact_audit_events.apply();
-        self.soracloud_uploaded_model_bundles.apply();
-        self.soracloud_inrou_host_capabilities.apply();
-        self.soracloud_hf_sources.apply();
-        self.soracloud_hf_shared_lease_pools.apply();
-        self.soracloud_hf_shared_lease_members.apply();
-        self.soracloud_hf_shared_lease_audit_events.apply();
-        self.soracloud_inrou_service_placements.apply();
-        self.soracloud_mailbox_messages.apply();
-        self.soracloud_runtime_receipts.apply();
-        self.capacity_disputes.apply();
-        self.capacity_fee_ledger.apply();
-        self.capacity_declarations.apply();
+        self.soracloud_service_revisions.apply_in_place();
+        self.soracloud_service_deployments.apply_in_place();
+        self.soracloud_app_infra_states.apply_in_place();
+        self.soracloud_service_runtime.apply_in_place();
+        self.soracloud_inrou_replica_runtime.apply_in_place();
+        self.soracloud_service_audit_events.apply_in_place();
+        self.soracloud_app_infra_audit_events.apply_in_place();
+        self.soracloud_service_state_entries.apply_in_place();
+        self.soracloud_decryption_request_records.apply_in_place();
+        self.soracloud_agent_apartments.apply_in_place();
+        self.soracloud_agent_apartment_audit_events.apply_in_place();
+        self.soracloud_training_jobs.apply_in_place();
+        self.soracloud_training_job_audit_events.apply_in_place();
+        self.soracloud_model_registries.apply_in_place();
+        self.soracloud_model_weight_versions.apply_in_place();
+        self.soracloud_model_weight_audit_events.apply_in_place();
+        self.soracloud_model_artifacts.apply_in_place();
+        self.soracloud_model_artifact_audit_events.apply_in_place();
+        self.soracloud_uploaded_model_bundles.apply_in_place();
+        self.soracloud_inrou_host_capabilities.apply_in_place();
+        self.soracloud_hf_sources.apply_in_place();
+        self.soracloud_hf_shared_lease_pools.apply_in_place();
+        self.soracloud_hf_shared_lease_members.apply_in_place();
+        self.soracloud_hf_shared_lease_audit_events.apply_in_place();
+        self.soracloud_inrou_service_placements.apply_in_place();
+        self.soracloud_mailbox_messages.apply_in_place();
+        self.soracloud_runtime_receipts.apply_in_place();
+        self.capacity_disputes.apply_in_place();
+        self.capacity_fee_ledger.apply_in_place();
+        self.capacity_declarations.apply_in_place();
         self.sorafs_pricing.apply();
-        self.provider_credit_ledger.apply();
-        self.provider_owners.apply();
-        self.provider_ingest_completion_authorities.apply();
-        self.da_pin_intents_by_ticket.apply();
-        self.da_pin_intents_by_alias.apply();
-        self.da_pin_intents_by_manifest.apply();
-        self.da_pin_intents_by_lane_epoch.apply();
-        self.pin_manifests.apply();
-        self.manifest_aliases.apply();
-        self.replication_orders.apply();
-        self.content_chunks.apply();
-        self.content_bundles.apply();
-        self.soradns_directory_records.apply();
-        self.soradns_directory_pending.apply();
-        self.soradns_directory_history.apply();
-        self.soradns_directory_prev_of.apply();
-        self.soradns_directory_revocations.apply();
-        self.soradns_release_signers.apply();
+        self.provider_credit_ledger.apply_in_place();
+        self.provider_owners.apply_in_place();
+        self.provider_ingest_completion_authorities.apply_in_place();
+        self.da_pin_intents_by_ticket.apply_in_place();
+        self.da_pin_intents_by_alias.apply_in_place();
+        self.da_pin_intents_by_manifest.apply_in_place();
+        self.da_pin_intents_by_lane_epoch.apply_in_place();
+        self.pin_manifests.apply_in_place();
+        self.manifest_aliases.apply_in_place();
+        self.replication_orders.apply_in_place();
+        self.content_chunks.apply_in_place();
+        self.content_bundles.apply_in_place();
+        self.soradns_directory_records.apply_in_place();
+        self.soradns_directory_pending.apply_in_place();
+        self.soradns_directory_history.apply_in_place();
+        self.soradns_directory_prev_of.apply_in_place();
+        self.soradns_directory_revocations.apply_in_place();
+        self.soradns_release_signers.apply_in_place();
         self.soradns_directory_latest.apply();
         self.soradns_rotation_policy.apply();
         self.soradns_last_publish_ms.apply();
         self.soradns_history_len.apply();
-        self.settlement_receipts.apply();
-        self.bonds.apply();
-        self.bond_entitlements.apply();
-        self.bond_vaults.apply();
-        self.domain_committees.apply();
-        self.domain_endorsement_policies.apply();
-        self.domain_endorsements.apply();
-        self.domain_endorsements_by_domain.apply();
-        self.public_lane_validators.apply();
-        self.public_lane_stake_shares.apply();
-        self.public_lane_stake_custody.apply();
-        self.public_lane_stake_reserves.apply();
-        self.repo_agreements.apply();
-        self.repo_agreements_by_initiator.apply();
-        self.repo_agreements_by_counterparty.apply();
-        self.repo_agreements_by_custodian.apply();
-        self.zk_assets.apply();
-        self.confidential_policy_transition_index.apply();
-        self.confidential_policy_transition_counts.apply();
-        self.elections.apply();
-        self.citizens.apply();
-        self.ministry_agenda_proposals.apply();
-        self.governance_proposals.apply();
-        self.governance_referenda.apply();
-        self.governance_locks.apply();
-        self.governance_lock_expiry_index.apply();
-        self.validation_fee_proposal_index.apply();
-        self.governance_slashes.apply();
+        self.settlement_receipts.apply_in_place();
+        self.bonds.apply_in_place();
+        self.bond_entitlements.apply_in_place();
+        self.bond_vaults.apply_in_place();
+        self.domain_committees.apply_in_place();
+        self.domain_endorsement_policies.apply_in_place();
+        self.domain_endorsements.apply_in_place();
+        self.domain_endorsements_by_domain.apply_in_place();
+        self.public_lane_validators.apply_in_place();
+        self.public_lane_stake_shares.apply_in_place();
+        self.public_lane_stake_custody.apply_in_place();
+        self.public_lane_stake_reserves.apply_in_place();
+        self.repo_agreements.apply_in_place();
+        self.repo_agreements_by_initiator.apply_in_place();
+        self.repo_agreements_by_counterparty.apply_in_place();
+        self.repo_agreements_by_custodian.apply_in_place();
+        self.zk_assets.apply_in_place();
+        self.confidential_policy_transition_index.apply_in_place();
+        self.confidential_policy_transition_counts.apply_in_place();
+        self.elections.apply_in_place();
+        self.citizens.apply_in_place();
+        self.ministry_agenda_proposals.apply_in_place();
+        self.governance_proposals.apply_in_place();
+        self.governance_referenda.apply_in_place();
+        self.governance_locks.apply_in_place();
+        self.governance_lock_expiry_index.apply_in_place();
+        self.validation_fee_proposal_index.apply_in_place();
+        self.governance_slashes.apply_in_place();
         self.governance_last_unlock_sweep_height.apply();
         self.governance_unlock_stats.apply();
-        self.parliament_attempts.apply();
+        self.parliament_attempts.apply_in_place();
         self.parliament_attempt_counts.apply();
-        self.parliament_member_reference_counts.apply();
-        self.parliament_timed_ovn_resource_reservations.apply();
-        self.parliament_timed_ovn_casting_candidates.apply();
-        self.parliament_required_beacon_pulse_slots.apply();
-        self.parliament_certified_enactments.apply();
-        self.parliament_tle_key_session_retention_deadlines.apply();
-        self.tle_key_session_selection_intervals.apply();
-        self.tle_key_sessions.apply();
-        self.tle_key_session_rosters.apply();
-        self.tle_key_session_lifecycles.apply();
-        self.tle_active_key_session.apply();
-        self.timed_ovn_evidence.apply();
-        self.validator_committee_transitions.apply();
-        self.global_beacon_dkg.apply();
-        self.global_beacon_key_sessions.apply();
-        self.global_beacon_active_session.apply();
-        self.global_beacon_latest_pulse.apply();
-        self.global_beacon_pulses.apply();
-        self.global_beacon_pulse_slots.apply();
-        self.tx_sequences.apply();
-        self.oracle_disputes.apply();
-        self.oracle_changes.apply();
-        self.defi_oracle_attestations.apply();
-        self.oracle_provider_stats.apply();
-        self.oracle_history.apply();
-        self.oracle_observations.apply();
-        self.oracle_feeds.apply();
-        self.twitter_bindings_by_uaid.apply();
-        self.twitter_bindings.apply();
-        self.viral_bonus_paid.apply();
-        self.viral_escrows.apply();
-        self.asset_escrows.apply();
-        self.asset_escrows_by_seller.apply();
-        self.asset_escrows_by_buyer.apply();
-        self.asset_escrows_by_status.apply();
-        self.execution_proof_profiles.apply();
-        self.execution_proof_verifications.apply();
-        self.game_sessions.apply();
-        self.replay_game_sessions.apply();
-        self.game_partitions.apply();
-        self.account_signing_keys.apply();
-        self.account_signing_key_reservations.apply();
-        self.private_swap_pools.apply();
-        self.kaigi_calls.apply();
-        self.kaigi_roster_pages.apply();
-        self.kaigi_seats.apply();
-        self.kaigi_deposits.apply();
-        self.citizen_referenda.apply();
-        self.citizen_referendum_proposers.apply();
-        self.sccp_risk.apply();
-        self.sccp_release_at.apply();
-        self.priced_settlement_bundles.apply();
-        self.private_swap_head_locks.apply();
-        self.private_settlement_padding.apply();
-        self.private_swap_transitions.apply();
-        self.runtime_obligations.apply();
-        self.runtime_deferred_consents.apply();
-        self.runtime_amx_captures.apply();
-        self.runtime_game_transfers.apply();
-        self.c10_contract_manifests.apply();
-        self.c10_contract_profiles.apply();
-        self.c10_triggers.apply();
-        self.c10_trigger_candidates.apply();
-        self.kagemusha_spartan_programs.apply();
-        self.runtime_retirements.apply();
+        self.parliament_member_reference_counts.apply_in_place();
+        self.parliament_timed_ovn_resource_reservations
+            .apply_in_place();
+        self.parliament_timed_ovn_casting_candidates
+            .apply_in_place();
+        self.parliament_required_beacon_pulse_slots.apply_in_place();
+        self.parliament_certified_enactments.apply_in_place();
+        self.parliament_tle_key_session_retention_deadlines
+            .apply_in_place();
+        self.tle_key_session_selection_intervals.apply_in_place();
+        self.tle_key_sessions.apply_in_place();
+        self.tle_key_session_rosters.apply_in_place();
+        self.tle_key_session_lifecycles.apply_in_place();
+        self.tle_active_key_session.apply_in_place();
+        self.timed_ovn_evidence.apply_in_place();
+        self.validator_committee_transitions.apply_in_place();
+        self.global_beacon_dkg.apply_in_place();
+        self.global_beacon_key_sessions.apply_in_place();
+        self.global_beacon_active_session.apply_in_place();
+        self.global_beacon_latest_pulse.apply_in_place();
+        self.global_beacon_pulses.apply_in_place();
+        self.global_beacon_pulse_slots.apply_in_place();
+        self.tx_sequences.apply_in_place();
+        self.oracle_disputes.apply_in_place();
+        self.oracle_changes.apply_in_place();
+        self.defi_oracle_attestations.apply_in_place();
+        self.oracle_provider_stats.apply_in_place();
+        self.oracle_history.apply_in_place();
+        self.oracle_observations.apply_in_place();
+        self.oracle_feeds.apply_in_place();
+        self.twitter_bindings_by_uaid.apply_in_place();
+        self.twitter_bindings.apply_in_place();
+        self.viral_bonus_paid.apply_in_place();
+        self.viral_escrows.apply_in_place();
+        self.asset_escrows.apply_in_place();
+        self.asset_escrows_by_seller.apply_in_place();
+        self.asset_escrows_by_buyer.apply_in_place();
+        self.asset_escrows_by_status.apply_in_place();
+        self.execution_proof_profiles.apply_in_place();
+        self.execution_proof_verifications.apply_in_place();
+        self.game_sessions.apply_in_place();
+        self.replay_game_sessions.apply_in_place();
+        self.game_partitions.apply_in_place();
+        self.account_signing_keys.apply_in_place();
+        self.account_signing_key_reservations.apply_in_place();
+        self.private_swap_pools.apply_in_place();
+        self.kaigi_calls.apply_in_place();
+        self.kaigi_roster_pages.apply_in_place();
+        self.kaigi_seats.apply_in_place();
+        self.kaigi_deposits.apply_in_place();
+        self.citizen_referenda.apply_in_place();
+        self.citizen_referendum_proposers.apply_in_place();
+        self.sccp_risk.apply_in_place();
+        self.sccp_release_at.apply_in_place();
+        self.priced_settlement_bundles.apply_in_place();
+        self.private_swap_head_locks.apply_in_place();
+        self.private_settlement_padding.apply_in_place();
+        self.private_swap_transitions.apply_in_place();
+        self.runtime_obligations.apply_in_place();
+        self.runtime_deferred_consents.apply_in_place();
+        self.runtime_amx_captures.apply_in_place();
+        self.runtime_game_transfers.apply_in_place();
+        self.c10_contract_manifests.apply_in_place();
+        self.c10_contract_profiles.apply_in_place();
+        self.c10_triggers.apply_in_place();
+        self.c10_trigger_candidates.apply_in_place();
+        self.kagemusha_spartan_programs.apply_in_place();
+        self.runtime_retirements.apply_in_place();
         self.runtime_generic_values.apply();
         self.runtime_generic_artifacts.apply();
-        self.runtime_escrow_captures.apply();
-        self.runtime_migrations.apply();
-        self.runtime_boundaries.apply();
-        self.sorafs_authority_proposals.apply();
-        self.sorafs_authority_heads.apply();
-        self.sorafs_authority_leases.apply();
-        self.parliament_anonymous_attempts.apply();
-        self.parliament_anonymous_registrations.apply();
-        self.parliament_anonymous_boards.apply();
-        self.parliament_anonymous_due.apply();
-        self.parliament_anonymous_runtime_enactments.apply();
-        self.nft_sale_offers.apply();
-        self.nft_custody_records.apply();
-        self.nft_custody_by_nft.apply();
-        self.nft_custody_owner_refs.apply();
-        self.nft_custody_domain_refs.apply();
-        self.game_custody_by_account.apply();
-        self.game_account_references.apply();
-        self.game_asset_references.apply();
-        self.vpn_leases.apply();
-        self.vpn_active_lease_by_account.apply();
-        self.vpn_active_lease_by_address_slot.apply();
-        self.vpn_settled_leases_by_account.apply();
-        self.viral_binding_claims.apply();
-        self.viral_daily_counters.apply();
+        self.runtime_escrow_captures.apply_in_place();
+        self.runtime_migrations.apply_in_place();
+        self.runtime_boundaries.apply_in_place();
+        self.sorafs_authority_proposals.apply_in_place();
+        self.sorafs_authority_heads.apply_in_place();
+        self.sorafs_authority_leases.apply_in_place();
+        self.parliament_anonymous_attempts.apply_in_place();
+        self.parliament_anonymous_registrations.apply_in_place();
+        self.parliament_anonymous_boards.apply_in_place();
+        self.parliament_anonymous_due.apply_in_place();
+        self.parliament_anonymous_runtime_enactments
+            .apply_in_place();
+        self.nft_sale_offers.apply_in_place();
+        self.nft_custody_records.apply_in_place();
+        self.nft_custody_by_nft.apply_in_place();
+        self.nft_custody_owner_refs.apply_in_place();
+        self.nft_custody_domain_refs.apply_in_place();
+        self.game_custody_by_account.apply_in_place();
+        self.game_account_references.apply_in_place();
+        self.game_asset_references.apply_in_place();
+        self.vpn_leases.apply_in_place();
+        self.vpn_active_lease_by_account.apply_in_place();
+        self.vpn_active_lease_by_address_slot.apply_in_place();
+        self.vpn_settled_leases_by_account.apply_in_place();
+        self.viral_binding_claims.apply_in_place();
+        self.viral_daily_counters.apply_in_place();
         self.viral_campaign_budget.apply();
         self.viral_reward_budget.apply();
-        self.account_roles.apply();
-        self.uaid_dataspaces.apply();
-        self.axt_policies.apply();
-        self.axt_handle_counters.apply();
-        self.axt_asset_incarnations.apply();
-        self.asset_definition_direct_homes.apply();
-        self.axt_replay_ledger.apply();
-        self.axt_spend_nonce_ledger.apply();
-        self.axt_source_transfer_replay_ledger.apply();
-        self.axt_handle_budget_ledger.apply();
-        self.space_directory_manifests.apply();
-        self.account_permissions.apply();
-        self.roles.apply();
-        self.rwas.apply();
-        self.rwas_by_owner.apply();
-        self.rwas_by_status.apply();
-        self.rwas_by_frozen.apply();
-        self.nfts.apply();
-        self.nfts_by_owner.apply();
-        self.nfts_by_domain.apply();
-        self.identifier_claims.apply();
-        self.identifier_policies.apply();
-        self.fee_sponsor_programs.apply();
-        self.fee_sponsor_program_revisions.apply();
-        self.fee_sponsor_enrollments.apply();
-        self.fee_sponsor_vaults.apply();
-        self.fee_sponsor_budget_counters.apply();
-        self.ram_lfe_program_policies.apply();
-        self.account_recovery_requests.apply();
-        self.account_recovery_policies.apply();
-        self.account_rekey_records.apply();
-        self.account_rekey_records_by_account.apply();
-        self.asset_metadata.apply();
+        self.account_roles.apply_in_place();
+        self.uaid_dataspaces.apply_in_place();
+        self.axt_policies.apply_in_place();
+        self.axt_handle_counters.apply_in_place();
+        self.axt_asset_incarnations.apply_in_place();
+        self.asset_definition_direct_homes.apply_in_place();
+        self.axt_replay_ledger.apply_in_place();
+        self.axt_spend_nonce_ledger.apply_in_place();
+        self.axt_source_transfer_replay_ledger.apply_in_place();
+        self.axt_handle_budget_ledger.apply_in_place();
+        self.space_directory_manifests.apply_in_place();
+        self.account_permissions.apply_in_place();
+        self.roles.apply_in_place();
+        self.rwas.apply_in_place();
+        self.rwas_by_owner.apply_in_place();
+        self.rwas_by_status.apply_in_place();
+        self.rwas_by_frozen.apply_in_place();
+        self.nfts.apply_in_place();
+        self.nfts_by_owner.apply_in_place();
+        self.nfts_by_domain.apply_in_place();
+        self.identifier_claims.apply_in_place();
+        self.identifier_policies.apply_in_place();
+        self.fee_sponsor_programs.apply_in_place();
+        self.fee_sponsor_activation_index.apply_in_place();
+        self.fee_sponsor_program_revisions.apply_in_place();
+        self.fee_sponsor_enrollments.apply_in_place();
+        self.fee_sponsor_vaults.apply_in_place();
+        self.fee_sponsor_budget_counters.apply_in_place();
+        self.ram_lfe_program_policies.apply_in_place();
+        self.account_recovery_requests.apply_in_place();
+        self.account_recovery_policies.apply_in_place();
+        self.account_rekey_records.apply_in_place();
+        self.account_rekey_records_by_account.apply_in_place();
+        self.asset_metadata.apply_in_place();
         self.assets.apply();
-        self.asset_definition_alias_bindings.apply();
-        self.asset_definition_aliases.apply();
-        self.contract_alias_bindings.apply();
-        self.contract_aliases.apply();
-        self.asset_definition_domains.apply();
-        self.asset_definition_nonzero_holders.apply();
-        self.assets_by_domain.apply();
-        self.asset_definition_assets.apply();
-        self.asset_definition_asset_counts.apply();
-        self.asset_definition_holders.apply();
-        self.asset_definitions_by_owner.apply();
-        self.domain_asset_definitions.apply();
+        self.asset_definition_alias_bindings.apply_in_place();
+        self.asset_definition_aliases.apply_in_place();
+        self.contract_alias_bindings.apply_in_place();
+        self.contract_aliases.apply_in_place();
+        self.asset_definition_domains.apply_in_place();
+        self.asset_definition_nonzero_holders.apply_in_place();
+        self.assets_by_domain.apply_in_place();
+        self.asset_definition_assets.apply_in_place();
+        self.asset_definition_asset_counts.apply_in_place();
+        self.asset_definition_holders.apply_in_place();
+        self.asset_definitions_by_owner.apply_in_place();
+        self.domain_asset_definitions.apply_in_place();
         self.asset_definitions.apply();
-        self.accounts.apply();
-        self.account_controllers.apply();
-        self.uaid_accounts.apply();
-        self.account_aliases.apply();
-        self.account_aliases_by_account.apply();
-        self.account_scope_directory.apply();
-        self.account_scope_accounts.apply();
-        self.account_scope_account_counts.apply();
-        self.opaque_uaids.apply();
-        self.domains.apply();
-        self.domains_by_owner.apply();
-        self.kaigi_relay_registry.apply();
-        self.kaigi_account_dependencies.apply();
+        self.accounts.apply_in_place();
+        self.account_controllers.apply_in_place();
+        self.uaid_accounts.apply_in_place();
+        self.account_aliases.apply_in_place();
+        self.account_aliases_by_account.apply_in_place();
+        self.account_scope_directory.apply_in_place();
+        self.account_scope_accounts.apply_in_place();
+        self.account_scope_account_counts.apply_in_place();
+        self.opaque_uaids.apply_in_place();
+        self.domains.apply_in_place();
+        self.domains_by_owner.apply_in_place();
+        self.kaigi_relay_registry.apply_in_place();
+        self.kaigi_account_dependencies.apply_in_place();
         self.sccp_parameters.apply();
         self.sccp_reset_nonce.apply();
         self.sccp_committee_generations.apply();
         self.sccp_committee_current.apply();
         self.sccp_forgery_offences.apply();
         self.sccp_forgery_max_generation.apply();
-        self.sccp_destination_pending_generations.apply();
+        self.sccp_destination_pending_generations.apply_in_place();
         self.sccp_liability_clock.apply();
         self.sccp_degraded_run.apply();
         self.sccp_anchor_open.apply();
         self.sccp_anchor_chunks.apply();
-        self.sccp_block_leaves.apply();
-        self.sccp_block_commitments.apply();
+        self.sccp_block_leaves.apply_in_place();
+        self.sccp_block_commitments.apply_in_place();
         self.sccp_history.apply();
-        self.sccp_history_leaves.apply();
-        self.sccp_outbound_messages.apply();
-        self.sccp_outbound_by_nonce.apply();
-        self.sccp_control_messages.apply();
-        self.sccp_fast_pauses.apply();
-        self.sccp_fast_pause_suspended_until_ms.apply();
-        self.sccp_fast_pause_rounds.apply();
+        self.sccp_history_leaves.apply_in_place();
+        self.sccp_outbound_messages.apply_in_place();
+        self.sccp_outbound_by_nonce.apply_in_place();
+        self.sccp_control_messages.apply_in_place();
+        self.sccp_fast_pauses.apply_in_place();
+        self.sccp_fast_pause_suspended_until_ms.apply_in_place();
+        self.sccp_fast_pause_rounds.apply_in_place();
         self.sccp_pause_panel.apply();
-        self.sccp_routes.apply();
-        self.sccp_destination_words.apply();
-        self.sccp_governance_revisions.apply();
-        self.sccp_inbound_messages.apply();
-        self.sccp_pending_counts.apply();
+        self.sccp_routes.apply_in_place();
+        self.sccp_destination_words.apply_in_place();
+        self.sccp_governance_revisions.apply_in_place();
+        self.sccp_inbound_messages.apply_in_place();
+        self.sccp_pending_counts.apply_in_place();
         self.sccp_reconciliations.apply();
         self.sccp_reconciliation_proven.apply();
         self.sccp_pending_refund_amount.apply();
         self.sccp_reconciliation_due.apply();
-        self.sccp_light_clients.apply();
+        self.sccp_light_clients.apply_in_place();
         self.sccp_light_client_sets.apply();
-        self.sccp_light_client_checkpoints.apply();
-        self.sccp_light_client_stride_index.apply();
-        self.sccp_light_client_profiles.apply();
+        self.sccp_light_client_checkpoints.apply_in_place();
+        self.sccp_light_client_stride_index.apply_in_place();
+        self.sccp_light_client_profiles.apply_in_place();
         self.peers.apply();
         self.consensus_schedule.apply();
         self.state_accumulator.apply();
@@ -30602,6 +30694,8 @@ impl State {
                 "persisted private-settlement funding-lock pins are invalid during startup: {error}"
             ))
         })?;
+        world.fee_sponsor_activation_index =
+            fee_sponsor_activation_index_storage(&world.fee_sponsor_programs);
         (
             world.private_settlement_lock_counts,
             world.private_settlement_lock_expiries,
@@ -32426,21 +32520,35 @@ impl State {
         // Recheck older-revision spend leases at block start so legacy or
         // inconsistent persisted schedules cannot activate over live locks.
         let due_fee_sponsor_programs: Vec<_> = wtx
-            .fee_sponsor_programs
+            .fee_sponsor_activation_index
             .iter()
-            .filter_map(|(id, program)| {
-                program
-                    .scheduled_activation
-                    .filter(|activation| activation.activate_at_height <= now_h)
-                    .map(|activation| (id.clone(), activation))
-            })
+            .take_while(|((height, _), _)| *height <= now_h)
+            .map(|((height, id), ())| (*height, id.clone()))
             .collect();
-        for (program_id, activation) in due_fee_sponsor_programs {
-            let mut program = wtx
-                .fee_sponsor_programs
-                .get(&program_id)
-                .cloned()
-                .expect("scheduled fee sponsor program must remain persisted");
+        for (height, program_id) in due_fee_sponsor_programs {
+            let Some(mut program) = wtx.fee_sponsor_programs.get(&program_id).cloned() else {
+                continue;
+            };
+            let Some(activation) = program
+                .scheduled_activation
+                .filter(|a| a.activate_at_height == height)
+            else {
+                continue;
+            };
+            if crate::executor::private_sponsorship_enabled(&*wtx)
+                && !crate::runtime::catalog::private_sponsorship::activation_ready(
+                    &*wtx,
+                    &program_id,
+                    activation.revision,
+                    now_h,
+                )
+            {
+                // Lapse only the request. The prior lifecycle and immutable
+                // staged revision remain available for an explicit retry.
+                program.scheduled_activation = None;
+                wtx.store_fee_sponsor_program(program);
+                continue;
+            }
             let safe_height = match fee_sponsor_revision_safe_activation_height(
                 &wtx,
                 &program_id,
@@ -32469,7 +32577,7 @@ impl State {
                     continue;
                 };
                 scheduled_activation.activate_at_height = safe_height;
-                wtx.fee_sponsor_programs.insert(program_id, program);
+                wtx.store_fee_sponsor_program(program);
                 continue;
             }
             assert!(
@@ -32487,7 +32595,7 @@ impl State {
             }
             program.scheduled_activation = None;
             program.lifecycle = FeeSponsorProgramLifecycle::Active;
-            wtx.fee_sponsor_programs.insert(program_id, program);
+            wtx.store_fee_sponsor_program(program);
         }
         let _expired_manifests =
             wtx.expire_due_space_directory_manifests(now_h.saturating_sub(1), current_slot);
@@ -34207,6 +34315,18 @@ impl State {
     #[track_caller]
     pub fn has_committed_entrypoint(&self, hash: HashOf<TransactionEntrypoint>) -> bool {
         self.transactions.view().get(&hash).is_some()
+    }
+    /// Borrow only the committed smart-contract state table for an independent
+    /// single-table observation. Use a full view for cross-table consistency.
+    ///
+    /// # Errors
+    /// Returns the original reader refusal without waiting for a publisher.
+    pub fn try_smart_contract_state_view(
+        &self,
+    ) -> Result<StorageView<'_, StatePath, Vec<u8>>, StateViewError> {
+        let table = &self.world.smart_contract_state;
+        let mut releases = table.reader_releases();
+        Ok(table.try_view_retaining(&mut releases)?)
     }
     /// Borrow the original committed parameter cell used by ingress validation.
     ///
@@ -42353,6 +42473,7 @@ impl<'state> StateBlock<'state> {
             direct_parliament_runtime: None,
             current_tx_hash: None,
             direct_payment_id: None,
+            private_sponsor_registration: None,
             governance_ballot_entrypoint_binding: None,
             kagemusha_load_entrypoint_binding: None,
             sccp_forgery_entrypoint_binding: None,

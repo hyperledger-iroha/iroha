@@ -75,6 +75,16 @@ pub fn child_foundation_selection_id()
     Ok(release_catalog()?.child_foundation()?.0.id()?)
 }
 
+/// Original signed child selection that reserves the fee custody account
+/// before any ordinary credits. Sponsorship still needs governed activation.
+///
+/// # Errors
+/// The release cannot construct its guarded child recipe.
+pub fn guarded_child_foundation_selection_id()
+-> Result<iroha_data_model::runtime::definition::SelectionId, CatalogError> {
+    release_catalog()?.guarded_child_selection_id()
+}
+
 /// The definitions a new World is founded with: the baseline's.
 ///
 /// # Errors
@@ -123,7 +133,8 @@ pub fn activate_additions_for_testing(
         iroha_crypto::HashOf::from_untyped_unchecked(iroha_crypto::Hash::prehashed([0; 32])),
     );
     let mut block = world.block();
-    let additions = if through == catalog::additions::SORAFS_AUTHORITY.module
+    let additions = if through == catalog::additions::ACCOUNT_SIGNING_KEYS.module
+        || through == catalog::additions::SORAFS_AUTHORITY.module
         || through == catalog::additions::RESTRICTED_DATASPACE_READ.module
         || through == catalog::additions::PARLIAMENT_ANONYMOUS.module
         || through == catalog::additions::RUNTIME_LIFECYCLE.module
@@ -142,6 +153,7 @@ pub fn activate_additions_for_testing(
         || through == catalog::additions::INROU_WATERMARKS.module
         || through == catalog::additions::STAKING_COMMISSION.module
         || through == catalog::additions::PRIVATE_SPONSORSHIP.module
+        || through == catalog::additions::PRIVATE_FEE_CUSTODY.module
         || through == catalog::additions::CITIZEN_REFERENDA.module
         || through == catalog::additions::PRIVATE_SWAP.module
         || through == catalog::additions::KAGEMUSHA_REDEMPTION.module
@@ -160,6 +172,10 @@ pub fn activate_additions_for_testing(
             continue;
         }
         if current.active.contains(&addition.implementation)
+            || (addition.module == catalog::additions::ACCOUNT_SIGNING_KEYS.module
+                && current.bindings.iter().any(|binding| {
+                    catalog.native_module(&binding.implementation) == Some(addition.module)
+                }))
             || (addition.module == catalog::additions::PARLIAMENT_ANONYMOUS.module
                 && parliament_anonymous_installed(&current)?)
             || (addition.module == catalog::additions::IVM_C10.module
@@ -171,6 +187,7 @@ pub fn activate_additions_for_testing(
                 || addition.module == catalog::additions::INROU_WATERMARKS.module
                 || addition.module == catalog::additions::STAKING_COMMISSION.module
                 || addition.module == catalog::additions::PRIVATE_SPONSORSHIP.module
+                || addition.module == catalog::additions::PRIVATE_FEE_CUSTODY.module
                 || addition.module == catalog::additions::CITIZEN_REFERENDA.module
                 || addition.module == catalog::additions::MULTISIG_REGISTRATION.module
                 || addition.module == catalog::additions::SORAFS_RELIABILITY.module)
@@ -193,8 +210,13 @@ pub fn activate_additions_for_testing(
         let applied = change
             .apply(&current, &published)
             .map_err(|error| error.to_string())?;
-        catalog::private_sponsorship::check_transition(&block, &current, &applied.selection)
-            .map_err(|error| error.to_string())?;
+        catalog::private_sponsorship::check_governed_transition(
+            &block,
+            &current,
+            &applied.selection,
+            change.effective_height,
+        )
+        .map_err(|error| error.to_string())?;
         catalog::private_settlement_padding::check_transition(&block, &current, &applied.selection)
             .map_err(|error| error.to_string())?;
         if addition.module == catalog::additions::SORAFS_RELIABILITY.module {
@@ -464,10 +486,11 @@ fn draft_addition_for_selection(
             module: module.into(),
             reason: error.to_string(),
         })?;
-    catalog::private_sponsorship::check_transition(
+    catalog::private_sponsorship::check_governed_transition(
         world,
         world.runtime_selection(),
         &successor.selection,
+        change.effective_height,
     )?;
     catalog::private_settlement_padding::check_transition(
         world,

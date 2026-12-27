@@ -135,9 +135,10 @@ pub(super) fn wait_bank_handoffs(
             let mut expected = boundaries.as_slice();
             let mut applied = Vec::with_capacity(expected.len());
             let authority = if root.index == 2 {
+                // Bank B's owner submits these boundaries while the relay is paused.
                 amx::account(&amx::genesis_key(2))
             } else {
-                amx::account(&amx::relay(1))
+                amx::account(&amx::recovery(1))
             };
             loop {
                 let tip = crate::status_poll::read_until(deadline, || async {
@@ -346,11 +347,13 @@ pub(super) fn wait_frozen_obligation(
                     .as_ref()
                     .ok_or_else(|| eyre!("no original bank cut"))?;
                 let world = proof.world.authenticate(tip)?;
-                world.verify_asset_absent(&AssetId::with_scope(
-                    amx::fee_asset(),
-                    amx::account(&amx::relay(2)),
-                    AssetBalanceScope::Dataspace(amx::DATASPACES[1]),
-                ))?;
+                for signer in [amx::relay(2), amx::recovery(2)] {
+                    world.verify_asset_absent(&AssetId::with_scope(
+                        amx::fee_asset(),
+                        amx::account(&signer),
+                        AssetBalanceScope::Dataspace(amx::DATASPACES[1]),
+                    ))?;
+                }
                 // Replay all original bank inputs: the exact previously signed
                 // Prepare must consume its metered funding under the signed policy.
                 let mut verifier = root.verifier()?;
@@ -556,7 +559,11 @@ pub(super) fn pending_carrier(
                     .is_some_and(|settle| matches!(&settle.decision.record, AmxRecordV1::Decision(value) if value.tx == tx)),
             }) {
                 ensure!(selected.is_none(), "one source-bound pending carrier journal expected");
-                ensure!(signed.authority() == &amx::account(&amx::relay(2)));
+                let signer = match kind {
+                    PendingKind::Prepare => amx::relay(2),
+                    PendingKind::Settle => amx::recovery(2),
+                };
+                ensure!(signed.authority() == &amx::account(&signer));
                 signed.verify_signature()?;
                 let hash = Hash::from(signed.try_hash_as_entrypoint()?);
                 let dispatches = pending_dispatch(&operation.attempts, *hash.as_ref())?;
@@ -729,7 +736,19 @@ pub(super) fn native_carrier_fee(
 ) -> Result<Quantity> {
     let selected = authenticate_signed_genesis_v1(&root.genesis_wire, &root.pins)?;
     let mut policies = Vec::new();
-    let relay = amx::relay(root.index);
+    let Executable::Instructions(instructions) = carrier.instructions() else {
+        return Err(eyre!("original AMX instructions absent"));
+    };
+    ensure!(
+        instructions.len() == 1,
+        "expected one native AMX instruction"
+    );
+    let relay = if instructions[0].as_any().is::<PrepareAmxV1>() {
+        amx::relay(root.index)
+    } else {
+        ensure!(instructions[0].as_any().is::<SettleAmxV1>());
+        amx::recovery(root.index)
+    };
     let controller =
         iroha_data_model::account::AccountController::single(relay.public_key().clone());
     ensure!(
@@ -769,8 +788,7 @@ pub(super) fn native_carrier_fee(
             }
         }
     }
-    // Instruction-only metering is exact here only if Prepare has no
-    // additional first-use controller record to write.
+    // Exact metering requires the controller of each separate signer in H1.
     ensure!(
         registered,
         "rotation relay registration absent from signed genesis"
@@ -793,15 +811,6 @@ pub(super) fn native_carrier_fee(
         .validate_for_scope(scope)
         .map_err(|error| eyre!("original root fee policy is invalid for its scope: {error:?}"))?;
     ensure!(policy.fee_asset_id == amx::fee_asset() && policy.per_byte_fee.is_zero());
-    let Executable::Instructions(instructions) = carrier.instructions() else {
-        return Err(eyre!("original AMX instructions absent"));
-    };
-    ensure!(
-        instructions.len() == 1
-            && instructions
-                .iter()
-                .all(|i| i.as_any().is::<PrepareAmxV1>() || i.as_any().is::<SettleAmxV1>())
-    );
     // These native AMX ISIs do not consult confidential proof schedules. Use the
     // production meter, not a duplicated gas constant.
     let gas = iroha_core::gas::meter_instructions(
@@ -833,7 +842,7 @@ pub(super) fn rejected_replay(
     original: &SignedTransaction,
 ) -> Result<amx::CarrierReceipt> {
     let root = &exchange.roots[2];
-    let client = root.client(&amx::relay(2));
+    let client = root.client(&amx::recovery(2));
     let account = client.account_client();
     let Executable::Instructions(instructions) = original.instructions() else {
         return Err(eyre!("original native input absent"));

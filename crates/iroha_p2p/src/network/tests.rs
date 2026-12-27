@@ -1094,7 +1094,7 @@ fn reply_route_survives_peer_message_clone_mapping_and_split() {
     assert!(cloned_route.same_tenure(&route));
     assert!(cloned_route.same_delivery(&route));
     assert_eq!(cloned_route.source_key(), route.source_key());
-    let mapped = message.map_payload(semantic_origin.clone(), |DummyMsg| DummyMsg);
+    let mapped = message.map_payload(|_, DummyMsg| (semantic_origin.clone(), DummyMsg));
     let (mapped_peer, authenticated_via, DummyMsg, payload_bytes, mapped_route, guard) =
         mapped.into_parts_with_reply_route();
     assert_eq!(mapped_peer.id(), semantic_origin.id());
@@ -10873,7 +10873,7 @@ fn closed_subscriber_recovers_fresh_reliable_delivery_with_its_byte_lease() {
         1,
         Arc::clone(&budget),
     );
-    network.dispatch_to_subscribers_from(msg, source.clone());
+    network.dispatch_to_subscribers_from(msg, Some(source.clone()));
     assert!(network.subscribers_to_peers_messages.is_empty());
     assert_eq!(network.unrouted_reliable_deliveries.len(), 1);
     assert_eq!(
@@ -11252,7 +11252,7 @@ fn byzantine_safety_flood_cannot_starve_another_peers_subscriber_message() {
     for tag in 1..=8 {
         network.dispatch_to_subscribers_from(
             PeerMessage::new(relayed_origin.clone(), SafetyMsg(tag), 1),
-            attacker.id().clone(),
+            Some(attacker.id().clone()),
         );
     }
     network.dispatch_to_subscribers(PeerMessage::new(honest.clone(), SafetyMsg(99), 1));

@@ -423,6 +423,21 @@ test("aggregates reject unknown members, bound their size and validate their pat
   );
 });
 
+test("aggregate metrics preserve builder and body validation order and ownership", () => {
+  const emptyAlias = { aggregate: { metrics: [{ alias: "", fn: "count", field: null }] } };
+  assert.throws(() => ListQuery.from(emptyAlias), /alias must be a non-empty string/u);
+  const body = ListQuery.fromJSON(emptyAlias);
+  const metric = body.aggregate.metrics[0];
+  assert(Object.isFrozen(metric));
+  assert.deepEqual(metric, { alias: "", fn: "count" });
+  body.toJSON().aggregate.metrics[0].alias = "changed";
+  assert.equal(metric.alias, "");
+
+  const metrics = [{ alias: "s", fn: "sum", field: "a..b" }, { alias: "n", fn: "unknown" }];
+  assert.throws(() => ListQuery.from({ aggregate: { metrics } }), /invalid field/u);
+  assert.throws(() => ListQuery.fromJSON({ aggregate: { metrics } }), /unknown aggregate function/u);
+});
+
 test("structural limits apply to built, parsed and decoded filters", () => {
   let deep = field("a").eq(true);
   for (let index = 0; index <= 10; index += 1) deep = deep.not();
@@ -521,6 +536,10 @@ test("Filter instances are immutable and cannot be forged", () => {
 });
 
 test("query builders and wire inputs keep distinct omission rules and immutable projections", () => {
+  assert.deepEqual(ListQuery.from({ cursor: undefined, includeTotal: undefined }).toJSON(), {});
+  assert.deepEqual(ListQuery.fromJSON({ cursor: null, include_total: null }).toJSON(), {});
+  assert.throws(() => ListQuery.fromJSON({ cursor: undefined }), /must be the string/u);
+  assert.throws(() => ListQuery.fromJSON({ include_total: undefined }), /must be true or false/u);
   assert.equal(ListQuery.from({ select: undefined }).select, undefined);
   assert.equal(ListQuery.fromJSON({ select: null }).select, undefined);
   assert.throws(() => ListQuery.fromJSON({ select: undefined }), /must be an array of field names/u);

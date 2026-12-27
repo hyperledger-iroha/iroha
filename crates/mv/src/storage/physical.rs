@@ -1,7 +1,7 @@
 //! Complete physical preparation and deferred cleanup of one original map pair.
 
 use super::*;
-use crate::publication::{IdentityRetirement, PreparedIdentity};
+use crate::publication::{IdentityRetirement, PreparedIdentity, WriterState};
 use concread::bptree::{BptreeMapCommitRetirement, BptreeMapCommitSlot};
 use iroha_allocation::release::DeferredRelease;
 
@@ -133,9 +133,7 @@ pub(super) struct PreparedStorageWriters<'a, K: Key, V: Value, M: StorageMode<K,
     probe: Option<IdentityRetirement>,
     refused_identity: Option<IdentityRetirement>,
     target: &'a Storage<K, V, M>,
-    complete: bool,
-    started: bool,
-    released: bool,
+    state: WriterState,
 }
 
 impl<'a, K: Key, V: Value, M: StorageMode<K, V>> PreparedStorageWriters<'a, K, V, M> {
@@ -159,9 +157,7 @@ impl<'a, K: Key, V: Value, M: StorageMode<K, V>> PreparedStorageWriters<'a, K, V
             identity: None,
             probe,
             refused_identity: None,
-            complete: false,
-            started: false,
-            released: false,
+            state: WriterState::Fresh,
             target,
         }
     }
@@ -183,11 +179,7 @@ impl<'a, K: Key, V: Value, M: StorageMode<K, V>> PreparedStorageWriters<'a, K, V
                 OwnedWriteError::Changed => PublicationPreparationError::Changed,
             }
         }
-        assert!(
-            !self.started && !self.released,
-            "original pair prepares once"
-        );
-        self.started = true;
+        self.state.begin();
         let wait = self.target.revert.observe_reader_release();
         self.revert
             .as_mut()
@@ -209,18 +201,14 @@ impl<'a, K: Key, V: Value, M: StorageMode<K, V>> PreparedStorageWriters<'a, K, V
                 return Err(error);
             }
         }
-        self.complete = true;
+        self.state = WriterState::Ready;
         Ok(())
     }
 
     /// Block without releasing caller custody; ordinary commit preserves its
     /// original lock policy and performs no new writer acquisition or allocation.
     pub(super) fn prepare_attached(&mut self, predecessor: &CapturedPublication, dirty: bool) {
-        assert!(
-            !self.started && !self.released,
-            "original pair prepares once"
-        );
-        self.started = true;
+        self.state.begin();
         self.revert
             .as_mut()
             .expect("original undo")
@@ -232,17 +220,17 @@ impl<'a, K: Key, V: Value, M: StorageMode<K, V>> PreparedStorageWriters<'a, K, V
                 .prepare_blocking();
         }
         predecessor.prepare_current_in(&self.target.publication, &mut self.identity);
-        self.complete = true;
+        self.state = WriterState::Ready;
     }
 
     pub(super) fn is_prepared(&self) -> bool {
-        self.complete && !self.released
+        self.state == WriterState::Ready
     }
 
     /// Terminally release physical owners while retaining exact cleanup in place.
     /// Failed cursors use abandonment and cannot become readable detached journals.
     pub(super) fn release(&mut self) {
-        if self.released {
+        if self.state == WriterState::Released {
             return;
         }
         MapStage::release(&mut self.blocks);
@@ -251,8 +239,7 @@ impl<'a, K: Key, V: Value, M: StorageMode<K, V>> PreparedStorageWriters<'a, K, V
             debug_assert!(self.refused_identity.is_none());
             self.refused_identity = Some(identity.abort());
         }
-        self.complete = false;
-        self.released = true;
+        self.state = WriterState::Released;
     }
 
     /// Return these exact native writers after checked suspension reacquisition.
@@ -262,7 +249,7 @@ impl<'a, K: Key, V: Value, M: StorageMode<K, V>> PreparedStorageWriters<'a, K, V
         mut self,
     ) -> (StorageWriters<'a, K, V, M>, PublicationCleanup<()>) {
         assert!(
-            self.complete && !self.released,
+            self.is_prepared(),
             "original execution pair must be checked"
         );
         let mut readers = [None, None];
@@ -287,13 +274,13 @@ impl<'a, K: Key, V: Value, M: StorageMode<K, V>> PreparedStorageWriters<'a, K, V
                 writer
             });
         let identity = self.identity.take().map(PreparedIdentity::abort);
-        self.released = true;
+        self.state = WriterState::Released;
         (
             StorageWriters::new(self.target, revert, blocks),
             PublicationCleanup {
                 _readers: readers,
                 _writers: [None, None],
-                writer_batches: [None, None],
+                writer_batches: None,
                 identities: [self.probe.take(), identity],
                 installation: Some(()),
             },
@@ -304,7 +291,10 @@ impl<'a, K: Key, V: Value, M: StorageMode<K, V>> PreparedStorageWriters<'a, K, V
         mut self,
         installation: I,
     ) -> DetachedPair<K, V, M, PublicationCleanup<I>> {
-        assert!(!self.released, "terminal release grants no journal");
+        assert!(
+            self.state != WriterState::Released,
+            "terminal release grants no journal"
+        );
         let (blocks, block_releases) = self.blocks.take().expect("original current").abort();
         let (revert, revert_releases) = self.revert.take().expect("original undo").abort();
         let identity = self
@@ -320,7 +310,7 @@ impl<'a, K: Key, V: Value, M: StorageMode<K, V>> PreparedStorageWriters<'a, K, V
             PublicationCleanup {
                 _readers: [block_releases._reader, revert_releases._reader],
                 _writers: [Some(block_releases._writer), Some(revert_releases._writer)],
-                writer_batches: [None, None],
+                writer_batches: None,
                 identities: [self.probe.take(), identity],
                 installation: Some(installation),
             },
@@ -329,7 +319,7 @@ impl<'a, K: Key, V: Value, M: StorageMode<K, V>> PreparedStorageWriters<'a, K, V
 
     pub(super) fn publish(mut self, next: NextPublication) -> PublicationRetirement<K, V, M> {
         assert!(
-            self.complete && !self.released,
+            self.is_prepared(),
             "original pair preparation must complete"
         );
         let blocks_prepared = self

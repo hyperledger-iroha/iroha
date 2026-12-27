@@ -189,6 +189,11 @@ pub fn relay(index: usize) -> KeyPair {
     key(0x91 + u8::try_from(index).expect("fixture root index fits one byte"))
 }
 
+/// Independent, bank-local Settle and Global handoff key. It has no debit grant.
+pub fn recovery(index: usize) -> KeyPair {
+    key(0xA1 + u8::try_from(index).expect("fixture root index fits one byte"))
+}
+
 /// Bind the public key, account and signature of each private proof reader to
 /// the exact request. The listener credential is attached independently by the root.
 pub(super) fn signed_proof_request(
@@ -349,18 +354,37 @@ pub fn service_admin_role() -> iroha_data_model::role::RoleId {
 #[derive(Clone, Copy)]
 pub enum BankFeeProfile {
     Metered,
+    /// Commit only enough for one metered Prepare in the primary account.
+    ExactPrepare,
+    /// Rotation test provisions the two accounts in separate paid transactions.
     UnfundedRelay,
 }
 
 impl BankFeeProfile {
+    pub fn primary_funding(self) -> u32 {
+        match self {
+            Self::Metered => 1_000_000,
+            // Signed base 1 + one instruction 1 + 128 units of native gas.
+            // The fee audit checks the exact burn and absence of a residual asset.
+            Self::ExactPrepare => 130,
+            Self::UnfundedRelay => 0,
+        }
+    }
+
+    pub fn recovery_funding(self) -> u32 {
+        match self {
+            Self::Metered | Self::ExactPrepare => 10_000,
+            Self::UnfundedRelay => 0,
+        }
+    }
+
     fn relay_registration(self, key: &KeyPair) -> NewAccount {
         let registration = Account::new(account(key));
         match self {
             Self::Metered => registration,
-            // The rotation fixture funds exactly one native Prepare after its
-            // first dispatch. Record the public controller at registration so
-            // that first signature needs no additional controller-write gas.
-            Self::UnfundedRelay => registration
+            // Record the public controller for exact funding. The first
+            // signature must not charge for an additional controller write.
+            Self::ExactPrepare | Self::UnfundedRelay => registration
                 .with_controller(Some(AccountController::single(key.public_key().clone()))),
         }
     }
@@ -378,6 +402,17 @@ fn exact_fee_relay_registers_its_controller_before_the_first_prepare() {
         Some(&AccountController::single(key.public_key().clone()))
     );
     assert_eq!(metered.controller(), None);
+    assert_eq!(
+        BankFeeProfile::ExactPrepare
+            .relay_registration(&key)
+            .controller(),
+        exact.controller()
+    );
+    assert_eq!(BankFeeProfile::ExactPrepare.primary_funding(), 130);
+    assert!(BankFeeProfile::ExactPrepare.recovery_funding() > 130);
+    assert_eq!(BankFeeProfile::UnfundedRelay.recovery_funding(), 0);
+    assert_ne!(account(&key), account(&recovery(2)));
+    assert_ne!(account(&recovery(1)), account(&recovery(2)));
 }
 
 pub struct Root {
@@ -387,6 +422,7 @@ pub struct Root {
     pub genesis_wire: Vec<u8>,
     pub instance: [u8; 32],
     pub index: usize,
+    pub fees: BankFeeProfile,
     pub relay_layer: Table,
     api_token: iroha::secrecy::SecretString,
     clients: std::collections::BTreeMap<AccountId, iroha::blocking::Client>,
@@ -441,13 +477,27 @@ impl Root {
             )
             .into(),
         ];
-        for owner in [account(&genesis_key(index)), account(&relay(index))] {
-            if matches!(fees, BankFeeProfile::UnfundedRelay) && owner == account(&relay(index)) {
+        if bank.is_some() {
+            instructions.push(Register::account(fees.relay_registration(&recovery(index))).into());
+        }
+        for (owner, amount) in [
+            (account(&genesis_key(index)), 1_000_000_u32),
+            (account(&relay(index)), fees.primary_funding()),
+            (
+                account(&recovery(index)),
+                if bank.is_some() {
+                    fees.recovery_funding()
+                } else {
+                    0
+                },
+            ),
+        ] {
+            if amount == 0 {
                 continue;
             }
             instructions.push(
                 Mint::asset_quantity(
-                    1_000_000_u32,
+                    amount,
                     AssetId::with_scope(fee_asset(), owner, balance_scope),
                 )
                 .into(),
@@ -650,13 +700,14 @@ impl Root {
                 }
             })
             .build();
-        Self::from_network(index, network, ConsensusMode::Permissioned, api_token)
+        Self::from_network(index, network, ConsensusMode::Permissioned, api_token, fees)
     }
     pub fn from_network(
         index: usize,
         network: Network,
         mode: ConsensusMode,
         api_token: iroha::secrecy::SecretString,
+        fees: BankFeeProfile,
     ) -> Result<Self> {
         let scope = iroha_genesis::signed_genesis_consensus_metadata(&network.genesis().0)?
             .sumeragi_context
@@ -687,6 +738,7 @@ impl Root {
             .0;
         let clients = [genesis_key(index), relay(index), payer(0), payer(1)]
             .into_iter()
+            .chain(matches!(scope, SumeragiRootScope::Dataspace { .. }).then(|| recovery(index)))
             .map(|key| {
                 (
                     account(&key),
@@ -696,6 +748,7 @@ impl Root {
             .collect();
         Ok(Self {
             clients,
+            fees,
             api_token,
             network,
             scope,
@@ -807,26 +860,25 @@ impl Root {
         deadline: tokio::time::Instant,
     ) -> Result<()> {
         let peer = &self.network.validators()[0];
-        tokio::time::timeout_at(deadline, async {
-            peer.shutdown().await;
+        restart_service_until(
+            self.index,
+            deadline,
+            peer.shutdown(),
             // Spawn completion is not HTTP readiness. With no genesis argument,
             // this existing owner requires ServerStarted for the current run;
             // its Kura bootstrap fallback cannot authorize a restart.
-            peer.start_checked(
-                self.network
-                    .config_layers_for_peer(peer)
-                    .chain(with_relay.then_some(Cow::Borrowed(&self.relay_layer))),
-                None,
-            )
-            .await
-        })
+            async {
+                peer.start_checked(
+                    self.network
+                        .config_layers_for_peer(peer)
+                        .chain(with_relay.then_some(Cow::Borrowed(&self.relay_layer))),
+                    None,
+                )
+                .await
+            },
+            || peer.is_running(),
+        )
         .await
-        .map_err(|error| {
-            eyre!(
-                "root {} peer did not reach HTTP readiness within the restart phase: {error}",
-                self.index
-            )
-        })?
     }
     pub async fn restart_service(&self) -> Result<()> {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
@@ -861,6 +913,42 @@ impl Root {
             |index| validators[index].status(),
         )
         .await
+    }
+}
+
+// Keep shutdown and fresh HTTP readiness on the same clock. The running
+// flag is diagnostic only and cannot substitute for the new server event.
+async fn restart_service_until(
+    root: usize,
+    deadline: tokio::time::Instant,
+    shutdown: impl std::future::Future<Output = ()>,
+    startup: impl std::future::Future<Output = Result<()>>,
+    running: impl FnOnce() -> bool,
+) -> Result<()> {
+    use eyre::WrapErr as _;
+    use tokio::time::{Instant, timeout_at};
+
+    // timeout_at polls the inner future first. A ready result on the deadline
+    // must neither launch a new process nor authorize a late observation.
+    let started = Instant::now();
+    let shutdown_error = || format!("root {root} restart deadline during peer shutdown");
+    ensure!(started < deadline, "{}", shutdown_error());
+    timeout_at(deadline, shutdown)
+        .await
+        .wrap_err_with(shutdown_error)?;
+    let stopped = Instant::now();
+    ensure!(stopped < deadline, "{}", shutdown_error());
+    let readiness_error = || {
+        format!(
+            "root {root} peer did not reach HTTP readiness within the restart phase (shutdown_ms={}, startup_ms={}, running={})",
+            (stopped - started).as_millis(),
+            stopped.elapsed().as_millis(),
+            running()
+        )
+    };
+    match timeout_at(deadline, startup).await {
+        Ok(Ok(())) if Instant::now() >= deadline => Err(eyre!("{}", readiness_error())),
+        outcome => outcome.wrap_err_with(readiness_error)?,
     }
 }
 
@@ -929,6 +1017,82 @@ mod restart_tests {
     use tokio::time::{Instant, sleep};
 
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn service_restart_reports_the_expired_phase_without_resetting_its_deadline() {
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let error = restart_service_until(
+            0,
+            deadline,
+            future::pending(),
+            async { panic!("cannot start before shutdown") },
+            || panic!("no new process to inspect"),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("during peer shutdown"));
+        assert!(error.is::<tokio::time::error::Elapsed>());
+        assert_eq!(Instant::now(), deadline);
+
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let error = restart_service_until(
+            1,
+            deadline,
+            sleep(Duration::from_millis(300)),
+            future::pending(),
+            || true,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("shutdown_ms=300, startup_ms=700, running=true")
+        );
+        assert!(error.is::<tokio::time::error::Elapsed>());
+        assert_eq!(Instant::now(), deadline);
+        restart_service_until(
+            2,
+            Instant::now() + Duration::from_secs(1),
+            future::ready(()),
+            future::ready(Ok(())),
+            || panic!("successful startup needs no diagnostic"),
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_ready_restart_phase_cannot_win_a_tie_with_its_deadline() {
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let error = restart_service_until(
+            1,
+            deadline,
+            tokio::time::sleep_until(deadline),
+            async { panic!("late shutdown must not start a replacement") },
+            || panic!("no replacement to inspect"),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("during peer shutdown"));
+        assert_eq!(Instant::now(), deadline);
+
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let error = restart_service_until(
+            2,
+            deadline,
+            future::ready(()),
+            async {
+                tokio::time::sleep_until(deadline).await;
+                Ok(())
+            },
+            || true,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("startup_ms=1000, running=true"));
+        assert_eq!(Instant::now(), deadline);
+    }
 
     #[tokio::test(start_paused = true)]
     async fn restart_checks_all_four_validators_concurrently_until_the_last_catches_up() {
@@ -1072,16 +1236,21 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-pub fn route_with_ttl(root: &Root, directory: &Path, ttl_ms: i64) -> Result<Table> {
-    let signer = relay(root.index);
-    let key_path = directory.join(format!("relay-{}.key", root.index));
+fn write_relay_account(
+    root: &Root,
+    directory: &Path,
+    ttl_ms: i64,
+    role: &str,
+    signer: &KeyPair,
+) -> Result<std::path::PathBuf> {
+    let key_path = directory.join(format!("{role}-{}.key", root.index));
     write_private(
         &key_path,
         iroha_crypto::ExposedPrivateKey(signer.private_key().clone())
             .to_string()
             .as_bytes(),
     )?;
-    let account_path = directory.join(format!("relay-{}.toml", root.index));
+    let account_path = directory.join(format!("{role}-{}.toml", root.index));
     let account_config = Table::new()
         .write("api_token", root.api_token.expose_secret())
         .write("chain", root.network.chain_id().to_string())
@@ -1100,6 +1269,12 @@ pub fn route_with_ttl(root: &Root, directory: &Path, ttl_ms: i64) -> Result<Tabl
         .write(["transaction", "status_timeout_ms"], 120_000_i64)
         .write("torii_request_timeout_ms", 60_000_i64);
     write_private(&account_path, toml::to_string(&account_config)?.as_bytes())?;
+    Ok(account_path)
+}
+
+pub fn route_with_ttl(root: &Root, directory: &Path, ttl_ms: i64) -> Result<Table> {
+    let signer = relay(root.index);
+    let account_path = write_relay_account(root, directory, ttl_ms, "relay", &signer)?;
     let genesis_path = directory.join(format!("root-{}.nrt", root.index));
     write_private(&genesis_path, &root.genesis_wire)?;
     let mut route = Table::new()
@@ -1123,6 +1298,16 @@ pub fn route_with_ttl(root: &Root, directory: &Path, ttl_ms: i64) -> Result<Tabl
             root.pins.genesis_public_key.to_string(),
         )
         .write("fee_payment_json", norito::json::to_json(&fee_intent())?);
+    if matches!(root.scope, SumeragiRootScope::Dataspace { .. }) {
+        let signer = recovery(root.index);
+        let path = write_relay_account(root, directory, ttl_ms, "recovery", &signer)?;
+        route = route
+            .write("recovery_authority", account(&signer).to_string())
+            .write(
+                "recovery_account_config",
+                path.to_string_lossy().into_owned(),
+            );
+    }
     route = route.write("scope_json", norito::json::to_json(&root.scope)?);
     Ok(route)
 }

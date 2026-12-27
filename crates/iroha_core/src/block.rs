@@ -2790,6 +2790,39 @@ mod input_clock_tests {
     }
 
     #[test]
+    fn borrowed_network_proposal_matches_owned_wire_and_clock() {
+        let parent = BlockBuilder::new(Vec::new())
+            .chain(0, None)
+            .into_unsigned_proposal();
+        for times in [vec![], vec![8], vec![8, 19, 3]] {
+            let accepted: Vec<_> = times
+                .into_iter()
+                .map(|ms| {
+                    AcceptedTransaction::new_unchecked(std::borrow::Cow::Owned(timed_input(ms).0))
+                })
+                .collect();
+            for minimum in [Duration::from_millis(8), Duration::from_millis(77)] {
+                let owned = BlockBuilder::new(accepted.clone())
+                    .chain(3, Some(&parent))
+                    .with_network_input_time_floor(minimum)
+                    .unwrap()
+                    .into_unsigned_proposal();
+                let borrowed = BlockBuilder::network_proposal(&accepted, 3, &parent, minimum)
+                    .unwrap()
+                    .into_network_proposal();
+                assert_eq!(
+                    borrowed.encode_wire().unwrap(),
+                    owned.encode_wire().unwrap()
+                );
+            }
+        }
+        let overflow = [AcceptedTransaction::new_unchecked(std::borrow::Cow::Owned(
+            timed_input(u64::MAX).0,
+        ))];
+        assert!(BlockBuilder::network_proposal(&overflow, 3, &parent, Duration::ZERO).is_none());
+    }
+
+    #[test]
     fn input_clock_rejects_unrepresentable_input_successor_and_baseline() {
         let (transaction, _) = timed_input(u64::MAX);
         assert!(
@@ -2897,6 +2930,23 @@ mod pending {
             .into_iter()
             .max()
             .unwrap();
+            Self::header_at(
+                prev_block,
+                view_change_index,
+                creation_time,
+                self.0
+                    .transactions
+                    .iter()
+                    .map(AcceptedTransaction::hash_as_entrypoint),
+            )
+        }
+
+        pub(super) fn header_at(
+            prev_block: Option<&SignedBlock>,
+            view_change_index: u64,
+            creation_time: Duration,
+            hashes: impl Iterator<Item = HashOf<TransactionEntrypoint>>,
+        ) -> BlockHeader {
             let height = prev_block.map(|block| block.header().height()).map_or_else(
                 || nonzero!(1_u64),
                 |height| {
@@ -2906,12 +2956,7 @@ mod pending {
                 },
             );
             let prev_block_hash = prev_block.map(SignedBlock::hash);
-            let merkle_root = MerkleTree::root_from_typed_leaves(
-                self.0
-                    .transactions
-                    .iter()
-                    .map(crate::tx::AcceptedTransaction::hash_as_entrypoint),
-            );
+            let merkle_root = MerkleTree::root_from_typed_leaves(hashes);
             let creation_time_ms = creation_time.as_millis().try_into().unwrap_or(u64::MAX);
             BlockHeader::new(
                 height,
@@ -2929,20 +2974,8 @@ mod pending {
             view_change_index: u64,
             latest_block: Option<&SignedBlock>,
         ) -> BlockBuilder<Chained> {
-            let mut header = self.make_header(latest_block, view_change_index);
-            if header.confidential_features().is_none() {
-                header.set_confidential_features(Some(EMPTY_CONFIDENTIAL_FEATURE_DIGEST));
-            }
-            BlockBuilder(Chained {
-                header,
-                transactions: self.0.transactions,
-                da_commitments: None,
-                da_proof_policies: None,
-                da_pin_intents: None,
-                npos_consensus_effects: None,
-                global_beacon_pulse: None,
-                execution_context: None,
-            })
+            let header = self.make_header(latest_block, view_change_index);
+            BlockBuilder::from_header(header, self.0.transactions)
         }
         /// Chain the block to a known parent hash when the parent body is unavailable.
         pub fn chain_with_parent_hash(
@@ -2957,19 +2990,7 @@ mod pending {
                     .expect("parent height plus one is non-zero"),
             );
             header.set_prev_block_hash(Some(parent_hash));
-            if header.confidential_features().is_none() {
-                header.set_confidential_features(Some(EMPTY_CONFIDENTIAL_FEATURE_DIGEST));
-            }
-            BlockBuilder(Chained {
-                header,
-                transactions: self.0.transactions,
-                da_commitments: None,
-                da_proof_policies: None,
-                da_pin_intents: None,
-                npos_consensus_effects: None,
-                global_beacon_pulse: None,
-                execution_context: None,
-            })
+            BlockBuilder::from_header(header, self.0.transactions)
         }
     }
 }
@@ -2979,9 +3000,9 @@ mod chained {
     use new::NewBlock;
     /// When a `Pending` block is chained with the blockchain it becomes [`Chained`] block.
     #[derive(Debug, Clone)]
-    pub struct Chained {
+    pub struct Chained<T = Vec<AcceptedTransaction<'static>>> {
         pub(super) header: BlockHeader,
-        pub(super) transactions: Vec<AcceptedTransaction<'static>>,
+        pub(super) transactions: T,
         pub(super) da_commitments: Option<DaCommitmentBundle>,
         pub(super) da_proof_policies: Option<DaProofPolicyBundle>,
         pub(super) da_pin_intents: Option<DaPinIntentBundle>,
@@ -2990,23 +3011,27 @@ mod chained {
             Option<iroha_data_model::consensus::FinalizedGlobalThresholdBeaconPulseV1>,
         pub(super) execution_context: Option<BlockExecutionContextBundle>,
     }
-    impl BlockBuilder<Chained> {
+    impl<T> BlockBuilder<Chained<T>> {
+        pub(super) fn from_header(mut header: BlockHeader, transactions: T) -> Self {
+            if header.confidential_features().is_none() {
+                header.set_confidential_features(Some(EMPTY_CONFIDENTIAL_FEATURE_DIGEST));
+            }
+            BlockBuilder(Chained {
+                header,
+                transactions,
+                da_commitments: None,
+                da_proof_policies: None,
+                da_pin_intents: None,
+                npos_consensus_effects: None,
+                global_beacon_pulse: None,
+                execution_context: None,
+            })
+        }
         /// Creation time that will be embedded in the block header.
         #[inline]
         #[must_use]
         pub fn creation_time(&self) -> Duration {
             self.0.header.creation_time()
-        }
-        /// Derive the clock from the exact retained transaction inputs.
-        pub(crate) fn with_network_input_time_floor(mut self, minimum: Duration) -> Option<Self> {
-            let inputs = self
-                .0
-                .transactions
-                .iter()
-                .map(AcceptedTransaction::entrypoint);
-            let time = creation_time_after_inputs(minimum, inputs)?;
-            self.0.header.creation_time_ms = u64::try_from(time.as_millis()).ok()?;
-            Some(self)
         }
         /// Attach a DA commitment bundle and update the header hash accordingly.
         #[must_use]
@@ -3081,6 +3106,89 @@ mod chained {
             self.0.header.set_confidential_features(digest);
             self
         }
+        fn finish_unsigned(
+            self,
+            into_inputs: impl FnOnce(T) -> Vec<TransactionEntrypoint>,
+        ) -> SignedBlock {
+            let mut builder = self;
+            if builder.0.da_proof_policies.is_none()
+                && builder.0.header.da_proof_policies_hash().is_none()
+            {
+                let default_policies = crate::da::proof_policy_bundle(
+                    &iroha_config::parameters::actual::LaneConfig::default(),
+                );
+                builder = builder.with_da_proof_policies(Some(default_policies));
+            }
+            let Chained {
+                header,
+                transactions,
+                da_commitments,
+                da_proof_policies,
+                da_pin_intents,
+                npos_consensus_effects,
+                global_beacon_pulse,
+                execution_context,
+            } = builder.0;
+            SignedBlock::unsigned_with_payload(BlockPayload {
+                header,
+                external_entrypoints: into_inputs(transactions),
+                execution_context,
+                da_commitments,
+                da_proof_policies,
+                da_pin_intents,
+                npos_consensus_effects,
+                global_beacon_pulse,
+            })
+        }
+    }
+
+    impl<'a, T: core::borrow::Borrow<AcceptedTransaction<'static>>> BlockBuilder<Chained<&'a [T]>> {
+        /// Borrow the FIFO selection until the unsigned payload takes ownership of its inputs.
+        /// Admission caches and queue retention handles never enter the proposal.
+        pub(crate) fn network_proposal(
+            transactions: &'a [T],
+            view: u64,
+            parent: &SignedBlock,
+            minimum: Duration,
+        ) -> Option<Self> {
+            let time = creation_time_after_inputs(
+                minimum,
+                transactions.iter().map(|tx| tx.borrow().entrypoint()),
+            )?;
+            let header = BlockBuilder::header_at(
+                Some(parent),
+                view,
+                time,
+                transactions
+                    .iter()
+                    .map(|tx| tx.borrow().hash_as_entrypoint()),
+            );
+            Some(Self::from_header(header, transactions))
+        }
+
+        pub(crate) fn into_network_proposal(self) -> SignedBlock {
+            self.finish_unsigned(|transactions| {
+                transactions
+                    .iter()
+                    .map(|tx| tx.borrow().entrypoint().clone())
+                    .collect()
+            })
+        }
+    }
+
+    impl BlockBuilder<Chained> {
+        #[cfg(test)]
+        /// Derive the clock from the exact retained transaction inputs.
+        pub(crate) fn with_network_input_time_floor(mut self, minimum: Duration) -> Option<Self> {
+            let inputs = self
+                .0
+                .transactions
+                .iter()
+                .map(AcceptedTransaction::entrypoint);
+            let time = creation_time_after_inputs(minimum, inputs)?;
+            self.0.header.creation_time_ms = u64::try_from(time.as_millis()).ok()?;
+            Some(self)
+        }
         fn into_new_block(self, signature: BlockSignature) -> NewBlock {
             NewBlock {
                 signature,
@@ -3130,37 +3238,11 @@ mod chained {
         /// header authenticates without depending on a local signing key.
         #[must_use]
         pub fn into_unsigned_proposal(self) -> SignedBlock {
-            let mut builder = self;
-            if builder.0.da_proof_policies.is_none()
-                && builder.0.header.da_proof_policies_hash().is_none()
-            {
-                let default_policies = crate::da::proof_policy_bundle(
-                    &iroha_config::parameters::actual::LaneConfig::default(),
-                );
-                builder = builder.with_da_proof_policies(Some(default_policies));
-            }
-            let Chained {
-                header,
-                transactions,
-                da_commitments,
-                da_proof_policies,
-                da_pin_intents,
-                npos_consensus_effects,
-                global_beacon_pulse,
-                execution_context,
-            } = builder.0;
-            SignedBlock::unsigned_with_payload(BlockPayload {
-                header,
-                external_entrypoints: transactions
+            self.finish_unsigned(|transactions| {
+                transactions
                     .into_iter()
                     .map(AcceptedTransaction::into_entrypoint)
-                    .collect(),
-                execution_context,
-                da_commitments,
-                da_proof_policies,
-                da_pin_intents,
-                npos_consensus_effects,
-                global_beacon_pulse,
+                    .collect()
             })
         }
         /// Sign this block and get [`NewBlock`] using the provided validator index.

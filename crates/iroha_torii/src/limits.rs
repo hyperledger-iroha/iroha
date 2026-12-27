@@ -119,10 +119,14 @@ pub struct RateLimiter {
 pub(crate) struct FixedKeyRateLimiter {
     inner: Arc<FixedKeyShardedLimiter>,
 }
-struct ShardedLimiter {
+struct ShardedLimiter<Shard = Mutex<InnerLimiter>> {
     disabled: bool,
-    shards: Vec<Mutex<InnerLimiter>>,
+    shards: Vec<Shard>,
 }
+// Unlike reservation-based limiters, pre-authentication never needs synchronous
+// multi-shard rollback on drop. Do not reserve a free shard for a sleeping task.
+// With a hot address that would serialize all workers behind each wake-up.
+type PreAuthRateLimiter = ShardedLimiter<futures::lock::Mutex<InnerLimiter>>;
 struct FixedKeyShardedLimiter {
     disabled: bool,
     shards: Vec<Mutex<FixedKeyInnerLimiter>>,
@@ -344,6 +348,16 @@ impl ExpiringBanState {
 }
 impl ShardedLimiter {
     fn new(rate_per_sec: Option<f64>, burst: f64, max_buckets: usize) -> Self {
+        Self::with_shards(rate_per_sec, burst, max_buckets, Mutex::new)
+    }
+}
+impl<Shard> ShardedLimiter<Shard> {
+    fn with_shards(
+        rate_per_sec: Option<f64>,
+        burst: f64,
+        max_buckets: usize,
+        wrap: impl Fn(InnerLimiter) -> Shard,
+    ) -> Self {
         let max_buckets = max_buckets.max(1);
         let disabled = rate_per_sec.is_none();
         let shard_count = if disabled {
@@ -363,7 +377,7 @@ impl ShardedLimiter {
                 } else {
                     base_capacity + usize::from(index < extra_capacity)
                 };
-                Mutex::new(InnerLimiter::new(
+                wrap(InnerLimiter::new(
                     rate_per_sec,
                     burst,
                     shard_capacity.max(1),
@@ -375,8 +389,34 @@ impl ShardedLimiter {
     fn shard_index_for(&self, key: &str) -> usize {
         shard_index_for_key(key, self.shards.len())
     }
-    fn shard_for(&self, key: &str) -> &Mutex<InnerLimiter> {
+    fn shard_for(&self, key: &str) -> &Shard {
         &self.shards[self.shard_index_for(key)]
+    }
+}
+impl PreAuthRateLimiter {
+    async fn allow_ip(&self, ip: IpAddr) -> bool {
+        let key = ip.to_string();
+        let shard = self.shard_for(&key);
+        // A typical debit takes only a lookup and a refill. Allow a few CPU
+        // relax instructions for an overlapping debit before scheduling a wait.
+        let mut ready = shard.try_lock();
+        for _ in 0..3 {
+            if ready.is_some() {
+                break;
+            }
+            std::hint::spin_loop();
+            ready = shard.try_lock();
+        }
+        let mut bucket = match ready {
+            Some(guard) => guard,
+            None => {
+                tokio::task::yield_now().await;
+                shard.lock().await
+            }
+        };
+        // Sample after admission so neither contention nor cancellation can
+        // move the refill clock backwards or charge an abandoned request.
+        bucket.allow_cost(&key, 1, Instant::now())
     }
 }
 impl FixedKeyShardedLimiter {
@@ -787,7 +827,18 @@ impl RateLimiter {
     }
     /// Returns true if allowed (consumed 1 token), false if limited.
     pub async fn allow(&self, key: &str) -> bool {
-        self.allow_cost(key, 1).await
+        if self.inner.disabled {
+            return true;
+        }
+        let shard = self.inner.shard_for(key);
+        if let Some(mut limiter) = shard.try_lock() {
+            return limiter.allow_cost(key, 1, Instant::now());
+        }
+        // A burst from one address can otherwise park every HTTP worker on
+        // the same shard. Give another task a turn before joining the lock
+        // queue. Never spin on retries or reserve tokens across the yield.
+        tokio::task::yield_now().await;
+        shard.lock().allow_cost(key, 1, Instant::now())
     }
     /// Returns true if allowed after consuming `cost` tokens, false if limited.
     pub fn allow_cost(&self, key: &str, cost: u64) -> impl Future<Output = bool> {
@@ -1320,11 +1371,11 @@ struct PreAuthGateInner {
     disabled: bool,
     max_total: Option<usize>,
     max_per_ip: Option<usize>,
-    rate_limiter: Option<RateLimiter>,
+    rate_limiter: Option<PreAuthRateLimiter>,
     ban_duration: Option<Duration>,
     allow_nets: Vec<IpNet>,
     active_total: AtomicUsize,
-    active_per_ip: DashMap<IpAddr, usize>,
+    active_per_ip: DashMap<IpAddr, AtomicUsize>,
     scheme_limits: HashMap<String, usize>,
     active_per_scheme: DashMap<String, usize>,
     bans: ExpiringBanStore,
@@ -1409,7 +1460,14 @@ impl PreAuthGate {
             && rate_per_ip.is_none()
             && ban_duration.is_none()
             && scheme_limits_map.is_empty();
-        let rate_limiter = rate_per_ip.map(|rate| RateLimiter::new(Some(rate), burst_per_ip));
+        let rate_limiter = rate_per_ip.filter(|&rate| rate > 0).map(|rate| {
+            PreAuthRateLimiter::with_shards(
+                Some(f64::from(rate)),
+                f64::from(burst_per_ip.unwrap_or(rate).max(1)),
+                DEFAULT_MAX_BUCKETS,
+                futures::lock::Mutex::new,
+            )
+        });
         let inner = PreAuthGateInner {
             disabled,
             max_total,
@@ -1460,16 +1518,8 @@ impl PreAuthGate {
             }
         }
         let counted_ip_addr = if let (Some(addr), Some(limit)) = (ip, inner.max_per_ip) {
-            match inner.active_per_ip.entry(addr) {
-                Entry::Occupied(mut occ) => {
-                    if *occ.get() >= limit {
-                        return Err(RejectReason::IpCap);
-                    }
-                    *occ.get_mut() += 1;
-                }
-                Entry::Vacant(vac) => {
-                    vac.insert(1);
-                }
+            if !inner.acquire_ip(addr, limit) {
+                return Err(RejectReason::IpCap);
             }
             Some(addr)
         } else {
@@ -1529,7 +1579,7 @@ impl PreAuthGate {
         // volume. Charge only after capacity is available; the owned permit
         // releases all counters if rate admission fails or is cancelled.
         if let (Some(addr), Some(rate)) = (ip, inner.rate_limiter.as_ref())
-            && !rate.allow(&addr.to_string()).await
+            && !rate.allow_ip(addr).await
         {
             inner.note_ban(addr);
             // Pre-auth rates are positive integer tokens per second,
@@ -1557,13 +1607,38 @@ impl PreAuthGateInner {
             self.bans.ban_for_at(ip, duration, Instant::now());
         }
     }
-    fn release_ip(&self, ip: IpAddr) {
-        if let Entry::Occupied(mut entry) = self.active_per_ip.entry(ip) {
-            if *entry.get() > 1 {
-                *entry.get_mut() -= 1;
-            } else {
-                entry.remove();
+    fn acquire_ip(&self, ip: IpAddr, limit: usize) -> bool {
+        // The map guard pins this exact counter through the cap check and
+        // increment. Concurrent requests for a live IP can share the shard.
+        let increment = |count: &AtomicUsize| {
+            count
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |active| {
+                    (active < limit).then(|| active + 1)
+                })
+                .is_ok()
+        };
+        if let Some(count) = self.active_per_ip.get(&ip) {
+            return increment(&count);
+        }
+        match self.active_per_ip.entry(ip) {
+            Entry::Occupied(entry) => increment(entry.get()),
+            Entry::Vacant(entry) if limit > 0 => {
+                entry.insert(AtomicUsize::new(1));
+                true
             }
+            Entry::Vacant(_) => false,
+        }
+    }
+    fn release_ip(&self, ip: IpAddr) {
+        let last = self
+            .active_per_ip
+            .get(&ip)
+            .is_some_and(|count| count.fetch_sub(1, Ordering::Relaxed) == 1);
+        if last {
+            // A request may have reacquired this address after we dropped
+            // the read guard. Only retire a still-idle counter under the writer.
+            self.active_per_ip
+                .remove_if(&ip, |_, count| count.load(Ordering::Relaxed) == 0);
         }
     }
     fn release_scheme(&self, scheme: &str) {
@@ -1786,6 +1861,29 @@ mod tests {
         assert!(limiter.allow("a").await);
         // Third should be limited
         assert!(!limiter.allow("a").await);
+    }
+    #[tokio::test]
+    async fn contended_single_token_admission_yields_before_charging() {
+        let limiter = RateLimiter::new_without_refill_for_tests(std::num::NonZeroU32::MIN);
+        let mut request = std::pin::pin!(limiter.allow("shared"));
+        std::thread::scope(|scope| {
+            let (ready, held) = std::sync::mpsc::channel();
+            let (release, resume) = std::sync::mpsc::channel();
+            let shard = limiter.inner.shard_for("shared");
+            scope.spawn(move || {
+                let _guard = shard.lock();
+                ready.send(()).unwrap();
+                let _ = resume.recv_timeout(Duration::from_secs(10));
+            });
+            held.recv().unwrap();
+            let cx = &mut std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(request.as_mut().poll(cx).is_pending());
+            let mut cancelled = std::pin::pin!(limiter.allow("shared"));
+            assert!(cancelled.as_mut().poll(cx).is_pending());
+            release.send(()).unwrap();
+        });
+        assert!(request.await);
+        assert!(!limiter.allow("shared").await);
     }
     #[tokio::test]
     async fn limiter_without_refill_retains_spent_tokens_across_slow_io() {
@@ -2668,6 +2766,42 @@ mod tests {
         assert!(limiter.bucket_count().await <= DEFAULT_MAX_BUCKETS);
     }
     #[tokio::test]
+    async fn preauth_waiters_release_capacity_on_cancel_and_charge_only_once() {
+        let gate = PreAuthGate::new(PreAuthConfig {
+            max_total: Some(2),
+            max_per_ip: Some(2),
+            rate_per_ip: Some(1),
+            burst_per_ip: Some(1),
+            ban_duration: None,
+            ban_capacity: DEFAULT_PREAUTH_BAN_CAPACITY,
+            allow_nets: Vec::new(),
+            scheme_limits: Vec::new(),
+        });
+        let ip = churn_ip(7);
+        let rate = gate.inner.rate_limiter.as_ref().unwrap();
+        let mut held = rate.shard_for(&ip.to_string()).lock().await;
+        held.rate_per_sec = 0.0;
+        let mut first = Box::pin(gate.acquire(Some(ip), None));
+        let mut next = Box::pin(gate.acquire(Some(ip), None));
+        // Poll through the cooperative yield to exercise registered waiters.
+        assert!(futures::poll!(&mut first).is_pending());
+        assert!(futures::poll!(&mut next).is_pending());
+        assert!(futures::poll!(&mut first).is_pending());
+        assert!(futures::poll!(&mut next).is_pending());
+        assert_eq!(gate.inner.active_total.load(Ordering::Acquire), 2);
+        drop(first);
+        assert_eq!(gate.inner.active_total.load(Ordering::Acquire), 1);
+        assert!(held.buckets.is_empty());
+        drop(held);
+        drop(next.await.expect("cancelled waiter left the only token"));
+        assert!(matches!(
+            gate.acquire(Some(ip), None).await,
+            Err(RejectReason::RateLimited { .. })
+        ));
+        assert!(gate.inner.active_per_ip.is_empty());
+        assert_eq!(gate.inner.active_total.load(Ordering::Acquire), 0);
+    }
+    #[tokio::test]
     async fn preauth_gate_limits_global_and_per_ip() {
         let gate = PreAuthGate::new(PreAuthConfig {
             max_total: Some(1),
@@ -2888,13 +3022,37 @@ mod tests {
             .expect("unwind releases global, IP, and scheme counters exactly once");
     }
     #[test]
+    fn active_ip_reuses_the_counter_through_rejection_and_final_release() {
+        let gate = PreAuthGate::disabled();
+        let inner = &gate.inner;
+        let ip = churn_ip(1);
+        assert!(!inner.acquire_ip(ip, 0));
+        assert!(inner.active_per_ip.is_empty());
+        assert!(inner.acquire_ip(ip, 2));
+        assert!(inner.acquire_ip(ip, 2));
+        assert!(!inner.acquire_ip(ip, 2));
+        inner.release_ip(ip);
+        assert_eq!(
+            inner
+                .active_per_ip
+                .get(&ip)
+                .unwrap()
+                .load(Ordering::Relaxed),
+            1
+        );
+        assert!(inner.acquire_ip(ip, 2));
+        inner.release_ip(ip);
+        inner.release_ip(ip);
+        assert!(inner.active_per_ip.is_empty());
+    }
+    #[test]
     fn preauth_counter_release_is_atomic_with_concurrent_reacquire() {
         const ITERATIONS: usize = 20_000;
         let gate = PreAuthGate::disabled();
         let inner = Arc::clone(&gate.inner);
         let ip: IpAddr = "203.0.113.55".parse().expect("valid test address");
         let scheme = "http".to_owned();
-        inner.active_per_ip.insert(ip, 1);
+        assert!(inner.acquire_ip(ip, 2));
         inner.active_per_scheme.insert(scheme.clone(), 1);
         let start = Arc::new(std::sync::Barrier::new(3));
         let finish = Arc::new(std::sync::Barrier::new(3));
@@ -2920,7 +3078,7 @@ mod tests {
             std::thread::spawn(move || {
                 for _ in 0..ITERATIONS {
                     start.wait();
-                    *inner.active_per_ip.entry(ip).or_insert(0) += 1;
+                    let _ = inner.acquire_ip(ip, 2);
                     *inner.active_per_scheme.entry(scheme.clone()).or_insert(0) += 1;
                     finish.wait();
                 }
@@ -2930,7 +3088,10 @@ mod tests {
             start.wait();
             finish.wait();
             assert_eq!(
-                inner.active_per_ip.get(&ip).map(|entry| *entry),
+                inner
+                    .active_per_ip
+                    .get(&ip)
+                    .map(|entry| entry.load(Ordering::Relaxed)),
                 Some(1),
                 "IP counter lost a concurrent acquisition at iteration {iteration}"
             );

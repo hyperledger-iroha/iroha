@@ -193,146 +193,73 @@ for (const scope of ["eager", "lazy", "single"]) {
   });
 }
 
+const browserEntries = [
+  ["transactionCodec.js", "covers the browser transaction codec"],
+  ["nexusApp.js", "proves the Nexus app export has a browser-only graph"],
+  ["canonicalRequest.js", "gates canonical requests as a browser subpath"],
+  ["ivmArtifact.js", "gates the IVM artifact helper as a browser leaf"],
+  ["kotodamaCompiler/browser.js", "gates the remote Kotodama compiler browser export"],
+];
+
 test("bundle-size targets retain declared module boundaries and browser graph guards", () => {
-  assert.deepEqual(
-    BUNDLE_TARGETS.map(({ label, lazyChunks, forbidNodeInputs, forbidGlobalBuffer }) => ({
-      label,
-      lazyChunks: (lazyChunks ?? []).map(
-        ({ specifier, edgeCount }) => ({
-          specifier,
-          edgeCount,
-        }),
-      ),
-      forbidNodeInputs: forbidNodeInputs === true,
-      forbidGlobalBuffer: forbidGlobalBuffer === true,
-    })),
-    [
-      {
-        label: "toriiClient.js",
-        lazyChunks: [
-          {
-            specifier: "./toriiOptional.js",
-            edgeCount: 1,
-          },
-          {
-            specifier: "./sumeragiTyped.js",
-            edgeCount: 2,
-          },
-        ],
-        forbidNodeInputs: false,
-        forbidGlobalBuffer: false,
-      },
-      {
-        label: "transactionCodec.js (browser)",
-        lazyChunks: [],
-        forbidNodeInputs: true,
-        forbidGlobalBuffer: true,
-      },
-      {
-        label: "nexusApp.js (browser)",
-        lazyChunks: [],
-        forbidNodeInputs: true,
-        forbidGlobalBuffer: true,
-      },
-      {
-        label: "canonicalRequest.js (browser)",
-        lazyChunks: [],
-        forbidNodeInputs: true,
-        forbidGlobalBuffer: true,
-      },
-      {
-        label: "ivmArtifact.js (browser)",
-        lazyChunks: [],
-        forbidNodeInputs: true,
-        forbidGlobalBuffer: true,
-      },
-      {
-        label: "kotodamaCompiler/browser.js (browser)",
-        lazyChunks: [],
-        forbidNodeInputs: true,
-        forbidGlobalBuffer: true,
-      },
-      {
-        label: "browser.js (public aggregate)",
-        lazyChunks: [
-          {
-            specifier: "./sumeragiTyped.js",
-            edgeCount: 2,
-          },
-          {
-            specifier: "./smartContractDeploymentSubmit.js",
-            edgeCount: 1,
-          },
-        ],
-        forbidNodeInputs: true,
-        forbidGlobalBuffer: true,
-      },
-    ],
-  );
+  assert.ok(Object.isFrozen(BUNDLE_TARGETS));
+  assert.deepEqual(BUNDLE_TARGETS.map(({ label }) => label), [
+    "toriiClient.js",
+    ...browserEntries.map(([filename]) => `${filename} (browser)`),
+    "browser.js (public aggregate)",
+  ]);
+  const [node] = BUNDLE_TARGETS;
+  assert.equal(node.entryPoint, resolve(PACKAGE_ROOT, "src/toriiClient.js"));
+  assert.deepEqual(node.lazyChunks, [
+    { specifier: "./toriiOptional.js", entryPoint: resolve(PACKAGE_ROOT, "src/toriiOptional.js"), edgeCount: 1 },
+    { specifier: "./sumeragiTyped.js", entryPoint: resolve(PACKAGE_ROOT, "src/sumeragiTyped.js"), edgeCount: 2 },
+  ]);
+  assert.equal(node.platform, "node");
+  assert.equal(node.target, "node22.23");
+  assert.notEqual(node.forbidNodeInputs, true);
+  assert.notEqual(node.forbidGlobalBuffer, true);
   for (const target of BUNDLE_TARGETS) {
+    assert.ok(Object.isFrozen(target));
     assert.equal(Object.hasOwn(target, "limitKb"), false);
     assert.equal(Object.hasOwn(target, "reviewedEagerBytes"), false);
     assert.equal(Object.hasOwn(target, "reviewedCombinedBytes"), false);
+    if (target.lazyChunks) assert.ok(Object.isFrozen(target.lazyChunks));
     for (const lazy of target.lazyChunks ?? []) {
+      assert.ok(Object.isFrozen(lazy));
       assert.equal(Object.hasOwn(lazy, "limitKb"), false);
       assert.equal(Object.hasOwn(lazy, "reviewedBytes"), false);
     }
   }
 });
 
-test("bundle-size check covers the browser transaction codec", () => {
-  const target = BUNDLE_TARGETS.find(({ label }) => label.includes("transactionCodec"));
-  assert.ok(target, "browser transaction-codec bundle target is required");
+function assertBrowserTarget(label, filename) {
+  const target = BUNDLE_TARGETS.find((entry) => entry.label === label);
+  assert.ok(target, `missing browser bundle target ${filename}`);
+  assert.equal(target.entryPoint, resolve(PACKAGE_ROOT, "dist", filename));
   assert.equal(target.platform, "browser");
-  assert.match(target.entryPoint, /dist[/\\]transactionCodec\.js$/u);
-});
+  assert.equal(target.target, "es2020");
+  assert.equal(target.forbidNodeInputs, true);
+  assert.equal(target.forbidGlobalBuffer, true);
+  return target;
+}
 
-test("bundle-size check proves the Nexus app export has a browser-only graph", () => {
-  const target = BUNDLE_TARGETS.find(({ label }) => label.includes("nexusApp"));
-  assert.ok(target, "browser Nexus app bundle target is required");
-  assert.equal(target.platform, "browser");
-  assert.match(target.entryPoint, /dist[/\\]nexusApp\.js$/u);
-});
+for (const [filename, description] of browserEntries) {
+  test(`bundle-size check ${description}`, () => {
+    const target = assertBrowserTarget(`${filename} (browser)`, filename);
+    assert.equal(target.lazyChunks, undefined);
+  });
+}
 
 test("bundle-size check gates the complete public browser aggregate", () => {
-  const target = BUNDLE_TARGETS.find(({ label }) => label.includes("public aggregate"));
-  assert.ok(target, "public browser aggregate bundle target is required");
-  assert.equal(target.platform, "browser");
-  assert.match(target.entryPoint, /dist[/\\]browser\.js$/u);
-  assert.equal(target.forbidNodeInputs, true);
-  assert.match(target.lazyChunks[0].entryPoint, /dist[/\\]sumeragiTyped\.js$/u);
-  assert.match(
-    target.lazyChunks[1].entryPoint,
-    /dist[/\\]smartContractDeploymentSubmit\.js$/u,
-  );
-});
-
-test("bundle-size check gates canonical requests as a browser subpath", () => {
-  const target = BUNDLE_TARGETS.find(({ label }) => label.includes("canonicalRequest"));
-  assert.ok(target, "browser canonical-request bundle target is required");
-  assert.equal(target.platform, "browser");
-  assert.match(target.entryPoint, /dist[/\\]canonicalRequest\.js$/u);
-  assert.equal(target.forbidNodeInputs, true);
-});
-
-test("bundle-size check gates the IVM artifact helper as a browser leaf", () => {
-  const target = BUNDLE_TARGETS.find(({ label }) => label.includes("ivmArtifact"));
-  assert.ok(target, "browser IVM artifact bundle target is required");
-  assert.equal(target.platform, "browser");
-  assert.match(target.entryPoint, /dist[/\\]ivmArtifact\.js$/u);
-  assert.equal(target.forbidNodeInputs, true);
-  assert.equal(target.forbidGlobalBuffer, true);
-});
-
-test("bundle-size check gates the remote Kotodama compiler browser export", () => {
-  const target = BUNDLE_TARGETS.find(({ label }) =>
-    label.includes("kotodamaCompiler/browser"),
-  );
-  assert.ok(target, "browser Kotodama compiler bundle target is required");
-  assert.equal(target.platform, "browser");
-  assert.match(target.entryPoint, /dist[/\\]kotodamaCompiler[/\\]browser\.js$/u);
-  assert.equal(target.forbidNodeInputs, true);
-  assert.equal(target.forbidGlobalBuffer, true);
+  const target = assertBrowserTarget("browser.js (public aggregate)", "browser.js");
+  assert.deepEqual(target.lazyChunks, [
+    { specifier: "./sumeragiTyped.js", entryPoint: resolve(PACKAGE_ROOT, "dist/sumeragiTyped.js"), edgeCount: 2 },
+    {
+      specifier: "./smartContractDeploymentSubmit.js",
+      entryPoint: resolve(PACKAGE_ROOT, "dist/smartContractDeploymentSubmit.js"),
+      edgeCount: 1,
+    },
+  ]);
 });
 
 test("browser graph guard detects every forbidden Node-only edge", () => {

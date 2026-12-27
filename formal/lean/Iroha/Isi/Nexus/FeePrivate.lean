@@ -110,18 +110,18 @@ theorem no_third_party_lock {r : Root} {p : Program} {other : AccountId}
 
 /-- `localAsset` checks the restricted definition's live owning domain.
 The runtime exposes a settlement asset only for one direct atomic payment. -/
-def nativeAllowed (transfer settlement log wire : Nat) (localAsset : AssetDefId → Bool)
+def nativeAllowed (transfer settlement log registration wire : Nat) (localAsset : AssetDefId → Bool)
     (asset : Option AssetDefId) : Bool :=
   match asset with
   | some d => (wire == transfer || wire == settlement) && localAsset d
-  | none => wire == log
+  | none => wire == log || wire == registration
 
-theorem typed_payment {transfer settlement log wire localAsset asset}
-    (accepted : nativeAllowed transfer settlement log wire localAsset asset = true) :
-    (wire = log ∧ asset = none) ∨ ((wire = transfer ∨ wire = settlement) ∧
+theorem typed_payment {transfer settlement log registration wire localAsset asset}
+    (accepted : nativeAllowed transfer settlement log registration wire localAsset asset = true) :
+    ((wire = log ∨ wire = registration) ∧ asset = none) ∨ ((wire = transfer ∨ wire = settlement) ∧
       ∃ d, asset = some d ∧ localAsset d = true) := by
   cases asset with
-  | none => exact Or.inl ⟨beq_iff_eq.mp accepted, rfl⟩
+  | none => exact Or.inl ⟨by simpa [nativeAllowed] using accepted, rfl⟩
   | some d =>
     simp [nativeAllowed] at accepted
     exact Or.inr ⟨accepted.1, d, rfl, accepted.2⟩
@@ -151,5 +151,68 @@ theorem direct_payment {r sole network escrows owner signer sources d}
       exact ⟨single, net, noEscrow, same, by cases k; simp_all⟩
     · cases h
   · cases h
+
+/-- A registration is the sole instruction, with no optional account properties. -/
+def registerSelf (signer account : AccountId) (sole bare : Bool) : Prop :=
+  signer = account ∧ sole = true ∧ bare = true
+
+theorem no_foreign_registration {signer account sole bare}
+    (accepted : registerSelf signer account sole bare) : account = signer :=
+  accepted.1.symm
+
+/-- Bounded payments need an exact recipient and a single principal at most the approved value.
+A beneficiary limit tightens the epoch ceiling and cannot itself authorize an operation. -/
+def boundedPayment (recipient target : AccountId) (amount ceiling : Nat) (sole : Bool) : Prop :=
+  sole = true ∧ recipient = target ∧ amount ≤ ceiling
+
+theorem bounded_payment {recipient target amount ceiling sole}
+    (h : boundedPayment recipient target amount ceiling sole) :
+    recipient = target ∧ amount ≤ ceiling := h.2
+
+theorem beneficiary_cap {spent charge base personal : Nat}
+    (accepted : spent + charge ≤ min base personal) :
+    spent + charge ≤ base ∧ spent + charge ≤ personal := by omega
+
+/-- At a due height both paths check the same enrollment, minimum vault balance
+and live selectors. Lapse clears only the schedule. -/
+def due (p : Program) (n : Nat) (b : Budget) (balance : Nat) (eligible live : Bool) : Program :=
+  if p.staged = some n ∧ eligible = true ∧ live = true ∧ b.reserve + b.perTx ≤ balance then
+    {p with active := some n, staged := none, scheduled := none, lifecycle := .active}
+  else {p with scheduled := none}
+
+theorem due_lapses {p n} {b : Budget} {balance eligible live}
+    (h : eligible = false ∨ live = false ∨ balance < b.reserve + b.perTx) :
+    due p n b balance eligible live = {p with scheduled := none} := by
+  unfold due
+  rw [if_neg]
+  rintro ⟨_, e, l, enough⟩
+  rcases h with he | hl | ht
+  · simp [e] at he
+  · simp [l] at hl
+  · omega
+
+/-- The private close instruction handles one page after monetary obligations
+and enrollments drain. Only an empty remainder permits the final tombstone. -/
+def closePage (rows : Nat) : Lifecycle × Nat :=
+  if rows ≤ 64 then (.closed, 0) else (.closing, rows - 64)
+
+theorem close_progress (rows : Nat) :
+    (closePage rows = (.closed, 0)) ∨
+    ((closePage rows).1 = .closing ∧ (closePage rows).2 < rows) := by
+  unfold closePage
+  split
+  · exact Or.inl rfl
+  · exact Or.inr ⟨rfl, by simp; omega⟩
+
+/-- The rebind from a private program to custody-only mode may retain closed
+history, never a live owner or money belonging to an active program. -/
+def drained (programs : List Program) (physical vaults enrollments counters : Nat) : Prop :=
+  physical = 0 ∧ vaults = 0 ∧ enrollments = 0 ∧ counters = 0 ∧
+    ∀ p ∈ programs, p.lifecycle = .closed ∧ p.scheduled = none
+
+theorem no_live_retirement {programs physical vaults enrollments counters p}
+    (ready : drained programs physical vaults enrollments counters)
+    (existsRow : p ∈ programs) : p.lifecycle = .closed ∧ p.scheduled = none :=
+  ready.2.2.2.2 p existsRow
 
 end Iroha.Isi.Nexus.Fee.Private

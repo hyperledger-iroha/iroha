@@ -26,6 +26,43 @@ impl ReleaseCatalog {
             })
     }
 
+    /// Resolve the guarded recipe by exact identity. The original recipe
+    /// is independently checked against its signed selection by each caller.
+    pub(crate) fn signed_child_foundation(
+        &self,
+        id: SelectionId,
+    ) -> Result<
+        (
+            RootSelectionV1,
+            BTreeMap<DefinitionId, DefinitionDescriptorV1>,
+        ),
+        CatalogError,
+    > {
+        if let Some((guarded, selection, definitions)) = &self.guarded_child_foundation
+            && *guarded == id
+        {
+            return Ok((selection.clone(), definitions.clone()));
+        }
+        if self.child_foundation_id == Some(id) {
+            return self.child_foundation();
+        }
+        Err(CatalogError::Addition {
+            module: additions::CHILD_ADMIN.module.into(),
+            reason: "unknown signed child foundation selection".into(),
+        })
+    }
+
+    /// The guarded recipe is compiled before any signed blocks are admitted.
+    pub(crate) fn guarded_child_selection_id(&self) -> Result<SelectionId, CatalogError> {
+        self.guarded_child_foundation
+            .as_ref()
+            .map(|(id, _, _)| *id)
+            .ok_or_else(|| CatalogError::Addition {
+                module: additions::PRIVATE_FEE_CUSTODY.module.into(),
+                reason: "this catalog has no guarded child foundation".into(),
+            })
+    }
+
     /// Compile only during catalog construction, outside original genesis execution attempts.
     pub(super) fn build_foundation(
         &self,
@@ -107,6 +144,7 @@ impl ReleaseCatalog {
             {
                 super::super::restricted_dataspace_read::compile_predecessor(self, &foundation.0)?;
             }
+            self.child_foundation_id = Some(foundation.0.id()?);
             self.child_foundation = Some(foundation);
         }
         Ok(())

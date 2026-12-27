@@ -155,7 +155,7 @@ fn diagnostic_trace_is_returned_only_on_success_and_never_by_the_production_back
     ]);
     let (commitment, mut request) = fixture(&program);
     assert!(matches!(
-        evaluate_programmed_with_trace(&SECRET, &commitment, &request, &program),
+        evaluate_commitment(&SECRET, &commitment, &request),
         Err(RamLfeError::InsecureBfvProfile)
     ));
 

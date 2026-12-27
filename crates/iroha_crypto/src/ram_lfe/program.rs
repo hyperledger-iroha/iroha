@@ -11,7 +11,7 @@ use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, Zeroizing};
 
 const WORDS_PER_INSTRUCTION: usize = 6;
-const BYTES_PER_INSTRUCTION: usize = WORDS_PER_INSTRUCTION * 8;
+pub(super) const BYTES_PER_INSTRUCTION: usize = WORDS_PER_INSTRUCTION * 8;
 const MAX_TAPE_BYTES: usize = BFV_PROGRAM_MAX_INSTRUCTIONS * BYTES_PER_INSTRUCTION;
 /// Maximum canonical frame accepted for a hidden programmed RAM-LFE tape.
 pub const RAM_LFE_HIDDEN_PROGRAM_MAX_BYTES: usize = 40 + 2 + 3 + 3 + 2 + 8 + MAX_TAPE_BYTES;
@@ -389,6 +389,14 @@ fn decode_payload(bytes: &[u8]) -> Result<(HiddenRamFheProgram, usize), norito::
         .map_err(|error| program_codec_error(&error))?;
     norito::core::note_payload_access(bytes, bytes.len());
     Ok((program, bytes.len()))
+}
+
+impl HiddenRamFheInstruction {
+    /// Six canonical little-endian tape words, including all unused zeros.
+    #[must_use]
+    pub fn tape_words(self) -> [u64; WORDS_PER_INSTRUCTION] {
+        instruction_fields(self)
+    }
 }
 
 pub(super) fn instruction_fields(

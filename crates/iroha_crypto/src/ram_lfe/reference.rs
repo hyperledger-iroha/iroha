@@ -226,10 +226,8 @@ impl RamLfeOrderedOutputV1 {
     /// the cleartext reference keeps exactly the scalars the tape emitted, and
     /// a differential check compares an opened output with the reference
     /// output padded by this function.
-    // TODO(R.8): nothing enforces the rule yet. The output commitment hides the
-    // count from validators, so the decryption proof of R.8 must bind these 64
-    // slots to the output ciphertext, to the output commitment and to the
-    // output component of the identifier-PRF derivation.
+    // The affine decryption and identifier relations share the packed
+    // commitment to these 64 slots followed by 64 zero slots.
     #[must_use]
     pub fn padded_for_opening(&self) -> Self {
         let mut slots = Zeroizing::new(Vec::with_capacity(RAM_LFE_V1_MAX_OUTPUTS));
@@ -440,8 +438,6 @@ impl Machine<'_> {
     }
 }
 
-// TODO(R.3, R.12): only tests call this oracle. No execution relation (R.3) and no
-// encrypted evaluator (R.12) is compared with it yet.
 /// Execute a hidden program on plaintext with explicit initialized lanes.
 ///
 /// The program must be a member of `class`. Registers start at zero and the

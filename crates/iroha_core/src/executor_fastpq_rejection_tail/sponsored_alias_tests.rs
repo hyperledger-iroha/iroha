@@ -94,6 +94,7 @@ fn quote(program: FeeSponsorProgramId, asset: AssetDefinitionId) -> FeeAdmission
         capacities: BTreeMap::new(),
         authority_balances: BTreeMap::new(),
         authority_charge_assets: BTreeMap::new(),
+        swap_input: None,
     }
 }
 

@@ -19,7 +19,7 @@ use norito::{NoritoDeserialize, NoritoSerialize};
 
 use super::{
     MigrationError, classify, copy_leaf, evidence,
-    preflight::{Attempt, manifest_bound, verify_pair},
+    preflight::{Attempt, RowError, manifest_bound, verify_pair},
     source,
 };
 use crate::{
@@ -36,6 +36,36 @@ struct GovernanceProposalRecord {
     kind: old::ProposalKind,
     created_height: u64,
     status: GovernanceProposalStatus,
+}
+
+// Check the original five-network domain before interpreting the destination.
+// Restore also requires the typed proposal fingerprint, operator and height.
+// The status and attempt lineage need the entire authenticated snapshot cut.
+fn verify_proposal<E: RowError>(network: &NetworkId, key: &[u8], value: &[u8]) -> Result<(), E> {
+    use MigrationError::{InvalidSource, InvalidTarget};
+
+    let id = E::read::<[u8; 32]>(key, InvalidSource)?;
+    if let old::ProposalKind::SccpRouteGovernance(route) =
+        E::read::<GovernanceProposalRecord>(value, InvalidSource)?.kind
+        && route.proposal.network_id != *network
+    {
+        return Err(InvalidSource.into());
+    }
+    let row = E::read::<state::GovernanceProposalRecord>(value, InvalidTarget)?;
+    if row.first_release_exact_json_u64_invariant_error().is_some()
+        || row
+            .kind
+            .proposal_operator_v1()
+            .is_some_and(|operator| operator != &row.proposer)
+        || row
+            .kind
+            .checked_fingerprint_v1()
+            .map_err(|cause| E::from_decode(cause, InvalidSource))?
+            != id
+    {
+        return Err(InvalidSource.into());
+    }
+    Ok(())
 }
 
 fn project_sccp(
@@ -89,7 +119,7 @@ fn compare_replica_keys(key: &[u8], other: &[u8]) -> Result<Ordering, MigrationE
 }
 
 type Transform = fn(&NetworkId, &str, &[u8], &[u8]) -> Result<Vec<u8>, MigrationError>;
-type Preflight = fn(&str, &[u8], &[u8]) -> Result<(), Attempt>;
+type Preflight = fn(&NetworkId, &str, &[u8], &[u8]) -> Result<(), Attempt>;
 type Compare = fn(&[u8], &[u8]) -> Result<Ordering, MigrationError>;
 #[cfg(test)]
 type SchemaPair = fn() -> (iroha_schema::MetaMap, iroha_schema::MetaMap);
@@ -117,14 +147,14 @@ fn pair<S: iroha_schema::IntoSchema, T: iroha_schema::IntoSchema>()
 }
 
 macro_rules! table {
-    // These three projections retain the key type and the exact value bytes.
+    // These projections retain the key type and the exact value bytes.
     (retained $name:literal, $k:ty, $v:ty => $new_v:ty, $bound:expr) => {
         table!($name, false, true, $k => $k, $v => $new_v,
             |_, _, key, value| {
                 verify_pair::<$k, $v, $new_v, MigrationError>(key, value, $bound)?;
                 copy_leaf(value)
             },
-            Some(|_, key, value| verify_pair::<$k, $v, $new_v, Attempt>(key, value, $bound)))
+            Some(|_, _, key, value| verify_pair::<$k, $v, $new_v, Attempt>(key, value, $bound)))
     };
     (sccp $name:literal, $key:literal, $value:literal, $k:ty => $new_k:ty, $v:ty => $new_v:ty) => {
         table!($name, $key, $value, $k => $new_k, $v => $new_v, project_sccp, None)
@@ -153,7 +183,7 @@ macro_rules! table {
             target_key:norito::schema::identity::nominal_name::<$k>,
             target_value:norito::schema::identity::nominal_name::<$v>,
             transform: |_, namespace, key, value| evidence::migrate(namespace, key, value),
-            preflight: Some(evidence::check),
+            preflight: Some(|_, namespace, key, value| evidence::check(namespace, key, value)),
             compare: compare::<$k>,
             #[cfg(test)]
             key: pair::<$k,$k>,
@@ -166,7 +196,18 @@ macro_rules! table {
 pub(super) static TABLES: &[Table] = &[
     table!(retained "triggers.data", TriggerId, LoadedActionDto<old::DataEventFilter> => LoadedActionDto<DataEventFilter>, |_, _| true),
     table!(retained "world.contract_manifests", ContractArtifactId, old::ContractManifest => ContractManifest, manifest_bound),
-    table!(retained "world.governance_proposals", [u8;32], GovernanceProposalRecord => state::GovernanceProposalRecord, |_, _| true),
+    table!(
+        "world.governance_proposals",
+        false,
+        true,
+        [u8; 32] => [u8; 32],
+        GovernanceProposalRecord => state::GovernanceProposalRecord,
+        |network, _, key, value| {
+            verify_proposal::<MigrationError>(network, key, value)?;
+            copy_leaf(value)
+        },
+        Some(|network, _, key, value| verify_proposal::<Attempt>(network, key, value))
+    ),
     table!(
         "world.private_settlement_receipts",
         iroha_crypto::Hash,

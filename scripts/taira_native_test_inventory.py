@@ -186,6 +186,8 @@ NATIVE_CORE_TEST_OWNERS = (
     )),
 
     ('native complete State reader custody', 'state/view_acquisition.rs', 'state/view_acquisition_tests.rs', 'tests', 'state::view_acquisition::tests', (
+        'smart_contract_state_view_reads_the_committed_table_in_isolation',
+        'status_world_sample_matches_full_view_and_releases_readers',
         'nonblocking_state_view_retains_exact_header_and_configuration_release_sources',
         'state_view_generation_busy_retains_its_actual_writer_release',
         'complete_state_view_defers_world_and_configuration_callbacks_beyond_fences',

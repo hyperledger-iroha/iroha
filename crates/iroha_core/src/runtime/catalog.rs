@@ -40,8 +40,9 @@ pub(crate) use global_foundation::{
     GlobalFoundation, has_foundation_form, names_global_foundation,
 };
 pub use global_foundation::{
-    axt_source_receipts_genesis_parameter_v1, citizen_referenda_genesis_parameter_v1,
-    commission_only_genesis_parameter, npos_election_genesis_parameter_v1,
+    LOCAL_TIME_IRONWOOD_PARAMETER, axt_source_receipts_genesis_parameter_v1,
+    citizen_referenda_genesis_parameter_v1, commission_only_genesis_parameter,
+    local_time_ironwood_genesis_v1, npos_election_genesis_parameter_v1,
     private_swap_genesis_parameter_v1, sccp_citizen_referenda_genesis_parameter_v1,
     sccp_genesis_parameter_v1, sorafs_reliability_genesis_parameter_v1,
 };
@@ -189,6 +190,9 @@ pub struct ReleaseCatalog {
     keyed_genesis: Option<KeyedGenesisFoundation>,
     /// What the release adds after the baseline, in activation order.
     pub additions: Vec<AdditionDefinitions>,
+    /// Standalone signing-key owners by services profile, each with its exact predecessor
+    /// storage. The ordered owner in `additions` still describes the game-inclusive path.
+    signing_key_compositions: BTreeMap<DefinitionId, (Vec<DefinitionId>, AdditionDefinitions)>,
     /// How each cell an addition adds is installed, by storage definition.
     cell_installers: BTreeMap<DefinitionId, CellInstaller>,
     /// The native code of every migration definition this release compiles: one definition per
@@ -231,7 +235,14 @@ pub struct ReleaseCatalog {
     parliament_anonymous_compositions: BTreeMap<DefinitionId, service_addition::Composition>,
     /// Optional signed-genesis selections of a new universal root (`global_foundation`).
     global_foundations: Vec<GlobalFoundation>,
+    /// Fresh signed child foundation with custody protection from the first instruction.
+    guarded_child_foundation: Option<(
+        SelectionId,
+        RootSelectionV1,
+        BTreeMap<DefinitionId, DefinitionDescriptorV1>,
+    )>,
     /// Fixed signed-genesis child recipe, compiled once with the immutable catalog.
+    child_foundation_id: Option<SelectionId>,
     child_foundation: Option<(
         RootSelectionV1,
         BTreeMap<DefinitionId, DefinitionDescriptorV1>,
@@ -706,6 +717,7 @@ impl ReleaseCatalog {
             keyed_storage: Vec::new(),
             keyed_genesis: None,
             additions: Vec::new(),
+            signing_key_compositions: BTreeMap::new(),
             cell_installers: BTreeMap::new(),
             migrations: BTreeMap::new(),
             stock: stock_replay::StockReplay::default(),
@@ -729,7 +741,9 @@ impl ReleaseCatalog {
             c10_compositions: BTreeMap::new(),
             child_admin_compositions: BTreeMap::new(),
             parliament_anonymous_compositions: BTreeMap::new(),
+            child_foundation_id: None,
             child_foundation: None,
+            guarded_child_foundation: None,
             global_foundations: Vec::new(),
             generic_carriers: None,
             parameter_additions: BTreeMap::new(),
@@ -910,9 +924,8 @@ impl ReleaseCatalog {
         };
         let baseline_storage = catalog.baseline.installed_storage.clone();
         let mut storage_so_far = baseline_storage.clone();
-        let mut interfaces_so_far = interfaces;
+        let mut interfaces_so_far = interfaces.clone();
         for addition in additions {
-            let independent_interfaces;
             let game_storage;
             let game_interfaces;
             let independent = addition.module == additions::SORAFS_REPAIR.module
@@ -937,6 +950,7 @@ impl ReleaseCatalog {
                 || addition.module == additions::NPOS_ELECTION.module
                 || addition.module == additions::INROU_WATERMARKS.module
                 || addition.module == additions::STAKING_COMMISSION.module
+                || addition.module == additions::PRIVATE_FEE_CUSTODY.module
                 || addition.module == additions::PRIVATE_SPONSORSHIP.module
                 || addition.module == additions::CITIZEN_REFERENDA.module
                 || addition.module == additions::PRIVATE_SWAP.module
@@ -958,36 +972,14 @@ impl ReleaseCatalog {
                         .chain(game.storage.values().copied())
                         .collect(),
                 );
-                game_interfaces = catalog
-                    .baseline
-                    .bindings
+                game_interfaces = interfaces
                     .iter()
-                    .map(|binding| {
-                        let wire = payloads
-                            .keys()
-                            .copied()
-                            .find(|wire| *wire == binding.wire_id)
-                            .expect("baseline binding has a registered wire ID");
-                        (wire, binding.interface)
-                    })
+                    .map(|(wire, id)| (*wire, *id))
                     .chain(game.interfaces.iter().map(|(wire, id)| (*wire, *id)))
                     .collect();
                 (&game_storage, &game_interfaces)
             } else if independent {
-                independent_interfaces = catalog
-                    .baseline
-                    .bindings
-                    .iter()
-                    .map(|binding| {
-                        let wire = payloads
-                            .keys()
-                            .copied()
-                            .find(|wire| *wire == binding.wire_id)
-                            .expect("baseline binding has a registered wire ID");
-                        (wire, binding.interface)
-                    })
-                    .collect();
-                (&baseline_storage, &independent_interfaces)
+                (&baseline_storage, &interfaces)
             } else {
                 (&storage_so_far, &interfaces_so_far)
             };
@@ -999,6 +991,21 @@ impl ReleaseCatalog {
                 storage_dependencies,
                 interface_dependencies,
             )?;
+            if addition.module == additions::ACCOUNT_SIGNING_KEYS.module {
+                // Same handler, tables and wire interface, with only baseline dependencies.
+                // Publish before composing services so they also cover this implementation.
+                let standalone = catalog.publish_addition(
+                    addition,
+                    &shared,
+                    &canonical_fields,
+                    &payloads,
+                    &baseline_storage,
+                    &interfaces,
+                )?;
+                catalog
+                    .signing_key_compositions
+                    .insert(services_profile, (baseline_storage.clone(), standalone));
+            }
             if !independent {
                 storage_so_far.extend(published.storage.values().copied());
                 storage_so_far.sort_unstable();
@@ -1022,7 +1029,9 @@ impl ReleaseCatalog {
         catalog.compile_single_rebind(additions::NPOS_ELECTION)?;
         catalog.compile_single_rebind(additions::INROU_WATERMARKS)?;
         catalog.compile_single_rebind(additions::STAKING_COMMISSION)?;
+        catalog.compile_single_rebind(additions::PRIVATE_FEE_CUSTODY)?;
         catalog.compile_single_rebind(additions::PRIVATE_SPONSORSHIP)?;
+        catalog.compile_single_rebind(additions::PRIVATE_FEE_CUSTODY)?;
         catalog.compile_citizen_referenda()?;
         catalog.compile_private_settlement_padding()?;
         catalog.compile_runtime_lifecycle_compositions()?;
@@ -1083,7 +1092,9 @@ impl ReleaseCatalog {
         catalog.compile_single_rebind(additions::NPOS_ELECTION)?;
         catalog.compile_single_rebind(additions::INROU_WATERMARKS)?;
         catalog.compile_single_rebind(additions::STAKING_COMMISSION)?;
+        catalog.compile_single_rebind(additions::PRIVATE_FEE_CUSTODY)?;
         catalog.compile_single_rebind(additions::PRIVATE_SPONSORSHIP)?;
+        catalog.compile_single_rebind(additions::PRIVATE_FEE_CUSTODY)?;
         catalog.compile_citizen_referenda()?;
         catalog.compile_private_settlement_padding()?;
         // A signed child starts with its own administrator service. Index AMX
@@ -1099,6 +1110,19 @@ impl ReleaseCatalog {
             &iroha_sccp::light_client::profile::SccpLcProfileCatalogV1::compiled(),
         )?;
         catalog.compile_global_foundations()?;
+        if catalog.child_foundation.is_some()
+            && catalog
+                .additions
+                .iter()
+                .any(|a| a.module == additions::PRIVATE_FEE_CUSTODY.module)
+        {
+            let (guarded, definitions) = catalog.build_foundation(&[
+                additions::RUNTIME_LIFECYCLE.module,
+                additions::CHILD_ADMIN.module,
+                additions::PRIVATE_FEE_CUSTODY.module,
+            ])?;
+            catalog.guarded_child_foundation = Some((guarded.id()?, guarded, definitions));
+        }
         catalog.memo = None;
 
         Ok(catalog)
@@ -1723,7 +1747,12 @@ impl ReleaseCatalog {
             .iter()
             .find(|addition| addition.module == module)
             .ok_or_else(|| fail("not an addition of this release".to_owned()))?;
-        let addition = if module == additions::KAGEMUSHA_SPARTAN.module {
+        let addition = if module == additions::ACCOUNT_SIGNING_KEYS.module {
+            self.signing_key_compositions
+                .get(&current.services_profile)
+                .filter(|(storage, _)| storage == &current.installed_storage)
+                .map_or(addition, |(_, standalone)| standalone)
+        } else if module == additions::KAGEMUSHA_SPARTAN.module {
             self.spartan_for_selection(current)?
         } else if module == additions::SCCP_RISK.module {
             self.sccp_risk_for(current)?
@@ -1737,6 +1766,8 @@ impl ReleaseCatalog {
             self.single_rebind_for(current, additions::STAKING_COMMISSION)?
         } else if module == additions::PRIVATE_SPONSORSHIP.module {
             self.single_rebind_for(current, additions::PRIVATE_SPONSORSHIP)?
+        } else if module == additions::PRIVATE_FEE_CUSTODY.module {
+            self.single_rebind_for(current, additions::PRIVATE_FEE_CUSTODY)?
         } else if module == additions::CITIZEN_REFERENDA.module {
             self.citizen_referenda_for(current)?
         } else if module == additions::PRIVATE_SETTLEMENT_PADDING.module {
@@ -1772,6 +1803,16 @@ impl ReleaseCatalog {
                 .interfaces
                 .values()
                 .chain([&addition.implementation])
+                // Rebinding a dormant member of the private custody pair
+                // does not activate an already published owner twice.
+                .filter(|id| {
+                    ![
+                        additions::PRIVATE_FEE_CUSTODY.module,
+                        additions::PRIVATE_SPONSORSHIP.module,
+                    ]
+                    .contains(&module)
+                        || current.active.binary_search(*id).is_err()
+                })
                 .map(|id| SelectionTransitionV1::Activate(*id)),
         );
         let bindings: BTreeMap<&str, BindingV1> = addition
@@ -1825,6 +1866,8 @@ impl ReleaseCatalog {
             Some(additions::STAKING_COMMISSION.rebinds[0])
         } else if module == additions::PRIVATE_SPONSORSHIP.module {
             Some(additions::PRIVATE_SPONSORSHIP.rebinds[0])
+        } else if module == additions::PRIVATE_FEE_CUSTODY.module {
+            Some(additions::PRIVATE_FEE_CUSTODY.rebinds[0])
         } else if module == additions::CITIZEN_REFERENDA.module {
             Some(additions::CITIZEN_REFERENDA.rebinds[0])
         } else if module == additions::PRIVATE_SETTLEMENT_PADDING.module {
@@ -1861,6 +1904,20 @@ impl ReleaseCatalog {
             successor.restrictions.sort_by_key(|entry| entry.definition);
         }
 
+        if [
+            additions::PRIVATE_FEE_CUSTODY.module,
+            additions::PRIVATE_SPONSORSHIP.module,
+        ]
+        .contains(&module)
+        {
+            private_sponsorship::draft_owner_switch(
+                self,
+                current,
+                &mut successor,
+                &mut transitions,
+                effective_height,
+            )?;
+        }
         let change_set = ChangeSetV1 {
             network,
             root: RootScopeV1::Universal,

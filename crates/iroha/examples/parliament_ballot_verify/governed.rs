@@ -1,19 +1,24 @@
 //! Additional offline checks for the disposable four-validator candidate rehearsal.
 //!
-//! One finality cursor authenticates the prefix through the seal. The ordinary ballot
-//! reader independently verifies the whole interval including the positioned seal.
+//! Both finality cursors must see identical executed blocks through closure. The
+//! ordinary ballot reader independently verifies the positioned events and votes.
 
 use std::{collections::BTreeSet, path::PathBuf};
+
+use sha2::{Digest as _, Sha256};
 
 use iroha::data_model::{
     governance::{
         anonymous_ballot::{
             AnonymousRuntimeUpgradeRequestV1, CreateAnonymousRuntimeUpgradeAttemptV1,
+            FrozenBallotPolicyV1, FrozenParliamentAttemptPolicyV1, ParliamentBallotParametersV1,
             ParliamentBallotPurposeV1, ParliamentCandidateTestingPolicyV1,
-            authenticate_parliament_candidate_genesis_v1,
+            ParliamentLifecycleParametersV1, authenticate_parliament_candidate_genesis_v1,
             checked_anonymous_governance_attempt_id_v1, digests,
         },
-        types::{ProposalContentId, ProposalKind, RuntimeUpgradeProposal},
+        types::{
+            ParliamentBody, ProposalContentId, ProposalKind, RiskTierV1, RuntimeUpgradeProposal,
+        },
     },
     isi::{
         SetParameter, parliament_candidate_activation::ScheduleParliamentCandidateActivationV1,
@@ -29,17 +34,48 @@ use iroha::data_model::{
 
 use super::*;
 
+#[path = "governed/electorate.rs"]
+mod electorate;
+
 pub(super) struct Pins {
     change: [u8; 32],
     daemon: [u8; 32],
+    scheduled: u64,
+    effective: u64,
     open_board: PathBuf,
+}
+
+// The two passes open each untrusted file separately. Bind the exact executed
+// wires, including the outputs, without retaining an unbounded block vector.
+#[derive(Default)]
+pub(super) struct History(Sha256);
+
+impl History {
+    pub(super) fn record(&mut self, proof: &SumeragiFinalityProof) {
+        self.0.update(proof.height().to_le_bytes());
+        self.0.update((proof.block_wire.len() as u64).to_le_bytes());
+        self.0.update(&proof.block_wire);
+    }
+
+    pub(super) fn digest(self) -> [u8; 32] {
+        self.0.finalize().into()
+    }
 }
 
 pub(super) fn parse(args: &[OsString]) -> Result<(Option<Pins>, &[OsString])> {
     if !args.first().is_some_and(|arg| arg == "--governed") {
         return Ok((None, args));
     }
-    let [_, change, daemon, open_board, rest @ ..] = args else {
+    let [
+        _,
+        change,
+        daemon,
+        scheduled,
+        effective,
+        open_board,
+        rest @ ..,
+    ] = args
+    else {
         bail!(USAGE);
     };
     let digest = |arg: &OsString| -> Result<[u8; 32]> {
@@ -50,6 +86,8 @@ pub(super) fn parse(args: &[OsString]) -> Result<(Option<Pins>, &[OsString])> {
     let pins = Pins {
         change: digest(change)?,
         daemon: digest(daemon)?,
+        scheduled: scheduled.to_str().ok_or_else(|| eyre!(USAGE))?.parse()?,
+        effective: effective.to_str().ok_or_else(|| eyre!(USAGE))?.parse()?,
         open_board: PathBuf::from(open_board),
     };
     Ok((Some(pins), rest))
@@ -72,10 +110,32 @@ fn check_open_board(path: &Path, board: &BallotBoardV1) -> Result<()> {
     }
 }
 
-fn original_notice(
+fn rehearsal_policy(
+    lifecycle: &ParliamentLifecycleParametersV1,
+    ballot: &ParliamentBallotParametersV1,
+) -> Result<FrozenBallotPolicyV1> {
+    // The runtime proposal is constitutional. Its Confirmation Jury is
+    // conditional and does not take part in the initial draw.
+    let pipeline = [
+        ParliamentBody::RulesCommittee,
+        ParliamentBody::AgendaCouncil,
+        ParliamentBody::InterestPanel,
+        ParliamentBody::ReviewPanel,
+        ParliamentBody::CoordinationCouncil,
+        ParliamentBody::OversightCommittee,
+        ParliamentBody::PolicyJury,
+        ParliamentBody::ConfirmationJury,
+    ];
+    Ok(
+        FrozenParliamentAttemptPolicyV1::freeze_v1(&pipeline, lifecycle, Some(ballot), 800, 8)?
+            .ballot_policy(RiskTierV1::Constitutional, ParliamentBody::PolicyJury)?,
+    )
+}
+
+fn original_policies(
     network: &NetworkId,
     proof: &SumeragiFinalityProof,
-) -> Result<RuntimeUpgradePolicyV1> {
+) -> Result<(RuntimeUpgradePolicyV1, FrozenBallotPolicyV1)> {
     let genesis = decode_framed_signed_block(&proof.block_wire)?;
     let (signed, policy) = authenticate_parliament_candidate_genesis_v1(&genesis, network)?;
     ensure!(
@@ -87,6 +147,8 @@ fn original_notice(
     let grant = parliament_candidate_activation_grant_v1();
     let mut allowed = false;
     let mut notice = None;
+    let mut lifecycle = None;
+    let mut ballot = None;
     for tx in genesis.external_transactions() {
         let Executable::Instructions(ops) = tx.instructions() else {
             bail!("invalid candidate genesis");
@@ -104,15 +166,35 @@ fn original_notice(
             } else if value.id() == RuntimeUpgradePolicyV1::parameter_id() {
                 ensure!(notice.is_none(), "repeated notice policy");
                 notice = Some(RuntimeUpgradePolicyV1::from_custom_parameter(value)?);
+            } else if value.id() == ParliamentLifecycleParametersV1::parameter_id() {
+                ensure!(lifecycle.is_none(), "repeated lifecycle policy");
+                lifecycle = Some(ParliamentLifecycleParametersV1::from_custom_parameter(
+                    value,
+                )?);
+            } else if value.id() == ParliamentBallotParametersV1::parameter_id() {
+                ensure!(ballot.is_none(), "repeated ballot policy");
+                ballot = Some(ParliamentBallotParametersV1::from_custom_parameter(value)?);
             }
         }
     }
     ensure!(allowed, "candidate activation was never granted");
-    notice.ok_or_else(|| eyre!("missing original notice"))
+    let notice = notice.ok_or_else(|| eyre!("missing original notice"))?;
+    ensure!(
+        notice.support_window_blocks.get() == 1
+            && notice.activation == notice.disable
+            && notice.activation.blocks == 1
+            && notice.activation.ms == 0
+            && notice.activation.approval_cushion_ms == 0,
+        "wrong disposable support window or notice"
+    );
+    let frozen = rehearsal_policy(
+        &lifecycle.ok_or_else(|| eyre!("missing original lifecycle"))?,
+        &ballot.ok_or_else(|| eyre!("missing original ballot policy"))?,
+    )?;
+    Ok((notice, frozen))
 }
 
-// Bind the ordinary replay to this exact certified prefix, even if proof files
-// are replaced between reads. Only the seal header hash needs to be retained.
+// Only the controlled rehearsal has these exact citizen, draw and refusal counts.
 pub(super) fn check(
     pins: Pins,
     genesis: &SumeragiFinalityProof,
@@ -123,7 +205,7 @@ pub(super) fn check(
 ) -> Result<[u8; 32]> {
     let network = board.context().network_id();
     let mut verifier = pinned_genesis(network, chain, genesis)?;
-    let policy = original_notice(network, genesis)?;
+    let (policy, frozen) = original_policies(network, genesis)?;
     let record = board.closure().ok_or_else(|| eyre!("missing closure"))?;
     ensure!(
         board.purpose()
@@ -131,17 +213,21 @@ pub(super) fn check(
                 ParliamentCandidateTestingPolicyV1::CANDIDATE_V1
             )
             && (2..record.opening_anchor.height).contains(&seal_height)
-            && policy.activation == policy.disable,
+            && board.context().policy() == &frozen,
         "wrong candidate purpose, seal or policy"
     );
     check_open_board(&pins.open_board, board)?;
+    let mut electorate = electorate::Electorate::new(board)?;
+    let mut history = History::default();
     let mut scheduled = None;
     let mut supporters = BTreeSet::new();
     let mut proposed = false;
-    for height in 2..=seal_height {
+    for height in 2..=record.closure_anchor.height {
         let proof = fetch(height)?;
         let verified = verifier.verify(&proof)?;
         verifier.retain_recent_decisions(3);
+        history.record(&proof);
+        electorate.observe(&verified, proposed)?;
         let block = verified.block();
         let now = u64::try_from(proof.block_header.creation_time().as_millis())?;
         for (index, input) in block.network_entrypoints().enumerate() {
@@ -179,6 +265,14 @@ pub(super) fn check(
                     ensure!(
                         plan.change_set.qualification == pins.daemon,
                         "wrong candidate daemon"
+                    );
+                    ensure!(
+                        height == pins.scheduled,
+                        "wrong candidate scheduling height"
+                    );
+                    ensure!(
+                        plan.change_set.effective_height == pins.effective,
+                        "wrong candidate activation height"
                     );
                     ensure!(
                         scheduled.is_none()
@@ -219,6 +313,10 @@ pub(super) fn check(
                             && vote.successor == change.successor
                             && vote.covers(change.id()?, effective, end)
                             && plan.committee.contains(&vote.validator)
+                            && proof
+                                .committee
+                                .iter()
+                                .any(|v| v.public_key == vote.validator)
                             && supporters.insert(vote.validator.clone()),
                         "wrong, repeated or late support"
                     );
@@ -235,6 +333,7 @@ pub(super) fn check(
                     };
                     ensure!(
                         !proposed
+                            && electorate.ready()
                             && provenance.is_empty()
                             && height > effective
                             && supporters.len() == plan.committee.len()
@@ -268,17 +367,21 @@ pub(super) fn check(
             let delay = plan.notice.ms.max(plan.notice.approval_cushion_ms);
             ensure!(
                 supporters.len() == plan.committee.len()
+                    && proof.committee.len() == supporters.len()
+                    && proof
+                        .committee
+                        .iter()
+                        .all(|v| supporters.contains(&v.public_key))
                     && approved_ms
                         .checked_add(delay)
                         .is_some_and(|floor| floor <= now),
                 "missing support or notice at the effective height"
             );
         }
-        if height == seal_height && proposed {
-            return Ok(*block.hash().as_ref());
-        }
     }
-    bail!("no supported candidate and signed proposal before the seal")
+    ensure!(proposed, "no supported candidate and signed proposal");
+    electorate.finish()?;
+    Ok(history.digest())
 }
 
 #[cfg(test)]
@@ -290,7 +393,8 @@ mod tests {
     fn archived_open_board_preserves_the_clock_and_excludes_the_closure() -> Result<()> {
         let mut board = BallotBoardV1::restore(read_board(
             &Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../fixtures/governance/anonymous_ballot_http_v1/board.nrt"),
+                .join("../../fixtures/governance/anonymous_ballot_http_v1/board.nrt")
+                .canonicalize()?,
         )?)?;
         let premature = norito::encode_canonical(&board.record())?;
         let opening = *board.opening().unwrap();
@@ -327,6 +431,8 @@ mod tests {
             "--governed".into(),
             "aa".repeat(32).into(),
             "bb".repeat(32).into(),
+            "10".into(),
+            "20".into(),
             "sealed-board.nrt".into(),
             "board".into(),
         ];
@@ -334,16 +440,21 @@ mod tests {
         let pins = pins.unwrap();
         assert_eq!(pins.change, [0xaa; 32]);
         assert_eq!(pins.daemon, [0xbb; 32]);
+        assert_eq!((pins.scheduled, pins.effective), (10, 20));
         assert_eq!(pins.open_board, Path::new("sealed-board.nrt"));
-        assert_eq!(rest, &args[4..]);
-        assert!(parse(&args[..3]).is_err());
+        assert_eq!(rest, &args[6..]);
+        assert!(parse(&args[..5]).is_err());
+        args[3] = "ten".into();
+        assert!(parse(&args).is_err());
+        args[3] = "10".into();
         args[2] = "bb".repeat(31).into();
         assert!(parse(&args).is_err());
         let native = NativeFinalityFixture::new();
-        assert!(original_notice(&native.network_id(), native.genesis_proof()).is_err());
+        assert!(original_policies(&native.network_id(), native.genesis_proof()).is_err());
         let board = BallotBoardV1::restore(read_board(
             &Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../fixtures/governance/anonymous_ballot_http_v1/board.nrt"),
+                .join("../../fixtures/governance/anonymous_ballot_http_v1/board.nrt")
+                .canonicalize()?,
         )?)?;
         assert!(
             check(
@@ -357,5 +468,26 @@ mod tests {
             .is_err()
         );
         Ok(())
+    }
+
+    #[test]
+    fn both_cursors_must_read_the_same_executed_wires_in_order() {
+        let native = NativeFinalityFixture::new();
+        let digest = |proofs: &[&SumeragiFinalityProof]| {
+            let mut history = History::default();
+            for proof in proofs {
+                history.record(proof);
+            }
+            history.digest()
+        };
+        let first = native.genesis_proof();
+        let second = native.latest();
+        let mut altered = second.clone();
+        altered.block_wire[0] ^= 1;
+        let expected = digest(&[first, second]);
+        assert_eq!(expected, digest(&[first, second]));
+        assert_ne!(expected, digest(&[second, first]));
+        assert_ne!(expected, digest(&[first]));
+        assert_ne!(expected, digest(&[first, &altered]));
     }
 }

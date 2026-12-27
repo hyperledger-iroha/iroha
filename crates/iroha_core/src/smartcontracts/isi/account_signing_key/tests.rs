@@ -253,7 +253,7 @@ fn revoking_nothing_and_unregistered_accounts_are_refused() {
 
 #[test]
 fn the_instruction_resolves_only_once_the_addition_activates() {
-    use crate::runtime::catalog::additions::{ACCOUNT_SIGNING_KEYS, SORAFS_REPAIR};
+    use crate::runtime::catalog::additions::{ACCOUNT_SIGNING_KEYS, PARLIAMENT_ANONYMOUS};
     let instruction = InstructionBox::from(install(&account(1), 11));
     let baseline = World::new();
     assert_eq!(
@@ -269,28 +269,26 @@ fn the_instruction_resolves_only_once_the_addition_activates() {
             }
         ))
     );
-    let activated = World::new();
-    crate::runtime::activate_additions_for_testing(&activated, ACCOUNT_SIGNING_KEYS.module)
-        .expect("activate the account signing key addition");
-    assert!(
-        activated
-            .runtime_selection
-            .view()
-            .get()
-            .bindings
-            .iter()
-            .all(|binding| !SORAFS_REPAIR
-                .instructions
-                .contains(&binding.wire_id.as_str())),
-        "activating account signing keys must not activate the Taira-only repair"
-    );
-    assert!(matches!(
-        crate::runtime::resolve(
-            &instruction,
-            activated.runtime_selection.view().get(),
-            1,
-            || None
-        ),
-        Ok(Some(_))
-    ));
+    for parliament in [false, true] {
+        let activated = World::new();
+        if parliament {
+            crate::runtime::activate_additions_for_testing(&activated, PARLIAMENT_ANONYMOUS.module)
+                .expect("activate Parliament");
+        }
+        let before = activated.runtime_selection.view().get().clone();
+        for _ in 0..2 {
+            crate::runtime::activate_additions_for_testing(&activated, ACCOUNT_SIGNING_KEYS.module)
+                .expect("activate only signing keys, once");
+        }
+        let after = activated.runtime_selection.view();
+        assert_eq!(after.get().bindings.len(), before.bindings.len() + 1);
+        assert_eq!(
+            after.get().installed_storage.len(),
+            before.installed_storage.len() + 2
+        );
+        assert!(matches!(
+            crate::runtime::resolve(&instruction, after.get(), 1, || None),
+            Ok(Some(_))
+        ));
+    }
 }

@@ -266,8 +266,12 @@ requires the exact selected baseline storage ID and bare compact V1 leaves.
 It checks the source and successor types for the owned trigger action, contract manifest
 and governance proposal. Manifest inspection and copy require the artifact key's
 code hash and the presence of the ABI hash. Artifact verification remains with
-the contract owner. For settlement and SoraCloud rows inspection shares the
-offline program's typed checks and discards the projected leaf. It compares a
+the contract owner. Proposal inspection, copy and mirroring check the typed
+content fingerprint against the key, the numeric and operator invariants of
+restore, and the original network ID of an SCCP proposal. The complete snapshot
+still owns attempt lineage and proposal status. Inspection of settlement and
+SoraCloud rows uses the offline program's typed checks and discards the
+projected leaf. It compares a
 retained signed receipt's canonical payload with the exact source leaf.
 A live obligation still requires the original owner. The Ironwood trigger table
 has its own storage identity and cannot use this baseline projection.
@@ -300,7 +304,11 @@ These checks do not establish row membership, authority or readiness for cutover
   through suspension or fault, then the whole table after copy completion.
   Completed mirrors and drains validate every nonempty retained cursor as a
   source key. The drain preserves that cursor and starts at the least remaining
-  key. An empty copy still mirrors later insertions until cutover.
+  key. An empty copy still mirrors later insertions until cutover. Drafts
+  require a common start and cutover across the cohort. The copied row count
+  must fit the possible copy stages before cutover. A nonfinal copy fills
+  both slots. The last can be empty if a writer deleted the lookahead.
+  Drains count as stages and never increase the copied row count.
 - Settlement receipts retain their exact signed frames. Roster membership and
   historical finality still depend on the authenticated source State. Staged locks
   must drain under their original owner. A live replica observation or suspended
@@ -309,8 +317,22 @@ These checks do not establish row membership, authority or readiness for cutover
   proof or permission is synthesized.
 - Cutover requires every copy complete. The draft replaces affected native
   dependencies and bindings together, preserving invocation limits and permissions.
-  Restrictions and registered completion obligations can block it. Retirement
+  The replacement of the timed-OVN creator inherits its admission closure
+  or stronger restriction at cutover. The transition interface retains its
+  original restriction. Other unresolved restrictions on replaced definitions
+  and registered completion obligations can block cutover. Retirement
   requires all old tables drained. A stale write must halt the drain.
+
+The [successor replay reader](../crates/iroha_core/src/runtime/layout_upgrade/definitions/replay.rs)
+recomputes the candidate interfaces, native owners and storage definitions
+and compares them with the selected publications. It checks successor
+envelopes against the exact selected interface and implementation. It compares
+source and target rows in typed order, rejecting a missing, duplicated or extra
+row on either side. Compare corresponding ranges after the final mirror and
+before any drain or successor mutation. Each snapshot cut requires its own
+authenticated selection, network, height and range coverage.
+The reader cannot attest release support, authenticate the cut, execute a
+transaction or establish that every row was present.
 
 The [successor instruction](runtime_successor_instruction_layouts.tsv) and
 [storage](runtime_successor_storage_layouts.tsv) evidence files are test inputs.
@@ -338,14 +360,17 @@ The [child-admin contract](runtime/child_admin_v1.md) defines the source boundar
 rotation, immutable foundation, lineage and remaining qualification. Existing children
 have no inferred administrator or live initialization path.
 
-The independent addition `iroha.dataspace.fee_sponsorship.v1` moves the eleven
-sponsor instruction bindings together to one successor of the original owner,
-retaining their existing interfaces, storage and services. The child foundation
-and original definitions stay unchanged. Drafting and the actual activation
+The additions `iroha.dataspace.fee_custody.v1` and
+`iroha.dataspace.fee_sponsorship.v1` move all eleven sponsor instruction
+bindings together. The guard reserves custody before activation and after
+retirement. New governed deployments sign the guarded selection at H1.
+The sponsorship owner admits the private-only stage selectors. Earlier
+selections retain their malformed-payload verdict for those tags. Drafting and the actual activation
 boundary check the [local custody preconditions](nexus_fee_model.md#independent-private-data-spaces).
-Only the signed child administrator route can select the addition. Split
-bindings or removal are refused. Program pause and closing remain the way
-to drain a vault and withdraw to its registered payout account.
+Only the signed child administrator route can select these additions. Split
+bindings and unguarded removal are refused. Retiring to guarded custody
+requires complete program closure, withdrawal, removal of enrollments and
+discharge of escrow obligations. Normal lineage checks still apply.
 
 ## Envelopes
 

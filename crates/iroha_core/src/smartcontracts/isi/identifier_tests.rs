@@ -1218,13 +1218,8 @@ fn current_owner_prf_receipt_fixture_for(
         .unwrap(),
         associated_data: norito::encode_canonical(&id).unwrap(),
     };
-    let evaluated = iroha_crypto::evaluate_commitment_with_hidden_program(
-        secret.as_ref(),
-        &program.commitment,
-        &request,
-        None,
-    )
-    .unwrap();
+    let evaluated =
+        iroha_crypto::evaluate_commitment(secret.as_ref(), &program.commitment, &request).unwrap();
     let output_hash = ram_lfe_output_hash(evaluated.opaque_id.as_ref());
     let input_hash = iroha_data_model::identifier::hkdf_identifier_input_commitment_v1(
         &network,

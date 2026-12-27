@@ -413,6 +413,7 @@ events.stream_sse	GET	/v1/events/sse	protocol	optional_canonical_account_signatu
 events.stream_websocket	GET	/v1/events/ws	protocol	optional_canonical_account_signature	dataspace_visible	stream	websocket	feature(app_api)	false	true	false	true
 fee_sponsor_enrollment.by_id	POST	/v1/fee-sponsor-enrollments/by-id	public	canonical_account_signature	authenticated_account	read	http	feature(app_api)	true	true	true	true
 fee_sponsor_program.by_id	POST	/v1/fee-sponsor-programs/by-id	public	canonical_account_signature	authenticated_account	read	http	feature(app_api)	true	true	true	true
+fee_sponsor_program.effective	POST	/v1/fee-sponsor-programs/effective	public	canonical_account_signature	authenticated_account	read	http	feature(app_api)	true	true	true	true
 fees.quote	POST	/v1/fees/quote	public	canonical_account_signature	authenticated_account	compute	http	feature(app_api)	true	true	true	true
 game.capabilities	GET	/v1/games/capabilities	public	torii_default	public	read	http	always	true	true	false	false
 game.sessions.get	GET	/v1/games/sessions/{session_id}	public	torii_default	public	read	http	always	true	true	false	false

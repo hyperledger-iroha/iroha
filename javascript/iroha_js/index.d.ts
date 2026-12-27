@@ -1348,21 +1348,21 @@ export interface NoritoFeeChargeLimit {
   max_amount: string;
 }
 
-export type NoritoFeePaymentIntent =
+export type NoritoFeePaymentIntent<Integer extends ToriiU64 = number> =
   | {
       payer: "authority";
       value: {
         charge_limits: ReadonlyArray<NoritoFeeChargeLimit>;
-        gas_limit: number | null;
+        gas_limit: Integer | null;
       };
     }
   | {
       payer: "sponsor";
       value: {
         program_id: FeeSponsorProgramId;
-        program_revision: number;
+        program_revision: Integer;
         charge_limits: ReadonlyArray<NoritoFeeChargeLimit>;
-        gas_limit: number | null;
+        gas_limit: Integer | null;
       };
     };
 
@@ -1371,17 +1371,18 @@ export type FeeDebitSource =
   | { kind: "sponsor_program"; value: FeeSponsorProgramId };
 
 export interface FeeQuoteResponse {
-  intent: NoritoFeePaymentIntent;
+  intent: NoritoFeePaymentIntent<ToriiU64>;
   observation: {
-    ledger_time_ms: number;
-    next_block_height: number;
-    route_dataspace_id: number;
+    ledger_time_ms: ToriiU64;
+    next_block_height: ToriiU64;
+    route_dataspace_id: ToriiU64;
   };
   components: ReadonlyArray<{
     kind: NoritoFeeChargeKind;
     asset_definition_id: string;
     max_amount: string;
   }>;
+  /** Private sponsor quotes project only the quoted amount, with a zero reserve floor. */
   capacities: ReadonlyArray<{
     asset_definition_id: string;
     vault_balance: string;
@@ -1399,7 +1400,7 @@ export interface FeeQuoteResponse {
         }
       | {
           debit_source: { kind: "sponsor_program"; value: FeeSponsorProgramId };
-          program_revision: number;
+          program_revision: ToriiU64;
         };
   };
 }
@@ -13167,7 +13168,7 @@ export function prepareExternalSignerTransactionPayload(
     canonicalAuth: CanonicalRequestAuth;
     /** The transaction witness must bind the wallet authority, even with an off-chain HTTP key. */
     authorityWitness: AuthorityWitnessJson;
-    /** Multiplier for quoted maxima in basis points; default 20000 (2x), minimum 10000. */
+    /** Minimum 10000 basis points. Defaults to 10000 for sponsors and 20000 for authority payment. */
     feeLimitMarginBps?: number;
     signal?: AbortSignal;
   },

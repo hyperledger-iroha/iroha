@@ -238,7 +238,7 @@ impl IVM {
             // A clone is an independent VM, not a continuation of an active
             // host call, so fold any transient reserve into ordinary gas.
             syscall_gas_reserve: 0,
-            compact_arguments: None,
+            compact_request: None,
             staged_syscall: None,
             last_staged_syscall: None,
             argument_decode_prepaid_gas: None,

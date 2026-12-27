@@ -551,6 +551,40 @@ mod addition_tests {
     }
 
     #[test]
+    fn signing_keys_on_native_profiles_preserve_the_ordered_owner() {
+        let catalog = release_catalog().unwrap();
+        let mut selection = catalog.baseline.clone();
+        let mut published = catalog
+            .baseline_definitions
+            .iter()
+            .map(|id| (*id, catalog.definitions[id].clone()))
+            .collect::<BTreeMap<_, _>>();
+        // Replay the original definition sequence, without qualifying a game upgrade.
+        for module in [
+            additions::ENDORSED_RUNTIME_UPGRADE_PROPOSAL.module,
+            additions::GAME_PARTITIONS.module,
+            additions::ACCOUNT_SIGNING_KEYS.module,
+        ] {
+            let applied = catalog
+                .activation(module, &selection, &published, network(), 10, [1; 32])
+                .unwrap()
+                .apply(&selection, &published)
+                .unwrap();
+            published.extend(applied.published);
+            selection = applied.selection;
+        }
+        let binding = selection
+            .bindings
+            .iter()
+            .find(|binding| binding.wire_id == "iroha.account.signing_key.set.v1")
+            .unwrap();
+        assert_eq!(
+            binding.implementation.to_string(),
+            "68193ae5fcf37567a92f00d9060d35fb0a722d094e9e2c2ab99f037685557e11"
+        );
+    }
+
+    #[test]
     fn the_release_catalog_is_its_baseline_plus_its_additions() {
         let catalog = release_catalog().expect("release catalog");
         let rebuilt = ReleaseCatalog::build().expect("release with native migrations");
@@ -561,6 +595,9 @@ mod addition_tests {
             catalog.baseline_definitions.iter().copied().collect();
         for addition in &catalog.additions {
             expected.extend(addition.definitions());
+        }
+        for (_, keys) in catalog.signing_key_compositions.values() {
+            expected.extend(keys.definitions());
         }
         let ironwood = catalog.ironwood.as_ref().unwrap();
         expected.extend(ironwood.definitions.iter().copied());

@@ -34226,12 +34226,13 @@
           ]
         },
         {
-          "reason": "Minimum useful input count for optional account projection. Smaller blocks compute the same immutable values on demand.",
+          "reason": "Eight inputs enable optional account projections. Eight distinct projected accounts enable an optional index in the same payment scratch budget. A hit requires full account equality. Missing scratch or a collision retains the ordered search, and missing projections use the same on-demand computation.",
           "files": [
             {
               "path": "crates/iroha_core/src/fastpq/transfer_digest_plan/accounts.rs",
               "sites": {
-                "count < 8": 1
+                "count < 8": 1,
+                "rows.len() < 8": 1
               }
             }
           ]

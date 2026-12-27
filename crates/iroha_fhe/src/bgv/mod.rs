@@ -9,7 +9,9 @@
 //! Consumers compose this arithmetic under their own admission; no profile is
 //! qualified. The candidates of [`BgvCandidate`] have no reviewed security estimate, no
 //! circuit-privacy construction, no client well-formedness proof and no
-//! verifiable opening. Those belong to the tasks that consume this module.
+//! publicly verifiable opening. [`DecryptionKeyWitness`] checks the local
+//! key relation, bounded phase and plaintext for a two-component result.
+//! Consumers bind the statement and provide any required public proof.
 //! [`LocalBootstrapKey`] supplies a closed local construction: its matching
 //! encrypted secret, exact homomorphic input, coefficient transforms and
 //! upper-digit execution use the same canonical master profile. It accepts no
@@ -142,7 +144,10 @@ pub use coefficient_slots::{
 };
 pub use coins::{COIN_SEED_BYTES, ERROR_BOUND, ERROR_ETA};
 pub use encoding::SlotEncoding;
-pub use keys::{EvaluationKeys, KeySet, PublicKey, SecretKey, SwitchingKey, SwitchingKeyKind};
+pub use keys::{
+    CenteredPhase, DecryptionKeyWitness, EvaluationKeys, KeySet, PublicKey, SecretKey,
+    SwitchingKey, SwitchingKeyKind,
+};
 pub use metadata::{PlanMetadataError, PlanMetadataRequirement};
 pub use noise::NoiseBound;
 pub use plan::CiphertextShape;
@@ -258,6 +263,9 @@ pub enum BgvError {
     /// A publicly sized canonical frame or decoded residue allocation was refused.
     #[error("canonical frame allocation failed")]
     Allocation,
+    /// A local key, phase or plaintext failed the decryption witness relation.
+    #[error("BGV decryption witness mismatch")]
+    DecryptionWitnessMismatch,
     /// An arithmetic kernel rejected its input; this indicates an internal shape error.
     #[error("arithmetic kernel rejected its input")]
     Kernel,

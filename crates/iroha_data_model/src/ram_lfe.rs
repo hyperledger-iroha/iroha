@@ -1,10 +1,9 @@
-//! Generic hidden-program RAM-LFE policy and receipt types.
+//! RAM-LFE policy, request, receipt and opening statements.
 //!
-//! [`crate::ram_lfe::RamLfeReceiptV1`] and [`crate::ram_lfe::RamLfeOpeningV1`] are the canonical V1 execution
-//! receipt and opening. Together with `iroha_crypto::RamLfePolicyV1` they are
-//! specified in `specs/ram_lfe_execution_proof.md`. The signed policy, receipt
-//! and opening types beside them are superseded and stay only until the tasks
-//! named at each `TODO` switch their consumers.
+//! [`RamLfeReceiptV1`] and [`RamLfeOpeningV1`] bind the request and
+//! `iroha_crypto::RamLfePolicyV1` as specified in `specs/ram_lfe_execution_proof.md`.
+//! A verifier still needs execution and opening proofs. The owner PRF and
+//! Taira BFV services use separate signed attestations.
 
 use crate::{DeriveJsonDeserialize, DeriveJsonSerialize};
 use crate::{NetworkId, account::AccountId, proof::ProofBox};
@@ -379,21 +378,21 @@ pub fn taira_bfv_execution_metadata(
 pub struct RamLfeExecutionReceiptPayload {
     /// Program policy used for the execution.
     pub program_id: RamLfeProgramId,
-    /// Published digest of the hidden compiled program.
+    /// Policy commitment hash for HKDF or network-bound program digest for Taira BFV.
     pub program_digest: Hash,
     /// Backend used to evaluate the request.
     pub backend: RamLfeBackend,
     /// Receipt verification mode.
     pub verification_mode: RamLfeVerificationMode,
-    /// Hash of the encrypted input envelope evaluated by the program.
+    /// Nonce-blinded input commitment for HKDF or input ciphertext hash for Taira BFV.
     pub input_ciphertext_hash: Hash,
-    /// Hash of the encrypted output envelope produced by the program.
+    /// Hash of the opaque HKDF output or Taira BFV output ciphertext.
     pub output_ciphertext_hash: Hash,
-    /// Digest of the registered BFV parameter set used for execution.
+    /// Digest of the registered public parameters.
     pub parameter_digest: Hash,
-    /// Digest of the BFV evaluation-key bundle used for execution.
+    /// Digest of the HKDF no-key marker, policy and parameters or of the BFV evaluation keys.
     pub evaluation_key_digest: Hash,
-    /// Hash of the encrypted output bytes returned to the caller.
+    /// Hash of the exact output bytes returned to the caller.
     pub output_hash: Hash,
     /// Hash of the associated-data blob bound into the execution.
     pub associated_data_hash: Hash,
@@ -403,23 +402,6 @@ pub struct RamLfeExecutionReceiptPayload {
     #[norito(skip_serializing_if = "Option::is_none")]
     #[norito(default)]
     pub expires_at_ms: Option<u64>,
-}
-impl RamLfeExecutionReceiptPayload {
-    /// Encode the canonical payload frame for commitment and proof consumers.
-    /// Use [`RamLfeAttestationPayload::attestation_message`] for signatures.
-    ///
-    /// # Errors
-    /// Returns the underlying Norito encoding error when serialization fails.
-    pub fn to_bytes(&self) -> Result<Vec<u8>, norito::core::Error> {
-        norito::encode_canonical(self)
-    }
-    /// Hash the canonical payload bytes for proof-binding circuits.
-    ///
-    /// # Errors
-    /// Returns the underlying Norito encoding error when serialization fails.
-    pub fn payload_hash(&self) -> Result<Hash, norito::core::Error> {
-        self.to_bytes().map(Hash::new)
-    }
 }
 // TODO(R.12): replace with `RamLfeOpeningV1` once R.8 supplies the decryption
 // and PRF proof. A signature over this payload is an attestation, not a proof.
@@ -440,17 +422,17 @@ impl RamLfeExecutionReceiptPayload {
 )]
 #[norito_schema(name = "iroha_data_model::ram_lfe::RamLfeOutputOpeningPayload")]
 pub struct RamLfeOutputOpeningPayload {
-    /// Program policy whose output ciphertext was opened.
+    /// Program policy whose output is being attested.
     pub program_id: RamLfeProgramId,
-    /// Hash of the encrypted input envelope evaluated by the program.
+    /// Input commitment from the corresponding execution.
     pub input_ciphertext_hash: Hash,
-    /// Hash of the encrypted output envelope produced by the program.
+    /// Output digest from the corresponding execution.
     pub output_ciphertext_hash: Hash,
-    /// Digest of the registered BFV parameter set used for execution.
+    /// Public parameter digest from the corresponding execution.
     pub parameter_digest: Hash,
-    /// Digest of the BFV evaluation-key bundle used for execution.
+    /// Evaluation key digest or no-key marker from the corresponding execution.
     pub evaluation_key_digest: Hash,
-    /// Hash of the externally opened plaintext output bytes.
+    /// Digest attested by the opener. For HKDF this is the opaque PRF output hash.
     pub opened_output_hash: Hash,
     /// Opening timestamp in milliseconds since Unix epoch.
     pub opened_at_ms: u64,
@@ -460,7 +442,7 @@ pub struct RamLfeOutputOpeningPayload {
     pub expires_at_ms: Option<u64>,
 }
 // TODO(R.12): retire with `RamLfeOutputOpeningPayload`.
-/// Externally attested opening of a RAM-LFE encrypted output.
+/// Signed opening of a RAM-LFE output.
 #[derive(
     Debug,
     Clone,
@@ -525,14 +507,6 @@ impl RamLfeReceiptAttestation {
             Self::Proof(_) => None,
         }
     }
-    /// Return the proof when this attestation is proof based.
-    #[must_use]
-    pub const fn proof(&self) -> Option<&ProofBox> {
-        match self {
-            Self::Signed(_) => None,
-            Self::Proof(proof) => Some(proof),
-        }
-    }
 }
 // TODO(R.12): retire with `RamLfeExecutionReceiptPayload`.
 /// Self-contained generic RAM-LFE execution receipt.
@@ -558,14 +532,6 @@ pub struct RamLfeExecutionReceipt {
     pub attestation: RamLfeReceiptAttestation,
 }
 impl RamLfeExecutionReceipt {
-    /// Encode the canonical payload frame for commitment and proof consumers.
-    /// Use [`RamLfeAttestationPayload::attestation_message`] for signatures.
-    ///
-    /// # Errors
-    /// Returns the underlying Norito encoding error when serialization fails.
-    pub fn payload_bytes(&self) -> Result<Vec<u8>, norito::core::Error> {
-        self.payload.to_bytes()
-    }
     /// Verify the signature over the payload.
     ///
     /// # Errors
@@ -1355,6 +1321,14 @@ mod tests {
     fn signed_receipt_verifies_only_signed_attestation() {
         let signer = checked_random_keypair();
         let receipt = signed_receipt(&signer, receipt_payload());
+        let canonical = norito::encode_canonical(&receipt.payload).unwrap();
+        let decoded =
+            norito::decode_canonical::<RamLfeExecutionReceiptPayload>(&canonical).unwrap();
+        assert_eq!(decoded, receipt.payload);
+        let mut streamed = Vec::new();
+        norito::core::write_canonical_to_writer(&decoded, &mut streamed).unwrap();
+        assert_eq!(streamed, canonical);
+        assert_eq!(Hash::new(&streamed), Hash::new(&canonical));
         receipt
             .verify_signature(signer.public_key())
             .expect("signed attestation should verify");
@@ -1362,12 +1336,9 @@ mod tests {
     #[test]
     fn receipt_payload_identity_ignores_ambient_norito_layout() {
         let payload = receipt_payload();
-        let canonical = payload
-            .to_bytes()
-            .expect("encode canonical receipt payload");
-        let canonical_hash = payload
-            .payload_hash()
-            .expect("hash canonical receipt payload");
+        let canonical =
+            norito::encode_canonical(&payload).expect("encode canonical receipt payload");
+        let canonical_hash = Hash::new(&canonical);
         let alternate_flags =
             norito::core::default_encode_flags() ^ norito::core::header_flags::COMPACT_LEN;
         let _alternate = norito::core::DecodeFlagsGuard::enter(alternate_flags);
@@ -1376,18 +1347,10 @@ mod tests {
             canonical,
             "fixture must exercise a distinct ambient Norito layout"
         );
-        assert_eq!(
-            payload
-                .to_bytes()
-                .expect("encode receipt payload canonically under alternate layout"),
-            canonical
-        );
-        assert_eq!(
-            payload
-                .payload_hash()
-                .expect("hash receipt payload under alternate layout"),
-            canonical_hash
-        );
+        let encoded = norito::encode_canonical(&payload)
+            .expect("encode receipt payload canonically under alternate layout");
+        assert_eq!(encoded, canonical);
+        assert_eq!(Hash::new(&encoded), canonical_hash);
     }
     #[test]
     fn signed_receipt_rejects_wrong_key_and_proof_attestation() {

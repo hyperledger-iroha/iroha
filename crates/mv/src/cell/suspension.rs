@@ -1,6 +1,7 @@
 //! Distinct mutable-execution suspension over exact original EBR generations.
 
 use super::*;
+use crate::publication::DetachedState;
 use crate::{BlockCapture, BlockResumption, BlockRetirement, BlockSuspension, CaptureCleanup};
 
 /// Original execution generations without writers, constructible only by consuming a Block.
@@ -64,8 +65,6 @@ pub struct BlockResumptionSlot<'a, V: CellValue, C: Send + Sync + 'static = Untr
     suspend_cleanup: CaptureCleanup,
     resume_cleanup: Option<PublicationCleanup<()>>,
     target: &'a Cell<V, C>,
-    attempted: bool,
-    recovery_allowed: bool,
     terminal: bool,
 }
 impl<V: CellValue, C: Send + Sync + 'static> SuspendedBlock<V, C> {
@@ -78,8 +77,6 @@ impl<V: CellValue, C: Send + Sync + 'static> SuspendedBlock<V, C> {
             suspend_cleanup: CaptureCleanup::default(),
             resume_cleanup: None,
             target,
-            attempted: false,
-            recovery_allowed: true,
             terminal: false,
         }
     }
@@ -89,15 +86,10 @@ impl<'a, V: CellValue, C: Send + Sync + 'static> BlockResumption for BlockResump
     type Suspended = SuspendedBlock<V, C>;
     fn try_resume(&mut self) -> Result<(), PublicationPreparationError<core::convert::Infallible>> {
         assert!(
-            !self.terminal && !self.attempted,
+            !self.terminal && self.original.state == DetachedState::Fresh,
             "original resumption is one-shot"
         );
-        self.attempted = true;
-        self.recovery_allowed = false;
-        if let Err(error) = self.original.try_prepare(|_, _| Ok(())) {
-            self.recovery_allowed = true;
-            return Err(error);
-        }
+        self.original.try_prepare(|_, _| Ok(()))?;
         let PreparedPublication {
             writers,
             metadata,
@@ -120,11 +112,10 @@ impl<'a, V: CellValue, C: Send + Sync + 'static> BlockResumption for BlockResump
             next: Some(next),
         });
         self.resume_cleanup = Some(cleanup);
-        self.recovery_allowed = true;
         Ok(())
     }
     fn is_resumed(&self) -> bool {
-        !self.terminal && self.recovery_allowed && self.resumed.is_some()
+        !self.terminal && self.resumed.is_some()
     }
     fn take_block(&mut self) -> Self::Block {
         assert!(
@@ -138,7 +129,7 @@ impl<'a, V: CellValue, C: Send + Sync + 'static> BlockResumption for BlockResump
     }
     fn recover_suspended(&mut self) -> Self::Suspended {
         assert!(
-            !self.terminal && self.recovery_allowed,
+            !self.terminal && (self.resumed.is_some() || self.original.state.can_recover()),
             "unwound/released/transferred owner cannot resume"
         );
         self.terminal = true;

@@ -543,6 +543,48 @@ fn prepaid_sparse_pair_keeps_reads_rollback_and_application_counts_under_pressur
 }
 
 #[test]
+fn prepaid_unopened_siblings_preserve_dirty_state_and_both_preimages() {
+    let budget = AllocationBudget::new(16 << 20);
+    let storage =
+        Storage::<u64, u64, Prepaid<ClosedPolicy>>::try_new_admitted(budget.clone()).unwrap();
+    storage
+        .try_with_admitted_block(|block| {
+            let mut seed = block.try_transaction_admitted().unwrap();
+            seed.try_insert_admitted(7, 10).unwrap();
+            seed.apply();
+            Ok::<_, ()>(())
+        })
+        .unwrap();
+    storage
+        .try_with_admitted_block(|block| {
+            block.try_transaction_admitted().unwrap().apply();
+            assert!(!block.dirty);
+            let mut write = block.try_transaction_admitted().unwrap();
+            assert_eq!(write.try_insert_admitted(7, 12).unwrap(), Some(10));
+            write.apply();
+            let occupied = budget.reserved_bytes();
+            block.try_transaction_admitted().unwrap().apply();
+            assert!(block.dirty);
+            let mut aborted = block.try_transaction_admitted().unwrap();
+            assert_eq!(aborted.try_insert_admitted(7, 13).unwrap(), Some(12));
+            drop(aborted);
+            assert_eq!(budget.reserved_bytes(), occupied);
+            let read = block.try_transaction_admitted().unwrap();
+            assert_eq!(read.get_before_block(&7), Some(&10));
+            assert_eq!(read.get_before_transaction(&7), Some(&12));
+            assert_eq!(read.get(&7), Some(&12));
+            read.apply();
+            assert_eq!(block.applied_transactions, 4);
+            assert_eq!(budget.reserved_bytes(), occupied);
+            Ok::<_, ()>(())
+        })
+        .unwrap();
+    assert_eq!(storage.view().get(&7), Some(&12));
+    drop(storage);
+    assert_eq!(budget.reserved_bytes(), 0);
+}
+
+#[test]
 fn prepaid_removal_matches_transaction_and_block_preimages_across_abort_and_rebalance() {
     use std::collections::{BTreeMap, BTreeSet};
 

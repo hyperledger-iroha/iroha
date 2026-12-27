@@ -2472,21 +2472,39 @@ the candidate on its own signed schedule. Binding production use stays disabled
   tests and their ignored flags. It runs every case serially and checks
   the source and executable hashes again at the end. A matching test list
   alone cannot establish the origin of a prebuilt executable.
-  The independent reader's offline `--governed CHANGE_SET_HEX DAEMON_SHA256 OPEN_BOARD.nrt`
-  option verifies both original grants, the signed schedule, separate support
-  and the signed proposal through the same certified seal. The archived
+  The offline reader takes `--governed CHANGE_SET_HEX DAEMON_SHA256 SCHEDULED_HEIGHT EFFECTIVE_HEIGHT OPEN_BOARD.nrt`
+  for this rehearsal. It checks both original grants, the one-block notice and
+  support window, the signed schedule at its claimed height and support from
+  the committee at the effective height. It derives the constitutional ballot
+  policy from the original signed parameters at the fixture's cadence and
+  binds the signed proposal to the closed board. Both passes read the same
+  executed block bytes from the pinned genesis through closure.
+
+  The reader checks 24 applied, signed citizen bonds. From that set and the
+  certified native pulse it independently ranks the seven bodies' three
+  primary invitations each, with no alternates and one invitation per citizen.
+  It verifies the signed invitation responses, the six public rosters and
+  their timely signed quorums. It rechecks registration proofs and both typed
+  refusals, then recomputes the seated list, registration mapping and roster
+  root. This check is specific to the disposable electorate. It does not
+  establish general eligibility or replay arbitrary State transitions.
+  The archived
   `sealed-board.nrt` must equal the canonical open board with the successor
   clock, before any casts. The reader derives that record by removing only
   the closure and entries from the board it verifies. The runner checks
   the `--json` receipt against the original network, seal, replayed interval
-  and committed duplicate count. It checks the seal, opening and closure
+  and committed duplicate count. The receipt identifies each accepted cast by
+  height, input index, vote code, nullifier and envelope digest. A certified
+  retry must carry the first envelope again after the second cast. No receipt
+  links a vote to an assignment or account. The runner checks the seal, opening and closure
   anchors and the successor clock. The seal pins must appear after closure
   and before replay, and completion must follow replay after restart.
   The archive requires one public proof per certified height, the sealed and
   closed boards and the receipt. The runner rejects unexpected files, links
   and repeated fields. Negative controls substitute the closed board for the
-  open one and supply an incorrect chain, network, change, daemon or seal
-  position. For genesis, seal, opening, casting clock and closure, the runner
+  open one and supply an incorrect chain, network, change, daemon, scheduling
+  height, effective height or seal position. At genesis, scheduling, activation,
+  seal, opening, casting clock, both accepted casts and closure, the runner
   removes one proof at a time from a complete copy and separately flips its
   last byte. Each omission must report the missing height. Each alteration
   must report a canonical Norito checksum failure at that height. An unrelated

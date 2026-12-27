@@ -322,6 +322,58 @@ pub struct FeeSponsorIvmSelector {
     /// Hash of the signed IVM bytecode.
     pub code_hash: Hash,
 }
+/// A single direct transfer or atomic payment on the selected private root.
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Encode,
+    Decode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+    norito::NoritoSchema,
+)]
+#[norito(deny_unknown_fields)]
+#[norito_schema(
+    name = "iroha_data_model::nexus::fee_sponsor_program::FeeSponsorPrivatePaymentSelector"
+)]
+pub struct FeeSponsorPrivatePaymentSelector {
+    /// Exact native transfer or settlement wire.
+    pub wire_id: String,
+    /// Restricted local payment asset, independent of the fee currency.
+    pub asset_definition_id: AssetDefinitionId,
+    /// Exact receiving account.
+    pub recipient: AccountId,
+    /// Inclusive maximum principal for the sole movement.
+    pub max_amount: Quantity,
+}
+/// A tighter private fee ceiling for one beneficiary across this entire revision.
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Encode,
+    Decode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+    norito::NoritoSchema,
+)]
+#[norito(deny_unknown_fields)]
+#[norito_schema(name = "iroha_data_model::nexus::fee_sponsor_program::FeeSponsorBeneficiaryLimit")]
+pub struct FeeSponsorBeneficiaryLimit {
+    /// Identity whose existing epoch spend counts toward this ceiling.
+    pub beneficiary: AccountId,
+    /// Positive fee currency amount at most the ordinary beneficiary limit.
+    pub per_epoch: Quantity,
+}
 /// Exact selector for one class of signed transaction operation.
 #[derive(
     Debug,
@@ -362,6 +414,10 @@ pub enum FeeSponsorRuleSelector {
     /// this exact live contract, code hash, and one enumerated entrypoint. Arbitrary
     /// instructions, nested multisig, cancellation, and registration are excluded.
     EnrolledMultisigContractCall(FeeSponsorContractSelector),
+    /// Exact one-movement payment terms on a private root.
+    PrivatePayment(FeeSponsorPrivatePaymentSelector),
+    /// Revision-wide fee restriction. This never matches or authorizes an operation.
+    BeneficiaryLimit(FeeSponsorBeneficiaryLimit),
 }
 /// One stable, ordered sponsor-program rule.
 #[derive(
@@ -518,6 +574,9 @@ pub enum FeeSponsorProgramRevisionError {
         /// Empty or duplicate entrypoint value.
         entrypoint: String,
     },
+    /// Private selectors require one currency, explicit enrollment and unambiguous limits.
+    #[error("invalid or overlapping private payment or beneficiary restriction in rule `{0}`")]
+    InvalidPrivateRestriction(Name),
     /// A revision must declare at least one fee-asset budget.
     #[error("fee sponsor program revision must contain at least one asset budget")]
     NoAssetBudgets,
@@ -548,14 +607,19 @@ impl FeeSponsorProgramRevision {
         if self.rules.is_empty() {
             return Err(FeeSponsorProgramRevisionError::NoRules);
         }
-        if !self
-            .rules
-            .iter()
-            .any(|rule| rule.effect == FeeSponsorRuleEffect::Allow)
-        {
+        if !self.rules.iter().any(|rule| {
+            rule.effect == FeeSponsorRuleEffect::Allow
+                && rule
+                    .selectors
+                    .iter()
+                    .any(|s| !matches!(s, FeeSponsorRuleSelector::BeneficiaryLimit(_)))
+        }) {
             return Err(FeeSponsorProgramRevisionError::NoAllowRule);
         }
         let mut rule_ids = BTreeSet::new();
+        let mut beneficiaries = BTreeSet::new();
+        let mut payments = std::collections::BTreeMap::new();
+        let mut broad_allows = BTreeSet::new();
         for rule in &self.rules {
             if !rule_ids.insert(rule.id.clone()) {
                 return Err(FeeSponsorProgramRevisionError::DuplicateRuleId(
@@ -582,6 +646,49 @@ impl FeeSponsorProgramRevision {
                         return Err(FeeSponsorProgramRevisionError::InvalidInstructionWireId(
                             rule.id.clone(),
                         ));
+                    }
+                    FeeSponsorRuleSelector::BeneficiaryLimit(limit) => {
+                        if rule.effect != FeeSponsorRuleEffect::Allow
+                            || self.eligibility != FeeSponsorEligibility::EnrolledOnly
+                            || !beneficiaries.insert(&limit.beneficiary)
+                            || limit.per_epoch.is_zero()
+                            || !matches!(self.asset_budgets.as_slice(), [budget] if limit.per_epoch <= budget.per_beneficiary_epoch)
+                        {
+                            return Err(FeeSponsorProgramRevisionError::InvalidPrivateRestriction(
+                                rule.id.clone(),
+                            ));
+                        }
+                    }
+                    FeeSponsorRuleSelector::PrivatePayment(payment) => {
+                        if self.eligibility != FeeSponsorEligibility::EnrolledOnly
+                            || self.asset_budgets.len() != 1
+                            || !matches!(
+                                payment.wire_id.as_str(),
+                                crate::isi::TransferBox::WIRE_ID
+                                    | crate::isi::SettlementInstructionBox::WIRE_ID
+                            )
+                            || payment.max_amount.is_zero()
+                            || payments
+                                .insert(
+                                    (
+                                        rule.effect,
+                                        &payment.wire_id,
+                                        &payment.asset_definition_id,
+                                        &payment.recipient,
+                                    ),
+                                    &rule.id,
+                                )
+                                .is_some()
+                        {
+                            return Err(FeeSponsorProgramRevisionError::InvalidPrivateRestriction(
+                                rule.id.clone(),
+                            ));
+                        }
+                    }
+                    FeeSponsorRuleSelector::NativeInstruction(s)
+                        if rule.effect == FeeSponsorRuleEffect::Allow =>
+                    {
+                        broad_allows.insert((&s.wire_id, s.asset_definition_id.as_ref()));
                     }
                     FeeSponsorRuleSelector::Multisig(selector) => {
                         if selector.operations.is_empty() {
@@ -642,6 +749,17 @@ impl FeeSponsorProgramRevision {
                     }
                     _ => {}
                 }
+            }
+        }
+        // A broader allow on the same wire and asset would defeat a recipient cap.
+        for ((effect, wire, asset, _), rule_id) in payments {
+            if effect == FeeSponsorRuleEffect::Allow
+                && (broad_allows.contains(&(wire, Some(asset)))
+                    || broad_allows.contains(&(wire, None)))
+            {
+                return Err(FeeSponsorProgramRevisionError::InvalidPrivateRestriction(
+                    rule_id.clone(),
+                ));
             }
         }
         if self.asset_budgets.is_empty() {
@@ -1242,6 +1360,55 @@ mod tests {
                 reserve_floor: "0.1".parse().expect("valid quantity"),
                 epoch_length_blocks: NonZeroU64::new(100).unwrap(),
             }],
+        }
+    }
+    #[test]
+    fn private_payment_and_beneficiary_terms_are_canonical() {
+        let mut revision = sample_revision();
+        let payment = FeeSponsorRuleSelector::PrivatePayment(FeeSponsorPrivatePaymentSelector {
+            wire_id: crate::isi::TransferBox::WIRE_ID.into(),
+            asset_definition_id: revision.asset_budgets[0].asset_definition_id.clone(),
+            recipient: fixture_account(91),
+            max_amount: 7u32.into(),
+        });
+        let limit = FeeSponsorRuleSelector::BeneficiaryLimit(FeeSponsorBeneficiaryLimit {
+            beneficiary: fixture_account(92),
+            per_epoch: 2u32.into(),
+        });
+        let broad = revision.rules[0].selectors[0].clone();
+        revision.rules[0].selectors = vec![payment.clone(), limit.clone()];
+        revision.validate().unwrap();
+        assert_eq!(
+            norito::decode_from_bytes::<FeeSponsorProgramRevision>(
+                &norito::to_bytes(&revision).unwrap()
+            )
+            .unwrap(),
+            revision
+        );
+        assert_eq!(
+            norito::json::from_str::<FeeSponsorProgramRevision>(
+                &norito::json::to_json(&revision).unwrap()
+            )
+            .unwrap(),
+            revision
+        );
+        for selectors in [
+            vec![payment.clone(), broad],
+            vec![limit.clone()],
+            vec![payment.clone(), limit.clone(), limit.clone()],
+        ] {
+            revision.rules[0].selectors = selectors;
+            assert!(revision.validate().is_err());
+        }
+        for amount in [0u32, 6] {
+            revision.rules[0].selectors = vec![
+                payment.clone(),
+                FeeSponsorRuleSelector::BeneficiaryLimit(FeeSponsorBeneficiaryLimit {
+                    beneficiary: fixture_account(92),
+                    per_epoch: amount.into(),
+                }),
+            ];
+            assert!(revision.validate().is_err());
         }
     }
     #[test]

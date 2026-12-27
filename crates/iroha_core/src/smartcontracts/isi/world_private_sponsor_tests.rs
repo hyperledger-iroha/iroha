@@ -1,5 +1,45 @@
-// Each fixture selects the private fee program owner on a World that already
-// has its restricted currency and a signed data space root.
+// Each fixture starts with a restricted currency and signed data space root.
+#[test]
+fn private_fee_sponsor_guard_blocks_new_credits_but_preserves_an_authorized_drain() {
+    use crate::runtime::catalog::{private_sponsorship, release_catalog};
+
+    let (state, ds, currency, _) = crate::executor::root_fees::private_sponsor_before_selection();
+    let mut block = state.block(BlockHeader::new(2.try_into().unwrap(), None, None, 1, 0));
+    let mut tx = block.transaction_for_fastpq_testing(Hash::new(b"private sponsor guard"));
+    tx.current_dataspace_id = Some(ds);
+    tx.world.current_dataspace_id = Some(ds);
+    let custody = crate::executor::root_fees::sponsor_vault_custody(&tx)
+        .unwrap()
+        .clone();
+    let asset = |owner: &AccountId| {
+        AssetId::with_scope(
+            currency.clone(),
+            owner.clone(),
+            AssetBalanceScope::Dataspace(ds),
+        )
+    };
+    let credit = || Transfer::asset_quantity(asset(&ALICE_ID), Quantity::one(), custody.clone());
+    credit().execute(&ALICE_ID, &mut tx).unwrap();
+    let (guard, definitions) = release_catalog()
+        .unwrap()
+        .signed_child_foundation(crate::runtime::guarded_child_foundation_selection_id().unwrap())
+        .unwrap();
+    private_sponsorship::check_transition(&*tx.world, tx.world.runtime_selection.get(), &guard)
+        .unwrap();
+    for (id, definition) in definitions {
+        tx.world.runtime_definitions.insert(id, definition);
+    }
+    *tx.world.runtime_selection.get_mut() = guard;
+    private_sponsorship::check_snapshot(&*tx.world).unwrap();
+    assert!(private_sponsorship::check_foundation(&*tx.world).is_err());
+    assert!(credit().execute(&ALICE_ID, &mut tx).is_err());
+    Transfer::asset_quantity(asset(&custody), Quantity::one(), ALICE_ID.clone())
+        .execute(&custody, &mut tx)
+        .unwrap();
+    private_sponsorship::check_foundation(&*tx.world).unwrap();
+    assert!(tx.world.fee_sponsor_vaults.is_empty());
+}
+
 #[test]
 fn private_fee_sponsor_funding_and_exit_move_only_the_exact_custody_bucket() {
     use iroha_data_model::{
@@ -188,11 +228,53 @@ fn private_fee_sponsor_funding_and_exit_move_only_the_exact_custody_bucket() {
     }
     .execute(&ALICE_ID, &mut tx)
     .unwrap();
-    CloseFeeSponsorProgram {
-        program_id: id.clone(),
+    // The final fee can have left an explicit zero and a large last epoch.
+    // Repeated close calls must not touch a neighboring program's counters.
+    use iroha_data_model::nexus::{
+        FeeSponsorBlockBudgetWindow, FeeSponsorBudgetCounter, FeeSponsorBudgetCounterKey,
+        FeeSponsorBudgetWindow, FeeSponsorVault,
+    };
+    tx.world.fee_sponsor_vaults.insert(
+        key.clone(),
+        FeeSponsorVault {
+            key: key.clone(),
+            balance: Quantity::zero(),
+        },
+    );
+    let counter = |program_id, height| FeeSponsorBudgetCounterKey {
+        program_id,
+        asset_definition_id: currency.clone(),
+        window: FeeSponsorBudgetWindow::Block(FeeSponsorBlockBudgetWindow { height }),
+    };
+    let other = counter(
+        FeeSponsorProgramId::new(ALICE_ID.clone(), "other".parse().unwrap()),
+        1,
+    );
+    for row in (1..=65)
+        .map(|h| counter(id.clone(), h))
+        .chain([other.clone()])
+    {
+        tx.world.fee_sponsor_budget_counters.insert(
+            row.clone(),
+            FeeSponsorBudgetCounter {
+                key: row,
+                spent: Quantity::one(),
+            },
+        );
     }
-    .execute(&ALICE_ID, &mut tx)
-    .unwrap();
+    let close = CloseFeeSponsorProgram {
+        program_id: id.clone(),
+    };
+    close.clone().execute(&ALICE_ID, &mut tx).unwrap();
+    assert_eq!(
+        tx.world.fee_sponsor_programs.get(&id).unwrap().lifecycle,
+        FeeSponsorProgramLifecycle::Closing
+    );
+    assert_eq!(tx.world.fee_sponsor_budget_counters.iter().count(), 2);
+    close.execute(&ALICE_ID, &mut tx).unwrap();
+    assert_eq!(tx.world.fee_sponsor_budget_counters.iter().count(), 1);
+    assert!(tx.world.fee_sponsor_budget_counters.get(&other).is_some());
+    assert!(tx.world.fee_sponsor_vaults.get(&key).is_none());
     assert_eq!(
         tx.world.fee_sponsor_programs.get(&id).unwrap().lifecycle,
         FeeSponsorProgramLifecycle::Closed
@@ -261,7 +343,10 @@ fn private_fee_sponsor_refuses_unscoped_programs_assets_and_leases_and_can_cance
         ),
         (iroha_data_model::isi::CustomInstruction::WIRE_ID, None),
         (iroha_data_model::isi::ExecuteTrigger::WIRE_ID, None),
-        (iroha_data_model::isi::RegisterBox::WIRE_ID, None),
+        (
+            iroha_data_model::isi::RegisterBox::WIRE_ID,
+            Some(currency.clone()),
+        ),
         (iroha_data_model::isi::Log::WIRE_ID, Some(currency.clone())),
     ] {
         revision.rules[0].selectors = vec![FeeSponsorRuleSelector::NativeInstruction(
@@ -450,5 +535,146 @@ fn private_fee_sponsor_refuses_unscoped_programs_assets_and_leases_and_can_cance
     assert_eq!(
         tx.world.assets.get(&original).unwrap().as_ref(),
         &Quantity::from(1000_u32)
+    );
+}
+
+#[test]
+fn private_fee_sponsor_due_height_rechecks_readiness_and_indexes_only_live_requests() {
+    use crate::runtime::catalog::private_sponsorship::{
+        MAX_ACTIVATIONS_PER_HEIGHT, activation_ready,
+    };
+    use iroha_data_model::{
+        isi::nexus::{
+            ActivateFeeSponsorProgramRevision, BeginCloseFeeSponsorProgram,
+            CreateFeeSponsorProgram, EnrollFeeSponsorBeneficiary, FundFeeSponsorProgram,
+            StageFeeSponsorProgramRevision, UnenrollFeeSponsorBeneficiary,
+        },
+        nexus::{
+            FeeSponsorBeneficiaryLimit, FeeSponsorNativeInstructionSelector,
+            FeeSponsorPrivatePaymentSelector, FeeSponsorProgram, FeeSponsorProgramId,
+            FeeSponsorRuleSelector, FeeSponsorVaultKey,
+        },
+    };
+    let (state, ds, currency) = crate::executor::root_fees::private_sponsor_fixture();
+    let mut block = state.block(BlockHeader::new(2.try_into().unwrap(), None, None, 1, 0));
+    let mut tx = block.transaction_for_fastpq_testing(Hash::new(b"private sponsor activation"));
+    tx.current_dataspace_id = Some(ds);
+    tx.world.current_dataspace_id = Some(ds);
+    let id = FeeSponsorProgramId::new(ALICE_ID.clone(), "scheduled".parse().unwrap());
+    CreateFeeSponsorProgram {
+        program: FeeSponsorProgram::new(id.clone(), ALICE_ID.clone()),
+    }
+    .execute(&ALICE_ID, &mut tx)
+    .unwrap();
+    let mut revision = fee_sponsor_revision_fixture(id.clone(), currency.clone(), 1);
+    let payment = |asset| {
+        FeeSponsorRuleSelector::PrivatePayment(FeeSponsorPrivatePaymentSelector {
+            wire_id: iroha_data_model::isi::TransferBox::WIRE_ID.to_owned(),
+            asset_definition_id: asset,
+            recipient: ALICE_ID.clone(),
+            max_amount: Quantity::one(),
+        })
+    };
+    revision.rules[0].selectors = vec![
+        payment("66owaQmAQMuHxPzxUN3bqZ6FJfDa".parse().unwrap()),
+        FeeSponsorRuleSelector::NativeInstruction(FeeSponsorNativeInstructionSelector {
+            wire_id: iroha_data_model::isi::RegisterBox::WIRE_ID.into(),
+            asset_definition_id: None,
+        }),
+        FeeSponsorRuleSelector::BeneficiaryLimit(FeeSponsorBeneficiaryLimit {
+            beneficiary: BOB_ID.clone(),
+            per_epoch: Quantity::one(),
+        }),
+    ];
+    assert!(
+        StageFeeSponsorProgramRevision {
+            revision: revision.clone()
+        }
+        .execute(&ALICE_ID, &mut tx)
+        .is_err()
+    );
+    revision.rules[0].selectors[0] = payment(currency.clone());
+    StageFeeSponsorProgramRevision {
+        revision: revision.clone(),
+    }
+    .execute(&ALICE_ID, &mut tx)
+    .unwrap();
+    revision.revision = 2;
+    StageFeeSponsorProgramRevision {
+        revision: revision.clone(),
+    }
+    .execute(&ALICE_ID, &mut tx)
+    .unwrap();
+    FundFeeSponsorProgram {
+        program_id: id.clone(),
+        asset_definition_id: currency.clone(),
+        amount: Quantity::one(),
+    }
+    .execute(&ALICE_ID, &mut tx)
+    .unwrap();
+    let enroll = EnrollFeeSponsorBeneficiary {
+        program_id: id.clone(),
+        beneficiary: BOB_ID.clone(),
+    };
+    enroll.clone().execute(&ALICE_ID, &mut tx).unwrap();
+    let mut activate = ActivateFeeSponsorProgramRevision {
+        program_id: id.clone(),
+        revision: 2,
+        activate_at_height: 8,
+    };
+    for i in 0..MAX_ACTIVATIONS_PER_HEIGHT {
+        let full = FeeSponsorProgramId::new(ALICE_ID.clone(), format!("other{i}").parse().unwrap());
+        tx.world.fee_sponsor_activation_index.insert((8, full), ());
+    }
+    assert!(activate.clone().execute(&ALICE_ID, &mut tx).is_err());
+    activate.activate_at_height = 9;
+    activate.clone().execute(&ALICE_ID, &mut tx).unwrap();
+    assert!(activation_ready(&*tx.world, &id, 2, 9));
+    revision.revision = 3;
+    assert!(
+        StageFeeSponsorProgramRevision { revision }
+            .execute(&ALICE_ID, &mut tx)
+            .is_err()
+    );
+    let vault = FeeSponsorVaultKey {
+        program_id: id.clone(),
+        asset_definition_id: currency,
+    };
+    let previous = tx.world.fee_sponsor_vaults.get(&vault).unwrap().clone();
+    tx.world.fee_sponsor_vaults.remove(vault.clone());
+    assert!(!activation_ready(&*tx.world, &id, 2, 9));
+    tx.world.fee_sponsor_vaults.insert(vault, previous);
+    UnenrollFeeSponsorBeneficiary {
+        program_id: id.clone(),
+        beneficiary: BOB_ID.clone(),
+    }
+    .execute(&ALICE_ID, &mut tx)
+    .unwrap();
+    assert!(!activation_ready(&*tx.world, &id, 2, 9));
+    enroll.execute(&ALICE_ID, &mut tx).unwrap();
+    activate.activate_at_height = 10;
+    activate.execute(&ALICE_ID, &mut tx).unwrap();
+    assert!(
+        tx.world
+            .fee_sponsor_activation_index
+            .get(&(9, id.clone()))
+            .is_none()
+    );
+    assert!(
+        tx.world
+            .fee_sponsor_activation_index
+            .get(&(10, id.clone()))
+            .is_some()
+    );
+    BeginCloseFeeSponsorProgram {
+        program_id: id.clone(),
+    }
+    .execute(&ALICE_ID, &mut tx)
+    .unwrap();
+    assert!(
+        tx.world
+            .fee_sponsor_activation_index
+            .get(&(10, id))
+            .is_none()
     );
 }

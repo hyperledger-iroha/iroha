@@ -44,6 +44,7 @@ pub struct AmxRelayRoute {
     /// Explicit file-only SDK account configuration and its separate key custody.
     pub account_config: PathBuf,
     /// Separate account and SDK file reserved for private Settle and authority handoffs.
+    /// Required for every private destination, absent on Global routes.
     pub recovery_account: Option<(AccountId, PathBuf)>,
     /// Canonical signed genesis bytes, checked against the independent pins below.
     pub signed_genesis: PathBuf,
@@ -56,6 +57,30 @@ pub struct AmxRelayRoute {
 }
 
 impl AmxRelayRoute {
+    /// Require each recovery key and SDK file to serve just one private destination.
+    ///
+    /// # Errors
+    /// Rejects sharing a recovery identity or file with any other signing role.
+    pub fn validate_recovery_isolation(routes: &[Self]) -> Result<(), &'static str> {
+        let mut identities = std::collections::BTreeSet::new();
+        let mut files = std::collections::BTreeSet::new();
+        for route in routes {
+            identities.insert(&route.authority);
+            files.insert(&route.account_config);
+        }
+        for (identity, file) in routes
+            .iter()
+            .filter_map(|route| route.recovery_account.as_ref())
+        {
+            if !identities.insert(identity) || !files.insert(file) {
+                return Err(
+                    "a private recovery signer and account file must be dedicated to one route",
+                );
+            }
+        }
+        Ok(())
+    }
+
     /// Validate payer selection before the destination's signed genesis is opened.
     ///
     /// # Errors
@@ -65,6 +90,11 @@ impl AmxRelayRoute {
         self.fee_payment
             .validate()
             .map_err(|_| "fee_payment_json must be an exact canonical fee authorization")?;
+        if matches!(self.scope, SumeragiRootScope::Dataspace { .. })
+            && self.recovery_account.is_none()
+        {
+            return Err("private routes require recovery_authority and recovery_account_config");
+        }
         if let Some((account, path)) = &self.recovery_account
             && (self.scope == SumeragiRootScope::Global
                 || account == &self.authority

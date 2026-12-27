@@ -44,10 +44,10 @@ pub(in crate::state) struct Fixture {
 pub(in crate::state) fn issuer_world(
     issuer: &KeyPair,
     definitions: Vec<AssetDefinition>,
+    dsid: DataSpaceId,
 ) -> (World, [u8; 32]) {
     let issuer_account = AccountId::new(issuer.public_key().clone());
     let issuer_uaid = UniversalAccountId::from_hash(Hash::new(b"axt-current-issuer"));
-    let dsid = DataSpaceId::UNIVERSAL;
     let lane = LaneId::new(0);
     let account = Account::new(issuer_account.clone())
         .with_uaid(Some(issuer_uaid))
@@ -93,10 +93,14 @@ pub(in crate::state) fn issuer_world(
 }
 
 pub(in crate::state) fn fixture() -> Fixture {
+    fixture_for(DataSpaceId::UNIVERSAL)
+}
+
+/// Bind the issuer, manifest, proof template and handle to the executing data space.
+pub(in crate::state) fn fixture_for(dsid: DataSpaceId) -> Fixture {
     let issuer = KeyPair::from_seed(vec![0x33; 32], Algorithm::Ed25519);
     let issuer_account = AccountId::new(issuer.public_key().clone());
     let issuer_uaid = UniversalAccountId::from_hash(Hash::new(b"axt-current-issuer"));
-    let dsid = DataSpaceId::UNIVERSAL;
     let lane = LaneId::new(0);
     // The generic test network is logical zero, which cannot identify a
     // permanent replay entry. Bind the issuer, source and State to one root.
@@ -128,7 +132,7 @@ pub(in crate::state) fn fixture() -> Fixture {
         None,
     )
     .build(&issuer_account);
-    let (mut world, manifest_root) = issuer_world(&issuer, vec![definition]);
+    let (mut world, manifest_root) = issuer_world(&issuer, vec![definition], dsid);
     // The standalone fixture has no signed genesis to supply the root scope.
     world
         .set_parameter_for_testing(crate::sumeragi::lanes::routing::test_support::metadata(

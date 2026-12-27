@@ -15,6 +15,37 @@ links = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(links)
 
 
+def test_front_matter_requires_a_complete_leading_header():
+    header = "\n<!-- notice -->\n<!--\nmore\n-->\n---\nid: old\nid: 'new'\nslug: x:y\n"
+    assert links.extract_front_matter(header + "---\n") == {"id": "new", "slug": "x:y"}
+    assert links.extract_front_matter(header) == {}
+    assert links.extract_front_matter("body\n" + header + "---\n") == {}
+
+
+def test_document_ids_prefer_relative_then_global_then_leaf(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    root = Path("docs")
+    nested = root / "guide"
+    page = nested / "README.md"
+    nested.mkdir(parents=True)
+    page.write_text("---\nid: ../alias\nslug: /api/page\n---\n")
+    other = root / "other.mdx"
+    other.write_text("---\nid: alias\n---\n")
+    mapping = links.build_doc_id_map(root)
+    assert set(mapping) == {"guide/README", "guide", "guide/alias", "alias", "api/page", "other"}
+    assert mapping["alias"] == page  # The .md declaration takes precedence over .mdx.
+    assert links.normalize_doc_id(r'"..\a\..\b"') == "b"
+    assert links.resolve_relative_doc_id("../../alias", "guide") == "alias"
+    assert links.find_doc_root(page, [root, nested]) == nested
+
+    maps = {root: {"guide/a/link": page, "a/link": other, "link": root / "leaf.md"}}
+    resolve = links.resolve_doc_id_target
+    assert resolve(page, "a/link", [root], maps) == page
+    assert resolve(page, "/a/link", [root], maps) == other
+    assert resolve(page, "b/link", [root], maps) == root / "leaf.md"
+    assert resolve(page, "./link.md", [root], maps) is None
+
+
 @pytest.fixture
 def archive(tmp_path, monkeypatch):
     docs = tmp_path / "docs"

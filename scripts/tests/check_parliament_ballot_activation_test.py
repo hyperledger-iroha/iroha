@@ -46,7 +46,7 @@ def output(name):
             "candidate_attested": " validators=4",
             "candidate_activated": " height=20",
             "casting_opened": " findings=6 stamp_bits=28 window_ms=1800000",
-            "replayed": " blocks=3 committed_duplicates=0",
+            "replayed": " blocks=5 committed_duplicates=0",
         }
         lines.extend(f"BALLOT_STAGE stage={stage}{counters.get(stage, '')}" for stage in stages)
     if name == gate.ACTIVATION:
@@ -124,6 +124,7 @@ class ActivationRunner(unittest.TestCase):
             ("submissions=3", "submissions=2"), ("findings=6", "findings=5"),
             ("aye=1 nay=1", "aye=2 nay=0"), ("restarted=4", "restarted=3"),
             ("bodies=7 citizens=24", "bodies=7 citizens=25"), ("quorum=false", "quorum=true"),
+            ("24", "25"), ("height=5", "height=6"), ("height=7", "height=8"),
             ("height=21 position", "height=20 position"), ("open_restart validators=4", "open_restart validators=3"),
             ("height=21 position", f"height={1 << 64} position"), ("position=7", f"position={1 << 32}"),
             ("position=7", "position=07"), ("position=7", "position=７"),
@@ -245,17 +246,24 @@ class ActivationRunner(unittest.TestCase):
             self.assertTrue(any("::committee_status::status_observation_tests::" in name for name in tests))
             seen, runtimes = set(), []
             damage = {}
-            controls = {1: "genesis", 21: "seal", 22: "opening", 23: "clock", 24: "closure"}
+            controls = {1: "genesis", 10: "schedule", 20: "activation", 21: "seal", 22: "opening",
+                        23: "clock", 24: "first-cast", 25: "second-cast", 26: "closure"}
+            casts = [
+                {"height": 24, "input_index": 2, "vote_code": 0, "nullifier": "cd" * 128,
+                 "envelope_digest": "31" * 64},
+                {"height": 25, "input_index": 1, "vote_code": 1, "nullifier": "ef" * 128,
+                 "envelope_digest": "71" * 64},
+            ]
             receipt = json.dumps({
                 "chain": "local", "network_id": NETWORK, "seal": {"height": 21, "position": 7, "timestamp_ms": 5},
-                "blocks": 3, "accepted": 2, "rejected_duplicate": 0, "rejected_outside_window": 0,
+                "blocks": 5, "accepted": 2, "casts": casts, "rejected_duplicate": 0, "rejected_outside_window": 0,
                 "ballots_verified": 2, "other_scope_ballots": 0, "result_root": "ab" * 64,
                 "closure": {"network_id": NETWORK,
                             "opening_anchor": {"height": 22, "position": 0, "timestamp_ms": 9},
                             "casting_clock_height": 23,
                             "casting_clock_timestamp_ms": 10, "casting_window_ms": 1800000,
                             "closing_ms": 1800010,
-                            "closure_anchor": {"height": 24, "position": 1, "timestamp_ms": 1800011},
+                            "closure_anchor": {"height": 26, "position": 1, "timestamp_ms": 1800011},
                             "seats": 3, "accepted_ballots": 2, "aye": 1, "nay": 1, "abstain": 0},
             }).encode()
 
@@ -275,7 +283,8 @@ class ActivationRunner(unittest.TestCase):
                     chain, network, source = args[3:6]
                     self.assertEqual(args[6], "--governed")
                     change, daemon = args[7:9]
-                    opened, closed = map(Path, args[9:11])
+                    scheduled, activated = args[9:11]
+                    opened, closed = map(Path, args[11:13])
                     self.assertEqual(closed, archive / "closed.nrt")
                     source = Path(source)
                     failure = None
@@ -287,13 +296,17 @@ class ActivationRunner(unittest.TestCase):
                         failure = b"wrong candidate change set"
                     elif daemon != gate.fingerprint(home / "iroha3d"):
                         failure = b"wrong candidate daemon"
+                    elif scheduled != "10":
+                        failure = b"wrong candidate scheduling height"
+                    elif activated != "20":
+                        failure = b"wrong candidate activation height"
                     elif opened.read_bytes() != b"test-sealed":
                         failure = b"archived open board differs from the pre-cast board"
                     elif args[-1] != "7":
                         failure = b"ballot receipt disagrees with its board or anchor"
                     else:
                         faults = []
-                        for height in range(1, 25):
+                        for height in range(1, 27):
                             path = source / f"height-{height:05}.nrt"
                             if not path.exists():
                                 faults.append(height)
@@ -324,7 +337,7 @@ class ActivationRunner(unittest.TestCase):
                     (archive / "verified.json").write_bytes(receipt)
                     (archive / "closed.nrt").write_bytes(b"test-closed")
                     (archive / "sealed-board.nrt").write_bytes(b"test-sealed")
-                    for height in range(1, 25):
+                    for height in range(1, 27):
                         (proofs / f"height-{height:05}.nrt").write_bytes(bytes([height]))
                 return subprocess.CompletedProcess(args, 0, "\n".join(output(name)))
 
@@ -346,6 +359,7 @@ class ActivationRunner(unittest.TestCase):
             self.assertEqual(records[-1]["passed"], len(tests))
             self.assertEqual({row["control"] for row in records if "control" in row}, {
                 "offline", "wrong-network", "wrong-chain", "wrong-candidate", "wrong-daemon",
+                "wrong-scheduling-height", "wrong-activation-height",
                 "wrong-open-board", "wrong-seal-position", "copy", "original-after-controls",
                 *(f"missing-{height}" for height in controls),
                 *(f"altered-{label}" for label in controls.values()),
@@ -353,15 +367,17 @@ class ActivationRunner(unittest.TestCase):
             self.assertEqual((proofs / "height-00021.nrt").read_bytes(), bytes([21]))
             replayed, = (row["authenticated_replay"] for row in records if "authenticated_replay" in row)
             self.assertEqual(replayed["duplicate"], "no_committed_duplicate")
-            pins = ("local", NETWORK, "21", "7", "ab" * 32, gate.fingerprint(home / "iroha3d"))
-            observed = {"blocks": "3", "committed_duplicates": "0"}
+            self.assertEqual(replayed["casts"], casts)
+            self.assertEqual((replayed["scheduled"], replayed["activated"]), (10, 20))
+            pins = ("local", NETWORK, "21", "7", "ab" * 32, "10", "20", gate.fingerprint(home / "iroha3d"))
+            observed = {"blocks": "5", "committed_duplicates": "0"}
             env = {"CARGO_BUILD_JOBS": "1", "IROHA_TEST_SKIP_BUILD": "1"}
             with patch.object(subprocess, "run", side_effect=inert):
                 damage[21] = b"reading certified height 21: permission denied"
                 with self.assertRaisesRegex(ValueError, "altered-seal"):
                     gate.replay(home, archive, pins, env, lambda _: None, observed)
                 damage.clear()
-                damage[24] = b"certified height 23: canonical proof checksum mismatch"
+                damage[26] = b"certified height 23: canonical proof checksum mismatch"
                 with self.assertRaisesRegex(ValueError, "altered-closure"):
                     gate.replay(home, archive, pins, env, lambda _: None, observed)
                 damage.clear()
@@ -378,6 +394,18 @@ class ActivationRunner(unittest.TestCase):
                             {**observed, "committed_duplicates": "1"})
                 self.assertEqual(committed[-1]["authenticated_replay"]["duplicate"], "committed_rejection")
                 receipt = original
+            for changed in (
+                {"height": 23}, {"height": 25}, {"height": True}, {"input_index": -1},
+                {"input_index": 1 << 32}, {"input_index": False}, {"vote_code": 1}, {"vote_code": False},
+                {"nullifier": casts[1]["nullifier"]}, {"nullifier": "f" * 255},
+                {"envelope_digest": casts[1]["envelope_digest"]}, {"envelope_digest": "FF" * 64},
+                {"account": "untrusted-message"},
+            ):
+                with self.subTest(field=next(iter(changed))):
+                    broken = {**json.loads(receipt), "casts": [{**casts[0], **changed}, casts[1]]}
+                    (archive / "verified.json").write_text(json.dumps(broken))
+                    with self.assertRaisesRegex(ValueError, "inconsistent replay casts"):
+                        gate.replay(home, archive, pins, {}, self.fail, observed)
             for changed, reason in (
                 (receipt.replace(b'"nay": 1', b'"nay": true'), "integer"),
                 (receipt.replace(b'"nay": 1', b'"nay": 0, "nay": 1'), "duplicate"),

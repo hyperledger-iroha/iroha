@@ -416,14 +416,19 @@ fn late_settlement_receipt_preserves_the_last_typed_approval_refusal() -> Result
 
 #[test]
 fn first_escrow_balance_must_finish_within_its_observation_deadline() -> Result<()> {
-    let context = "escrow acquisition deadline";
-    require_timely_approval(
-        tokio::time::Instant::now() + Duration::from_secs(90),
-        None,
-        context,
-    )?;
-    let late = require_timely_approval(tokio::time::Instant::now(), None, context).unwrap_err();
-    assert_eq!(late.to_string(), context);
+    for (context, seconds) in [
+        ("escrow acquisition deadline", 90),
+        ("Global progress evidence deadline", 240),
+        ("quiescent height evidence deadline", 120),
+    ] {
+        require_timely_approval(
+            tokio::time::Instant::now() + Duration::from_secs(seconds),
+            None,
+            context,
+        )?;
+        let late = require_timely_approval(tokio::time::Instant::now(), None, context).unwrap_err();
+        assert_eq!(late.to_string(), context);
+    }
     Ok(())
 }
 
@@ -608,6 +613,13 @@ fn four_running_processes_cannot_substitute_a_candidate_for_a_genesis_voter() ->
 
 impl Exchange {
     pub(crate) fn start(initial: InitialRelays) -> Result<Self> {
+        Self::start_with_bank_funding(initial, [BankFeeProfile::Metered; 2])
+    }
+
+    pub(crate) fn start_with_bank_funding(
+        initial: InitialRelays,
+        fees: [BankFeeProfile; 2],
+    ) -> Result<Self> {
         let permits = std::env::var("IROHA_TEST_NETWORK_PARALLELISM")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
@@ -623,13 +635,7 @@ impl Exchange {
         runtime.block_on(global.network.start_all())?;
         let (genesis, successor) = parent_registration_sources(&global, &runtime)?;
         Self::attach(
-            global,
-            runtime,
-            &genesis,
-            &successor,
-            [BankFeeProfile::Metered; 2],
-            600_000,
-            initial,
+            global, runtime, &genesis, &successor, fees, 600_000, initial,
         )
     }
     pub(crate) fn attach(
@@ -706,6 +712,12 @@ impl Exchange {
         ensure!(currency(0) != currency(1));
         ensure!(account(&payer(0)) != account(&payer(1)));
         ensure!((0..2).all(|bank| account(&payer(bank)) != account(&relay(bank + 1))));
+        for bank in 1..=2 {
+            let dedicated = account(&recovery(bank));
+            ensure!(dedicated != account(&recovery(3 - bank)));
+            ensure!((0..=2).all(|index| dedicated != account(&relay(index))));
+            ensure!((0..2).all(|index| dedicated != account(&payer(index))));
+        }
         Ok(Self {
             roots,
             runtime,
@@ -1181,7 +1193,10 @@ impl Exchange {
                         progressed = true;
                         break;
                     }
-                    if progressed { return Ok(block); }
+                    if progressed {
+                        require_timely_approval(deadline, None, "Global progress evidence deadline")?;
+                        return Ok(block);
+                    }
                 }
                 tokio::time::sleep(Duration::from_millis(200)).await;
             }
@@ -1249,6 +1264,7 @@ impl Exchange {
                             }
                         }
                         if !advanced {
+                            require_timely_approval(deadline, None, "quiescent height evidence deadline")?;
                             return Ok(heights);
                         }
                         // Retain the original phase deadline and wait for another

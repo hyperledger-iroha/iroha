@@ -20,13 +20,17 @@ use crate::runtime::{
 
 const NOW_MS: u64 = 1_000;
 
-/// A State whose root has activated the kernel's lifecycle State.
-fn lifecycle_state() -> crate::state::State {
-    let state = crate::state::State::new_for_testing(
+fn baseline_state() -> crate::state::State {
+    crate::state::State::new_for_testing(
         crate::state::World::default(),
         crate::kura::Kura::blank_kura_for_testing(),
         crate::query::store::LiveQueryStore::start_test(),
-    );
+    )
+}
+
+/// A State whose root has activated the kernel's lifecycle State.
+fn lifecycle_state() -> crate::state::State {
+    let state = baseline_state();
     crate::runtime::activate_additions_for_testing(&state.world, RUNTIME_LIFECYCLE.module)
         .expect("activate the lifecycle addition");
     state
@@ -330,12 +334,15 @@ fn a_change_set_that_alters_a_live_closure_lapses() {
 fn a_completion_only_lends_its_captured_call_graph() {
     use iroha_data_model::isi::account_signing_key::SetAccountSigningKeyV1;
 
-    let state = lifecycle_state();
+    // The standalone signing owner is compiled over the baseline table set.
+    let state = baseline_state();
     crate::runtime::activate_additions_for_testing(
         &state.world,
         crate::runtime::catalog::additions::ACCOUNT_SIGNING_KEYS.module,
     )
     .expect("activate an independent interface");
+    crate::runtime::activate_additions_for_testing(&state.world, RUNTIME_LIFECYCLE.module)
+        .expect("activate the lifecycle addition");
     let mut block = state.block(header());
     let mut stx = block.transaction();
     let terminal = log("release");

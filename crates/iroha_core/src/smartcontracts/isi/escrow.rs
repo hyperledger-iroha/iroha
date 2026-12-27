@@ -5449,6 +5449,12 @@ mod tests {
         MarkEscrowPaymentSent { escrow_id }
             .execute(&buyer, &mut tx)
             .expect("mark payment sent");
+        // A separate display binding must not hide the policy changed in
+        // this overlay, even when the opening transfer was transparent.
+        let alias = "xor#aitai.universal".parse().expect("definition alias");
+        tx.world
+            .bind_asset_definition_alias(&asset_definition, &alias, None, None, 1)
+            .expect("bind display alias");
         tx.world
             .asset_definition_mut(&asset_definition)
             .expect("asset definition")

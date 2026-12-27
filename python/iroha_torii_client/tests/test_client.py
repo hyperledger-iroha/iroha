@@ -6531,6 +6531,46 @@ def test_get_time_status_parses_diagnostics() -> None:
     assert status.note == "NTS running"
 
 
+def test_connect_policy_models_keep_distinct_fields_and_extensions() -> None:
+    shared = {"relay_enabled": "false", "ws_max_sessions": "8", "heartbeat_interval_ms": 0}
+    status_only = {
+        "relay_strategy": "broadcast",
+        "relay_effective_strategy": "local_only",
+        "relay_p2p_attached": "1",
+        "p2p_ttl_hops": "3",
+    }
+    extensions = {"extra": {"key": 1}, "future": True}
+    payload = {**shared, **status_only, **extensions}
+
+    app = ToriiClient._parse_connect_app_policy({"policy": payload}, context="app")
+    assert ToriiClient._parse_connect_app_policy(payload, context="app") == app
+    assert app.extra == {**status_only, **extensions}
+    status = ToriiClient._parse_connect_status(
+        {"policy": payload, "sessions_total": "10", "p2p_ttl_drops_total": "2"},
+        context="status",
+    )
+    assert (status.sessions_total, status.p2p_ttl_drops_total, status.ping_miss_total) == (10, 2, 0)
+    assert status.policy is not None
+    assert status.policy.extra == extensions
+    assert status.policy.relay_strategy == "broadcast"
+    assert status.policy.relay_effective_strategy == "local_only"
+    assert status.policy.relay_p2p_attached is True
+    assert status.policy.p2p_ttl_hops == 3
+    for policy in (app, status.policy):
+        assert policy.relay_enabled is False
+        assert policy.ws_max_sessions == 8
+        assert policy.heartbeat_interval_ms == 0
+        assert policy.heartbeat_miss_tolerance is None
+
+
+def test_connect_policy_errors_follow_model_order_and_keep_response_paths() -> None:
+    payload = {"heartbeat_interval_ms": -1, "p2p_ttl_hops": -1}
+    with pytest.raises(RuntimeError, match=r"^app\.heartbeat_interval_ms must be non-negative$"):
+        ToriiClient._parse_connect_app_policy({"policy": payload}, context="app")
+    with pytest.raises(RuntimeError, match=r"^status\.policy\.p2p_ttl_hops must be non-negative$"):
+        ToriiClient._parse_connect_status({"policy": payload}, context="status")
+
+
 def test_connect_app_registry_and_policy_helpers() -> None:
     session = RecordingSession()
     session.queue(

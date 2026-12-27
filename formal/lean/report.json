@@ -14,7 +14,7 @@
   }
  ],
  "totals": {
-  "proved": 3970,
+  "proved": 3971,
   "refuted": 0,
   "unknown": 0,
   "unsupported": 0
@@ -26,13 +26,15 @@
    "model": "Iroha.Isi.Account.Alias.Primary.exec",
    "rust": [
     "crates/iroha_core/src/smartcontracts/isi/sns.rs::impl Execute for CompareAndSetPrimaryAccountAlias",
+    "crates/iroha_core/src/state.rs::pub(crate) fn set_account_primary_label(",
+    "crates/iroha_core/src/state.rs::fn refresh_account_scope_directory_entry(",
+    "crates/iroha_core/src/state.rs::fn derive_account_scope_directory_entry(",
+    "crates/iroha_core/src/state.rs::fn replace_account_scope_accounts_index_entry(",
+    "crates/iroha_core/src/state/account_scope_restore.rs::pub(super) fn entry<'a>(",
     "crates/iroha_core/src/smartcontracts/isi/sns.rs::fn ensure_active_alias_record(",
     "crates/iroha_core/src/smartcontracts/isi/sns.rs::fn ensure_alias_lifecycle_authority(",
     "crates/iroha_core/src/smartcontracts/isi/domain/asset_alias_scope.rs::pub(crate) fn ensure_alias_can_change_recovery_binding(",
     "crates/iroha_core/src/smartcontracts/isi/domain/asset_alias_scope.rs::pub(crate) fn upsert_account_rekey_record(",
-    "crates/iroha_core/src/state.rs::pub(crate) fn set_account_primary_label(",
-    "crates/iroha_core/src/state.rs::fn refresh_account_scope_directory_entry(",
-    "crates/iroha_core/src/state/account_scope_restore.rs::pub(super) fn entry<'a>(",
     "crates/iroha_core/src/state.rs::pub(crate) fn replace_account_rekey_record(",
     "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::pub(crate) fn ensure_kaigi_relay_home_change_allowed(",
     "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::fn validate_indexed_kaigi_dependency(",
@@ -89,6 +91,20 @@
      "kind": "invariant",
      "status": "proved",
      "title": "∀ (a id : Iroha.AccountId) (expected next : Option Iroha.Isi.Account.Alias.Resolved)\n  (w w' : Iroha.World Iroha.Isi.Account.Alias.Bindings),\n  (Iroha.Isi.Account.Alias.Primary.exec a id expected next).run w = Except.ok ((), w') →\n    w'.fam.primaryLabel id = Option.map Iroha.Isi.Account.Alias.Resolved.label next ∧\n      ∀ (k : Iroha.Isi.Account.Alias.Resolved), next = some k → w'.fam.owner k.label = some id",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Account.Alias.Primary.scope_after_change",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ (a id : Iroha.AccountId) (expected next : Option Iroha.Isi.Account.Alias.Resolved)\n  (w v : Iroha.World Iroha.Isi.Account.Alias.Bindings),\n  (Iroha.Isi.Account.Alias.Primary.exec a id expected next).run w = Except.ok ((), v) →\n    w.fam.primaryLabel id ≠ Option.map Iroha.Isi.Account.Alias.Resolved.label next →\n      v.fam.scopeDirectory id = some (Iroha.Isi.Account.Alias.deriveEntry v.fam id)",
      "location": null,
      "axioms": [
       "Classical.choice",
@@ -1340,8 +1356,11 @@
     "crates/iroha_core/src/smartcontracts/isi/sns.rs::fn grant_exact_alias_permissions(",
     "crates/iroha_core/src/alias_setup.rs::fn classify_account_state(",
     "crates/iroha_core/src/smartcontracts/isi/domain/asset_alias_scope.rs::pub(crate) fn repair_account_alias_setup_state(",
+    "crates/iroha_core/src/state.rs::pub(crate) fn insert_account_alias_binding(",
     "crates/iroha_core/src/state.rs::pub(crate) fn set_account_primary_label(",
     "crates/iroha_core/src/state.rs::fn refresh_account_scope_directory_entry(",
+    "crates/iroha_core/src/state.rs::fn derive_account_scope_directory_entry(",
+    "crates/iroha_core/src/state.rs::fn replace_account_scope_accounts_index_entry(",
     "crates/iroha_core/src/state/account_scope_restore.rs::pub(super) fn entry<'a>(",
     "crates/iroha_core/src/smartcontracts/isi/domain/asset_alias_scope.rs::impl Execute for Register<Account>"
    ],
@@ -3465,6 +3484,7 @@
     "crates/iroha_core/src/retail_fee.rs::fn credit_treasury(",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::pub(crate) fn admit_native_amx_delivery(",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn ensure_numeric_asset_holding_limit(",
+    "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn ensure_numeric_asset_holding_limit_for_account(",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::pub(crate) fn execute_verified_amx_movement"
    ],
    "obligations": [
@@ -5986,6 +6006,7 @@
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn ensure_usage_policy_for_accounts<'a>(",
     "crates/iroha_core/src/state.rs::pub fn numeric_spec_for(",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::pub(crate) fn ensure_numeric_asset_transfer_availability(",
+    "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn check_numeric_asset_availability_for_nonzero_transfer(",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn active_control_record(",
     "crates/iroha_data_model/src/parameter/custom/collection.rs::pub fn get_by_name(",
     "crates/iroha_core/src/retail_fee.rs::fn registry(",
@@ -6321,6 +6342,7 @@
     "crates/iroha_core/src/state/fastpq_quantity_capture.rs::pub(crate) fn asset_definition_metadata_mut(",
     "crates/iroha_data_model/src/asset/definition.rs::pub fn consume_one(",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::pub(crate) fn precheck_numeric_asset_credit_exact(",
+    "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn ensure_numeric_asset_holding_limit_for_account(",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn apply_prechecked_numeric_asset_credit_exact(",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn apply_with_supply_quantity_candidate<T>(",
     "crates/iroha_core/src/state.rs::pub(crate) fn precheck_asset_total_amount_change(",
@@ -6529,6 +6551,8 @@
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn ensure_usage_policy_for_accounts<'a>(",
     "crates/iroha_core/src/state.rs::pub fn numeric_spec_for(",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::pub(crate) fn ensure_numeric_asset_transfer_availability(",
+    "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn check_numeric_asset_availability_for_nonzero_transfer(",
+    "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn ensure_numeric_asset_holding_limit_for_account(",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn active_control_record(",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::pub(crate) fn prepare_outbound_asset_transfer_control_update(",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn bucket_start_ms(",
@@ -30607,7 +30631,11 @@
    "model": "Iroha.Isi.Nexus.Fee.Activate.exec",
    "rust": [
     "crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for nexus::ActivateFeeSponsorProgramRevision",
-    "crates/iroha_core/src/state.rs::pub(crate) fn fee_sponsor_revision_safe_activation_height("
+    "crates/iroha_core/src/state.rs::pub(crate) fn fee_sponsor_revision_safe_activation_height(",
+    "crates/iroha_core/src/state.rs::pub(crate) fn store_fee_sponsor_program(",
+    "crates/iroha_core/src/state.rs::pub(crate) fn fee_sponsor_activation_index_storage(",
+    "crates/iroha_core/src/runtime/catalog/private_sponsorship.rs::pub(crate) fn activation_ready(",
+    "crates/iroha_core/src/executor.rs::fn effective_fee_sponsor_revision("
    ],
    "obligations": [
     {
@@ -30857,7 +30885,13 @@
     "crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for nexus::CreateFeeSponsorProgram",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn ensure_fee_sponsor_program_owner(",
     "crates/iroha_core/src/runtime/catalog/private_sponsorship.rs::pub(crate) fn selected(",
+    "crates/iroha_core/src/runtime/catalog/private_sponsorship.rs::fn owns_family(",
+    "crates/iroha_core/src/runtime/catalog/private_sponsorship.rs::pub(crate) fn custody_protected(",
     "crates/iroha_core/src/runtime/catalog/private_sponsorship.rs::pub(crate) fn check_transition(",
+    "crates/iroha_core/src/runtime/catalog/private_sponsorship.rs::pub(crate) fn check_governed_transition(",
+    "crates/iroha_core/src/runtime/catalog/private_sponsorship.rs::fn drained(",
+    "crates/iroha_core/src/runtime/catalog/private_sponsorship.rs::pub(crate) fn check_foundation(",
+    "crates/iroha_core/src/runtime/catalog/private_sponsorship.rs::pub(crate) fn check_snapshot(",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn private_fee_sponsor_scope(",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn manages_fee_sponsor_program(",
     "crates/iroha_core/src/smartcontracts/isi/domain/asset_alias_scope.rs::fn ensure_account_not_retained_by_private_sponsorship("
@@ -31496,7 +31530,10 @@
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn validate_fee_sponsor_revision(",
     "crates/iroha_data_model/src/nexus/fee_sponsor_program.rs::impl FeeSponsorProgramRevision {",
     "crates/iroha_core/src/runtime/catalog/private_sponsorship.rs::pub(crate) fn local_asset(",
-    "crates/iroha_core/src/executor.rs::fn private_payment_sponsor_asset(",
+    "crates/iroha_core/src/executor.rs::fn private_payment_sponsor_movement<'a>(",
+    "crates/iroha_core/src/executor.rs::fn bare_private_registration(",
+    "crates/iroha_core/src/executor.rs::fn private_self_registration(",
+    "crates/iroha_core/src/executor.rs::fn fee_sponsor_selector_matches_operation(",
     "crates/iroha_core/src/executor.rs::fn validate_fee_sponsor_rules("
    ],
    "obligations": [

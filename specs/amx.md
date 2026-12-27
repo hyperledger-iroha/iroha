@@ -125,15 +125,25 @@ Native participant transfers use [owner-authorized escrow](native_amx_relay.md).
 For the governed retail payment asset the owner approves the exact
 `AmxTransferLegV1.retail_assessment`, including a zero fee. Prepare checks the
 quote against the original parties, policy, billing month, allowance and expiry.
-It reserves principal and fee together. Commit pays the beneficiary and the
-original treasury and records one payment for the reviewed month. Abort refunds
-the full debit. Other assets carry `null`.
+Prepare reserves principal and fee together. Funding counts the principal once
+against the payer's applicable daily limit for the original beneficiary. Commit
+pays the beneficiary and the original treasury and records one payment for the
+reviewed month. Abort refunds the full debit and releases the monthly allowance.
+The daily usage recorded at funding stands for either outcome. Other assets
+carry `null`.
 
 Standalone IVM spending requires a prior source execution under the keyed
 `iroha.runtime.axt.source_receipts.v1` service. An original global genesis
 can sign `runtime_axt_source_receipts_foundation_v1` to select keyed State,
-native AMX custody and the source service together. A running root requires a
-governed selection change. Activation cannot create receipts for older inputs.
+native AMX custody and the source service together. On a running root, use
+[governed keyed adoption and service activation](live_runtime_upgrades.md#51-complete-state-selected-by-history)
+for the missing steps. Native AMX capture and AXT receipts can be approved in
+either order on a keyed root. Each change needs SORA Parliament approval on
+the universal root or a threshold administrator certificate on a founded child,
+followed by support from every validator. Receipts start with successful
+Network inputs at the actual activation height on an upgraded root.
+Genesis installs the signed policies and has no parent committee to certify a
+spend source. Activation cannot create receipts for older inputs.
 
 The transaction carries `AxtAnchoredSpendV1.source_evidence` as canonical
 Norito `AxtSourceEvidenceV1`. Core checks the submitted commit certificate
@@ -443,8 +453,9 @@ policy entries carry `manifest_root`, `target_lane`, `active_handle_era`,
 - issuer authentication: the signature must bind the exact asset definition, its current non-zero registration incarnation, and every V1 policy/network field, and verify with the single-key account resolved from the active manifest's committed UAID and dataspace binding;
 - membership: handles for dataspaces absent from the snapshot are denied.
 
-Local IVM policy tests cover field-level decisions, but they are not successful
-remote-spend admission evidence. Production remote spend fails closed.
+Local IVM policy tests cover field-level decisions. Core admits a remote spend
+only after verifying the issuer, deployed invocation, finalized source receipt,
+transfer and proof. A host without authenticated State cannot authorize a spend.
 `AXT_COMMIT` is failure-atomic across host implementations: the host validates
 the recorded descriptor, touches and proofs before clearing or
 moving the active envelope. A validation error restores the active state so

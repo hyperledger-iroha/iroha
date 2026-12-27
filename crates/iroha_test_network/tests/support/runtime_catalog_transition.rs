@@ -133,17 +133,17 @@ impl FixtureFinality {
                 &self.chain_id,
                 self.validators.clone(),
             )?;
-            let proof = client.get_sumeragi_finality_proof(
-                NonZeroU64::new(1).expect("genesis height"),
-                verifier.root_scope(),
-            )?;
+            let (proof, verified) = client
+                .read_sumeragi_finality_proof_response(
+                    NonZeroU64::new(1).expect("genesis height"),
+                    verifier.root_scope(),
+                )?
+                .verify_next(&mut verifier)?;
             ensure!(
                 proof.block_header.hash() == self.genesis_hash,
                 "finality anchor is not the fixture's exact signed genesis"
             );
             self.validate_fixture_roster(&proof)?;
-
-            let verified = verifier.verify(&proof)?;
             cache.verified.insert(1, verified);
             cache.verifier = Some(verifier);
         }
@@ -159,19 +159,16 @@ impl FixtureFinality {
                 .expect("anchored proof cache")
                 .0
                 + 1;
-            let root_scope = cache
-                .verifier
-                .as_ref()
-                .expect("anchored current verifier")
-                .root_scope();
-            let proof = client.get_sumeragi_finality_proof(
-                NonZeroU64::new(next).expect("successor height"),
-                root_scope,
-            )?;
-            self.validate_fixture_roster(&proof)?;
-            // A failed successor must not advance the retained authenticated frontier.
+            // Authenticate once under the original read deadline. Publish the
+            // trial prefix only after the fixture's exact roster also matches.
             let mut verifier = cache.verifier.clone().expect("anchored current verifier");
-            let verified = verifier.verify(&proof)?;
+            let (proof, verified) = client
+                .read_sumeragi_finality_proof_response(
+                    NonZeroU64::new(next).expect("successor height"),
+                    verifier.root_scope(),
+                )?
+                .verify_next(&mut verifier)?;
+            self.validate_fixture_roster(&proof)?;
             cache.verified.insert(next, verified);
             cache.verifier = Some(verifier);
         }

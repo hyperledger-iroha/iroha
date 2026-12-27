@@ -74,6 +74,36 @@ source used to generate the installed units. Omit it during
 `--prepare-artifacts`. A binary update preserves the installed launcher
 and its recovery behavior.
 
+## Transaction fees on public Taira
+
+Taira activated the `root_fees_v1` parameter at block 2211. Changing source
+defaults alone cannot change the live rates. One transfer equivalent unit
+(TEU) costs **0.1 XOR**. The reference is a 1,000 XOR Ed25519 transfer with
+one exact fee limit, 180 gas and 548 metered bytes.
+
+```text
+fee in nano-XOR = 51 × gas used + 182465 × metered bytes
+1 TEU = 51 × 180 + 182465 × 548 = 100000000 nano-XOR
+```
+
+- **Work** includes native instructions and IVM execution. Contract quotes
+  use the gas limit to cap spending. Settlement charges measured gas.
+- **Storage** counts the canonical transaction payload frame, including
+  fee limits, plus the bare authority witness. It excludes signatures and
+  net growth of contract state.
+
+The flat and per-instruction charges are zero. The 548-byte reference avoids
+fee-limit sizing cycles across tested native transfer amount widths of one
+through nine bytes, with and without a nonce. At that size, 51 is the smallest
+positive whole nano-XOR gas rate that also gives a whole nano-XOR byte rate
+and prices the reference exactly.
+
+The encoded fee limit can itself change the byte count. Taira's deployed
+binaries start without a suggested fee and have quoted **0.100547395 XOR**
+for the same transfer at 551 bytes. The Core changes that start empty
+authority quotes at 0.1 XOR and validate a conservative cap if fee sizes
+cycle are in source only.
+
 ## Feature coverage on a fresh network
 
 Use `qualification_scope = "full_inrou"` for a public Taira rollout with guest

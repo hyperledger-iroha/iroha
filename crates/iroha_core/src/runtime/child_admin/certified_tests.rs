@@ -29,6 +29,8 @@ use iroha_data_model::{
 use iroha_model_base::{domain::DomainId, topology::DataSpaceId};
 use iroha_primitives::numeric::{Numeric, Quantity};
 
+pub(crate) mod axt;
+
 const HOME: DataSpaceId = DataSpaceId::new((1_u64 << 42) + 119);
 
 fn admins() -> Vec<KeyPair> {

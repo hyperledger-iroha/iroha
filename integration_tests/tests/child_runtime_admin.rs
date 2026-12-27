@@ -1,7 +1,7 @@
 //! Four real validators govern a signed child foundation and recover its authority on restart.
 //!
-//! This exercises one independently signed child root. The parent identity is an explicit
-//! fixture pin; this scenario makes no claim about parent registration or anchoring that child.
+//! Standalone journeys pin a fixture parent. The joint sponsorship journey binds its
+//! signed child to a second four-validator Global root and verifies its record proofs.
 //! Every live transition uses paid ordinary transactions and native consensus; no selection,
 //! administrator state, certificate result or support record is injected after genesis.
 //! Qualification requires `IROHA_TEST_REQUIRE_NETWORK=1`; an ordinary developer sandbox skip
@@ -26,7 +26,7 @@ use iroha_data_model::{
     crypto_admission_policy::CryptoAdmissionPolicyV1,
     domain::Domain,
     isi::{
-        CustomInstruction, Grant, InstructionBox, Log, Mint, Register,
+        CustomInstruction, Grant, InstructionBox, Log, Mint, Register, Transfer,
         child_runtime::{AttestChildRuntimeSupportV1, AuthorizeChildRuntimeActionV1},
     },
     parameter::{
@@ -46,7 +46,7 @@ use iroha_data_model::{
         },
     },
     sns::{DATASPACE_ALIAS_SUFFIX_ID, NameSelectorV1},
-    sumeragi_finality::{FinalityValidator, SumeragiFinalityVerifier},
+    sumeragi_finality::{FinalityValidator, SumeragiFinalityVerifier, VerifiedSumeragiBlock},
     transaction::{FeePaymentIntent, SignedTransaction},
 };
 use iroha_genesis::GenesisBuilder;
@@ -63,6 +63,9 @@ use crate::governed_activation::harness;
 mod listener_credential;
 #[path = "support/multisig_activation.rs"]
 mod multisig_activation;
+
+#[path = "support/private_fee_sponsor.rs"]
+mod private_fee_sponsor;
 
 const LABEL: &str = "child-runtime-admin";
 const HEIGHT_TIMEOUT: Duration = Duration::from_secs(240);
@@ -135,6 +138,10 @@ fn foundation() -> Result<SelectionId> {
 }
 
 fn builder() -> Result<NetworkBuilder> {
+    child_builder(false, parent())
+}
+
+fn child_builder(sponsorship: bool, parent_network_id: NetworkId) -> Result<NetworkBuilder> {
     let key = KeyPair::from_seed(vec![0x61; 32], Algorithm::Ed25519);
     let owner = AccountId::new(key.public_key().clone());
     let chain: ChainId = LABEL.into();
@@ -144,13 +151,17 @@ fn builder() -> Result<NetworkBuilder> {
         iroha_genesis::default_staking_policy(fee_asset.clone(), owner.clone(), owner.clone());
     let mut context = SumeragiGenesisContextParameters::recommended();
     context.root_scope = SumeragiRootScope::Dataspace {
-        parent_network_id: parent(),
+        parent_network_id,
         dataspace_id: home(),
     };
     let mut parameters = vec![
         Parameter::Custom(
             ChildRuntimeFoundationV1 {
-                selection: foundation()?,
+                selection: if sponsorship {
+                    iroha_core::runtime::guarded_child_foundation_selection_id()?
+                } else {
+                    foundation()?
+                },
                 policy: policy(),
             }
             .to_custom_parameter()?,
@@ -159,7 +170,11 @@ fn builder() -> Result<NetworkBuilder> {
             RootFeePolicy {
                 fee_asset_id: fee_asset.clone(),
                 fee_sink_account_id: owner.clone(),
-                sponsor_vault_custody_account_id: owner.clone(),
+                sponsor_vault_custody_account_id: if sponsorship {
+                    private_fee_sponsor::custody()
+                } else {
+                    owner.clone()
+                },
                 successful_claim_fee_exempt_authorities: Default::default(),
                 base_fee: Quantity::one(),
                 per_byte_fee: Quantity::zero(),
@@ -211,6 +226,19 @@ fn builder() -> Result<NetworkBuilder> {
         )
         .into(),
     ];
+    if sponsorship {
+        instructions.push(Register::account(Account::new(private_fee_sponsor::custody())).into());
+        instructions.push(
+            Register::account(
+                Account::new(iroha_test_samples::BOB_ID.clone()).with_controller(Some(
+                    iroha_data_model::account::AccountController::single(
+                        iroha_test_samples::BOB_KEYPAIR.public_key().clone(),
+                    ),
+                )),
+            )
+            .into(),
+        );
+    }
     for account in [owner, ALICE_ID.clone()] {
         instructions.push(
             Mint::asset_quantity(
@@ -341,19 +369,19 @@ fn reject(client: &Client, instruction: impl Into<InstructionBox>, reason: &str)
     Ok(())
 }
 
-fn identity(network: &Network) -> Result<ChildRootIdentityV1> {
+fn identity(network: &Network, parent_network_id: NetworkId) -> Result<ChildRootIdentityV1> {
     let metadata = iroha_genesis::signed_genesis_consensus_metadata(&network.genesis().0)?;
     let scope = metadata.sumeragi_context.root_scope;
     ensure!(
         scope
             == SumeragiRootScope::Dataspace {
-                parent_network_id: parent(),
+                parent_network_id,
                 dataspace_id: home()
             }
     );
     Ok(ChildRootIdentityV1 {
         network: network.network_id(),
-        parent_network: parent(),
+        parent_network: parent_network_id,
         dataspace: home(),
         instance: scope
             .instance_id(
@@ -372,9 +400,20 @@ fn certificate(
     action: ChildRuntimeAdminActionV1,
     signatures: usize,
 ) -> Result<AuthorizeChildRuntimeActionV1> {
+    certificate_for_parent(network, parent(), policy, nonce, action, signatures)
+}
+
+fn certificate_for_parent(
+    network: &Network,
+    parent_network_id: NetworkId,
+    policy: &ChildRuntimeAdminPolicyV1,
+    nonce: u64,
+    action: ChildRuntimeAdminActionV1,
+    signatures: usize,
+) -> Result<AuthorizeChildRuntimeActionV1> {
     let height = harness::tip(&network.client())?;
     let plan = ChildRuntimeAdminPlanV1 {
-        root: identity(network)?,
+        root: identity(network, parent_network_id)?,
         policy_id: policy.id()?,
         policy_revision: policy.revision,
         nonce,
@@ -392,19 +431,28 @@ fn certificate(
 }
 
 fn draft(network: &Network, module: &str, height: u64, marker: u8) -> Result<ChangeSetV1> {
+    draft_with_qualification(network, module, height, [marker; 32])
+}
+
+fn draft_with_qualification(
+    network: &Network,
+    module: &str,
+    height: u64,
+    qualification: [u8; 32],
+) -> Result<ChangeSetV1> {
     let mut agreed = None;
     for peer in network.validators() {
         let response = peer.client().client().post_runtime_draft_upgrade_json(
             module,
             height,
-            &hex::encode([marker; 32]),
+            &hex::encode(qualification),
         )?;
         let change: ChangeSetV1 = json::from_value(response["change_set"].clone())?;
         ensure!(
             change.network == network.network_id()
                 && change.root == RootScopeV1::DataSpace(home())
                 && change.effective_height == height
-                && change.qualification == [marker; 32]
+                && change.qualification == qualification
         );
         ensure!(response["id_hex"].as_str() == Some(hex::encode(change.id()?.0).as_str()));
         ensure!(change.predecessor.to_string() == harness::runtime_view(peer)?.selection_id_hex);
@@ -485,7 +533,7 @@ fn support(
     Ok(())
 }
 
-fn verify_history(network: &Network, through: u64) -> Result<Hash> {
+fn child_verifier(network: &Network) -> Result<SumeragiFinalityVerifier> {
     let genesis = network.genesis().0;
     let validators = iroha_genesis::signed_genesis_validator_pops(&genesis)?
         .into_iter()
@@ -494,8 +542,23 @@ fn verify_history(network: &Network, through: u64) -> Result<Hash> {
             proof_of_possession,
         })
         .collect();
-    let original =
-        SumeragiFinalityVerifier::new(&genesis, network.chain_id().as_ref(), validators)?;
+    Ok(SumeragiFinalityVerifier::new(
+        &genesis,
+        network.chain_id().as_ref(),
+        validators,
+    )?)
+}
+
+fn verify_history(network: &Network, through: u64) -> Result<Hash> {
+    verify_history_with_tip(network, through, |_| Ok(()))
+}
+
+fn verify_history_with_tip(
+    network: &Network,
+    through: u64,
+    check: impl Fn(&VerifiedSumeragiBlock) -> Result<()>,
+) -> Result<Hash> {
+    let original = child_verifier(network)?;
     let mut common = None;
     for peer in network.validators() {
         let mut verifier = original.clone();
@@ -506,7 +569,11 @@ fn verify_history(network: &Network, through: u64) -> Result<Hash> {
                 NonZeroU64::new(height).unwrap(),
                 verifier.root_scope(),
             )?;
-            terminal = Some(verifier.verify(&proof)?.context_id());
+            let verified = verifier.verify(&proof)?;
+            if height == through {
+                check(&verified)?;
+                terminal = Some(verified.context_id());
+            }
         }
         let terminal = terminal.ok_or_else(|| eyre!("missing positive child history"))?;
         if let Some(expected) = common {
@@ -515,6 +582,164 @@ fn verify_history(network: &Network, through: u64) -> Result<Hash> {
         common = Some(terminal);
     }
     common.ok_or_else(|| eyre!("no child validators"))
+}
+
+/// An existing child adopts keyed State, then AXT receipts before native AMX.
+/// Each step has its own administrator action and support votes.
+/// The final transfer tests source execution. Issuer authorization and remote
+/// spend admission are exercised separately by the source proof tests in Core.
+#[test]
+fn four_validators_activate_amx_and_axt_source_receipts_then_restart() -> Result<()> {
+    use iroha_data_model::{
+        block::proofs::TrustedBlockProofAnchor,
+        runtime::{
+            axt_source_receipts::MODULE as AXT, keyed_state::PROFILE_NAME as KEYED, native_amx,
+        },
+    };
+    const AMX: &str = "iroha.runtime.native_amx_capture.v1";
+    let context = "four_validators_activate_amx_and_axt_source_receipts_then_restart";
+    let Some((network, runtime)) = sandbox::start_network_blocking_or_skip(builder()?, context)?
+    else {
+        return Ok(());
+    };
+    runtime.block_on(network.ensure_blocks(1))?;
+    ensure!(network.validators().len() == 4);
+    let client = network.client();
+    let admins = policy();
+    let catalog = iroha_core::runtime::release_catalog()?;
+    let mut selected = foundation()?;
+    let mut approved = Vec::new();
+    let original = network.network_id();
+    let prior = Log::new(Level::INFO, "paid work before keyed adoption".into());
+    let start = applied_on_every_validator(&network, client.submit(prior, fee())?)?;
+    ensure!(start > 1);
+    let history = verify_history(&network, start)?;
+
+    // A kernel change alone cannot issue receipts. Every draft reads the newly
+    // committed predecessor after the previous activation, including the cutover.
+    for (nonce, module) in [KEYED, KEYED, AXT, AMX].into_iter().enumerate() {
+        let height = harness::tip(&client)? + 12;
+        if module == KEYED {
+            let refusal = harness::draft_refusal(&network.validators()[0], AXT, height)?;
+            ensure!(
+                refusal.contains("source receipts require keyed State"),
+                "{refusal}"
+            );
+        }
+        let change = draft(&network, module, height, 0xA0 + u8::try_from(nonce)?)?;
+        ensure!(change.predecessor == selected && change.successor != selected);
+        let id = change.id()?;
+        let signed = certificate(
+            &network,
+            &admins,
+            u64::try_from(nonce)?,
+            ChildRuntimeAdminActionV1::Schedule {
+                change_set: change.clone(),
+                provenance: Vec::new(),
+            },
+            usize::from(admins.threshold),
+        )?;
+        applied_on_every_validator(&network, client.submit(signed, fee())?)?;
+        assert_record(&network, id, ChangeSetStatusV1::Scheduled, selected, 0)?;
+        support(&network, &client, id, selected, 4)?;
+        carry(&network, &client, height)?;
+        selected = change.successor;
+        assert_record(
+            &network,
+            id,
+            ChangeSetStatusV1::Activated(height),
+            selected,
+            4,
+        )?;
+        for peer in network.validators() {
+            let route = peer.client().client().get_runtime_upgrades_json()?;
+            let root: RootSelectionV1 = json::from_value(route["selection"].clone())?;
+            ensure!(root.id()? == selected && catalog.unsupported(&root).is_none());
+            ensure!(iroha_core::runtime::keyed_state::selected(&root) == (nonce >= 1));
+            ensure!(
+                catalog.service_enabled(
+                    root.services_profile,
+                    native_amx::SERVICE,
+                    Hash::new(native_amx::SERVICE_CLOSURE).into(),
+                )? == (module == AMX)
+            );
+            ensure!(catalog.axt_source_receipts_enabled(&root)? == matches!(module, AXT | AMX));
+        }
+        eprintln!("child activation module={module} height={height} selection={selected}");
+        approved.push(change);
+    }
+
+    let asset = iroha_config::parameters::defaults::nexus::fees::genesis_policy().fee_asset_id;
+    let source = AssetId::with_scope(
+        asset.clone(),
+        ALICE_ID.clone(),
+        AssetBalanceScope::Dataspace(home()),
+    );
+    let recipient = network
+        .genesis()
+        .0
+        .external_transactions()
+        .next()
+        .ok_or_else(|| eyre!("missing funded child genesis authority"))?
+        .authority()
+        .clone();
+    let payment = Transfer::asset_quantity(source, 17_u32, recipient.clone());
+    let hash = client.submit(payment, fee())?;
+    let height = applied_on_every_validator(&network, hash)?;
+    ensure!(height > approved.last().unwrap().effective_height);
+    let check_tip = |verified: &VerifiedSumeragiBlock| -> Result<()> {
+        let block = verified.block();
+        let tx = block
+            .external_transactions()
+            .find(|tx| tx.hash() == hash)
+            .ok_or_else(|| eyre!("certified tip lacks the paid transfer"))?;
+        tx.verify_signature()?;
+        let entry = tx.hash_as_entrypoint();
+        let anchor = TrustedBlockProofAnchor::from_verified_finality(block, verified, &entry)?;
+        let proof = block
+            .network_execution_proof(&entry)
+            .ok_or_else(|| eyre!("missing transfer execution proof"))?;
+        ensure!(proof.verify(&anchor) && proof.output_proof.output().result().is_ok());
+        let call = Hash::from(entry);
+        let transcripts = proof
+            .fastpq_transcripts
+            .get(&call)
+            .ok_or_else(|| eyre!("missing source transfer transcript"))?;
+        ensure!(
+            transcripts.iter().any(|item| {
+                item.batch_hash == call
+                    && item.poseidon_preimage_digest.is_some()
+                    && item.deltas.iter().any(|delta| {
+                        delta.asset_definition == asset
+                            && delta.from_account == *ALICE_ID
+                            && delta.to_account == recipient
+                            && delta.amount == Quantity::from(17_u32)
+                    })
+            }),
+            "certified source execution differs from the submitted transfer"
+        );
+        Ok(())
+    };
+    let certified = verify_history_with_tip(&network, height, check_tip)?;
+    let restarted = &network.validators()[3];
+    runtime.block_on(restarted.shutdown());
+    let layers: Vec<_> = network.config_layers_for_peer(restarted).collect();
+    runtime
+        .block_on(restarted.start_checked(layers.iter(), None))
+        .wrap_err("restart child after AXT receipt service activation")?;
+    harness::await_height_on_every_peer(&network, height)?;
+    ensure!(network.network_id() == original && verify_history(&network, start)? == history);
+    ensure!(verify_history_with_tip(&network, height, check_tip)? == certified);
+    for change in approved {
+        assert_record(
+            &network,
+            change.id()?,
+            ChangeSetStatusV1::Activated(change.effective_height),
+            selected,
+            4,
+        )?;
+    }
+    Ok(())
 }
 
 #[test]

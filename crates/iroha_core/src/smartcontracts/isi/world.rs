@@ -15611,7 +15611,9 @@ pub mod isi {
             authority: &AccountId,
             state_transaction: &mut StateTransaction<'_, '_>,
         ) -> Result<(), Error> {
-            if crate::executor::root_fees::private_sponsorship_enabled(&state_transaction.world) {
+            if crate::runtime::catalog::private_sponsorship::custody_protected(
+                &*state_transaction.world,
+            ) {
                 return Err(invalid_fee_sponsor_program(
                     "private fee sponsor vaults cannot issue relay allocations",
                 ));
@@ -16169,6 +16171,11 @@ pub mod isi {
         use iroha_data_model::block::consensus::SumeragiRootScope;
 
         if !crate::executor::root_fees::private_sponsorship_enabled(&tx.world) {
+            if crate::runtime::catalog::private_sponsorship::custody_protected(&*tx.world) {
+                return Err(invalid_fee_sponsor_program(
+                    "reserved private custody does not enable sponsor programs",
+                ));
+            }
             return Ok(None);
         }
         let scope = crate::sumeragi::lanes::routing::read_routing_root_scope(&tx.world).map_err(
@@ -16333,6 +16340,17 @@ pub mod isi {
             .map_err(|error| invalid_fee_sponsor_program(error.to_string()))?;
         let private_scope = private_fee_sponsor_scope(state_transaction)?;
         if private_scope.is_some() {
+            if revision
+                .rules
+                .iter()
+                .flat_map(|rule| &rule.selectors)
+                .nth(crate::runtime::catalog::private_sponsorship::MAX_REVISION_SELECTORS)
+                .is_some()
+            {
+                return Err(invalid_fee_sponsor_program(
+                    "too many private sponsor selectors for bounded activation",
+                ));
+            }
             if revision.eligibility != iroha_data_model::nexus::FeeSponsorEligibility::EnrolledOnly
             {
                 return Err(invalid_fee_sponsor_program(
@@ -16415,11 +16433,12 @@ pub mod isi {
                                 ),
                                 (iroha_data_model::isi::TransferBox::WIRE_ID, true)
                                     | (iroha_data_model::isi::settlement::SettlementInstructionBox::WIRE_ID, true)
+                                    | (iroha_data_model::isi::RegisterBox::WIRE_ID, false)
                                     | (iroha_data_model::isi::Log::WIRE_ID, false)
                             )
                         {
                             return Err(invalid_fee_sponsor_program(
-                                "private native sponsorship requires Log or an exact asset for an individual transfer or direct atomic payment",
+                                "private native sponsorship requires Log, self-registration or an exact asset for an individual transfer or direct atomic payment",
                             ));
                         }
                         // The root's selection decides which instructions exist, never the
@@ -16463,6 +16482,37 @@ pub mod isi {
                                     rule.id
                                 )));
                             }
+                        }
+                    }
+                    FeeSponsorRuleSelector::PrivatePayment(payment) => {
+                        let Some(scope) = private_scope else {
+                            return Err(invalid_fee_sponsor_program(
+                                "private payment selectors require a private sponsor program",
+                            ));
+                        };
+                        if state_transaction
+                            .world
+                            .runtime_selection
+                            .get()
+                            .bindings
+                            .binary_search_by(|b| b.wire_id.as_str().cmp(&payment.wire_id))
+                            .is_err()
+                            || !crate::runtime::catalog::private_sponsorship::local_asset(
+                                &*state_transaction.world,
+                                &payment.asset_definition_id,
+                                scope,
+                            )
+                        {
+                            return Err(invalid_fee_sponsor_program(
+                                "private payment requires a selected wire and a restricted local asset",
+                            ));
+                        }
+                    }
+                    FeeSponsorRuleSelector::BeneficiaryLimit(_) => {
+                        if private_scope.is_none() {
+                            return Err(invalid_fee_sponsor_program(
+                                "individual fee limits require a private sponsor program",
+                            ));
                         }
                     }
                     FeeSponsorRuleSelector::ContractCall(selector)
@@ -16633,10 +16683,7 @@ pub mod isi {
                     "fee sponsor program already exists or is a closed tombstone",
                 ));
             }
-            state_transaction
-                .world
-                .fee_sponsor_programs
-                .insert(program.id.clone(), program);
+            state_transaction.world.store_fee_sponsor_program(program);
             Ok(())
         }
     }
@@ -16664,7 +16711,16 @@ pub mod isi {
                     "closing or closed fee sponsor program cannot stage revisions",
                 ));
             }
-            if program.staged_revision.is_some() || program.scheduled_activation.is_some() {
+            // An unscheduled private revision may lose its code or asset
+            // binding. Keep its immutable record but allow a higher replacement.
+            if program.scheduled_activation.is_some()
+                || program.staged_revision.is_some_and(|previous| {
+                    revision.revision <= previous
+                        || !crate::executor::root_fees::private_sponsorship_enabled(
+                            &state_transaction.world,
+                        )
+                })
+            {
                 return Err(invalid_fee_sponsor_program(
                     "fee sponsor program already has a staged revision",
                 ));
@@ -16702,10 +16758,7 @@ pub mod isi {
                     revision.clone(),
                 );
             program.staged_revision = Some(revision.revision);
-            state_transaction
-                .world
-                .fee_sponsor_programs
-                .insert(program.id.clone(), program);
+            state_transaction.world.store_fee_sponsor_program(program);
             Ok(())
         }
     }
@@ -16775,11 +16828,10 @@ pub mod isi {
                     )));
                 }
             }
-            let has_enrollment = state_transaction
-                .world
-                .fee_sponsor_enrollments
-                .iter()
-                .any(|(key, _)| key.program_id == program_id);
+            let has_enrollment = crate::state::range_bounds::has_sponsor_enrollment(
+                &*state_transaction.world,
+                &program_id,
+            );
             let is_route_default = state_transaction
                 .nexus
                 .dataspace_fee_sponsor_program_ids
@@ -16807,15 +16859,30 @@ pub mod isi {
                 program.scheduled_activation = None;
                 program.lifecycle = FeeSponsorProgramLifecycle::Active;
             } else {
+                if crate::executor::root_fees::private_sponsorship_enabled(&state_transaction.world)
+                    && !program
+                        .scheduled_activation
+                        .is_some_and(|a| a.activate_at_height == safe_activation_height)
+                    && crate::state::range_bounds::index_members(
+                        &state_transaction.world.fee_sponsor_activation_index,
+                        &safe_activation_height,
+                    )
+                    .nth(
+                        crate::runtime::catalog::private_sponsorship::MAX_ACTIVATIONS_PER_HEIGHT
+                            - 1,
+                    )
+                    .is_some()
+                {
+                    return Err(invalid_fee_sponsor_program(
+                        "private sponsor activation height is full",
+                    ));
+                }
                 program.scheduled_activation = Some(FeeSponsorProgramActivation {
                     revision: revision.revision,
                     activate_at_height: safe_activation_height,
                 });
             }
-            state_transaction
-                .world
-                .fee_sponsor_programs
-                .insert(program_id, program);
+            state_transaction.world.store_fee_sponsor_program(program);
             Ok(())
         }
     }
@@ -16842,10 +16909,7 @@ pub mod isi {
             }
             program.lifecycle = FeeSponsorProgramLifecycle::Paused;
             program.scheduled_activation = None;
-            state_transaction
-                .world
-                .fee_sponsor_programs
-                .insert(program_id, program);
+            state_transaction.world.store_fee_sponsor_program(program);
             Ok(())
         }
     }
@@ -16879,10 +16943,7 @@ pub mod isi {
             program.lifecycle = FeeSponsorProgramLifecycle::Closing;
             program.staged_revision = None;
             program.scheduled_activation = None;
-            state_transaction
-                .world
-                .fee_sponsor_programs
-                .insert(program_id, program);
+            state_transaction.world.store_fee_sponsor_program(program);
             Ok(())
         }
     }
@@ -16907,16 +16968,11 @@ pub mod isi {
                     "fee sponsor program must be closing before final closure",
                 ));
             }
-            if state_transaction
-                .world
-                .fee_sponsor_enrollments
-                .iter()
-                .any(|(key, _)| key.program_id == program_id)
-                || state_transaction
-                    .world
-                    .fee_sponsor_vaults
-                    .iter()
-                    .any(|(key, vault)| key.program_id == program_id && !vault.balance.is_zero())
+            use crate::state::range_bounds::{AsPairIndex, PairIndexBounds};
+            if crate::state::range_bounds::has_sponsor_enrollment(&*state_transaction.world, &program_id)
+                || state_transaction.world.fee_sponsor_vaults
+                    .range::<dyn AsPairIndex<iroha_data_model::nexus::FeeSponsorProgramId, AssetDefinitionId>>(PairIndexBounds::new(&program_id))
+                    .any(|(_, vault)| !vault.balance.is_zero())
             {
                 return Err(invalid_fee_sponsor_program(
                     "fee sponsor program cannot close until enrollments and vaults are empty",
@@ -16929,14 +16985,59 @@ pub mod isi {
                     "fee sponsor program cannot close while relay receipts remain unsettled",
                 ));
             }
+            if crate::executor::root_fees::private_sponsorship_enabled(&state_transaction.world) {
+                use iroha_data_model::nexus::{
+                    FeeSponsorBlockBudgetWindow, FeeSponsorBudgetCounterKey,
+                    FeeSponsorBudgetWindow, FeeSponsorVaultKey,
+                };
+                // A Closing program cannot spend or reopen. Drain bounded
+                // pages so a large last epoch cannot make closure uncallable.
+                const CLOSE_PAGE: usize = 64;
+                let asset =
+                    crate::executor::root_fees::execution_custody_policy(state_transaction)?
+                        .fee_asset_id
+                        .clone();
+                let start = FeeSponsorBudgetCounterKey {
+                    program_id: program_id.clone(),
+                    asset_definition_id: asset.clone(),
+                    window: FeeSponsorBudgetWindow::Block(FeeSponsorBlockBudgetWindow {
+                        height: 0,
+                    }),
+                };
+                let keys: Vec<_> = state_transaction
+                    .world
+                    .fee_sponsor_budget_counters
+                    .range(start..)
+                    .take_while(|(key, _)| {
+                        key.program_id == program_id && key.asset_definition_id == asset
+                    })
+                    .take(CLOSE_PAGE + 1)
+                    .map(|(key, _)| key.clone())
+                    .collect();
+                let more = keys.len() > CLOSE_PAGE;
+                for key in keys.into_iter().take(CLOSE_PAGE) {
+                    state_transaction
+                        .world
+                        .fee_sponsor_budget_counters
+                        .remove(key);
+                }
+                if more {
+                    return Ok(());
+                }
+                // A final exact charge can have left an explicit zero row.
+                state_transaction
+                    .world
+                    .fee_sponsor_vaults
+                    .remove(FeeSponsorVaultKey {
+                        program_id: program_id.clone(),
+                        asset_definition_id: asset,
+                    });
+            }
             program.lifecycle = FeeSponsorProgramLifecycle::Closed;
             program.active_revision = None;
             program.staged_revision = None;
             program.scheduled_activation = None;
-            state_transaction
-                .world
-                .fee_sponsor_programs
-                .insert(program_id, program);
+            state_transaction.world.store_fee_sponsor_program(program);
             Ok(())
         }
     }

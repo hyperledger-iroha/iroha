@@ -89,8 +89,32 @@ pub(crate) fn run() {
     let wire = norito::encode_canonical(&proof).unwrap();
     assert_eq!(wire.len(), 500084);
     let limits = norito::DecodeLimits::new(1283,wire.len(),6182,8*1024*1024,16);
-    let decoded: DeepProof = norito::decode_canonical_with_limits(&wire,limits).unwrap();
-    assert_eq!(proof, decoded);
+    let decode = |cap| norito::decode_canonical_with_limits::<DeepProof>(
+        &wire,norito::DecodeLimits::new(1283,wire.len(),6182,cap,16));
+    let (decoded, usage) = norito::core::with_decode_limits_measured(limits, || decode(8*1024*1024));
+    assert_eq!(proof, decoded.unwrap());
+    let charged = usage.total_allocated_bytes();
+    let elements = usage.total_elements();
+    assert_eq!(decode(charged).unwrap(), proof);
+    assert!(decode(charged - 1).is_err());
+    let outer = |bytes| norito::DecodeLimits::new(1283,wire.len(),6182,bytes,16);
+    let nested = |cap| norito::core::with_decode_limits_measured(outer(cap), || decode(charged));
+    let (exact, measured) = nested(charged);
+    assert_eq!(exact.unwrap(), proof);
+    assert_eq!(measured, usage);
+    assert!(nested(charged - 1).0.is_err());
+    let at = |n, count, depth| norito::decode_canonical_with_limits::<DeepProof>(
+        &wire, norito::DecodeLimits::new(n, wire.len(), count, charged, depth));
+    assert_eq!(at(1283, elements, 6).unwrap(), proof);
+    assert!(at(1283, elements, 5).is_err());
+    assert!(at(1283, elements - 1, 6).is_err());
+    assert!(at(1282, elements, 6).is_err());
+    use std::mem::size_of;
+    let layout = [size_of::<RowOpening>(), size_of::<QuotientMaskOpening>(), size_of::<FriGroup>(),
+        size_of::<FriRound>(), size_of::<Digest>(), size_of::<Fp4>(), size_of::<norito::core::SequenceSpan>()];
+    assert_eq!(layout, [2416, 104, 496, 48, 32, 32, 16]);
+    println!("q77 layout {layout:?}, {charged} bytes, {elements} elements");
+    std::fs::write(std::env::args_os().nth(2).unwrap(), format!("{charged} {elements}")).unwrap();
     let mut bad = wire[norito::core::Header::SIZE..].to_vec();
     assert_eq!(bad[0],32);
     bad[0] = 31;
@@ -166,18 +190,19 @@ def execute(work: Path) -> None:
     manifest.write_text(MANIFEST % json.dumps(str(ROOT / "crates/norito")), encoding="utf-8")
     (work / "Cargo.lock").write_bytes((ROOT / "Cargo.lock").read_bytes())
     frame = work / "proof.bin"
+    usage = work / "usage.txt"
     env = dict(os.environ, CARGO_PROFILE_DEV_DEBUG="0", CARGO_INCREMENTAL="0")
     env.setdefault("CARGO_BUILD_JOBS", "4")
     subprocess.run(["cargo", "run", "--offline", "--manifest-path", str(manifest),
-                    "--target-dir", str(work / "target"), "--", str(frame)],
+                    "--target-dir", str(work / "target"), "--", str(frame), str(usage)],
                    env=env, check=True, cwd=ROOT)
     wire = frame.read_bytes()
     if wire[6:22].hex() != SCHEMA or len(wire) != 500084:
         raise ValueError("wrong proof schema or extent")
     lean = ROOT / "formal/lean"
-    subprocess.run(["lake", "build", "Fastpq.Security.NoritoProof"], check=True, cwd=lean)
+    subprocess.run(["lake", "build", "Fastpq.Security.NoritoScopeTrace"], check=True, cwd=lean)
     subprocess.run(["lake", "env", "lean", "-s", "65536", "--run",
-                    "tools/FastpqNoritoReplay.lean", str(frame)], cwd=lean, check=True)
+                    "tools/FastpqNoritoReplay.lean", str(frame), str(usage)], cwd=lean, check=True)
 
 
 def main() -> None:

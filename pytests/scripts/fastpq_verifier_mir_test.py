@@ -270,3 +270,50 @@ def test_other_instruction_changes(mir, compiled, reviewed):
     assert changed != old
     with pytest.raises(mir.Unsupported, match="review changed MIR instructions in bound"):
         mir.check(prover.replace(old, changed), codec)
+
+
+def test_register_programs(mir, reviewed, tmp_path, monkeypatch):
+    """Require exact equality even when a transfer leaves the CFG unchanged."""
+    registers = mir.fastpq_mir_blocks
+    graphs = {name: mir.blocks(body) for name, body in reviewed.items()}
+    text = registers.render(graphs)
+    assert text == registers.TARGET.read_text()
+    assert text.count("Code : Code") == 17
+    assert ".relay 135 134 91" in text
+    assert ".next 85 56" in text
+    path = tmp_path / "MirBlocks.lean"
+    monkeypatch.setattr(registers, "TARGET", path)
+    path.write_text(text.replace(".relay 135 134 91", ".relay 134 135 91"))
+    with pytest.raises(mir.Unsupported, match="registers differ"):
+        registers.check(graphs)
+
+
+@pytest.mark.parametrize("owner,block,old,new", [
+    ("decode", "bb12", "Ne(", "Eq("),
+    ("bound", "bb91", "discriminant(_134)", "discriminant(_135)"),
+    ("bound", "bb83", "discriminant(_125)", "discriminant(_124)"),
+    ("bound", "bb91", "1: bb93", "0: bb93"),
+    ("bound", "bb91", "otherwise: bb7", "otherwise: bb93"),
+    ("header", "bb8", "move _12", "move _13"),
+    ("scoped", "bb5", "20: bb8", "20: bb6"),
+    ("committed", "bb5", "move _4", "move _9"),
+    ("committed", "bb1", "&_4", "&_3"),
+    ("committed", "bb2", "move _11", "move _10"),
+    ("decode", "bb21", "move _28", "move _27"),
+    ("decode", "bb23", "::Ok(", "::Err("),
+    ("bound", "bb55", "::next(", "::skip("),
+    ("archive", "bb5", "0: bb8, 1: bb7", "0: bb7, 1: bb8"),
+])
+def test_register_mutations(mir, reviewed, owner, block, old, new):
+    """A mutation either changes the Lean input or is rejected during parsing."""
+    regs = mir.fastpq_mir_blocks
+    graph = mir.blocks(reviewed[owner])
+    pc = int(block[2:])
+    expected = regs.instruction(owner, pc, graph[block], graph)
+    changed = [op.replace(old, new) for op in graph[block]]
+    assert changed != graph[block]
+    try:
+        actual = regs.instruction(owner, pc, changed, graph)
+    except mir.Unsupported:
+        return
+    assert actual != expected

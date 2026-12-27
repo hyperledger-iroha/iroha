@@ -14,6 +14,35 @@ use std::{
 };
 use zeroize::Zeroizing;
 
+mod local_time_ironwood;
+
+/// The network generator additionally owns a disposable-only foundation and
+/// its verification bundle. Keep that choice out of raw genesis templates.
+#[derive(Clone, Copy, ValueEnum)]
+enum NetworkFoundation {
+    /// The baseline and the isolated private swap module.
+    PrivateSwap,
+    /// The baseline and the complete SoraFS reliability rules.
+    SorafsReliability,
+    /// The baseline and public referenda that citizens create.
+    CitizenReferenda,
+    /// Four disposable Nexus validators on 127.0.0.1 with an Ed25519 faucet.
+    LocalTimeIronwood,
+}
+
+impl NetworkFoundation {
+    fn parameter(self) -> Result<iroha_data_model::parameter::CustomParameter> {
+        match self {
+            Self::PrivateSwap => RuntimeFoundationArg::PrivateSwap.parameter(),
+            Self::SorafsReliability => RuntimeFoundationArg::SorafsReliability.parameter(),
+            Self::CitizenReferenda => RuntimeFoundationArg::CitizenReferenda.parameter(),
+            Self::LocalTimeIronwood => {
+                Ok(iroha_core::runtime::catalog::local_time_ironwood_genesis_v1()?.0)
+            }
+        }
+    }
+}
+
 /// Generate and validate Sora network bundles.
 #[derive(Subcommand)]
 pub enum Command {
@@ -149,7 +178,7 @@ pub struct Args {
     /// Found the network on one compiled runtime addition instead of the plain baseline.
     /// Inrou guests run on the plain baseline.
     #[arg(long, value_enum, value_name = "FOUNDATION")]
-    runtime_foundation: Option<RuntimeFoundationArg>,
+    runtime_foundation: Option<NetworkFoundation>,
 }
 impl<T: Write> RunArgs<T> for Args {
     fn run(self, writer: &mut BufWriter<T>) -> Outcome {
@@ -192,7 +221,7 @@ impl<T: Write> RunArgs<T> for Args {
             FaucetSigner::NetworkDefault
         };
         let foundation = runtime_foundation
-            .map(RuntimeFoundationArg::parameter)
+            .map(NetworkFoundation::parameter)
             .transpose()?;
         generate_network_with_faucet(
             &opts,
@@ -202,7 +231,14 @@ impl<T: Write> RunArgs<T> for Args {
             signer,
             foundation,
             taira_max_validators,
-        )
+        )?;
+        if matches!(
+            runtime_foundation,
+            Some(NetworkFoundation::LocalTimeIronwood)
+        ) {
+            local_time_ironwood::write_verification_bundle(&opts.out_dir)?;
+        }
+        Ok(())
     }
 }
 
@@ -482,6 +518,62 @@ mod tests {
                 .expect("generate the network");
             assert_eq!(starts_with_citizen_referenda(output), option.is_some());
         }
+    }
+
+    #[test]
+    fn disposable_time_ironwood_bundle_is_scoped_and_verifiable() {
+        use iroha_core::runtime::{catalog::local_time_ironwood_genesis_v1, keyed_state};
+        use iroha_core_privacy::ironwood_state_rows::IronwoodStateSchemaV1;
+
+        let parent = tempfile::tempdir().unwrap();
+        let output = parent.path().join("network");
+        let generate = |chain: &str, host: &str| {
+            TestArgs::try_parse_from([
+                "kagami-sora-network-test",
+                "--out-dir",
+                output.to_str().unwrap(),
+                "--profile",
+                "nexus",
+                "--runtime-foundation",
+                "local-time-ironwood",
+                "--chain-id",
+                chain,
+                "--ed25519-faucet",
+                "--bind-host",
+                host,
+                "--public-host",
+                "127.0.0.1",
+            ])
+            .unwrap()
+            .generate
+            .run(&mut BufWriter::new(Vec::new()))
+        };
+        for chain in [PUBLIC_TAIRA_CHAIN_ID, PUBLIC_NEXUS_CHAIN_ID] {
+            assert!(generate(chain, "127.0.0.1").is_err());
+            assert!(!output.exists());
+        }
+        assert!(generate(DEFAULT_CHAIN_ID, "0.0.0.0").is_err());
+        assert!(!output.exists());
+        generate(DEFAULT_CHAIN_ID, "127.0.0.1").unwrap();
+        let (_, selection) = local_time_ironwood_genesis_v1().unwrap();
+        let schema = keyed_state::schema_digest(selection).unwrap();
+        let pins: norito::json::Value = norito::json::from_json(
+            &std::fs::read_to_string(output.join("ironwood-local.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            pins["schema_hash_hex"].as_str().unwrap(),
+            hex::encode(schema)
+        );
+        assert_eq!(
+            hex::decode(pins["compiled_profile_digest_hex"].as_str().unwrap())
+                .unwrap()
+                .len(),
+            32
+        );
+        let bundle = std::fs::read(output.join("ironwood-state-schema.nrt")).unwrap();
+        IronwoodStateSchemaV1::from_bundle(&bundle, schema).unwrap();
+        assert!(!starts_with_citizen_referenda(output));
     }
 
     #[test]

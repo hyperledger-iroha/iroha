@@ -7461,6 +7461,20 @@ fn specialist_query_keys_normalize_only_byte_arguments() {
         );
         assert_eq!(calls.iter().filter(|&&call| call == NORMALIZE).count(), 2);
         assert!(syscalls::is_syscall_allowed(host_policy, NORMALIZE));
+        let encode = syscalls::SYSCALL_STATE_VALUE_ENCODE;
+        let decode = syscalls::SYSCALL_STATE_VALUE_DECODE;
+        assert!(syscalls::is_syscall_allowed(host_policy, encode));
+        assert!(syscalls::is_syscall_allowed(host_policy, decode));
+        let operations = calls
+            .into_iter()
+            .filter(|call| [PARAMETER, INSTANCE, MANIFEST, encode, decode].contains(call))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            operations,
+            [PARAMETER, INSTANCE, INSTANCE, MANIFEST]
+                .map(|query| [query, encode, decode])
+                .concat()
+        );
     }
 }
 #[test]

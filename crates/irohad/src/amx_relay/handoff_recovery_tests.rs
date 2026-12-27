@@ -1230,7 +1230,10 @@ fn private_relay_uses_the_destination_address_profile_for_signed_genesis_only() 
         scope: bank.root_scope(),
         authority: account(&receiver()),
         account_config: root.path().join("primary.toml"),
-        recovery_account: None,
+        recovery_account: Some((
+            account(&KeyPair::from_seed(vec![0xCC; 32], Algorithm::Ed25519)),
+            root.path().join("recovery.toml"),
+        )),
         signed_genesis: path,
         signed_genesis_sha256: Sha256::digest(bundle.canonical_wire()).into(),
         genesis_public_key: bundle.public_key().clone(),

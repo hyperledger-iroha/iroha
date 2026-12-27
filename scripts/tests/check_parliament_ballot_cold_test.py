@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 import check_parliament_ballot_cold as cold
+import prepare_parliament_ballot_workers as driver
 from check_parliament_ballot_canonical_resources_test import fixture, observed
 
 
@@ -56,6 +57,7 @@ def arguments(root, *, mode="accel", samples=1, names=cold.REQUIRED):
 def simulate(monkeypatch, first_ns=249_999_999, action=None):
     """Use the real run_case, shared-page checks, artifact writer and result validator."""
     calls = []
+    monkeypatch.setattr(driver, "idle", lambda: None)
 
     def run(command, *, input_bytes, timeout):
         worker, envelope, context = map(Path, command[:3])
@@ -73,6 +75,23 @@ def simulate(monkeypatch, first_ns=249_999_999, action=None):
     monkeypatch.setattr(cold.probe, "time", SimpleNamespace(monotonic=lambda: next(ticks)))
     monkeypatch.setattr(cold.probe.supervisor, "run", run)
     return calls
+
+
+def test_new_build_between_fixtures_preserves_first_miss_and_next_launch(tmp_path, monkeypatch):
+    args = arguments(tmp_path)
+    check_host = driver.idle
+    calls = simulate(monkeypatch, 250_000_000)
+    listings = iter(["ps", "(cargo)", "rustc", "ps", "ps", "ps"])
+    waits = []
+    monkeypatch.setattr(driver.subprocess, "check_output", lambda *a, **kw: next(listings))
+    monkeypatch.setattr(driver, "idle", check_host)
+    monkeypatch.setattr(driver, "time", SimpleNamespace(sleep=lambda seconds: waits.append(len(calls))))
+    assert cold.main(args) == 1
+    assert waits == [1, 1]
+    assert [path.parent.name for path in calls] == list(cold.REQUIRED)
+    summary = json.loads((tmp_path / "out" / "summary.json").read_text())
+    assert summary["cases"][0]["cold_verification_ns"] == 250_000_000
+    assert [row["launch"] for row in summary["cases"]] == [1, 2, 3, 4]
 
 
 def test_exact_statistics_and_empty_failures():

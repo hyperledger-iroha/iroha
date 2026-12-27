@@ -41,20 +41,19 @@
 
 use std::sync::OnceLock;
 
-use crate::crc::crc32c;
 use crate::decode::{DecodedFrame, LaneResult};
-use crate::fountain::Atom;
 use crate::glyphs::GLYPH_COUNT;
 use crate::image::Luma;
-use crate::lanes::ATOM_LEN;
+use crate::lanes::{ATOM_LEN, LaneCodec};
 use crate::layout::{
     CANVAS, KANA_BANDS, KANA_COLUMNS, KANA_PILOT_SYMBOLS, KANA_PILOTS, KANA_ROWS, KANA_TILE,
     kana_data_tiles, kana_inked, kana_inside, kana_pilot_tiles, kana_tiles,
 };
-use crate::prng::Xorshift32;
-use crate::rs::{ReedSolomon, RsError};
+use crate::rs::RsError;
 use crate::stream::{AtomPacket, LaneHeader};
 use crate::turns::TURN_ID_BASE;
+#[cfg(test)]
+use crate::{prng::Xorshift32, rs::ReedSolomon};
 
 mod narrow;
 mod weights;
@@ -113,24 +112,25 @@ pub struct KanaLane {
 
 impl KanaLane {
     /// The four lanes: `P0`, `K0`, `P1`, `K1`.
-    pub const ALL: [Self; 4] = [
-        Self {
-            band: 0,
-            kind: KanaKind::Polarity,
-        },
-        Self {
-            band: 0,
-            kind: KanaKind::Glyph,
-        },
-        Self {
-            band: 1,
-            kind: KanaKind::Polarity,
-        },
-        Self {
-            band: 1,
-            kind: KanaKind::Glyph,
-        },
-    ];
+    pub const ALL: [Self; 4] = {
+        let [p0, k0] = Self::pair(0);
+        let [p1, k1] = Self::pair(1);
+        [p0, k0, p1, k1]
+    };
+
+    /// A band's lanes in their storage and read order.
+    pub(crate) const fn pair(band: u8) -> [Self; 2] {
+        [
+            Self {
+                band,
+                kind: KanaKind::Polarity,
+            },
+            Self {
+                band,
+                kind: KanaKind::Glyph,
+            },
+        ]
+    }
 
     /// Codeword length in bytes.
     #[must_use]
@@ -185,19 +185,22 @@ impl KanaLane {
         format!("{kind}{}", self.band)
     }
 
-    /// Seed of the whitening sequence: "POL0", "POL1" for polarity, "KAN0", "KAN1" for glyphs.
-    const fn whitening_seed(self) -> u32 {
-        match self.kind {
-            KanaKind::Polarity => 0x504F_4C30 + self.band as u32,
-            KanaKind::Glyph => 0x4B41_4E30 + self.band as u32,
+    /// Polarity uses the seeds "POL0" and "POL1", glyphs use "KAN0" and "KAN1".
+    fn codec(self) -> LaneCodec {
+        LaneCodec {
+            word_len: self.word_len(),
+            parity: self.parity_len(),
+            seed: match self.kind {
+                KanaKind::Polarity => 0x504F_4C30 + self.band as u32,
+                KanaKind::Glyph => 0x4B41_4E30 + self.band as u32,
+            },
         }
     }
 
-    /// The whitening sequence: one byte per codeword byte from a [`Xorshift32`].
+    /// The whitening sequence: one byte per codeword byte from a [`crate::prng::Xorshift32`].
     #[must_use]
     pub fn whitening(self) -> Vec<u8> {
-        let mut rng = Xorshift32::new(self.whitening_seed());
-        (0..self.word_len()).map(|_| rng.next_byte()).collect()
+        self.codec().masks().collect()
     }
 }
 
@@ -216,12 +219,7 @@ pub fn kana_first_id(frame: u16, lane: KanaLane) -> u32 {
 /// [`KanaLane::code`] and the atoms.
 #[must_use]
 pub fn kana_check(header: LaneHeader, lane: KanaLane, atoms: &[u8]) -> u32 {
-    let mut bytes = Vec::with_capacity(4 + atoms.len());
-    bytes.push(header.tag);
-    bytes.extend_from_slice(&header.frame.to_be_bytes());
-    bytes.push(lane.code());
-    bytes.extend_from_slice(atoms);
-    crc32c(&bytes)
+    header.check(lane.code(), atoms)
 }
 
 /// The data of a kana lane: the atoms followed by their [`kana_check`] (big-endian).
@@ -231,36 +229,14 @@ pub fn kana_check(header: LaneHeader, lane: KanaLane, atoms: &[u8]) -> u32 {
 #[must_use]
 pub fn kana_data(header: LaneHeader, lane: KanaLane, atoms: &[u8]) -> Vec<u8> {
     assert_eq!(atoms.len(), lane.atoms() * ATOM_LEN, "kana atoms length");
-    let mut data = atoms.to_vec();
-    data.extend_from_slice(&kana_check(header, lane, atoms).to_be_bytes());
-    data
+    header.checked_data(lane.code(), atoms.iter().copied())
 }
 
 /// The atoms of kana lane data whose check matches `header` and `lane`.
 #[must_use]
 pub fn kana_packet(header: LaneHeader, lane: KanaLane, data: &[u8]) -> Option<AtomPacket> {
-    if data.len() != lane.data_len() {
-        return None;
-    }
-    let (atoms, check) = data.split_at(lane.atoms() * ATOM_LEN);
-    if kana_check(header, lane, atoms).to_be_bytes() != check {
-        return None;
-    }
-    Some(AtomPacket {
-        beacon: None,
-        header,
-        first_id: kana_first_id(header.frame, lane),
-        atoms: atoms
-            .as_chunks::<ATOM_LEN>()
-            .0
-            .iter()
-            .map(|chunk| {
-                let mut atom: Atom = [0; ATOM_LEN];
-                atom.copy_from_slice(chunk);
-                atom
-            })
-            .collect(),
-    })
+    let atoms = header.checked_atoms(lane.code(), lane.atoms(), data)?;
+    Some(header.packet(kana_first_id(header.frame, lane), atoms))
 }
 
 /// Encodes kana lane data into the transmitted (whitened) codeword.
@@ -270,11 +246,7 @@ pub fn kana_packet(header: LaneHeader, lane: KanaLane, data: &[u8]) -> Option<At
 #[must_use]
 pub fn encode_kana_lane(lane: KanaLane, data: &[u8]) -> Vec<u8> {
     assert_eq!(data.len(), lane.data_len(), "kana data length mismatch");
-    let mut word = ReedSolomon::new(lane.parity_len()).encode(data);
-    for (byte, mask) in word.iter_mut().zip(lane.whitening()) {
-        *byte ^= mask;
-    }
-    word
+    lane.codec().encode(data)
 }
 
 /// Decodes a transmitted kana codeword, returning its data and how many byte positions the
@@ -287,17 +259,7 @@ pub fn decode_kana_lane_counted(
     transmitted: &[u8],
     erasures: &[usize],
 ) -> Result<(Vec<u8>, usize), RsError> {
-    if transmitted.len() != lane.word_len() {
-        return Err(RsError::InvalidShape);
-    }
-    let mut word: Vec<u8> = transmitted
-        .iter()
-        .zip(lane.whitening())
-        .map(|(byte, mask)| byte ^ mask)
-        .collect();
-    let corrected = ReedSolomon::new(lane.parity_len()).decode(&mut word, erasures)?;
-    word.truncate(lane.data_len());
-    Ok((word, corrected))
+    lane.codec().decode(transmitted, erasures)
 }
 
 /// What one tile shows.
@@ -1173,7 +1135,7 @@ fn checked_kana(
     let header = frames
         .iter()
         .map(|&frame| LaneHeader { tag, frame })
-        .find(|&h| kana_packet(h, lane, &data).is_some())?;
+        .find(|h| h.checked_atoms(lane.code(), lane.atoms(), &data).is_some())?;
     Some(KanaResult {
         result: LaneResult {
             data,
@@ -1710,16 +1672,7 @@ pub fn read_kana(
             let c = &mut glyph_confidence[i / 2];
             *c = c.min(lead);
         }
-        let lanes = [
-            KanaLane {
-                band,
-                kind: KanaKind::Polarity,
-            },
-            KanaLane {
-                band,
-                kind: KanaKind::Glyph,
-            },
-        ];
+        let lanes = KanaLane::pair(band);
         let p = decode_kana_word(lanes[0], header, &polarity, &polarity_confidence)
             .or_else(|| recover_polarity(lanes[0], header, reading, &evidence));
         let k = decode_kana_word(lanes[1], header, &glyphs, &glyph_confidence).or_else(|| {

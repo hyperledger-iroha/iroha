@@ -925,76 +925,92 @@ fn funded_vm_admits_image_at_construction_and_merkle_storage_at_first_request() 
         }))) if requested_bytes == shell_bytes
     ));
     assert_eq!(shell_insufficient.reserved_bytes(), 0);
-    let budget = AllocationBudget::new(total_bytes);
-    let mut vm = IVM::try_new_with_memory_budget(gas_limit, &budget).unwrap();
-    vm.attach_access_logs();
-    assert_eq!(budget.reserved_bytes(), total_bytes);
-    assert_eq!(vm.remaining_gas(), gas_limit);
-    assert_eq!(vm.memory.stack_limit(), stack_limit);
-    assert!(matches!(
-        IVM::try_new_with_memory_budget(gas_limit, &budget),
-        Err(VMError::Deferred(VmDeferral::AllocationDeferred(
-            iroha_allocation::AllocationRefusal::Capacity { .. }
-        )))
-    ));
-    let code = crate::encoding::wide::encode_halt().to_le_bytes();
-    // Reconstructing the INPUT cursor needs the first four read-log slots.
-    // Refusal must leave the image uncommitted and release all new credit.
-    let read_bytes = 4 * std::mem::size_of::<crate::AccessRange>();
-    let loaded_bytes = total_bytes + read_bytes;
-    budget.set_limit_bytes(loaded_bytes - 1);
-    assert!(matches!(
-        vm.load_code(&code),
-        Err(VMError::Deferred(VmDeferral::AllocationDeferred(iroha_allocation::AllocationRefusal::Capacity {
-            requested_bytes, ..
-        }))) if requested_bytes == read_bytes
-    ));
-    assert!(!vm.program_image_valid);
-    assert_eq!(vm.remaining_gas(), gas_limit);
-    assert!(!vm.memory.merkle_storage_allocated());
-    assert_eq!(budget.reserved_bytes(), total_bytes);
-    budget.set_limit_bytes(loaded_bytes);
-    vm.load_code(&code).unwrap();
-    assert_eq!(budget.reserved_bytes(), loaded_bytes);
-    let mut ordinary = IVM::try_new(gas_limit).unwrap();
-    ordinary.load_code(&code).unwrap();
-    // The replacement shell overlaps the old one while the read-log backing
-    // stays charged. Unprepared fetch reuses those slots after load.
-    budget.set_limit_bytes(loaded_bytes + shell_bytes - 1);
-    assert!(matches!(
-        vm.run(),
-        Err(VMError::Deferred(VmDeferral::AllocationDeferred(iroha_allocation::AllocationRefusal::Capacity {
-            requested_bytes, ..
-        }))) if requested_bytes == shell_bytes
-    ));
-    assert_eq!(vm.remaining_gas(), gas_limit);
-    assert!(!vm.memory.merkle_storage_allocated());
-    assert_eq!(budget.reserved_bytes(), loaded_bytes);
-    budget.set_limit_bytes(loaded_bytes + shell_bytes);
-    vm.run().unwrap();
-    ordinary.run().unwrap();
-    assert_eq!(vm.remaining_gas(), ordinary.remaining_gas());
-    assert_eq!(budget.reserved_bytes(), loaded_bytes);
-    // Loading and running requested no root: the pool cannot admit the Merkle
-    // storage until its limit covers it, and the refusal changes nothing.
-    assert!(!vm.memory.merkle_storage_allocated());
-    let before_root = budget.reserved_bytes();
-    assert!(matches!(
-        vm.memory.root(),
-        Err(VMError::Deferred(VmDeferral::AllocationDeferred(_)))
-    ));
-    assert_eq!(budget.reserved_bytes(), before_root);
-    budget.set_limit_bytes(before_root + tree_bytes);
-    assert_eq!(vm.memory.root().unwrap(), ordinary.memory.root().unwrap());
-    assert_eq!(vm.registers.merkle_root(), ordinary.registers.merkle_root());
-    vm.reset().expect("private lifecycle cleanup succeeds");
-    ordinary
-        .reset()
-        .expect("private lifecycle cleanup succeeds");
-    assert_eq!(vm.registers.merkle_root(), ordinary.registers.merkle_root());
-    assert_eq!(budget.reserved_bytes(), loaded_bytes + tree_bytes);
-    drop(vm);
-    assert_eq!(budget.reserved_bytes(), 0);
+    for track_load in [false, true] {
+        let budget = AllocationBudget::new(total_bytes);
+        let mut vm = IVM::try_new_with_memory_budget(gas_limit, &budget).unwrap();
+        if track_load {
+            vm.attach_access_logs();
+        }
+        assert_eq!(budget.reserved_bytes(), total_bytes);
+        assert_eq!(vm.remaining_gas(), gas_limit);
+        assert_eq!(vm.memory.stack_limit(), stack_limit);
+        assert!(matches!(
+            IVM::try_new_with_memory_budget(gas_limit, &budget),
+            Err(VMError::Deferred(VmDeferral::AllocationDeferred(
+                iroha_allocation::AllocationRefusal::Capacity { .. }
+            )))
+        ));
+        let code = crate::encoding::wide::encode_halt().to_le_bytes();
+        // Loading reads the INPUT prefix even for raw code. The first tracked
+        // header admits exactly four rows. Without tracking, loading is free.
+        let read_bytes = 4 * std::mem::size_of::<crate::AccessRange>();
+        let loaded_bytes = total_bytes + if track_load { read_bytes } else { 0 };
+        if track_load {
+            budget.set_limit_bytes(loaded_bytes - 1);
+            assert!(matches!(
+                vm.load_code(&code),
+                Err(VMError::Deferred(VmDeferral::AllocationDeferred(iroha_allocation::AllocationRefusal::Capacity {
+                    requested_bytes, reserved_bytes, ..
+                }))) if requested_bytes == read_bytes && reserved_bytes == total_bytes
+            ));
+            assert!(!vm.program_image_valid);
+            assert_eq!(budget.reserved_bytes(), total_bytes);
+            assert_eq!(vm.remaining_gas(), gas_limit);
+            assert!(matches!(
+                vm.run(),
+                Err(VMError::Trap(VmTrap::InvalidMetadata))
+            ));
+            assert!(!vm.memory.merkle_storage_allocated());
+            budget.set_limit_bytes(loaded_bytes);
+        }
+        vm.load_code(&code).unwrap();
+        assert_eq!(budget.reserved_bytes(), loaded_bytes);
+        if !track_load {
+            vm.attach_access_logs();
+        }
+        let mut ordinary = IVM::try_new(gas_limit).unwrap();
+        ordinary.load_code(&code).unwrap();
+        // The replacement shell overlaps the original and any existing read
+        // rows. Fetch reuses those rows or admits them after the old shell drops.
+        budget.set_limit_bytes(loaded_bytes + shell_bytes - 1);
+        assert!(matches!(
+            vm.run(),
+            Err(VMError::Deferred(VmDeferral::AllocationDeferred(iroha_allocation::AllocationRefusal::Capacity {
+                requested_bytes, ..
+            }))) if requested_bytes == shell_bytes
+        ));
+        assert_eq!(vm.remaining_gas(), gas_limit);
+        assert!(!vm.memory.merkle_storage_allocated());
+        assert_eq!(budget.reserved_bytes(), loaded_bytes);
+        budget.set_limit_bytes((loaded_bytes + shell_bytes).max(total_bytes + read_bytes));
+        vm.run().unwrap();
+        ordinary.run().unwrap();
+        assert_eq!(vm.remaining_gas(), ordinary.remaining_gas());
+        // Loading and running requested no root: the pool cannot admit the Merkle
+        // storage until its limit covers it, and the refusal changes nothing.
+        assert!(!vm.memory.merkle_storage_allocated());
+        let before_root = budget.reserved_bytes();
+        assert_eq!(before_root, total_bytes + read_bytes);
+        assert!(matches!(
+            vm.memory.root(),
+            Err(VMError::Deferred(VmDeferral::AllocationDeferred(_)))
+        ));
+        assert_eq!(budget.reserved_bytes(), before_root);
+        budget.set_limit_bytes(before_root + tree_bytes);
+        assert_eq!(vm.memory.root().unwrap(), ordinary.memory.root().unwrap());
+        assert_eq!(vm.registers.merkle_root(), ordinary.registers.merkle_root());
+        vm.reset().expect("private lifecycle cleanup succeeds");
+        ordinary
+            .reset()
+            .expect("private lifecycle cleanup succeeds");
+        assert_eq!(vm.registers.merkle_root(), ordinary.registers.merkle_root());
+        assert_eq!(
+            budget.reserved_bytes(),
+            total_bytes + read_bytes + tree_bytes
+        );
+        drop(vm);
+        assert_eq!(budget.reserved_bytes(), 0);
+    }
 }
 
 #[test]

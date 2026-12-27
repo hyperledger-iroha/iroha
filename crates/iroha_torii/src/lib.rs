@@ -4124,8 +4124,8 @@ impl Drop for PreAuthRequestGuard {
     }
 }
 /// Single-owner handoff for retaining a pre-authentication permit through WebSocket upgrade.
-/// Middleware owns it; ordinary responses keep it in the body, while a WebSocket task takes it
-/// before `on_upgrade`. A second take returns `None`, preventing duplicate permits.
+/// The upgrade task takes it before `on_upgrade`. If the handler declines the
+/// upgrade, middleware retains the guard in the HTTP response body instead.
 #[derive(Clone)]
 pub(crate) struct PreAuthGuardHandoff(Arc<parking_lot::Mutex<Option<PreAuthRequestGuard>>>);
 impl PreAuthGuardHandoff {
@@ -4140,8 +4140,8 @@ impl PreAuthGuardHandoff {
 /// Take the request's pre-authentication guard for an upgraded WebSocket task.
 ///
 /// `None` is accepted for direct handler tests that do not install Torii's
-/// production middleware stack. The production router always supplies this
-/// extension.
+/// production middleware stack. The production router supplies this
+/// extension to every matched WebSocket route.
 pub(crate) fn take_preauth_upgrade_guard(
     handoff: Option<Extension<PreAuthGuardHandoff>>,
 ) -> Option<PreAuthRequestGuard> {
@@ -4153,12 +4153,12 @@ fn hold_preauth_guard_in_response_body(
 ) -> axum::response::Response {
     use http_body_util::BodyExt as _;
     let (parts, body) = response.into_parts();
-    // `map_frame` preserves data frames, trailers, errors, and the original
-    // size hint. Capturing the guard in the mapper ties its lifetime to the
-    // actual HTTP body instead of merely to handler execution.
-    let guarded_body = body.map_frame(move |frame| {
+    // Keep the guard until the body drops. An identity error mapper forwards
+    // every frame and the original size hint. A frame mapper loses that hint,
+    // forcing chunked HTTP/1.1 framing and hiding known response byte counts.
+    let guarded_body = body.map_err(move |error| {
         let _guard = &guard;
-        frame
+        error
     });
     axum::response::Response::from_parts(parts, Body::new(guarded_body))
 }
@@ -4569,7 +4569,7 @@ async fn inject_remote_addr_header(
 const REQUEST_ID_HEADER: &str = "x-request-id";
 const MAX_REQUEST_ID_LENGTH: usize = 128;
 #[derive(Clone, Debug)]
-struct RequestCorrelationId(String);
+struct RequestCorrelationId(HeaderValue);
 fn valid_incoming_request_id(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= MAX_REQUEST_ID_LENGTH
@@ -4577,7 +4577,7 @@ fn valid_incoming_request_id(value: &str) -> bool {
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b':'))
 }
-fn generate_request_id() -> String {
+fn generate_request_id() -> HeaderValue {
     static SEQUENCE: AtomicU64 = AtomicU64::new(1);
     let timestamp_nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -4585,37 +4585,34 @@ fn generate_request_id() -> String {
         .as_nanos();
     let sequence = SEQUENCE.fetch_add(1, AtomicOrdering::Relaxed);
     let process_id = std::process::id();
-    let mut material = Vec::with_capacity(16 + 8 + 4);
-    material.extend_from_slice(&timestamp_nanos.to_le_bytes());
-    material.extend_from_slice(&sequence.to_le_bytes());
-    material.extend_from_slice(&process_id.to_le_bytes());
-    hex::encode(blake3_hash(&material).as_bytes())
+    let mut material = [0; 28];
+    material[..16].copy_from_slice(&timestamp_nanos.to_le_bytes());
+    material[16..24].copy_from_slice(&sequence.to_le_bytes());
+    material[24..].copy_from_slice(&process_id.to_le_bytes());
+    HeaderValue::from_bytes(blake3_hash(&material).to_hex().as_bytes())
+        .expect("lowercase hexadecimal is a valid header value")
 }
-fn single_valid_incoming_request_id(headers: &HeaderMap) -> Option<&str> {
+fn single_valid_incoming_request_id(headers: &HeaderMap) -> Option<&HeaderValue> {
     let mut values = headers.get_all(REQUEST_ID_HEADER).iter();
     let value = values.next()?;
     if values.next().is_some() {
         return None;
     }
-    value
-        .to_str()
-        .ok()
-        .filter(|value| valid_incoming_request_id(value))
+    valid_incoming_request_id(value.to_str().ok()?).then_some(value)
 }
 async fn attach_request_id(
     mut req: axum::http::Request<Body>,
     next: Next,
 ) -> Result<axum::response::Response, Infallible> {
     let request_id = single_valid_incoming_request_id(req.headers())
-        .map_or_else(generate_request_id, str::to_owned);
+        .cloned()
+        .unwrap_or_else(generate_request_id);
     req.extensions_mut()
         .insert(RequestCorrelationId(request_id.clone()));
     let mut response = next.run(req).await;
-    if let Ok(value) = HeaderValue::from_str(&request_id) {
-        response
-            .headers_mut()
-            .insert(HeaderName::from_static(REQUEST_ID_HEADER), value);
-    }
+    response
+        .headers_mut()
+        .insert(HeaderName::from_static(REQUEST_ID_HEADER), request_id);
     Ok(response)
 }
 async fn inject_loopback_connect_info_when_missing(
@@ -4680,6 +4677,12 @@ async fn enforce_preauth(
             {
                 drop(guard);
                 return Ok(*resp);
+            }
+            // Only a matched WebSocket handler can move its permit into an
+            // upgrade task. HTTP and SSE bodies can own it directly.
+            if scheme != ConnScheme::Ws {
+                let response = next.run(req).await;
+                return Ok(hold_preauth_guard_in_response_body(response, guard));
             }
             let handoff = PreAuthGuardHandoff::new(guard);
             req.extensions_mut().insert(handoff.clone());
@@ -6873,25 +6876,17 @@ fn route_surface_label(metadata: &MatchedRouteMetadata) -> &'static str {
         None => "unregistered",
     }
 }
-fn response_representation_label(response: &Response) -> &'static str {
-    if response.status() == StatusCode::SWITCHING_PROTOCOLS {
+fn response_representation_label(status: StatusCode, raw: Option<&str>) -> &'static str {
+    const PROMETHEUS_VERSION: &[u8] = b"version=0.0.4";
+    if status == StatusCode::SWITCHING_PROTOCOLS {
         return "websocket";
     }
-    let Some(content_type) = response
-        .headers()
-        .get(axum::http::header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.split(';').next())
-        .map(str::trim)
-    else {
+    let Some(raw) = raw else {
         return "none";
     };
-    if content_type.eq_ignore_ascii_case("application/json")
-        || (content_type
-            .to_ascii_lowercase()
-            .starts_with("application/")
-            && content_type.to_ascii_lowercase().ends_with("+json"))
-    {
+    let (base, parameters) = raw.split_once(';').unwrap_or((raw, ""));
+    let content_type = base.trim();
+    if is_json_content_type(content_type) {
         "json"
     } else if content_type.eq_ignore_ascii_case(utils::NORITO_MIME_TYPE) {
         "norito"
@@ -6905,11 +6900,10 @@ fn response_representation_label(response: &Response) -> &'static str {
     {
         "binary"
     } else if content_type.eq_ignore_ascii_case("text/plain")
-        && response
-            .headers()
-            .get(axum::http::header::CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .is_some_and(|value| value.to_ascii_lowercase().contains("version=0.0.4"))
+        && parameters
+            .as_bytes()
+            .windows(PROMETHEUS_VERSION.len())
+            .any(|window| window.eq_ignore_ascii_case(PROMETHEUS_VERSION))
     {
         "prometheus"
     } else if content_type.starts_with("text/") {
@@ -6944,35 +6938,51 @@ fn sorafs_gateway_request_metric_labels<'a>(
         profile,
     })
 }
+// Keep the metric label set bounded and borrow common content types without
+// allocating a lowercase copy on every HTTP response.
+fn http_content_type_label(raw: &str) -> &'static str {
+    let base = raw.split_once(';').map_or(raw, |(mime, _)| mime).trim();
+    for known in [
+        "text/plain",
+        "application/json",
+        "application/x-norito",
+        "application/octet-stream",
+        "application/wasm",
+        "text/event-stream",
+    ] {
+        if base.eq_ignore_ascii_case(known) {
+            return known;
+        }
+    }
+    if base.is_empty() || base.eq_ignore_ascii_case("unknown") {
+        return "unknown";
+    }
+    if let Some((kind, subtype)) = base.split_once('/') {
+        if kind.eq_ignore_ascii_case("image") {
+            return "image/*";
+        }
+        if kind.eq_ignore_ascii_case("audio") {
+            return "audio/*";
+        }
+        if kind.eq_ignore_ascii_case("video") {
+            return "video/*";
+        }
+        if kind.eq_ignore_ascii_case("application")
+            && subtype
+                .as_bytes()
+                .last_chunk::<5>()
+                .is_some_and(|suffix| suffix.eq_ignore_ascii_case(b"+json"))
+        {
+            return "application/json";
+        }
+    }
+    "other"
+}
 async fn record_http_metrics(
     State(app): State<SharedAppState>,
     req: axum::http::Request<Body>,
     next: Next,
 ) -> Result<axum::response::Response, Infallible> {
-    fn normalise_content_type(raw: &str) -> String {
-        let base = raw
-            .split(';')
-            .next()
-            .map(|value| value.trim().to_ascii_lowercase())
-            .filter(|value| !value.is_empty())
-            .unwrap_or_else(|| "unknown".to_string());
-        match base.as_str() {
-            "application/json"
-            | "application/x-norito"
-            | "application/octet-stream"
-            | "application/wasm"
-            | "text/event-stream"
-            | "text/plain" => base,
-            value if value.starts_with("image/") => "image/*".to_string(),
-            value if value.starts_with("audio/") => "audio/*".to_string(),
-            value if value.starts_with("video/") => "video/*".to_string(),
-            value if value.starts_with("application/") && value.ends_with("+json") => {
-                "application/json".to_string()
-            }
-            "unknown" => base,
-            _ => "other".to_string(),
-        }
-    }
     use axum::body::HttpBody as _;
     let method = req.method().clone();
     // Copy the validated/generated ID before the request is consumed. The
@@ -6980,7 +6990,7 @@ async fn record_http_metrics(
     let request_id = req
         .extensions()
         .get::<RequestCorrelationId>()
-        .map_or_else(|| "missing".to_owned(), |id| id.0.clone());
+        .map(|id| id.0.clone());
     let route_metadata = req
         .extensions()
         .get::<MatchedRouteMetadata>()
@@ -6998,7 +7008,7 @@ async fn record_http_metrics(
             .and_then(|value| value.parse::<u64>().ok())
     });
     let scheme_label = ConnScheme::from_request(&req).label();
-    let telemetry = app.telemetry_handle();
+    let telemetry = &app.telemetry;
     let gateway_request = sorafs_gateway_request_metric_labels(&route_metadata, method.as_str());
     if let Some(labels) = gateway_request {
         telemetry.with_metrics(|tel| tel.start_sorafs_gateway_request(labels));
@@ -7011,8 +7021,7 @@ async fn record_http_metrics(
         .headers()
         .get(axum::http::header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok());
-    let content_type_label =
-        content_type_header.map_or_else(|| "unknown".to_string(), normalise_content_type);
+    let content_type_label = content_type_header.map_or("unknown", http_content_type_label);
     let response_bytes = response.body().size_hint().exact().or_else(|| {
         response
             .headers()
@@ -7020,7 +7029,7 @@ async fn record_http_metrics(
             .and_then(|value| value.to_str().ok())
             .and_then(|value| value.parse::<u64>().ok())
     });
-    let representation = response_representation_label(&response);
+    let representation = response_representation_label(status, content_type_header);
     let error_code = response
         .extensions()
         .get::<utils::HttpErrorCode>()
@@ -7047,7 +7056,10 @@ async fn record_http_metrics(
         // Never emit the raw URI, headers, body, or human-readable error detail.
         iroha_logger::error!(
             event = "torii.http.response_failure",
-            request_id = request_id.as_str(),
+            request_id = request_id
+                .as_ref()
+                .and_then(|id| id.to_str().ok())
+                .unwrap_or("missing"),
             method = method.as_str(),
             route_id = route_metadata.stable_route_id(),
             route_template = route_metadata.path_template(),
@@ -7095,7 +7107,7 @@ async fn record_http_metrics(
             route_surface_label(&route_metadata),
             &method,
             status,
-            content_type_label.as_str(),
+            content_type_label,
             representation,
             error_code,
             duration,
@@ -11272,15 +11284,6 @@ fn require_identifier_program_owner(
     Ok(())
 }
 #[cfg(feature = "app_api")]
-fn identifier_claim_is_live_at(
-    claim: &iroha_data_model::identifier::IdentifierClaimRecord,
-    now_ms: u64,
-) -> bool {
-    now_ms > 0
-        && claim.verified_at_ms <= now_ms
-        && claim.expires_at_ms.is_none_or(|expiry| expiry > now_ms)
-}
-#[cfg(feature = "app_api")]
 fn parse_identifier_input_nonce(raw: &str) -> Result<[u8; 32], Error> {
     if raw.len() != 64
         || !raw
@@ -11308,13 +11311,12 @@ fn parse_identifier_input_nonce(raw: &str) -> Result<[u8; 32], Error> {
 }
 #[cfg(feature = "app_api")]
 fn parse_hex_bytes(raw: &str, field_name: &str) -> Result<Vec<u8>, Error> {
-    let literal = raw.trim();
-    if literal.is_empty() {
+    if raw.is_empty() {
         return Err(identifier_conversion_error(format!(
             "{field_name} must not be empty"
         )));
     }
-    hex::decode(literal.trim_start_matches("0x"))
+    hex::decode(raw)
         .map_err(|err| identifier_conversion_error(format!("{field_name} is not valid hex: {err}")))
 }
 #[cfg(feature = "app_api")]
@@ -33124,10 +33126,18 @@ async fn handler_retail_recipient_route(
     alias_json_response(StatusCode::OK, &(response))
 }
 #[cfg(feature = "app_api")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FeeSponsorProgramRead {
+    Lifecycle,
+    Effective,
+}
+
+#[cfg(feature = "app_api")]
 fn can_read_private_fee_sponsor_program(
     world: &impl WorldReadOnly,
     caller: &AccountId,
     program_id: &FeeSponsorProgramId,
+    read: FeeSponsorProgramRead,
 ) -> Result<bool, Error> {
     use iroha_data_model::nexus::FeeSponsorEnrollmentKey;
 
@@ -33138,12 +33148,17 @@ fn can_read_private_fee_sponsor_program(
         program_id: program_id.clone(),
         beneficiary: caller.clone(),
     };
-    if caller == &program_id.sponsor
-        || world
-            .fee_sponsor_enrollments()
-            .get(&key)
-            .is_some_and(|row| row.key == key)
+    if world
+        .fee_sponsor_enrollments()
+        .get(&key)
+        .is_some_and(|row| row.key == key)
     {
+        return Ok(true);
+    }
+    if read == FeeSponsorProgramRead::Effective {
+        return Ok(false);
+    }
+    if caller == &program_id.sponsor {
         return Ok(true);
     }
     let permission = torii_permission_target(&CanManageFeeSponsorProgram {
@@ -33160,13 +33175,57 @@ async fn handler_fee_sponsor_program_by_id(
     headers: axum::http::HeaderMap,
     body: axum::body::Bytes,
 ) -> Result<AxResponse, Error> {
+    read_fee_sponsor_program(
+        app,
+        method,
+        uri,
+        headers,
+        body,
+        FeeSponsorProgramRead::Lifecycle,
+    )
+    .await
+}
+
+#[cfg(feature = "app_api")]
+async fn handler_fee_sponsor_program_effective(
+    State(app): State<SharedAppState>,
+    method: axum::http::Method,
+    uri: axum::http::Uri,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Bytes,
+) -> Result<AxResponse, Error> {
+    read_fee_sponsor_program(
+        app,
+        method,
+        uri,
+        headers,
+        body,
+        FeeSponsorProgramRead::Effective,
+    )
+    .await
+}
+
+#[cfg(feature = "app_api")]
+async fn read_fee_sponsor_program(
+    app: SharedAppState,
+    method: axum::http::Method,
+    uri: axum::http::Uri,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Bytes,
+    read: FeeSponsorProgramRead,
+) -> Result<AxResponse, Error> {
+    use iroha_data_model::block::consensus::SumeragiRootScope;
+
     let visibility = torii_visibility_account_from_headers(
         &app,
         &headers,
         &method,
         &uri,
         body.as_ref(),
-        "v1/fee-sponsor-programs/by-id",
+        match read {
+            FeeSponsorProgramRead::Lifecycle => "v1/fee-sponsor-programs/by-id",
+            FeeSponsorProgramRead::Effective => "v1/fee-sponsor-programs/effective",
+        },
     )
     .await?;
     let Some(caller) = visibility.caller() else {
@@ -33206,34 +33265,55 @@ async fn handler_fee_sponsor_program_by_id(
             "program_id must use the exact canonical sponsor/program encoding",
         ));
     }
-    let program = {
-        use iroha_data_model::block::consensus::SumeragiRootScope;
-
-        // Check access before revealing program existence or lifecycle. Read
-        // enrollment and the program from the same committed snapshot.
-        let world = app.state.world_view();
-        match iroha_core::sumeragi::lanes::routing::read_routing_root_scope(&world) {
-            Ok(Some(SumeragiRootScope::Global)) => {}
-            Ok(Some(SumeragiRootScope::Dataspace { .. })) => {
-                if !can_read_private_fee_sponsor_program(&world, caller, &program_id)? {
-                    return Ok(torii_proxy_error_response(
-                        StatusCode::FORBIDDEN,
-                        "fee_sponsor_program_not_authorized",
-                        "private program reads require the sponsor, a sponsor manager or explicit beneficiary enrollment",
-                    ));
-                }
-            }
-            Ok(None) => {
+    // Check access before revealing existence or lifecycle. Enrollment, scope,
+    // activation and the candidate height must refer to one committed snapshot.
+    let view = app.state.query_view();
+    let world = view.world();
+    match iroha_core::sumeragi::lanes::routing::read_routing_root_scope(world) {
+        Ok(Some(SumeragiRootScope::Global)) => {
+            if read == FeeSponsorProgramRead::Effective {
                 return Ok(torii_proxy_error_response(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "fee_sponsor_program_scope_unavailable",
-                    "the executing root scope could not be verified",
+                    StatusCode::FORBIDDEN,
+                    "fee_sponsor_program_not_authorized",
+                    "effective private sponsor selection requires an enrolled account on a private root",
                 ));
             }
-            Err(_) => return Err(crate::app_auth::canonical_request_capacity_error()),
         }
-        world.fee_sponsor_programs().get(&program_id).cloned()
-    };
+        Ok(Some(SumeragiRootScope::Dataspace { dataspace_id, .. })) => {
+            if !can_read_private_fee_sponsor_program(world, caller, &program_id, read)? {
+                let message = match read {
+                    FeeSponsorProgramRead::Lifecycle => {
+                        "private program reads require the sponsor, a sponsor manager or explicit beneficiary enrollment"
+                    }
+                    FeeSponsorProgramRead::Effective => {
+                        "effective private sponsor selection requires explicit beneficiary enrollment"
+                    }
+                };
+                return Ok(torii_proxy_error_response(
+                    StatusCode::FORBIDDEN,
+                    "fee_sponsor_program_not_authorized",
+                    message,
+                ));
+            }
+            if read == FeeSponsorProgramRead::Effective {
+                return effective_private_fee_sponsor_response(
+                    world,
+                    view.height(),
+                    dataspace_id,
+                    program_id,
+                );
+            }
+        }
+        Ok(None) => {
+            return Ok(torii_proxy_error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "fee_sponsor_program_scope_unavailable",
+                "the executing root scope could not be verified",
+            ));
+        }
+        Err(_) => return Err(crate::app_auth::canonical_request_capacity_error()),
+    }
+    let program = world.fee_sponsor_programs().get(&program_id);
     let Some(program) = program else {
         return Ok(torii_proxy_error_response(
             StatusCode::NOT_FOUND,
@@ -33241,7 +33321,65 @@ async fn handler_fee_sponsor_program_by_id(
             "the exact on-chain fee sponsor program was not found",
         ));
     };
-    alias_json_response(StatusCode::OK, &(program))
+    alias_json_response(StatusCode::OK, program)
+}
+
+#[cfg(feature = "app_api")]
+fn effective_private_fee_sponsor_response(
+    world: &impl WorldReadOnly,
+    committed_height: usize,
+    dataspace_id: iroha_model_base::topology::DataSpaceId,
+    program_id: FeeSponsorProgramId,
+) -> Result<AxResponse, Error> {
+    use iroha_torii_shared::EffectiveFeeSponsorProgram;
+
+    let Some(next_block_height) = u64::try_from(committed_height)
+        .ok()
+        .and_then(|height| height.checked_add(1))
+        .filter(|height| *height > 1)
+    else {
+        return Ok(torii_proxy_error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "fee_sponsor_program_scope_unavailable",
+            "the next private block height could not be verified",
+        ));
+    };
+    let program_revision = match iroha_core::executor::effective_private_fee_sponsor_revision(
+        world,
+        &program_id,
+        next_block_height,
+    ) {
+        Ok(revision) => revision,
+        Err(error) => {
+            let status = if error.code() == FeeRejectionCode::InvalidProgramConfiguration {
+                StatusCode::SERVICE_UNAVAILABLE
+            } else {
+                StatusCode::UNPROCESSABLE_ENTITY
+            };
+            return Ok(torii_proxy_error_response(
+                status,
+                "fee_sponsor_program_unavailable",
+                "no usable private revision for the next block. Check program activation and the private root's sponsorship policy",
+            ));
+        }
+    };
+    let selection = EffectiveFeeSponsorProgram {
+        dataspace_id,
+        program_id,
+        program_revision,
+        next_block_height,
+    };
+    if selection
+        .validate_for(dataspace_id, &selection.program_id)
+        .is_err()
+    {
+        return Ok(torii_proxy_error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "fee_sponsor_program_unavailable",
+            "the private program observation is invalid",
+        ));
+    }
+    alias_json_response(StatusCode::OK, &selection)
 }
 
 #[cfg(feature = "app_api")]
@@ -33399,6 +33537,30 @@ fn fee_quote_remediation(code: FeeRejectionCode) -> &'static str {
         }
     }
 }
+
+/// Queue errors carry no root scope. Keep their advice valid for private
+/// programs even when a Global deployment permits a route default.
+fn fee_admission_remediation(code: FeeRejectionCode) -> &'static str {
+    match code {
+        FeeRejectionCode::InvalidFeeIntent => {
+            "check the executing root's fee policy and rebuild the unsigned payload with a canonical fee payment intent"
+        }
+        FeeRejectionCode::RevisionNotFound | FeeRejectionCode::RevisionNotActive => {
+            "confirm the effective sponsor revision for the next block and request a fresh quote"
+        }
+        FeeRejectionCode::BeneficiaryNotEligible => {
+            "request explicit enrollment for the authority in the selected program on the executing root"
+        }
+        FeeRejectionCode::ProgramTransactionLimitExceeded => {
+            "the program cannot cover this draft. Request a fresh quote or contact the sponsor"
+        }
+        FeeRejectionCode::AuthorityPayerInsufficient => {
+            "fund the authority fee asset balance or select an eligible sponsor only where sponsorship is active"
+        }
+        _ => fee_quote_remediation(code),
+    }
+}
+
 /// The executing root determines which balances and remediation may be
 /// disclosed. A Global transaction may also route to a data space.
 #[cfg(feature = "app_api")]
@@ -33416,6 +33578,18 @@ fn fee_quote_rejection_response(
     observation_height: u64,
     audience: FeeQuoteAudience,
 ) -> Response {
+    // Keep the public code, retry flag and remediation identical across all
+    // private capacity failures. Distinct failure classes reveal shared state.
+    let code = match (audience, code) {
+        (
+            FeeQuoteAudience::PrivateBeneficiary { .. },
+            FeeRejectionCode::ProgramBlockBudgetExhausted
+            | FeeRejectionCode::ProgramEpochBudgetExhausted
+            | FeeRejectionCode::BeneficiaryEpochBudgetExhausted
+            | FeeRejectionCode::VaultInsufficient,
+        ) => FeeRejectionCode::ProgramTransactionLimitExceeded,
+        _ => code,
+    };
     let (program_id, program_revision) = payload
         .fee_payment
         .sponsor_program()
@@ -33441,7 +33615,8 @@ fn fee_quote_rejection_response(
         (FeeQuoteAudience::PrivateBeneficiary { .. }, FeeRejectionCode::BeneficiaryNotEligible) => {
             "Request explicit enrollment in this private data space's sponsor program. Route defaults do not grant eligibility"
         }
-        _ => fee_quote_remediation(code),
+        (FeeQuoteAudience::Standard, _) => fee_quote_remediation(code),
+        _ => fee_admission_remediation(code),
     };
     let fee = FeeErrorDetails {
         code: code.as_str().to_owned(),
@@ -34589,7 +34764,9 @@ async fn handler_identifier_resolve(
         &request,
         app.state.network_id_ref(),
     )?;
-    let Some(claim) = world.resolve_identifier_claim(&policy.id, &draft.opaque_id) else {
+    let now_ms = identifier_resolution::owner_prf::owner_prf_now_ms()
+        .map_err(|value| identifier_execution_error(&value))?;
+    let Some(claim) = world.resolve_identifier_claim(&policy.id, &draft.opaque_id, now_ms) else {
         return Ok(StatusCode::NOT_FOUND.into_response());
     };
     if policy.id.is_phone_retail()
@@ -34600,11 +34777,6 @@ async fn handler_identifier_resolve(
                 .map(|proof| proof.payload.canonical_phone_nullifier)
     {
         return Ok(StatusCode::CONFLICT.into_response());
-    }
-    let now_ms = identifier_resolution::owner_prf::owner_prf_now_ms()
-        .map_err(|value| identifier_execution_error(&value))?;
-    if !identifier_claim_is_live_at(&claim, now_ms) {
-        return Ok(StatusCode::NOT_FOUND.into_response());
     }
     let receipt = resolver
         .sign_receipt(&policy, &program_policy, &draft, &claim)
@@ -34618,7 +34790,7 @@ async fn handler_identifier_resolve(
         delivery_now_ms,
     )
     .map_err(|value| identifier_execution_error(&value))?;
-    if !identifier_claim_is_live_at(&claim, delivery_now_ms) {
+    if !claim.is_live_at(delivery_now_ms) {
         return Ok(StatusCode::NOT_FOUND.into_response());
     }
     Ok(response)
@@ -34802,14 +34974,27 @@ async fn handler_identifier_receipt_lookup(
         "v1/identifiers/receipts/{receipt_hash}",
     )
     .await?;
-    let receipt_hash = Hash::from_str(receipt_hash_literal.trim()).map_err(|err| {
+    let receipt_hash = Hash::from_str(&receipt_hash_literal).map_err(|err| {
         identifier_conversion_error(format!("invalid identifier receipt hash: {err}"))
     })?;
+    if receipt_hash.to_string() != receipt_hash_literal {
+        return Err(identifier_conversion_error(
+            "identifier receipt hash must be 64 lowercase hexadecimal characters",
+        ));
+    }
     let world = app.state.world_view();
-    let Some(claim) = world.resolve_identifier_claim_by_receipt_hash(&receipt_hash) else {
+    let now_ms = identifier_resolution::owner_prf::owner_prf_now_ms()
+        .map_err(|value| identifier_execution_error(&value))?;
+    let Some(claim) = world.resolve_identifier_claim_by_receipt_hash(&receipt_hash, now_ms) else {
         return Ok(StatusCode::NOT_FOUND.into_response());
     };
-    json_ok(&identifier_claim_lookup_response(&claim))
+    let response = json_ok(&identifier_claim_lookup_response(&claim))?;
+    let delivery_now_ms = identifier_resolution::owner_prf::owner_prf_now_ms()
+        .map_err(|value| identifier_execution_error(&value))?;
+    if !claim.is_live_at(delivery_now_ms) {
+        return Ok(StatusCode::NOT_FOUND.into_response());
+    }
+    Ok(response)
 }
 /// Parse a bond path parameter as the canonical address literal of its asset definition.
 #[cfg(feature = "app_api")]
@@ -38620,8 +38805,12 @@ impl Torii {
         const PIN_GLOBAL_USAGE_MAX_BYTES_V1: usize = 128;
         let key = iroha_model_base::state_path::StatePath::from_str(PIN_GLOBAL_USAGE_STATE_KEY_V1)
             .map_err(|error| format!("invalid pin resource summary state path: {error:?}"))?;
-        let world = state.world_view();
-        let usage = match world.smart_contract_state().get(&key) {
+        // This gauge needs just one key. Avoid acquiring every World reader
+        // on the periodic tick while the status actor is sampling publication.
+        let contracts = state
+            .try_smart_contract_state_view()
+            .map_err(|err| format!("pin resource summary unavailable: {err}"))?;
+        let usage = match contracts.get(&key) {
             None => iroha_data_model::sorafs::pin_registry::PinResourceUsage::default(),
             Some(bytes) => {
                 if bytes.len() > PIN_GLOBAL_USAGE_MAX_BYTES_V1 {
@@ -38917,6 +39106,7 @@ impl Torii {
         mount_catalog_route_rows!(
             builder, fees;
             SPONSOR_PROGRAM_BY_ID => limited_canonical_signature_post(handler_fee_sponsor_program_by_id, EXACT_ALIAS_READ_MAX_BODY_BYTES);
+            SPONSOR_PROGRAM_EFFECTIVE => limited_canonical_signature_post(handler_fee_sponsor_program_effective, EXACT_ALIAS_READ_MAX_BODY_BYTES);
             SPONSOR_ENROLLMENT_BY_ID => limited_canonical_signature_post(handler_fee_sponsor_enrollment_by_id, EXACT_ALIAS_READ_MAX_BODY_BYTES);
         );
     }
@@ -43425,7 +43615,8 @@ ingress,
                     let request_id = request
                         .extensions()
                         .get::<RequestCorrelationId>()
-                        .map_or("missing", |request_id| request_id.0.as_str());
+                        .and_then(|id| id.0.to_str().ok())
+                        .unwrap_or("missing");
                     let route = request
                         .extensions()
                         .get::<MatchedRouteMetadata>();
@@ -43466,6 +43657,7 @@ ingress,
             // A global CORS layer must not manufacture OPTIONS routes which the
             // descriptor explicitly excluded from the mounted projection.
             .layer(axum::middleware::from_fn(enforce_cataloged_cors_preflight))
+            .layer_fn(LazyRouteService::new)
             .layer(cors_layer)
             .layer(axum::middleware::from_fn_with_state(
                 app_state.clone(),
@@ -43495,7 +43687,8 @@ ingress,
                 app_state.clone(),
                 enforce_app_routed_read_http_admission,
             ))
-            .layer(axum::middleware::from_fn(enforce_route_timeout));
+            .layer(axum::middleware::from_fn(enforce_route_timeout))
+            .layer_fn(LazyRouteService::new);
         let router = router
             .fallback(handler_route_not_found_or_sorafs_site)
             .layer(global_layers);
@@ -46021,6 +46214,63 @@ mod runtime_fault_tests {
     }
 }
 
+/// Axum's `from_fn` clones its entire inner service before passing the ready
+/// one to `Next`. At the CORS and route boundaries those clones would each
+/// copy the same policy or boxed route and all remaining middleware. Share
+/// an unpolled template and materialize it only for a real readiness probe.
+struct LazyRouteService<S> {
+    template: Arc<S>,
+    active: Option<Box<S>>,
+}
+
+impl<S> LazyRouteService<S> {
+    fn new(service: S) -> Self {
+        Self {
+            template: Arc::new(service),
+            active: None,
+        }
+    }
+}
+
+impl<S> Clone for LazyRouteService<S> {
+    fn clone(&self) -> Self {
+        // A ready instance can own a permit. It must stay with its caller.
+        Self {
+            template: Arc::clone(&self.template),
+            active: None,
+        }
+    }
+}
+
+impl<S, R> tower::Service<R> for LazyRouteService<S>
+where
+    S: tower::Service<R> + Clone,
+{
+    type Response = S::Response;
+    type Error = S::Error;
+    type Future = futures::future::Either<S::Future, tower::util::Oneshot<Box<S>, R>>;
+
+    fn poll_ready(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        self.active
+            .get_or_insert_with(|| Box::new(self.template.as_ref().clone()))
+            .poll_ready(cx)
+    }
+
+    fn call(&mut self, request: R) -> Self::Future {
+        match self.active.take() {
+            Some(mut ready) => futures::future::Either::Left(ready.call(request)),
+            // Routed reads can clone Next and dispatch each attempt directly.
+            // Drive readiness on that clone without using the original permit.
+            None => futures::future::Either::Right(
+                Box::new(self.template.as_ref().clone()).oneshot(request),
+            ),
+        }
+    }
+}
+
 #[cfg(test)]
 mod global_layer_stack_tests {
     //! The global middleware applied as one `ServiceBuilder` stack must answer every
@@ -46032,6 +46282,96 @@ mod global_layer_stack_tests {
         routing::get,
     };
     use http_body_util::BodyExt as _;
+
+    #[test]
+    fn http_content_type_labels_are_bounded_and_case_insensitive() {
+        for (raw, label) in [
+            (" text/PLAIN; charset=utf-8", "text/plain"),
+            ("application/X-NORITO", "application/x-norito"),
+            ("application/problem+JSON", "application/json"),
+            ("image/svg+xml", "image/*"),
+            ("Audio/opus", "audio/*"),
+            ("VIDEO/mp4", "video/*"),
+            (" ; ignored", "unknown"),
+            ("untrusted/label+json", "other"),
+            ("application/jsonp", "other"),
+        ] {
+            assert_eq!(http_content_type_label(raw), label);
+        }
+    }
+
+    #[test]
+    fn http_representation_labels_preserve_media_types_and_upgrade_precedence() {
+        for (raw, label) in [
+            ("text/plain; charset=utf-8", "text"),
+            ("Text/Plain; VERSION=0.0.4; charset=utf-8", "prometheus"),
+            ("application/problem+JSON; charset=utf-8", "json"),
+            ("application/X-NORITO", "norito"),
+            ("text/event-stream", "sse"),
+            ("image/svg+xml", "binary"),
+            ("untrusted/label+json", "other"),
+        ] {
+            assert_eq!(
+                response_representation_label(StatusCode::OK, Some(raw)),
+                label
+            );
+        }
+        assert_eq!(response_representation_label(StatusCode::OK, None), "none");
+        assert_eq!(
+            response_representation_label(StatusCode::SWITCHING_PROTOCOLS, Some("text/plain")),
+            "websocket"
+        );
+    }
+
+    #[tokio::test]
+    async fn lazy_route_clones_keep_pending_and_ready_instances_private() {
+        use std::task::{Context, Poll, Waker};
+        use tower::Service as _;
+
+        #[derive(Clone)]
+        struct Probe {
+            _owner: Arc<()>,
+            polls: usize,
+        }
+        impl tower::Service<()> for Probe {
+            type Response = usize;
+            type Error = Infallible;
+            type Future = std::future::Ready<Result<usize, Infallible>>;
+
+            fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Infallible>> {
+                self.polls += 1;
+                if self.polls == 1 {
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
+                Poll::Ready(Ok(()))
+            }
+
+            fn call(&mut self, (): ()) -> Self::Future {
+                std::future::ready(Ok(self.polls))
+            }
+        }
+
+        let copies = Arc::new(());
+        let mut first = LazyRouteService::new(Probe {
+            _owner: Arc::clone(&copies),
+            polls: 0,
+        });
+        let mut spare = first.clone();
+        assert_eq!(Arc::strong_count(&copies), 2);
+        let cx = &mut Context::from_waker(Waker::noop());
+        assert!(first.poll_ready(cx).is_pending());
+        assert!(first.poll_ready(cx).is_ready());
+        let mut second = first.clone();
+        assert_eq!(Arc::strong_count(&copies), 3);
+        assert!(second.poll_ready(cx).is_pending());
+        // A direct Next::run on a fresh clone must poll its own readiness.
+        assert_eq!(spare.call(()).await.unwrap(), 2);
+        assert_eq!(first.call(()).await.unwrap(), 2);
+        drop(second);
+        drop(spare);
+        assert_eq!(Arc::strong_count(&copies), 2);
+    }
 
     fn routes() -> Router {
         Router::new()
@@ -46117,10 +46457,12 @@ mod global_layer_stack_tests {
                 .layer(axum::middleware::from_fn(enforce_strict_request_target))
                 .layer(axum::middleware::from_fn(catch_handler_panics))
                 .layer(axum::middleware::from_fn(enforce_cataloged_cors_preflight))
+                .layer_fn(LazyRouteService::new)
                 .layer(cors_layer)
                 .layer(axum::middleware::from_fn(coalesce_accept_headers))
                 .layer(axum::middleware::from_fn(capture_response_format))
-                .layer(axum::middleware::from_fn(enforce_route_timeout)),
+                .layer(axum::middleware::from_fn(enforce_route_timeout))
+                .layer_fn(LazyRouteService::new),
         )
     }
 

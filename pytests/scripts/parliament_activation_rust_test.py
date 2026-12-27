@@ -6,6 +6,11 @@ import subprocess
 
 import pytest
 
+SPONSORSHIP_CHECK = (
+    "catalog::private_sponsorship::check_governed_transition("
+    "&*wtx, &current, &applied.selection, record.change_set.effective_height)"
+)
+
 
 @pytest.fixture(scope="module")
 def gate():
@@ -64,6 +69,9 @@ def test_source_decision_changes_translation(gate, name, before, after):
     ("activate", "!crate::smartcontracts::isi::sccp::risk::preserves_obligations",
      "crate::smartcontracts::isi::sccp::risk::preserves_obligations"),
     ("activate", "catalog::private_settlement_padding::check_transition", "other::check_transition"),
+    ("activate", SPONSORSHIP_CHECK, SPONSORSHIP_CHECK.replace("&applied.selection", "&current")),
+    ("activate", SPONSORSHIP_CHECK, SPONSORSHIP_CHECK.replace("&*wtx", "&*other")),
+    ("activate", SPONSORSHIP_CHECK, SPONSORSHIP_CHECK.replace("record.change_set.effective_height", "height")),
     ("activate", "soracloud_service_permission::check_transition", "other::check_transition"),
     ("activate", "sorafs_reliability::check_transition(&*wtx, &current, &applied.selection, now_ms)",
      "sorafs_reliability::check_transition(&*wtx, &current, &applied.selection, 0)"),
@@ -108,7 +116,7 @@ def test_missing_effect_fails_translation(gate, name, before, after):
 def test_private_sponsorship_must_check_the_successor_and_lapse_on_refusal(gate):
     items = gate.read_items()
     body = items["activate"]
-    start = body.index("if let Err(reason) = super::catalog::private_sponsorship::check_transition(")
+    start = body.index(f"if let Err(reason) = super::{SPONSORSHIP_CHECK}")
     guard = body[start:body.index("}", start) + 1]
     assert "n .privateSponsorship &&" in gate.generate(items)
     for replacement in (
@@ -130,6 +138,38 @@ def test_catalog_dependent_sccp_accounting_must_follow_release_support(gate):
     moved = body.replace(guard, "").replace(common, guard + "\n" + common)
     with pytest.raises(subprocess.CalledProcessError):
         gate.generate({**items, "activate": moved})
+
+
+def test_private_sponsorship_cannot_redirect_the_native_module(gate, monkeypatch):
+    gate.check_module_wiring()
+    path = gate.ROOT / "crates/iroha_core/src/runtime/catalog.rs"
+    declaration = "pub(crate) mod private_sponsorship;"
+    source = path.read_text()
+    assert source.count(declaration) == 1
+    changed = source.replace(declaration, '#[path = "other.rs"]\n' + declaration)
+    read = Path.read_text
+    monkeypatch.setattr(Path, "read_text", lambda p: changed if p == path else read(p))
+    with pytest.raises(ValueError, match="unexpected module owner or path"):
+        gate.check_module_wiring()
+
+
+def test_private_sponsorship_is_a_required_native_lapse_guard(gate):
+    items = gate.read_items()
+    body = items["activate"]
+    start = body.index(f"if let Err(reason) = super::{SPONSORSHIP_CHECK}")
+    guard = body[start:body.index("}", start) + 1]
+    consent = "if let Err(reason) = super::deferred_consent::check_transition("
+    assert body.index("ReleaseSupport::Supported") < body.index(consent) < start
+    assert start < body.index("super::catalog::private_settlement_padding::check_transition(")
+    assert guard.count("return false;") == 1
+    missing = body.replace(guard, "")
+    for changed in (
+        missing,
+        missing.replace(consent, guard + "\n" + consent),
+        body.replace(guard, guard.replace("return false;", "return true;")),
+    ):
+        with pytest.raises(subprocess.CalledProcessError):
+            gate.generate({**items, "activate": changed})
 
 
 def test_replication_index_must_be_published_only_after_acceptance(gate):

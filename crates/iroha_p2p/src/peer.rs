@@ -4927,7 +4927,7 @@ mod run {
             let cloned = message.try_clone_retained().expect("synthetic clone");
             assert_eq!(cloned.authenticated_via(), &authenticated_via);
             drop(cloned);
-            let mapped = message.map_payload(semantic_origin.clone(), |payload| payload);
+            let mapped = message.map_payload(|_, payload| (semantic_origin.clone(), payload));
             assert_eq!(mapped.peer, semantic_origin);
             assert_eq!(mapped.authenticated_via(), &authenticated_via);
             let (origin, split_via, Dummy, payload_bytes, guard) = mapped.into_parts();
@@ -4986,7 +4986,7 @@ mod run {
                 message.try_clone_retained().is_none(),
                 "one exact source credit must never be cloned"
             );
-            let mapped = message.map_payload(semantic_origin, |payload| payload);
+            let mapped = message.map_payload(|_, payload| (semantic_origin, payload));
             let (_origin, split_via, Dummy, _payload_bytes, guard) = mapped.into_parts();
             assert_eq!(split_via, authenticated_via);
             assert_eq!(guard.authenticated_via(), &authenticated_via);
@@ -8408,14 +8408,16 @@ pub mod message {
                 delivery_drain: None,
             })
         }
+        /// Map the semantic endpoint and payload together, leaving the
+        /// authenticated hop, reply route and all delivery leases intact.
         pub(crate) fn map_payload<U: Pload>(
             self,
-            peer: Peer,
-            map: impl FnOnce(T) -> U,
+            map: impl FnOnce(Peer, T) -> (Peer, U),
         ) -> PeerMessage<U> {
+            let (peer, payload) = map(self.peer, self.payload);
             PeerMessage {
                 peer,
-                payload: map(self.payload),
+                payload,
                 payload_bytes: self.payload_bytes,
                 authenticated_via: self.authenticated_via,
                 connection_id: self.connection_id,

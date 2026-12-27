@@ -264,8 +264,8 @@ struct Route {
     instance: [u8; 32],
 }
 
-// Both accounts share one authenticated source scan and handoff order. An
-// optional recovery account has its own balance, signer and pending quota.
+// Both accounts share one authenticated source scan and handoff order. Every
+// private destination has a recovery signer, balance and separate pending quota.
 struct Destination {
     primary: Route,
     recovery: Option<Route>,
@@ -1002,7 +1002,7 @@ fn validate_route_set(routes: &[AmxRelayRoute]) -> Result<()> {
             .validate_fee_authorization()
             .map_err(|reason| eyre!("AMX {reason}"))?;
     }
-    Ok(())
+    AmxRelayRoute::validate_recovery_isolation(routes).map_err(|reason| eyre!("AMX {reason}"))
 }
 
 fn start_route(
