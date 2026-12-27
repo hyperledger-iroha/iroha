@@ -463,6 +463,9 @@ pub(super) async fn run() -> Result<()> {
     init_instruction_registry();
     let mut root = defaults::nexus::fees::genesis_policy();
     root.fee_sink_account_id = ALICE_ID.clone();
+    // Charge 0.001 XOR per instruction and settle gas in the separate asset.
+    root.per_byte_fee = Quantity::zero();
+    root.per_instruction_fee = "0.001".parse()?;
     root.per_gas_unit_fee = Quantity::zero();
     let charges = Charges {
         root,

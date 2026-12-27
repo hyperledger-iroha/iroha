@@ -681,6 +681,13 @@ impl PendingDriver {
         StartupRetirement::Joined
     }
 
+    fn joiner_finished(&self) -> bool {
+        self.joiner
+            .as_ref()
+            .and_then(|joiner| joiner.0.as_ref())
+            .is_some_and(|owner| owner.thread.is_finished())
+    }
+
     fn take_result(&self) -> Option<Phase> {
         let result = {
             let mut phase = self.control.phase.lock();
@@ -722,6 +729,10 @@ impl PendingDriver {
             self.failed = true;
             return StartupPoll::Failed;
         }
+        // Observe completion before reading the result. A joiner can publish a
+        // refusal and exit immediately after an empty read. In that case keep
+        // its handle until the next poll can take the original typed refusal.
+        let finished = self.joiner_finished();
         if let Some(result) = self.take_result() {
             return match result {
                 Phase::Ready(prepared) => {
@@ -746,12 +757,14 @@ impl PendingDriver {
                 _ => unreachable!("only an owned result was taken"),
             };
         }
-        if self.joiner.as_ref().is_some_and(|joiner| {
-            joiner
-                .0
-                .as_ref()
-                .is_some_and(|owner| owner.thread.is_finished())
-        }) {
+        #[cfg(test)]
+        super::tests::after_empty_startup_poll(self);
+        let finished = if cfg!(all(test, sumeragi_core_mutation = "HC1069")) {
+            self.joiner_finished()
+        } else {
+            finished
+        };
+        if finished {
             let DriverJoiner { workers, thread } =
                 self.joiner.take().expect("observed original joiner").take();
             drop(workers);

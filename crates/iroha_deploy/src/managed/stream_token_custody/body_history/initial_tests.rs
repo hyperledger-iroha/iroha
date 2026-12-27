@@ -122,6 +122,10 @@ fn assert_native_fee(
     assert_eq!(receipt.schedule.gas_used, gas);
     assert!(receipt.fee_amount <= *options.max_total_fees.get(&receipt.fee_asset_id).unwrap());
     assert_eq!(
+        receipt.schedule.per_byte_fee,
+        view.nexus().fees.per_byte_fee
+    );
+    assert_eq!(
         receipt.schedule.per_instruction_fee,
         view.nexus().fees.per_instruction_fee
     );
