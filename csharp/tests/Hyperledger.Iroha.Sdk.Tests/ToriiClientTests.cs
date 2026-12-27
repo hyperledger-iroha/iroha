@@ -9225,7 +9225,7 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
         using var handler = new RecordingHandler(_ => new HttpResponseMessage(HttpStatusCode.OK)
         {
             Content = new StringContent(IdentifierResolveEnvelopeJson(
-                IdentifierResolvePayloadJson(),
+                IdentifierResolvePayloadJson(verificationMode: "proof"),
                 """{"kind":"proof","proof_backend":"pipa-r/pasta","proof_b64":"AQID"}""")),
         });
 
@@ -9253,6 +9253,7 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
     [InlineData("phone#retail", null, """{"kind":"proof","proof_backend":"pipa-r/pasta","proof_b64":"@@@"}""", "attestation.proof_b64", "valid base64")]
     [InlineData("phone#retail", null, """{"kind":"proof","proof_backend":"pipa-r/pasta","proof_b64":"AR=="}""", "attestation.proof_b64", "canonical base64")]
     [InlineData("phone#retail", null, """{"kind":"proof","proof_backend":"pipa-r/pasta","proof_b64":"AQID","signature":"ABCD"}""", "proof attestations", "must not include signature")]
+    [InlineData("phone#retail", null, """{"kind":"proof","proof_backend":"pipa-r/pasta","proof_b64":"AQID"}""", "attestation.kind", "verification_mode")]
     public async Task ResolveIdentifierAsyncRejectsMalformedNestedReceiptEnvelope(
         string policyId,
         string? backend,
@@ -9513,7 +9514,7 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
         using var handler = new RecordingHandler(_ => new HttpResponseMessage(HttpStatusCode.OK)
         {
             Content = new StringContent(IdentifierResolveEnvelopeJson(
-                IdentifierResolvePayloadJson(),
+                IdentifierResolvePayloadJson(verificationMode: "proof"),
                 """{"kind":"proof","proof_backend":"pipa-r/pasta","proof_b64":"AQID"}""")),
         });
 
@@ -27907,7 +27908,8 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
         string policyId = "phone#retail",
         string backend = "bfv-programmed-v1",
         string executedAtJson = "1710000000000",
-        string expiresAtJson = "1710003600000")
+        string expiresAtJson = "1710003600000",
+        string verificationMode = "signed")
     {
         return $$"""
             {
@@ -27920,7 +27922,7 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
                 "program_id": "identifier_lookup_retail",
                 "program_digest": "program-digest",
                 "backend": {{JsonSerializer.Serialize(backend)}},
-                "verification_mode": "signed",
+                "verification_mode": {{JsonSerializer.Serialize(verificationMode)}},
                 "input_ciphertext_hash": "input-hash",
                 "output_ciphertext_hash": "output-hash",
                 "parameter_digest": "parameter-digest",

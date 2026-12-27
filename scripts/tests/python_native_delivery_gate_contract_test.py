@@ -53,9 +53,19 @@ def test_privacy_distribution_inventory_matches_the_platform_lock(tmp_path, incl
     if sys.platform != "win32":
         names.remove("colorama")
     if include_sdk:
-        names.update(("iroha_native", "iroha_python"))
+        names.update(("iroha_native", "iroha_python", "iroha_norito", "iroha_torii_client"))
     result = check_distributions(tmp_path, lock, names | {"pip"}, include_sdk=include_sdk)
     assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize("missing", ["iroha-norito", "iroha-torii-client"])
+def test_privacy_distribution_inventory_rejects_missing_sdk_dependencies(tmp_path, missing):
+    lock = tmp_path / "requirements.lock"
+    lock.write_text("wheel==1\n")
+    names = {"pip", "wheel", "iroha-native", "iroha-python", "iroha-norito", "iroha-torii-client"}
+    result = check_distributions(tmp_path, lock, names - {missing}, include_sdk=True)
+    assert result.returncode != 0
+    assert f"missing=['{missing}']" in result.stderr
 
 
 def test_privacy_distribution_inventory_keeps_continued_hashes_out_of_argv(tmp_path, monkeypatch):

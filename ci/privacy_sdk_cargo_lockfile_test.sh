@@ -2213,7 +2213,7 @@ printf '%s\n' \
   '        [[ -n "${sdk_output:-}" && -d "${sdk_output}" ]] || exit 105' \
   '        printf "%s\n" "fake fresh pure SDK wheel" >"${sdk_output}/iroha_python-0.0.0-py3-none-any.whl"' \
   '        ;;' \
-  '      *" -m pip --isolated --disable-pip-version-check --no-input --no-cache-dir install --no-compile --no-deps --no-index --force-reinstall "*)' \
+  '      *" -m pip --isolated --disable-pip-version-check --no-input --no-cache-dir install --no-compile --no-deps --no-index --force-reinstall --no-build-isolation "*)' \
   '        [[ "${isolated_bytecode_disabled}" == "1" ]] || { echo "private wheel pip install must disable bytecode" >&2; exit 119; }' \
   '        sdk_wheel="${!#}"' \
   '        native_index=$(($# - 1))' \
@@ -4166,6 +4166,9 @@ if arguments(8) != [
     "--no-deps",
     "--no-index",
     "--force-reinstall",
+    "--no-build-isolation",
+    str(root / "python/norito_py"),
+    str(root / "python/iroha_torii_client"),
     str(wheel),
     str(sdk_wheel),
 ]:

@@ -533,7 +533,7 @@ if not locked:
     raise SystemExit("error: requirements lock contains no pinned distributions")
 expected = baseline | locked
 if include_sdk:
-    expected.update(("iroha-native", "iroha-python"))
+    expected.update(("iroha-native", "iroha-python", "iroha-norito", "iroha-torii-client"))
 
 site_roots = sorted(
     path.resolve(strict=True)
@@ -1183,6 +1183,8 @@ if [[ "${PREFLIGHT_WHEEL_PATH}" != "${WHEEL_PATH}" ]]; then
   exit 1
 fi
 assert_privacy_sdk_inputs_unchanged
+# Isolated pytest loads all four SDK owners from the private venv. Build
+# both local dependencies offline using the same locked setuptools backend.
 PIP_CONFIG_FILE=/dev/null \
   "${VENV_DIR}/bin/python" -I -B -m pip \
   --isolated \
@@ -1194,6 +1196,9 @@ PIP_CONFIG_FILE=/dev/null \
   --no-deps \
   --no-index \
   --force-reinstall \
+  --no-build-isolation \
+  "${ROOT_DIR}/python/norito_py" \
+  "${ROOT_DIR}/python/iroha_torii_client" \
   "${WHEEL_PATH}" "${SDK_WHEEL_PATH}"
 assert_no_python_startup_injection
 if [[ "${TEST_MODE}" == "0" ]]; then
@@ -1227,7 +1232,6 @@ NATIVE_ABI_MANIFEST="${PRIVATE_CARGO_WRAPPER_DIR}/python-native-abi.json"
 assert_privacy_sdk_inputs_unchanged
 
 export IROHA_PYTHON_TEST_INSTALLED_PACKAGE=1
-export PYTHONPATH="${ROOT_DIR}/python/norito_py/src:${ROOT_DIR}/python"
 NATIVE_TEST_XML="${PRIVATE_CARGO_WRAPPER_DIR}/installed-tests.xml"
 PYTEST_STATUS=0
 "${VENV_DIR}/bin/python" -I -B -m pytest -q \
