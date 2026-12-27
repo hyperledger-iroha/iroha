@@ -5731,11 +5731,12 @@ fn fee_exempt_admission_quote(payload: &TransactionPayload) -> FeeAdmissionQuote
         authority_charge_assets: BTreeMap::new(),
     }
 }
-/// Discover the exact charge limits for an unsigned transaction draft.
+/// Discover the charge limits for an unsigned transaction draft.
 ///
-/// Callers may supply empty or stale limits. Core deterministically reaches a fixed point because
-/// the limits themselves contribute to the canonical byte fee, then returns the exact
-/// [`FeePaymentIntent`] to place in the payload before signing. Exempt payloads canonicalize
+/// Callers may supply empty or stale limits. The limits themselves contribute to the byte fee.
+/// Prefer an exact fixed point. A transfer-equivalent authority quote that cycles between
+/// canonical decimal widths returns a funded upper bound validated on the final payload.
+/// Sign the returned [`FeePaymentIntent`] unchanged. Exempt payloads canonicalize
 /// directly to empty charge limits. Queue admission intentionally uses the strict quote API.
 /// Supply the original parent's SCCP time separately from the fee observation horizon, as
 /// required by [`quote_nexus_fee_admission_payload`].
@@ -5760,6 +5761,8 @@ pub fn quote_nexus_fee_admission_draft(
     FeeAdmissionDraftQuote,
     crate::execution_attempt::ExecutionAttemptError<NexusFeeAdmissionError>,
 > {
+    use iroha_config::parameters::defaults::nexus::fees as transfer_rates;
+
     let fees = root_fees::quote_policy(world)?;
     if fee_exempt_payload(
         world,
@@ -5781,6 +5784,26 @@ pub fn quote_nexus_fee_admission_draft(
         });
     }
     let mut candidate = payload.clone();
+    // Match the committed rates only. A zero base excludes private roots, and
+    // nonzero work pricing excludes a second pipeline-gas component.
+    let transfer_pricing = matches!(candidate.fee_payment, FeePaymentIntent::Authority(_))
+        && fees.base_fee.is_zero()
+        && fees.per_instruction_fee.is_zero()
+        && fees.per_byte_fee == transfer_rates::per_byte_fee()
+        && fees.per_gas_unit_fee == transfer_rates::per_gas_unit_fee();
+    if transfer_pricing
+        && let FeePaymentIntent::Authority(payment) = &mut candidate.fee_payment
+        && payment.charge_limits.is_empty()
+    {
+        // The reference transfer has two fixed points. Starting at one TEU
+        // selects its shortest representation instead of the larger decimal.
+        payment.charge_limits.push(FeeChargeLimit::new(
+            FeeChargeKind::Nexus,
+            fees.fee_asset_id.clone(),
+            transfer_rates::transfer_equivalent_unit_fee(),
+        ));
+    }
+    let mut funded = Vec::new();
     // Canonical numeric and sequence encodings settle after only a few boundary
     // crossings. Keep a hard deterministic guard against malformed schedules.
     for _ in 0..32 {
@@ -5801,8 +5824,26 @@ pub fn quote_nexus_fee_admission_draft(
         )?;
         let recommended_intent =
             fee_intent_with_exact_bounds(&candidate.fee_payment, &quote.charges);
-        if candidate.fee_payment == recommended_intent {
-            let quote = evaluate_nexus_fee_admission_payload(
+        // Removing trailing decimal zeroes can shorten a higher charge's
+        // mantissa. Only after a repeated bound proves a cycle, take a
+        // descending step whose signed cap was itself checked for funding.
+        // Neither an untrusted input limit nor the seed counts as funded.
+        let cycle_cap = match (candidate.fee_payment.charge_limits(), &quote.charges[..]) {
+            ([limit], [charge])
+                if transfer_pricing
+                    && charge.kind == FeeChargeKind::Nexus
+                    && candidate.fee_payment != recommended_intent =>
+            {
+                let covers = fee_exceeds_limit(&limit.max_amount, &charge.max_bound)
+                    && funded.contains(&charge.max_bound)
+                    && funded.contains(&limit.max_amount);
+                funded.push(charge.max_bound.clone());
+                covers.then_some(&limit.max_amount)
+            }
+            _ => None,
+        };
+        if candidate.fee_payment == recommended_intent || cycle_cap.is_some() {
+            let mut quote = evaluate_nexus_fee_admission_payload(
                 world,
                 nexus,
                 fees,
@@ -5817,9 +5858,20 @@ pub fn quote_nexus_fee_admission_draft(
                 route_dataspace_id,
                 true,
             )?;
+            if let Some(cap) = cycle_cap {
+                // Torii's component and intent advertise the same maximum.
+                // Execution still bills the measured work and actual bytes.
+                let [charge] = &mut quote.charges[..] else {
+                    return Err(NexusFeeAdmissionError::ConfigInvalid(
+                        "transfer fee quote lost its unique Nexus component".to_owned(),
+                    )
+                    .into());
+                };
+                charge.max_bound.clone_from(cap);
+            }
             return Ok(FeeAdmissionDraftQuote {
                 quote: quote.into_quote(),
-                recommended_intent,
+                recommended_intent: candidate.fee_payment,
             });
         }
         candidate.fee_payment = recommended_intent;

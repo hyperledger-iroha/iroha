@@ -3881,21 +3881,58 @@ pub mod nexus {
         /// Single-key commitment of the default sponsor vault custody account.
         pub const SPONSOR_VAULT_CUSTODY_ACCOUNT_ID: &str =
             "soraQﾌcｴSYLｳaPﾊRﾑT1JｸJﾊCAFdﾖpヰCdHkﾋh7ovﾔ4HｼvDPqﾋNﾃｶﾅﾈｾﾚｶPiｴｻsGｻVJSYGK";
-        /// Base fee charged per transaction.
+        /// Ledger bytes of a 1,000 XOR Ed25519 transfer (two-byte mantissa), including its
+        /// canonical payload frame, one exact charge limit and the bare witness.
+        /// The transfer-equivalent test measures this with the consensus codec.
+        pub const TRANSFER_EQUIVALENT_BYTES: u64 = 548;
+        const TRANSFER_GAS: u64 =
+            iroha_data_model::block::consensus::RootFeePolicy::NATIVE_TRANSFER_GAS;
+        const XOR_SCALE: u32 = iroha_primitives::numeric::XOR_QUANTITY_SCALE;
+        const TEU_NANOS: u64 = 10_u64.pow(XOR_SCALE - 1);
+
+        // Compile the reference into the existing on-chain linear fee schedule.
+        // Choose the smallest positive work rate that prices both resources in
+        // whole nano-XOR and gives exactly one TEU for the reference transfer.
+        // One complete residue period suffices. Never round per transaction.
+        const fn transfer_rates() -> (u64, u64) {
+            let mut work = 1;
+            while work <= TRANSFER_EQUIVALENT_BYTES && work * TRANSFER_GAS < TEU_NANOS {
+                let remaining = TEU_NANOS - work * TRANSFER_GAS;
+                if remaining.is_multiple_of(TRANSFER_EQUIVALENT_BYTES) {
+                    return (work, remaining / TRANSFER_EQUIVALENT_BYTES);
+                }
+                work += 1;
+            }
+            panic!("reference transfer has no exact positive XOR fee rates")
+        }
+        const TEU_RATES: (u64, u64) = transfer_rates();
+
+        fn nano_xor(nanos: u64) -> Quantity {
+            Quantity::from_canonical_numeric(iroha_primitives::numeric::Numeric::new(
+                nanos, XOR_SCALE,
+            ))
+            .expect("nonnegative nano-XOR quantity")
+        }
+
+        /// Public price of one transfer equivalent unit (TEU), 0.1 XOR.
+        pub fn transfer_equivalent_unit_fee() -> Quantity {
+            nano_xor(TEU_NANOS)
+        }
+        /// No flat charge. Every paid transaction is metered.
         pub fn base_fee() -> Quantity {
             Quantity::zero()
         }
-        /// Additional fee charged per serialized transaction byte.
+        /// Storage contribution per canonical payload and authority witness byte.
         pub fn per_byte_fee() -> Quantity {
+            nano_xor(TEU_RATES.1)
+        }
+        /// Native instructions already contribute their execution gas.
+        pub fn per_instruction_fee() -> Quantity {
             Quantity::zero()
         }
-        /// Additional fee charged per instruction.
-        pub fn per_instruction_fee() -> Quantity {
-            "0.001".parse().expect("canonical fee quantity")
-        }
-        /// Additional fee charged per gas unit.
+        /// Work contribution per unit of metered native or IVM gas.
         pub fn per_gas_unit_fee() -> Quantity {
-            "0.00005".parse().expect("canonical fee quantity")
+            nano_xor(TEU_RATES.0)
         }
         /// Complete default to be encoded into the signed genesis parameter by an author.
         /// Runtime execution never substitutes this for an absent committed policy.

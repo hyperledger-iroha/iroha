@@ -414,6 +414,144 @@ fn original_network_xor_pin_refusal_defers_quote_and_retries_same_parameter() {
 }
 
 #[test]
+fn transfer_pricing_draft_selects_one_teu_and_bounds_a_decimal_width_cycle() {
+    use iroha_config::parameters::defaults::nexus::fees;
+
+    let (mut world, mut nexus, pipeline, mut payload) = multi_component_fee_quote_fixture();
+    // The reference is a transfer from an existing signer. A first-use
+    // controller write is extra work and should be charged separately.
+    let key = iroha_test_samples::sample_account_key(&payload.authority).expect("fixture key");
+    world.record_account_controllers_for_tests([
+        iroha_data_model::account::AccountController::single(key),
+    ]);
+    payload.time_to_live_ms = Some(nonzero!(120_000_u64));
+    nexus.fees.base_fee = fees::base_fee();
+    nexus.fees.per_instruction_fee = fees::per_instruction_fee();
+    nexus.fees.per_byte_fee = fees::per_byte_fee();
+    nexus.fees.per_gas_unit_fee = fees::per_gas_unit_fee();
+    author_component_fee_policy(&world, &nexus.fees);
+    let mut world = world.block();
+    let payer = AssetId::new(nexus.fees.fee_asset_id.clone(), payload.authority.clone());
+    let transfer = |amount: Quantity| -> Executable {
+        vec![InstructionBox::from(Transfer::asset_quantity(
+            payer.clone(),
+            amount,
+            nexus.fees.fee_sink_account_id.clone(),
+        ))]
+        .into()
+    };
+    let witness = iroha_test_samples::sample_account_witness(&payload.authority);
+    let draft = |world: &crate::state::WorldBlock<'_>, payload: &TransactionPayload| {
+        quote_nexus_fee_admission_draft(
+            world,
+            &nexus,
+            &pipeline,
+            &crate::gas::DEFAULT_ZK_GAS,
+            payload,
+            &witness,
+            0,
+            None,
+            1,
+            Some(DataSpaceId::UNIVERSAL),
+        )
+    };
+    let strict = |world: &crate::state::WorldBlock<'_>, payload: &TransactionPayload| {
+        quote_nexus_fee_admission_payload(
+            world,
+            &nexus,
+            &pipeline,
+            &crate::gas::DEFAULT_ZK_GAS,
+            payload,
+            &witness,
+            0,
+            None,
+            1,
+            Some(DataSpaceId::UNIVERSAL),
+        )
+    };
+    let empty = payload.fee_payment.clone();
+    payload.instructions = transfer(1_000_u32.into());
+    let reference = draft(&world, &payload).unwrap();
+    payload.fee_payment = reference.recommended_intent;
+    assert_eq!(
+        u64::try_from(fee_metered_draft_bytes(&payload, &witness).unwrap()).unwrap(),
+        fees::TRANSFER_EQUIVALENT_BYTES
+    );
+    assert_eq!(
+        reference.quote.charges[0].max_bound,
+        fees::transfer_equivalent_unit_fee()
+    );
+    assert_eq!(strict(&world, &payload).unwrap(), reference.quote);
+    let one_teu = payload.fee_payment.clone();
+
+    // Ordinary transfers at every one- through nine-byte signed width
+    // should reach an exact fixed point with or without a nonce.
+    for nonce in [None, Some(nonzero!(1_u32))] {
+        for shift in [0_u32, 7, 15, 23, 31, 39, 47, 55, 63] {
+            let mut ordinary = payload.clone();
+            ordinary.nonce = nonce;
+            ordinary.instructions = transfer((1_u64 << shift).into());
+            ordinary.fee_payment = empty.clone();
+            let priced = draft(&world, &ordinary).unwrap();
+            ordinary.fee_payment = priced.recommended_intent;
+            assert_eq!(strict(&world, &ordinary).unwrap(), priced.quote);
+        }
+    }
+
+    // Do not reseed a caller's already stable, fully funded intent.
+    payload.fee_payment = FeePaymentIntent::authority(
+        vec![FeeChargeLimit::new(
+            FeeChargeKind::Nexus,
+            nexus.fees.fee_asset_id.clone(),
+            "0.100547395".parse().unwrap(),
+        )],
+        None,
+    );
+    assert_eq!(fee_metered_draft_bytes(&payload, &witness).unwrap(), 551);
+    assert_eq!(
+        draft(&world, &payload).unwrap().recommended_intent,
+        payload.fee_payment
+    );
+
+    // Exercise the fee meter with a 19-byte signed mantissa (10^44),
+    // adding 17 bytes to the reference transfer. At 568 bytes the fee
+    // needs only three bytes. At 567 the smaller fee needs four again.
+    payload.instructions = transfer(format!("1{}", "0".repeat(44)).parse().unwrap());
+    payload.fee_payment = one_teu;
+    assert_eq!(fee_metered_draft_bytes(&payload, &witness).unwrap(), 565);
+    payload.fee_payment = empty.clone();
+    let bounded = draft(&world, &payload).unwrap();
+    let cap: Quantity = "0.1036493".parse().unwrap();
+    assert_eq!(bounded.quote.charges[0].max_bound, cap);
+    assert_eq!(
+        bounded.recommended_intent.charge_limits()[0].max_amount,
+        cap
+    );
+    payload.fee_payment = bounded.recommended_intent.clone();
+    assert_eq!(fee_metered_draft_bytes(&payload, &witness).unwrap(), 567);
+    let actual = strict(&world, &payload).unwrap();
+    assert_eq!(actual.charges[0].max_bound.to_string(), "0.103466835");
+    assert_eq!(
+        draft(&world, &payload).unwrap().recommended_intent,
+        bounded.recommended_intent
+    );
+    payload.fee_payment = fee_intent_with_exact_bounds(&empty, &actual.charges);
+    assert_eq!(fee_metered_draft_bytes(&payload, &witness).unwrap(), 568);
+    let refused =
+        crate::execution_attempt::expect_completed_rejection(strict(&world, &payload).unwrap_err());
+    assert_eq!(refused.code(), FeeRejectionCode::SignedLimitExceeded);
+
+    // Enough for the final debit but not the higher signed limit.
+    world
+        .public_lane_stake_reserves
+        .insert(payer, "999999.8965".parse().unwrap());
+    payload.fee_payment = empty;
+    let refused =
+        crate::execution_attempt::expect_completed_rejection(draft(&world, &payload).unwrap_err());
+    assert_eq!(refused.code(), FeeRejectionCode::AuthorityPayerInsufficient);
+}
+
+#[test]
 fn fee_quote_discovers_pipeline_gas_and_matches_strict_signed_payload_quote() {
     let (world, nexus, pipeline, mut payload) = multi_component_fee_quote_fixture();
     let world = world.block();
