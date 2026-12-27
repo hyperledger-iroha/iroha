@@ -15,7 +15,7 @@ use nonzero_ext::nonzero;
 #[test]
 fn dedup_allows_same_proof_with_different_commitments() {
     // Build minimal state and block context
-    let state = State::new(
+    let state = State::new_for_testing(
         World::new(),
         Kura::blank_kura_for_testing(),
         LiveQueryStore::start_test(),

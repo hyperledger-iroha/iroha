@@ -38096,7 +38096,7 @@ mod tx_query_integration_smoke {
             filter: Some(crate::filter::FilterExpr::In(
                 crate::filter::FieldPath("entrypoint_hash".into()),
                 vec![
-                    norito::json::Value::String(entry1),
+                    norito::json::Value::String(entry1.clone()),
                     norito::json::Value::String(entry2),
                 ],
             )),
@@ -38128,7 +38128,7 @@ mod tx_query_integration_smoke {
             query: None,
             filter: Some(crate::filter::FilterExpr::Nin(
                 crate::filter::FieldPath("entrypoint_hash".into()),
-                vec![norito::json::Value::String(entry1.clone())],
+                vec![norito::json::Value::String(entry1)],
             )),
             select: None,
             aggregate: None,

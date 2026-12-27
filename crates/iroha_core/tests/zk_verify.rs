@@ -56,7 +56,7 @@ fn duplicate_proof_in_same_block_is_rejected() {
     let world = test_world::world_with_test_accounts();
     let kura = Kura::blank_kura_for_testing();
     let query_handle = LiveQueryStore::start_test();
-    let state = State::new(world, kura, query_handle);
+    let state = State::new_for_testing(world, kura, query_handle);
 
     let header = iroha_data_model::block::BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
     let mut block = state.block(header);
@@ -115,7 +115,7 @@ fn verifyproof_isi_records_proof() {
     let world = test_world::world_with_test_accounts();
     let kura = Kura::blank_kura_for_testing();
     let query_handle = LiveQueryStore::start_test();
-    let state = State::new(world, kura, query_handle);
+    let state = State::new_for_testing(world, kura, query_handle);
 
     let header = iroha_data_model::block::BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
     let mut block = state.block(header);
@@ -160,7 +160,7 @@ fn verifyproof_rejects_when_exceeding_size_cap() {
     let world = test_world::world_with_test_accounts();
     let kura = Kura::blank_kura_for_testing();
     let query_handle = LiveQueryStore::start_test();
-    let mut state = State::new(world, kura, query_handle);
+    let mut state = State::new_for_testing(world, kura, query_handle);
 
     let mut zk_cfg = state.zk.clone();
     zk_cfg.max_proof_size_bytes = 3;
@@ -205,7 +205,7 @@ fn verifyproof_rejects_when_block_cap_hit() {
     let world = test_world::world_with_test_accounts();
     let kura = Kura::blank_kura_for_testing();
     let query_handle = LiveQueryStore::start_test();
-    let mut state = State::new(world, kura, query_handle);
+    let mut state = State::new_for_testing(world, kura, query_handle);
 
     let mut zk_cfg = state.zk.clone();
     zk_cfg.max_confidential_ops_per_block = 1;
@@ -264,7 +264,7 @@ fn preverify_rejects_missing_vk_reference() {
     let world = test_world::world_with_test_accounts();
     let kura = Kura::blank_kura_for_testing();
     let query_handle = LiveQueryStore::start_test();
-    let state = State::new(world, kura, query_handle);
+    let state = State::new_for_testing(world, kura, query_handle);
 
     let header = iroha_data_model::block::BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
     let mut block = state.block(header);
@@ -303,7 +303,7 @@ fn preverify_rejects_when_no_verifying_key_present() {
     let world = test_world::world_with_test_accounts();
     let kura = Kura::blank_kura_for_testing();
     let query_handle = LiveQueryStore::start_test();
-    let state = State::new(world, kura, query_handle);
+    let state = State::new_for_testing(world, kura, query_handle);
 
     let header = iroha_data_model::block::BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
     let mut block = state.block(header);
@@ -351,7 +351,7 @@ fn verifyproof_requires_verifying_key() {
     let world = test_world::world_with_test_accounts();
     let kura = Kura::blank_kura_for_testing();
     let query_handle = LiveQueryStore::start_test();
-    let state = State::new(world, kura, query_handle);
+    let state = State::new_for_testing(world, kura, query_handle);
 
     let header = iroha_data_model::block::BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
     let mut block = state.block(header);
@@ -385,7 +385,7 @@ fn preverify_rejects_empty_proof_as_malformed() {
     let world = test_world::world_with_test_accounts();
     let kura = Kura::blank_kura_for_testing();
     let query_handle = LiveQueryStore::start_test();
-    let state = State::new(world, kura, query_handle);
+    let state = State::new_for_testing(world, kura, query_handle);
 
     let header = iroha_data_model::block::BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
     let mut block = state.block(header);
@@ -423,7 +423,7 @@ fn preverify_rejects_proof_too_big() {
     let world = test_world::world_with_test_accounts();
     let kura = Kura::blank_kura_for_testing();
     let query_handle = LiveQueryStore::start_test();
-    let state = State::new(world, kura, query_handle);
+    let state = State::new_for_testing(world, kura, query_handle);
 
     let header = iroha_data_model::block::BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
     let mut block = state.block(header);
@@ -463,7 +463,7 @@ fn verifyproof_rejects_via_debug_backend() {
     let world = test_world::world_with_test_accounts();
     let kura = Kura::blank_kura_for_testing();
     let query_handle = LiveQueryStore::start_test();
-    let state = State::new(world, kura, query_handle);
+    let state = State::new_for_testing(world, kura, query_handle);
 
     let header = iroha_data_model::block::BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
     let mut block = state.block(header);

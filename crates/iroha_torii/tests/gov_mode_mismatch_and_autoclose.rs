@@ -7,33 +7,39 @@
 
 #[path = "../../iroha_core/tests/zk_testkit.rs"]
 mod zk_testkit;
-use std::env;
+use std::{env, num::NonZeroU64};
 
 use iroha_config::parameters::actual::VerifyingKeyRef;
 use iroha_core::{
     kura::Kura,
     query::store::LiveQueryStore,
     smartcontracts::Execute as _,
-    state::{State, StateBlock, StateTransaction, World},
+    state::{
+        ElectionState, GovernanceStageApprovals, State, StateBlock, StateTransaction, World,
+        WorldReadOnly,
+    },
 };
 use iroha_data_model::{
+    Registrable,
     block::BlockHeader,
     events::data::{
         DataEvent,
-        governance::{
-            GovernanceEvent, GovernanceProposalApproved, GovernanceProposalRejected,
-            GovernanceReferendumClosed, GovernanceReferendumOpened,
-        },
+        governance::{GovernanceEvent, GovernanceProposalApproved, GovernanceProposalRejected},
     },
+    governance::types::ParliamentBody,
     isi::{
         governance::{CastPlainBallot, CastZkBallot, ProposeDeployContract, VotingMode},
         verifying_keys::RegisterVerifyingKey,
     },
     permission::Permission,
-    prelude::Grant,
+    prelude::{Account, Grant},
+};
+use iroha_executor_data_model::permission::governance::{
+    CanProposeContractDeployment, CanSubmitGovernanceBallot,
 };
 use iroha_primitives::json::Json;
-use nonzero_ext::nonzero;
+use iroha_test_samples::{ALICE_ID, BOB_ID};
+use mv::storage::StorageReadOnly;
 
 const BALLOT_SCOPE_ANY: &str = "any";
 const DEFAULT_ABI_VERSION: &str = "1";
@@ -50,17 +56,35 @@ fn run_or_skip(tag: &str) -> bool {
 fn new_state() -> State {
     let kura = Kura::blank_kura_for_testing();
     let query_handle = LiveQueryStore::start_test();
-    State::new_for_testing(World::default(), kura, query_handle)
+    let accounts = [ALICE_ID.clone(), BOB_ID.clone()].map(|id| Account::new(id).build(&ALICE_ID));
+    let mut state = State::new_for_testing(World::with([], accounts, []), kura, query_handle);
+    let mut cfg = state.gov.clone();
+    cfg.plain_voting_enabled = true;
+    // These tests exercise ballot weights and timing without an escrow asset.
+    cfg.min_bond_amount = 0;
+    state.set_gov(cfg);
+    state
 }
 
 fn block_header(height: u64) -> BlockHeader {
-    BlockHeader::new(nonzero!(height), None, None, None, 0, 0)
+    BlockHeader::new(
+        NonZeroU64::new(height).expect("block height must be positive"),
+        None,
+        None,
+        None,
+        0,
+        0,
+    )
 }
 
 fn contract_address() -> iroha_data_model::smart_contract::ContractAddress {
-    "tairac1qyqqqqqqqqqqqq95fes93ygegsv5enq9mqsz6x4lv4vp9ggff82m7"
-        .parse()
-        .expect("contract address")
+    iroha_data_model::smart_contract::ContractAddress::derive(
+        iroha_config::parameters::defaults::common::chain_discriminant(),
+        &ALICE_ID,
+        0,
+        iroha_data_model::nexus::DataSpaceId::UNIVERSAL,
+    )
+    .expect("contract address")
 }
 
 fn grant_permission(
@@ -79,7 +103,7 @@ fn contract_proposal(mode: VotingMode) -> ProposeDeployContract {
     ProposeDeployContract {
         contract_address: contract_address(),
         code_hash_hex: "aa".repeat(32),
-        abi_hash_hex: "bb".repeat(32),
+        abi_hash_hex: hex::encode(ivm::syscalls::compute_abi_hash(ivm::SyscallPolicy::AbiV1)),
         abi_version: DEFAULT_ABI_VERSION.into(),
         window: None,
         mode: Some(mode),
@@ -88,21 +112,17 @@ fn contract_proposal(mode: VotingMode) -> ProposeDeployContract {
 }
 
 fn can_propose_contract_permission() -> Permission {
-    Permission::new(
-        "CanProposeContractDeployment"
-            .parse()
-            .expect("valid permission"),
-        Json::new(norito::json!({ "contract_address": contract_address().to_string() })),
-    )
+    CanProposeContractDeployment {
+        contract_address: contract_address(),
+    }
+    .into()
 }
 
 fn can_submit_ballot_permission(scope: &str) -> Permission {
-    Permission::new(
-        "CanSubmitGovernanceBallot"
-            .parse()
-            .expect("valid permission"),
-        Json::from(scope),
-    )
+    CanSubmitGovernanceBallot {
+        referendum_id: scope.to_owned(),
+    }
+    .into()
 }
 
 fn can_manage_vk_permission() -> Permission {
@@ -112,10 +132,8 @@ fn can_manage_vk_permission() -> Permission {
     )
 }
 
-fn referendum_id(state: &State) -> String {
-    state
-        .view()
-        .world()
+fn referendum_id(world: &impl WorldReadOnly) -> String {
+    world
         .governance_referenda()
         .iter()
         .next()
@@ -187,9 +205,21 @@ fn zk_public_inputs(owner: &iroha_data_model::account::AccountId) -> String {
     .expect("serialize public inputs")
 }
 
-fn random_authority() -> iroha_data_model::account::AccountId {
-    let kp = iroha_crypto::KeyPair::random();
-    iroha_data_model::account::AccountId::of(kp.public_key().clone())
+fn record_opening_approvals(tx: &mut StateTransaction<'_, '_>) {
+    // Deploy referenda open only after both Parliament stages reach quorum.
+    let rid = referendum_id(&tx.world);
+    let mut approvals = GovernanceStageApprovals::default();
+    for body in [
+        ParliamentBody::RulesCommittee,
+        ParliamentBody::AgendaCouncil,
+    ] {
+        let stage = approvals.ensure_stage(body, 0, 1, 10_000);
+        stage.record(ALICE_ID.clone());
+        assert!(stage.quorum_met());
+    }
+    tx.world
+        .governance_stage_approvals_mut()
+        .insert(rid, approvals);
 }
 
 #[test]
@@ -199,9 +229,9 @@ fn torii_plain_ballot_rejected_on_zk_referendum() {
     }
 
     let mut state = new_state();
-    let alice = random_authority();
+    let alice = ALICE_ID.clone();
     let mut cfg = state.gov.clone();
-    cfg.plain_voting_enabled = true;
+    cfg.conviction_step_blocks = 1;
     state.set_gov(cfg);
 
     let mut block = state.block(block_header(1));
@@ -227,7 +257,7 @@ fn torii_plain_ballot_rejected_on_zk_referendum() {
         tx.apply();
     }
 
-    let rid = referendum_id(&state);
+    let rid = referendum_id(&block.world);
     {
         let mut tx = block.transaction();
         let ballot = plain_ballot(&rid, &alice, 1_000, 10, 0);
@@ -251,10 +281,9 @@ fn torii_zk_ballot_rejected_on_plain_referendum() {
     }
 
     let mut state = new_state();
-    let alice = random_authority();
+    let alice = ALICE_ID.clone();
     let bundle = zk_testkit::tiny_add_bundle();
     let mut cfg = state.gov.clone();
-    cfg.plain_voting_enabled = true;
     let vk_name = bundle.vk_id.name.clone();
     let backend = bundle.backend.to_string();
     cfg.vk_ballot = Some(VerifyingKeyRef {
@@ -303,11 +332,22 @@ fn torii_zk_ballot_rejected_on_plain_referendum() {
         tx.apply();
     }
 
-    let rid = referendum_id(&state);
+    let rid = referendum_id(&block.world);
     let proof_b64 = bundle.proof_b64.clone();
     let public_inputs = zk_public_inputs(&alice);
     {
         let mut tx = block.transaction();
+        // The election lookup precedes the referendum mode check.
+        tx.world.elections_mut().insert(
+            rid.clone(),
+            ElectionState {
+                options: 2,
+                tally: vec![0; 2],
+                vk_ballot: Some(bundle.vk_id.clone()),
+                vk_tally: Some(bundle.vk_id.clone()),
+                ..ElectionState::default()
+            },
+        );
         let ballot = zk_ballot(&rid, &proof_b64, &public_inputs);
         let err = ballot.execute(&alice, &mut tx).unwrap_err();
         assert!(format!("{err}").contains("referendum mode mismatch"));
@@ -329,7 +369,7 @@ fn torii_referendum_auto_open_and_close_by_height() {
     }
 
     let mut state = new_state();
-    let alice = random_authority();
+    let alice = ALICE_ID.clone();
     // Make windows short so we can tick quickly
     let mut cfg = state.gov.clone();
     cfg.min_enactment_delay = 1;
@@ -357,12 +397,13 @@ fn torii_referendum_auto_open_and_close_by_height() {
         contract_proposal(VotingMode::Plain)
             .execute(&alice, &mut tx)
             .expect("propose");
+        record_opening_approvals(&mut tx);
         tx.apply();
-        // Drop block1 to release borrow before next block.
+        block1.commit().expect("commit proposal");
     }
 
     let pid = proposal_id(&state);
-    let rid = referendum_id(&state);
+    let rid = referendum_id(state.view().world());
 
     {
         // H=2: referendum auto-opens
@@ -380,6 +421,7 @@ fn torii_referendum_auto_open_and_close_by_height() {
         let ballot = plain_ballot(&rid, &alice, 1, 100, 0);
         ballot.execute(&alice, &mut tx).expect("cast ballot");
         tx.apply();
+        block2.commit().expect("commit ballots");
     }
 
     {
@@ -410,7 +452,7 @@ fn torii_referendum_auto_close_reject_decision() {
     }
 
     let mut state = new_state();
-    let alice = random_authority();
+    let alice = ALICE_ID.clone();
 
     // Configure a short window
     let mut cfg = state.gov.clone();
@@ -439,11 +481,13 @@ fn torii_referendum_auto_close_reject_decision() {
         contract_proposal(VotingMode::Plain)
             .execute(&alice, &mut tx)
             .expect("propose");
+        record_opening_approvals(&mut tx);
         tx.apply();
+        block1.commit().expect("commit proposal");
     }
 
     let pid = proposal_id(&state);
-    let rid = referendum_id(&state);
+    let rid = referendum_id(state.view().world());
 
     {
         // H=2: open and cast a rejecting ballot
@@ -460,6 +504,7 @@ fn torii_referendum_auto_close_reject_decision() {
         let ballot = plain_ballot(&rid, &alice, 1, 100, 1);
         ballot.execute(&alice, &mut tx).expect("cast reject");
         tx.apply();
+        block2.commit().expect("commit ballots");
     }
 
     {
@@ -490,8 +535,8 @@ fn torii_threshold_equal_approves_two_thirds() {
     }
 
     let mut state = new_state();
-    let alice = random_authority();
-    let bob = random_authority();
+    let alice = ALICE_ID.clone();
+    let bob = BOB_ID.clone();
 
     // Configure 2/3 threshold and a short window
     let mut cfg = state.gov.clone();
@@ -529,11 +574,13 @@ fn torii_threshold_equal_approves_two_thirds() {
         contract_proposal(VotingMode::Plain)
             .execute(&alice, &mut tx)
             .expect("propose");
+        record_opening_approvals(&mut tx);
         tx.apply();
+        block1.commit().expect("commit proposal");
     }
 
     let pid = proposal_id(&state);
-    let rid = referendum_id(&state);
+    let rid = referendum_id(state.view().world());
 
     {
         // H=2: open and cast mixed ballots with approve:reject weights = 2:1 at conviction=2
@@ -547,6 +594,7 @@ fn torii_threshold_equal_approves_two_thirds() {
         let nay = plain_ballot(&rid, &bob, 1, 100, 1);
         nay.execute(&bob, &mut tx).expect("nay");
         tx.apply();
+        block2.commit().expect("commit ballots");
     }
 
     {
@@ -577,8 +625,8 @@ fn torii_threshold_below_rejects_two_thirds() {
     }
 
     let mut state = new_state();
-    let alice = random_authority();
-    let bob = random_authority();
+    let alice = ALICE_ID.clone();
+    let bob = BOB_ID.clone();
 
     // Configure 2/3 threshold and short window
     let mut cfg = state.gov.clone();
@@ -616,11 +664,13 @@ fn torii_threshold_below_rejects_two_thirds() {
         contract_proposal(VotingMode::Plain)
             .execute(&alice, &mut tx)
             .expect("propose");
+        record_opening_approvals(&mut tx);
         tx.apply();
+        block1.commit().expect("commit proposal");
     }
 
     let pid = proposal_id(&state);
-    let rid = referendum_id(&state);
+    let rid = referendum_id(state.view().world());
 
     {
         // H=2: open and cast below-threshold ballots with approve:reject = 1:2 (weights)
@@ -632,6 +682,7 @@ fn torii_threshold_below_rejects_two_thirds() {
         let nay = plain_ballot(&rid, &bob, 4, 100, 1);
         nay.execute(&bob, &mut tx).expect("nay");
         tx.apply();
+        block2.commit().expect("commit ballots");
     }
 
     {
@@ -662,7 +713,7 @@ fn torii_min_turnout_rejects_on_auto_close() {
     }
 
     let mut state = new_state();
-    let alice = random_authority();
+    let alice = ALICE_ID.clone();
 
     // Configure short window and min_turnout > 0 to force rejection when no ballots are cast
     let mut cfg = state.gov.clone();
@@ -685,7 +736,9 @@ fn torii_min_turnout_rejects_on_auto_close() {
         contract_proposal(VotingMode::Plain)
             .execute(&alice, &mut tx)
             .expect("propose");
+        record_opening_approvals(&mut tx);
         tx.apply();
+        block1.commit().expect("commit proposal");
     }
 
     let pid = proposal_id(&state);
@@ -700,6 +753,7 @@ fn torii_min_turnout_rejects_on_auto_close() {
                 .any(|event| matches!(event, GovernanceEvent::ReferendumOpened(_))),
             "expected ReferendumOpened at H=2"
         );
+        block2.commit().expect("commit open referendum");
     }
 
     {

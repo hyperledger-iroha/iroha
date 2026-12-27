@@ -20,7 +20,6 @@ async fn proof_tags_returns_ascii_tags() {
     let kura = Kura::blank_kura_for_testing();
     let query = LiveQueryStore::start_test();
     let state = State::new_for_testing(World::new(), kura, query);
-    let mut state = state;
 
     // Insert tag index directly (prototype path)
     let backend = "halo2/ipa";
@@ -42,6 +41,7 @@ async fn proof_tags_returns_ascii_tags() {
         .proofs_by_tag_mut_for_testing()
         .insert(*b"I10P", vec![id.clone()]);
     stx.apply();
+    block.commit().expect("commit proof tag index");
 
     let state = Arc::new(state);
     let app = Router::new().route(
