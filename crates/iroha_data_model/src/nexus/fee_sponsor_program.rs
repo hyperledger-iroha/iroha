@@ -1656,10 +1656,19 @@ mod tests {
         );
         let mut invalid = revision.clone();
         invalid.rules[0].selectors.clear();
-        assert!(matches!(
+        assert_eq!(
             invalid.validate(),
-            Err(FeeSponsorProgramRevisionError::EmptyRuleSelectors(_))
-        ));
+            Err(FeeSponsorProgramRevisionError::NoAllowRule)
+        );
+        // Keep an explicit allow so validation reaches the empty rule itself.
+        invalid.rules[0].id = "empty_rule".parse().expect("valid rule name");
+        invalid.rules.push(revision.rules[0].clone());
+        assert_eq!(
+            invalid.validate(),
+            Err(FeeSponsorProgramRevisionError::EmptyRuleSelectors(
+                invalid.rules[0].id.clone()
+            ))
+        );
         let mut invalid = revision.clone();
         let duplicate = invalid.rules[0].selectors[0].clone();
         invalid.rules[0].selectors.push(duplicate);
