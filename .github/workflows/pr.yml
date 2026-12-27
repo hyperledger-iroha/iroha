@@ -604,7 +604,8 @@ jobs:
     runs-on: ubuntu-24.04
     # The longest Deploy test retains 64 genuine expiry intervals. Keep it
     # independent of the other node builds and allow its full campaign budget.
-    timeout-minutes: ${{ startsWith(matrix.lane, 'node') && 360 || 240 }}
+    # KAGEMUSHA can reach its final proof suites near the four-hour mark.
+    timeout-minutes: ${{ startsWith(matrix.lane, 'node') && 360 || matrix.lane == 'execution-kagemusha' && 300 || 240 }}
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.rust_changes.outputs.swap_matrix) }}
@@ -657,6 +658,16 @@ jobs:
           name: compile-units-${{ matrix.lane }}
           path: target/ci/iroha-data-model-compile-units.json
           if-no-files-found: error
+      - name: Prepare a private node fixture directory
+        if: startsWith(matrix.lane, 'node')
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The site binding loader verifies every ancestor, including the
+          # temp root. Use a short path for the broker's Unix sockets.
+          docker exec --user 0 --workdir / iroha-core-tests \
+            install -d -m 0700 -o "$(id -u)" -g "$(id -g)" /iroha-tmp
+          docker exec iroha-core-tests test -w /iroha-tmp
       - name: Run locked affected checks
         env:
           IROHA_CLI_DIR: ${{ github.workspace }}/test
@@ -664,6 +675,7 @@ jobs:
           docker exec --env CARGO_BUILD_WARNINGS=deny
           --env CI --env GITHUB_ACTIONS --env GITHUB_WORKSPACE
           --env IROHA_CLI_DIR --env NEXTEST_PROFILE --env RUSTDOCFLAGS
+          --env TMPDIR="${{ startsWith(matrix.lane, 'node') && '/iroha-tmp' || '/tmp' }}"
           iroha-core-tests
           python3 scripts/rust_ci.py run
           --packages "${{ matrix.packages }}"

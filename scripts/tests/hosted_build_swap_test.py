@@ -35,7 +35,10 @@ def test_pr_node_build_reclaims_only_hosted_linux_tools_before_cache_restore(nam
         assert workflow.count("sudo rm") == 1
     else:
         assert "if: startsWith(matrix.lane, 'node')" in reserve
-        assert "timeout-minutes: ${{ startsWith(matrix.lane, 'node') && 360 || 240 }}" in job
+        assert (
+            "timeout-minutes: ${{ startsWith(matrix.lane, 'node') && 360 || "
+            "matrix.lane == 'execution-kagemusha' && 300 || 240 }}"
+        ) in job
         assert workflow.count('--deploy-slice "${{ matrix.deploy_slice }}"') == 1
         assert '--checks clippy,build,test,doc\n          --deploy-slice "${{ matrix.deploy_slice }}"' in job
     assert "runs-on: ubuntu-24.04" in job
@@ -48,6 +51,30 @@ def test_pr_node_build_reclaims_only_hosted_linux_tools_before_cache_restore(nam
     assert strict < commands.index('test "$RUNNER_ENVIRONMENT" = github-hosted') < cleanup
     assert strict < commands.index('test "$RUNNER_OS" = Linux') < cleanup
     assert job.index(reserve) < job.index("Swatinem/rust-cache@") < job.index(action)
+
+
+@pytest.mark.parametrize("name,owner,action", [
+    ("rust_node_tests.yml", "tests", "start-archived-test-container"),
+    ("pr.yml", "rust_affected_swap", "start-core-test-container"),
+])
+def test_node_fixture_root_is_private_and_belongs_to_the_container_user(name, owner, action):
+    """Keep the entire fixture path private without changing the runner's shared /tmp."""
+    workflow = (ROOT / ".github/workflows" / name).read_text(encoding="utf-8")
+    job = re.split(r"(?m)^  [a-z_]+:$", workflow.split(f"\n  {owner}:\n", 1)[1], maxsplit=1)[0]
+    steps = re.split(r"(?m)^      - ", job)[1:]
+    (setup,) = (step for step in steps if "install -d" in step)
+    assert "docker exec --user 0 --workdir / iroha-core-tests" in setup
+    assert 'install -d -m 0700 -o "$(id -u)" -g "$(id -g)" /iroha-tmp' in setup
+    assert "docker exec iroha-core-tests test -w /iroha-tmp" in setup
+    if owner == "tests":
+        assert "if:" not in setup
+        tmpdir = job.index("--env TMPDIR=/iroha-tmp")
+        run = job.index('iroha-core-tests python3 -I -S ci/node_test_archives.py --run "$GROUP"', tmpdir)
+    else:
+        assert "if: startsWith(matrix.lane, 'node')" in setup
+        tmpdir = job.index('--env TMPDIR="${{ startsWith(matrix.lane, \'node\') && \'/iroha-tmp\' || \'/tmp\' }}"')
+        run = job.index("iroha-core-tests\n          python3 scripts/rust_ci.py run", tmpdir)
+    assert job.index(action) < job.index(setup) < tmpdir < run
 
 
 def test_formal_lean_provisions_both_core_builds_before_cache_restore():

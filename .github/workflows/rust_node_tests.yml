@@ -129,12 +129,22 @@ jobs:
         with:
           name: node-native-archive-${{ matrix.group }}
           path: target/ci/node
+      - name: Prepare a private node fixture directory
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The site binding loader verifies every ancestor, including the
+          # temp root. Use a short path for the broker's Unix sockets.
+          docker exec --user 0 --workdir / iroha-core-tests \
+            install -d -m 0700 -o "$(id -u)" -g "$(id -g)" /iroha-tmp
+          docker exec iroha-core-tests test -w /iroha-tmp
       - name: Run whole native harnesses with their Cargo settings
         env:
           GROUP: ${{ matrix.group }}
         run: >-
           docker exec --env CARGO_BUILD_WARNINGS=deny --env CI --env GITHUB_ACTIONS
           --env GITHUB_WORKSPACE --env IROHA_CLI_DIR --env NEXTEST_PROFILE --env RUSTDOCFLAGS
+          --env TMPDIR=/iroha-tmp
           iroha-core-tests python3 -I -S ci/node_test_archives.py --run "$GROUP"
           --input target/ci/node --receipt "target/ci/node/receipt-$GROUP.json"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
