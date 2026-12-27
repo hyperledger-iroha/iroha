@@ -20,8 +20,10 @@ import argparse
 import os
 from pathlib import Path
 import platform
+import re
 import subprocess
 import sys
+import time
 
 if __package__:
     from . import parliament_ballot_worker_fixtures as mining
@@ -37,6 +39,7 @@ else:
 ROOT = Path(__file__).resolve().parents[1]
 WORKER = "canonical_resource_probe"
 GENERATOR = mining.GENERATOR
+REGISTRATION = ledger.REGISTRATION
 BALLOT = "iroha_parliament_ballot"
 PROOF = "iroha_parliament_ballot_proof"
 TARGET = ledger.TARGET
@@ -48,14 +51,46 @@ PYTHON = [sys.executable, "-B"]
 require = ledger.require
 unchanged = mining.unchanged
 
+# A linker, build script or native counter can outlive its driver. Use executable
+# names only, since the command line of an unrelated process may contain secrets.
+BUILD_TOOLS = {
+    "cargo", "cargo-clippy", "cargo-nextest", "cargo-fmt", "rustc", "rustdoc", "rustfmt", "rust-lld", "clippy-driver",
+    "clang", "clang++", "cc", "c++", "gcc", "g++", "cc1", "cc1plus", "ld", "ld64", "ld.lld", "lld",
+    "ar", "ranlib", "libtool", "dsymutil", "make", "gmake", "cmake", "ninja",
+    "lean", "leanc", "leanchecker", "leanexport", "lake", "xcrun", "xcodebuild",
+    "swift", "swiftc", "swift-frontend", "swift-driver", "swift-build", "swift-test",
+    "gradle", "gradlew", "javac", "kotlinc", "kotlinc-jvm",
+    *ledger.BUILD_EXAMPLES, "site_counter_test", "parliament_ballot_qualify", "resource_contract",
+}
+BUILD_VARIANTS = re.compile(
+    r"build[-_]script[-_][\w-]+|(?:clang\+\+|clang|gcc|g\+\+)-\d+(?:\.\d+)*"
+    r"|(?:release|deploy)-(?:accel|portable)-(?:resource_contract|parliament_ballot_qualify)"
+)
+
+
+class BuildBusy(ValueError):
+    """A live build or worker prevents a new measurement from starting."""
+
 
 def idle() -> None:
-    """Refuse to start over another build. Inspect executable names only."""
-    names = {"cargo", "cargo-clippy", "rustc", "clippy-driver", "clang", "clang++", "cc1", "cc1plus",
-             "lean", "leanchecker", "lake", "swift", "swiftc", "swift-frontend", "xcodebuild", "gradle", "kotlinc"}
-    listing = subprocess.check_output(["ps", "-axo", "comm="], text=True)
-    busy = {Path(line.strip()).name for line in listing.splitlines()} & names
-    require(not busy, f"build in progress ({', '.join(sorted(busy))}), wait for an idle host")
+    """Check for known builds and ballot workers just before launch. This snapshot cannot reserve the host."""
+    listing = subprocess.check_output(["/bin/ps", "-axww", "-o", "comm="], text=True)
+    require(listing.strip(), "empty process listing, cannot establish an idle host")
+    # Darwin can report a short parenthesized comm such as "(rustc)" during process churn.
+    names = {Path(line.strip()).name.strip("()") for line in listing.splitlines()}
+    busy = {name for name in names if name in BUILD_TOOLS or BUILD_VARIANTS.fullmatch(name)}
+    if busy:
+        raise BuildBusy(f"build in progress ({', '.join(sorted(busy))}), wait for an idle host")
+
+
+def wait_for_idle() -> None:
+    """Wait between cold launches without consuming an observation or retrying a result."""
+    while True:
+        try:
+            idle()
+            return
+        except BuildBusy:
+            time.sleep(5)
 
 
 def run(log: Path, command: list, *, observer: dict | None = None, expected: int = 0) -> Path:
@@ -63,6 +98,8 @@ def run(log: Path, command: list, *, observer: dict | None = None, expected: int
     idle()
     env = ledger.build_environment(log.parent, os.environ)
     if observer:
+        require(ledger.counter_commands(log.parent, ROOT).get(log.name) == (command, observer, expected),
+                "unexpected native counter command or observer environment")
         env.update(observer)
     argv = list(map(str, command))
     for suffix in (".command.json", ".out", ".err", ".exit"):
@@ -88,7 +125,8 @@ def run(log: Path, command: list, *, observer: dict | None = None, expected: int
 
 def source_manifest(packages: set[Path]) -> bytes:
     """Snapshot every local dependency before compilation, including dirty and new source files."""
-    inputs = {ROOT / name for name in ("Cargo.lock", "Cargo.toml", "rust-toolchain.toml", ".cargo/config.toml")}
+    inputs = {ROOT / name for name in ("Cargo.lock", "Cargo.toml", "rust-toolchain.toml", ".cargo/config.toml",
+                                      *ledger.EXAMPLE_SOURCES)}
     directories = {ROOT / "crates" / name / "examples" for name in (BALLOT, PROOF)}
     for package in packages:
         inputs.add(package / "Cargo.toml")
@@ -111,7 +149,7 @@ def compile_command(mode: str) -> list[str]:
 
 
 def artifacts(output: Path, mode: str, packages: set[Path]) -> tuple[list[dict], dict[str, Path]]:
-    """Read feature selection and both executable paths from this build's Cargo stream."""
+    """Read feature selection and all three executable paths from this build's Cargo stream."""
     return ledger.build_artifacts(output.read_bytes(), output.parent, ROOT, mode, packages)
 
 
@@ -125,7 +163,7 @@ def compiler_identity(root: Path) -> str:
 
 
 def build(root: Path) -> None:
-    """Build and retain both examples in each mode before reusing the private target."""
+    """Copy each mode's probe, generator and registration worker before reusing the private target."""
     compiler = compiler_identity(root)
     trees = {}
     for mode in ledger.MODES:
@@ -133,6 +171,7 @@ def build(root: Path) -> None:
         trees[mode] = ledger.tree_packages(ROOT, tree.read_text())
     packages = set.union(*trees.values())
     before = source_manifest(packages)
+    retained = {}
     for mode in ledger.MODES:
         folder = root / mode
         folder.mkdir()
@@ -152,16 +191,19 @@ def build(root: Path) -> None:
                     f"unexpected executable path {path}")
             data = path.read_bytes()
             require(data, "empty worker artifact")
-            (folder / name).write_bytes(data)
+            with (folder / name).open("xb") as destination:
+                destination.write(data)
             (folder / name).chmod(0o500)
-            hashes[name] = probe.digest(data)
+            hashes[ledger.BUILD_EXAMPLES[name]] = probe.digest(data)
+        retained[mode] = hashes
         probe.save_json(folder / "build-record.json", {
             "mode": mode, "build": command, "profile": "release", "compiler": compiler, "target": TARGET,
-            "qualification": False, "worker_sha256": hashes[WORKER], "generator_sha256": hashes[GENERATOR],
+            "qualification": False, **hashes,
             "features_sha256": probe.digest((folder / "features.json").read_bytes()),
             "source_manifest_sha256": probe.digest(before), "cargo_output_sha256": transcript[log.name],
             "build_inputs_sha256": transcript,
         })
+    ledger.check_example_identities(retained)
 
 
 def counter(root: Path) -> None:
@@ -213,24 +255,25 @@ def counter(root: Path) -> None:
 def retained_inputs(root: Path) -> tuple[dict[Path, str], set[Path]]:
     """Replay raw build evidence offline. Only bound_inputs permits a current launch."""
     originals, dependencies = {}, set()
+    retained = {}
     for mode in ledger.MODES:
         folder = root / mode
         record = folder / "build-record.json"
-        for name in (record.name, WORKER, GENERATOR, "source.sha256", "features.json"):
+        for name in (record.name, *ledger.BUILD_EXAMPLES, "source.sha256", "features.json"):
             path = folder / name
-            require(path.resolve() == path and path.is_file() and path.stat().st_size,
-                    f"{mode}: missing, empty or linked build member: {name}")
+            ledger.evidence_member(path, f"{mode}: missing, empty or linked build member: {name}", nonempty=True)
         raw = record.read_bytes()
         data = probe.strict_json(raw.decode())
         require(isinstance(data, dict) and data.keys() == {
-                    "mode", "build", "profile", "compiler", "target", "qualification", "worker_sha256",
-                    "generator_sha256", "source_manifest_sha256", "features_sha256", "cargo_output_sha256",
+                    "mode", "build", "profile", "compiler", "target", "qualification", *ledger.BUILD_EXAMPLES.values(),
+                    "source_manifest_sha256", "features_sha256", "cargo_output_sha256",
                     "build_inputs_sha256"}
                 and data["mode"] == mode and data["build"] == compile_command(mode) and data["qualification"] is False,
                 f"{mode}: build identity changed")
         originals[record] = probe.digest(raw)
-        originals[folder / WORKER] = data["worker_sha256"]
-        originals[folder / GENERATOR] = data["generator_sha256"]
+        retained[mode] = data
+        for name, field in ledger.BUILD_EXAMPLES.items():
+            originals[folder / name] = data[field]
         hashes, outputs = ledger.build_transcript(root, ROOT, mode)
         require(data["build_inputs_sha256"] == hashes and data["compiler"] == outputs["rustc"].decode()
                 and hashes[f"build-{mode}.out"] == data["cargo_output_sha256"], "changed build transcript")
@@ -247,9 +290,8 @@ def retained_inputs(root: Path) -> tuple[dict[Path, str], set[Path]]:
                 "wrong compiler or profile")
     require(len({originals[root / mode / "source.sha256"] for mode in ledger.MODES}) == 1,
             "worker source inventories differ")
-    require(unchanged(originals), "worker, generator or build output changed")
-    require(len({originals[root / mode / WORKER] for mode in ledger.MODES}) == len(ledger.MODES),
-            "modes use the same worker")
+    require(unchanged(originals), "worker, generator, registration or build output changed")
+    ledger.check_example_identities(retained)
     return originals, dependencies
 
 
@@ -322,7 +364,7 @@ def collect(root: Path, samples: int | None) -> int:
 
 
 def registration(root: Path) -> int:
-    """Reuse one matched standalone build for site counting and uninstrumented timing."""
+    """Count both the standalone and signed registrations on the retained release builds."""
     originals = bound_inputs(root)
     counter_sha = ledger.checked_counter(root, ROOT)
     originals[root / COUNTER] = counter_sha
@@ -332,14 +374,15 @@ def registration(root: Path) -> int:
                                           "--workers", root, "--stage", "build"])
     require(timing.resolve() == timing and timing.is_dir(), "invalid standalone build directory")
     failed = False
-    for mode in ledger.MODES:
-        require(unchanged(originals), "registration worker inputs changed before " + mode)
-        try:
-            run(root / f"registration-{mode}", [*PYTHON, "scripts/parliament_ballot_registration_sites.py",
-                                                 "--workers", root, "--mode", mode])
-        except (OSError, subprocess.CalledProcessError) as error:
-            print(f"registration-{mode}: {error}", file=sys.stderr)
-            failed = True
+    for stage, collector in (("registration", "registration"), ("signed-registration", "signed")):
+        for mode in ledger.MODES:
+            require(unchanged(originals), "registration worker inputs changed before " + mode)
+            try:
+                run(root / f"{stage}-{mode}", [*PYTHON, f"scripts/parliament_ballot_{collector}_sites.py",
+                                               "--workers", root, "--mode", mode])
+            except (OSError, subprocess.CalledProcessError) as error:
+                print(f"{stage}-{mode}: {error}", file=sys.stderr)
+                failed = True
     require(unchanged(originals), "registration worker inputs changed during capture")
     return int(failed)
 
@@ -374,8 +417,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.threads < 1 or (args.stage == "cold") != (args.samples is not None) or (
             args.samples is not None and args.samples < 1):
         parser.error("positive threads required and positive --samples only with --stage cold")
-    root = args.workers.resolve()
     try:
+        root = ledger.evidence_root(args.workers)
         require(platform.system() == "Darwin" and platform.machine() == "arm64", "requires Apple silicon macOS")
         require(not root.is_relative_to(ROOT), "choose a fresh private directory outside the checkout")
         idle()

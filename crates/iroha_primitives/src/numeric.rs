@@ -489,7 +489,11 @@ impl Numeric {
     }
     /// Zero numeric value
     pub fn zero() -> Self {
-        Self::new(BigInt::zero(), 0)
+        // This constant is already canonical, including its scale.
+        Self {
+            mantissa: BigInt::zero(),
+            scale: 0,
+        }
     }
     /// One numeric value
     pub fn one() -> Self {

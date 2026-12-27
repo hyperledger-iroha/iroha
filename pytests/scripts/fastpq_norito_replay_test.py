@@ -67,7 +67,10 @@ def test_isolated_driver(replay, mutation, monkeypatch, tmp_path):
                 wire[6] ^= 1
             if mutation == "size":
                 wire.pop()
-            Path(args[-1]).write_bytes(wire)
+            Path(args[-2]).write_bytes(wire)
+            Path(args[-1]).write_text("1360572 6182")
+        if args[:3] == ["lake", "env", "lean"]:
+            assert args[-2:] == [str(tmp_path / "proof.bin"), str(tmp_path / "usage.txt")]
 
     monkeypatch.setattr(replay.subprocess, "run", invoke)
     monkeypatch.setattr(sys, "argv", ["fastpq_norito_replay.py", "--work", str(tmp_path)])

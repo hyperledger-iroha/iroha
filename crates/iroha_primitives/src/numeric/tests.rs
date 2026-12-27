@@ -2,6 +2,17 @@
 use super::*;
 use core::cmp::Ordering;
 use num_bigint::BigInt as ReferenceInt;
+
+#[test]
+fn numeric_zero_matches_normalized_zero_and_empty_quantities() {
+    let zero = Numeric::zero();
+    assert_eq!(zero.scale(), 0);
+    assert_eq!(zero, Numeric::new(BigInt::zero(), 0));
+    assert_eq!(zero, Numeric::new(0, u32::MAX));
+    assert_eq!(&zero, Quantity::default().as_numeric());
+    assert_eq!(&zero, Quantity::zero().as_numeric());
+}
+
 #[test]
 fn aligned_quantity_sum_limbs_covers_the_complete_decimal_scale() {
     let aligned = aligned_quantity_sum_limbs(&Quantity::one(), MAX_DECIMAL_SCALE)

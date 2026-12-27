@@ -170,6 +170,12 @@ def progress(row: dict, samples: int) -> str:
 
 def campaign(args: argparse.Namespace) -> dict:
     """Retain every invocation and include the first launch in the decision."""
+    # The build driver also imports this module for the cold case definitions.
+    if __package__:
+        from .prepare_parliament_ballot_workers import wait_for_idle
+    else:
+        from prepare_parliament_ballot_workers import wait_for_idle
+
     record = args.build_record.read_bytes()
     build = probe.strict_json(record.decode())
     binary = args.worker.read_bytes()
@@ -205,6 +211,9 @@ def campaign(args: argparse.Namespace) -> dict:
     rows = []
     for sample in range(1, args.samples + 1):
         for name, (manifest, _, hashes, original) in fixtures.items():
+            # A build can begin between rounds or even between adjacent fixtures.
+            # Check again before validating inputs and entering the supervisor.
+            wait_for_idle()
             location = root / name / f"sample-{sample:04d}"
             row = {"launch": len(rows) + 1, "fixture": name, "sample": sample,
                    "evidence": str(location.relative_to(root)), "pass": False}

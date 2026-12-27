@@ -283,7 +283,8 @@ running release does not implement yet is rejected; there is no interim path.
   Its closed publication set excludes the LtHash commitment. The first parent is the
   empty tree of the selected schema. Production founding still requires the signed
   genesis to bind this selection and the policies used in its first execution.
-- The universal root can adopt `iroha.keyed-state.radix-blake3.v1` through two
+- The universal root and independently founded child roots can adopt
+  `iroha.keyed-state.radix-blake3.v1` through two
   governed change sets. The first selects the kernel whose descriptor names the
   complete set of existing State storage owners. The second installs those owners
   from the original execution journals and selects the keyed commitment. Each step
@@ -295,6 +296,19 @@ running release does not implement yet is rejected; there is no interim path.
   startup floor passes its last use (§7.4). The adoption starts from the baseline
   kernel, or from exactly the selection Taira's certified Time and Ironwood activation
   left on its repair kernel (section 13).
+- On a running keyed root, draft `iroha.runtime.axt.source_receipts.v1` through
+  the same upgrade API. The change publishes the missing implementations for the
+  new services profile. It preserves the kernel, commitment, installed storage,
+  wire interfaces and other selected services. Replacing implementations requires
+  the disable notice. Native AMX capture (`iroha.runtime.native_amx_capture.v1`)
+  and source receipts have independent approvals. Both orders reach the same
+  combined selection. A baseline universal root that also selects
+  `iroha.runtime.lifecycle.v1` reaches the selection of the signed AXT recipe.
+  The activated change sets remain its authority and history.
+  Each change needs the root's own approval and every validator's support (§6).
+  Open decisions and Yes custody must drain before a change that would strand
+  their completion. Receipt writes start with successful Network inputs in
+  the actual activation block. No earlier block gains a receipt.
 - The commitment covers the storage installed in the selection: every canonical field is a storage
   definition, cells stay explicit at their initial value, and storage not installed leaves every
   root unchanged.

@@ -746,6 +746,10 @@ discharged in Rust:
   borrow remain live through installation. Reuse requires the same slice
   including its length, instruction registry, chain and unmetered compact
   profile after scheduling. Otherwise installation compares the wire itself.
+  A complete comparison also fixes every bare external entry. The ordered
+  AXT digest can replace each compact element prefix with its V1 wire length
+  and version byte. The count, remaining wire budget and end of the entry
+  sequence must agree. A miss leaves the typed digest writer in charge.
   Only the compared bare payload enters the new frame. All output checks,
   framing, checksum and identity measurement remain at installation.
 * `structure_canonical`, `rows_canonical`, `leaves_canonical`: those checks read only

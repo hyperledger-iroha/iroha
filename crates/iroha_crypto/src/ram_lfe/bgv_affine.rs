@@ -1,11 +1,14 @@
-//! Exact encrypted evaluation of an affine normal form under one padded schedule.
+//! Exact encrypted evaluation of a padded affine normal form.
 //!
-//! Owner-side preparation separates each output form into its encrypted input
-//! columns and its known initial-memory/constant columns. Each request routes
-//! the former through one fixed 64-by-64 map and adds the latter as one packed
-//! plaintext. Only the public layout selects work. All output rows and all
-//! memory lanes are processed even when their private coefficients are zero.
+//! The public plan selects packed routing or a proof schedule with 64 public
+//! input broadcasts. Both use the same normalized 64-by-64 map and one packed
+//! plaintext for all constant and initial-memory contributions. Every input
+//! column, output row and memory lane participates even for zero coefficients.
+//! The schedule is fixed before preparation and cannot change during execution.
 //!
+//! The single-key opener accepts only the result of the policy-bound evaluator.
+//! It checks the generated key relation, bounded decryption phase and full
+//! plaintext locally before committing the 64 padded slots for derivation.
 //! Local policy binding checks the exact public key and evaluation key bytes.
 //! It cannot prove key or input well-formedness, prove normalization, sanitize noise,
 //! establish circuit privacy or complete bounded/refresh evaluation. In
@@ -20,21 +23,25 @@ use super::{
     RamLfeEncryptionKeyCommitmentV1, RamLfeError, RamLfeEvaluationKeyCommitmentV1,
     RamLfeExecutionContextIdV1, RamLfeFunctionIdV1, RamLfeFunctionIdentityV1,
     RamLfeInitialMemoryV1, RamLfeInitializedMemoryCommitmentV1, RamLfeInputCiphertextCommitmentV1,
-    RamLfeNormalFormV1, RamLfeOutputCiphertextCommitmentV1, RamLfePolicyCommitmentV1,
-    RamLfePolicyV1, RamLfeProfileIdV1, RamLfeProgramKeyV1, RamLfeReferenceInputV1,
-    bgv_input::pack_reference_input, clearing::ClearingArray, ram_lfe_reference_normalize_v1,
+    RamLfeNormalFormV1, RamLfeOpeningKeyCommitmentV1, RamLfeOrderedOutputV1,
+    RamLfeOutputBlindingV1, RamLfeOutputCiphertextCommitmentV1, RamLfeOutputCommitmentV1,
+    RamLfePolicyCommitmentV1, RamLfePolicyV1, RamLfeProfileIdV1, RamLfeProgramKeyV1,
+    RamLfeReferenceInputV1, bgv_input::pack_reference_input, clearing::ClearingArray,
+    ram_lfe_reference_normalize_v1,
 };
 use iroha_fhe::bgv::{
-    BgvCandidate, BgvError, BgvProfile, Ciphertext, CiphertextShape, EvaluationKeys,
-    PlaintextPrecision, PublicKey, SlotEncoding, SlotLinearBudget, SlotLinearError,
-    SlotLinearLayout, SlotLinearMap, SlotLinearPlan, SlotLinearSegment, SwitchingKeyKind,
-    cost::CostModel,
+    BgvCandidate, BgvError, BgvProfile, CenteredPhase, Ciphertext, CiphertextShape,
+    DecryptionKeyWitness, EvaluationKeys, KeySet, Plaintext, PlaintextPrecision, PublicKey,
+    SecretKey, SlotEncoding, SlotLinearBudget, SlotLinearError, SlotLinearLayout, SlotLinearMap,
+    SlotLinearPlan, SlotLinearSegment, SwitchingKeyKind, cost::CostModel,
 };
-use std::fmt;
+use sha3::{Digest as _, Sha3_384};
+use std::{borrow::Cow, fmt};
 use thiserror::Error;
 
 const SLOTS: usize = 128;
 const TRACE_STEPS: usize = 7;
+type BroadcastGenerators = [u32; TRACE_STEPS];
 const INPUT_COEFFICIENTS: usize = RAM_LFE_V1_MAX_OUTPUTS * RAM_LFE_V1_INPUT_SLOTS;
 // Each output has one constant coefficient followed by the initial lane coefficients.
 const MEMORY_COLUMNS: usize = 1 + RAM_LFE_V1_STATE_LANES;
@@ -59,12 +66,22 @@ pub enum RamLfeBgvAffineErrorV1 {
     /// The input must have the exact planned shape of a fresh encryption switched to the source level.
     #[error("BGV affine input does not have the required encryption shape")]
     InputShape,
+    /// The operation or prepared coefficients require another public schedule.
+    #[error("BGV affine schedule mismatch")]
+    ScheduleMismatch,
     /// A shared routing allocation, geometry or arithmetic check failed.
     #[error(transparent)]
     Routing(#[from] SlotLinearError),
     /// An underlying profile, key, arithmetic or noise admission check failed.
     #[error(transparent)]
     Bgv(#[from] BgvError),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AffineSchedule {
+    Packed(Box<SlotLinearPlan<1, 1>>),
+    /// Exact output shape of one public input broadcast.
+    Proof(CiphertextShape),
 }
 
 /// Public noise and operation shape of the complete padded affine evaluation.
@@ -78,8 +95,8 @@ pub struct RamLfeBgvAffinePlanV1 {
     identity: [u8; 32],
     input: CiphertextShape,
     output: CiphertextShape,
-    galois: [u32; TRACE_STEPS],
-    routing: SlotLinearPlan<1, 1>,
+    galois: BroadcastGenerators,
+    schedule: AffineSchedule,
 }
 
 impl RamLfeBgvAffinePlanV1 {
@@ -96,9 +113,8 @@ impl RamLfeBgvAffinePlanV1 {
         Ok(())
     }
 
-    /// Accept a fresh input on the affine review profile and select the lowest level that holds the complete
-    /// padded evaluation. Selection sees only the public profile. Each request
-    /// performs the admitted modulus switches before routing.
+    /// Plan packed routing at the lowest admissible level for a fresh input.
+    /// Each request switches to this public level once before routing.
     ///
     /// # Errors
     /// Returns the profile, layout or noise refusals of [`Self::at_level`].
@@ -132,7 +148,7 @@ impl RamLfeBgvAffinePlanV1 {
         Self::plan_arithmetic_at_level(profile, precision, profile.top_level())
     }
 
-    /// Plan evaluation at a public source level, including the complete transfer
+    /// Plan packed routing at a public source level, including the complete transfer
     /// from fresh encryption through modulus switching, routing and the memory sum.
     /// All tapes at this level share the same layout, bounds and key set.
     ///
@@ -154,6 +170,15 @@ impl RamLfeBgvAffinePlanV1 {
         precision: PlaintextPrecision,
         source_level: usize,
     ) -> Result<Self, RamLfeBgvAffineErrorV1> {
+        let (encoding, galois) = Self::encoding(profile, precision)?;
+        let input = profile.plan_switch_to_level(&profile.plan_fresh(precision)?, source_level)?;
+        Self::plan_packed(profile, input, encoding, galois)
+    }
+
+    fn encoding(
+        profile: &BgvProfile,
+        precision: PlaintextPrecision,
+    ) -> Result<(SlotEncoding, BroadcastGenerators), RamLfeBgvAffineErrorV1> {
         if precision.modulus() != u64::from(RAM_LFE_V1_PLAINTEXT_MODULUS) {
             return Err(RamLfeBgvAffineErrorV1::UnsupportedProfile);
         }
@@ -165,7 +190,16 @@ impl RamLfeBgvAffinePlanV1 {
             .broadcast_elements()
             .try_into()
             .map_err(|_| RamLfeBgvAffineErrorV1::UnsupportedProfile)?;
-        let input = profile.plan_switch_to_level(&profile.plan_fresh(precision)?, source_level)?;
+        Ok((encoding, galois))
+    }
+
+    fn plan_packed(
+        profile: &BgvProfile,
+        input: CiphertextShape,
+        encoding: SlotEncoding,
+        galois: BroadcastGenerators,
+    ) -> Result<Self, RamLfeBgvAffineErrorV1> {
+        let source_level = input.level();
         let residue_bytes =
             usize::try_from(CostModel::new(profile).ciphertext_residue_bytes(source_level, 2)?)
                 .map_err(|_| SlotLinearError::GeometryOverflow)?;
@@ -200,8 +234,119 @@ impl RamLfeBgvAffinePlanV1 {
             input,
             output,
             galois,
-            routing,
+            schedule: AffineSchedule::Packed(Box::new(routing)),
         })
+    }
+
+    /// Plan the proof's 64 public broadcasts on the exact affine review profile.
+    ///
+    /// Accepts a fresh top-level ciphertext. The first level that admits all
+    /// broadcasts, column products, accumulation and offset addition is fixed
+    /// by the public profile. This plan grants no proof or admission authority.
+    ///
+    /// # Errors
+    /// Rejects any other parameter set or a schedule that exceeds capacity.
+    pub fn for_proof(profile: &BgvProfile) -> Result<Self, RamLfeBgvAffineErrorV1> {
+        Self::require_review_parameters(profile)?;
+        Self::plan_proof(profile)
+    }
+
+    fn plan_proof(profile: &BgvProfile) -> Result<Self, RamLfeBgvAffineErrorV1> {
+        let precision = profile.master_plaintext();
+        let (encoding, galois) = Self::encoding(profile, precision)?;
+        let input = profile.plan_fresh(precision)?;
+        let at_level = |level| -> Result<_, BgvError> {
+            let lowered = profile.plan_switch_to_level(&input, level)?;
+            let mut broadcast = profile.plan_mul_plain(&lowered, encoding.mask_bound())?;
+            for _ in &galois {
+                let image = profile.plan_galois(&broadcast)?;
+                broadcast = profile.plan_add(&broadcast, &image)?;
+            }
+            let product = profile.plan_mul_plain(&broadcast, encoding.vector_bound())?;
+            let mut sum = profile.plan_trivial(precision, level)?;
+            for _ in 0..RAM_LFE_V1_INPUT_SLOTS {
+                sum = profile.plan_add(&sum, &product)?;
+            }
+            Ok((
+                broadcast,
+                profile.plan_add_plain(&sum, encoding.vector_bound())?,
+            ))
+        };
+        let mut level = 0;
+        let (broadcast, output) = loop {
+            match at_level(level) {
+                Err(BgvError::NoiseBudgetExceeded { .. }) if level < profile.top_level() => {
+                    level += 1;
+                }
+                result => break result?,
+            }
+        };
+        Ok(Self {
+            identity: *profile.identity(),
+            input,
+            output,
+            galois,
+            schedule: AffineSchedule::Proof(broadcast),
+        })
+    }
+
+    /// Reproduce all 64 public broadcasts in input-slot order.
+    ///
+    /// The caller binds the input and evaluation key frames to the receipt and
+    /// policy. The iterator shares the encoding and lowered ciphertext across
+    /// broadcasts. Each result repeats one scalar across all 128 slots without
+    /// reading private program coefficients.
+    ///
+    /// # Errors
+    /// Rejects packed routing, foreign profiles, mismatched input shapes,
+    /// missing keys or failed setup. Each item reports any BGV error for its slot.
+    pub fn proof_broadcasts(
+        &self,
+        profile: &BgvProfile,
+        input: &Ciphertext,
+        keys: &EvaluationKeys,
+    ) -> Result<
+        impl ExactSizeIterator<Item = Result<Ciphertext, RamLfeBgvAffineErrorV1>>,
+        RamLfeBgvAffineErrorV1,
+    > {
+        let AffineSchedule::Proof(shape) = &self.schedule else {
+            return Err(RamLfeBgvAffineErrorV1::ScheduleMismatch);
+        };
+        self.check_inputs(profile, input, keys)?;
+        let encoding = SlotEncoding::new(profile, self.input.plaintext_precision())?;
+        let lowered = self.lowered_input(profile, input)?;
+        Ok((0..RAM_LFE_V1_INPUT_SLOTS).map(move |slot| {
+            Self::broadcast_at_level(profile, &encoding, &lowered, keys, slot, shape)
+        }))
+    }
+
+    fn lowered_input<'a>(
+        &self,
+        profile: &BgvProfile,
+        input: &'a Ciphertext,
+    ) -> Result<Cow<'a, Ciphertext>, BgvError> {
+        if input.level() == self.output.level() {
+            Ok(Cow::Borrowed(input))
+        } else {
+            profile
+                .switch_to_level(input, self.output.level())
+                .map(Cow::Owned)
+        }
+    }
+
+    fn broadcast_at_level(
+        profile: &BgvProfile,
+        encoding: &SlotEncoding,
+        lowered: &Ciphertext,
+        keys: &EvaluationKeys,
+        slot: usize,
+        shape: &CiphertextShape,
+    ) -> Result<Ciphertext, RamLfeBgvAffineErrorV1> {
+        let broadcast = encoding.select_and_broadcast(profile, lowered, slot, keys)?;
+        if broadcast.shape() != *shape {
+            return Err(BgvError::Kernel.into());
+        }
+        Ok(broadcast)
     }
 
     /// Exact public shape of the output of every admitted evaluation.
@@ -210,7 +355,7 @@ impl RamLfeBgvAffinePlanV1 {
         &self.output
     }
 
-    /// Fixed Galois keys used by the shared packed routing schedule.
+    /// Fixed Galois keys used by the selected public schedule.
     #[must_use]
     pub const fn galois_elements(&self) -> &[u32; TRACE_STEPS] {
         &self.galois
@@ -219,7 +364,10 @@ impl RamLfeBgvAffinePlanV1 {
     /// Galois applications per request, including all padded matrix work.
     #[must_use]
     pub const fn galois_applications(&self) -> usize {
-        self.routing.galois_applications()
+        match &self.schedule {
+            AffineSchedule::Packed(routing) => routing.galois_applications(),
+            AffineSchedule::Proof(_) => RAM_LFE_V1_INPUT_SLOTS * TRACE_STEPS,
+        }
     }
 
     fn check_inputs(
@@ -248,15 +396,21 @@ impl RamLfeBgvAffinePlanV1 {
     }
 }
 
+enum AffineInputMap {
+    Packed(SlotLinearMap<1, 1>),
+    /// Column-major coefficients, including every padded row and column.
+    Proof(ClearingArray<u16, INPUT_COEFFICIENTS>),
+}
+
 /// Private padded coefficients prepared from the canonical affine normalizer.
 ///
-/// The routing map retains every input coefficient in the 64-by-64 public
-/// support. A second clearing allocation retains each output's constant and
-/// 32 memory coefficients. Neither owner has a wire encoding.
+/// The selected map owns the complete 64-by-64 input coefficients. A second
+/// clearing allocation retains each output's constant and 32 memory
+/// coefficients. Neither owner has a wire encoding.
 pub struct RamLfeBgvAffineProgramV1 {
     identity: [u8; 32],
     memory_coefficients: ClearingArray<u16, MEMORY_COEFFICIENTS>,
-    routing: SlotLinearMap<1, 1>,
+    inputs: AffineInputMap,
 }
 
 impl fmt::Debug for RamLfeBgvAffineProgramV1 {
@@ -280,29 +434,54 @@ impl RamLfeBgvAffineProgramV1 {
             return Err(RamLfeBgvAffineErrorV1::ClassNotAffine);
         }
         let mut memory_coefficients = ClearingArray::zeroed();
-        let routing = SlotLinearMap::prepare_rows(&plan.routing, |row, input| {
+        for (row, coefficients) in memory_coefficients
+            .chunks_exact_mut(MEMORY_COLUMNS)
+            .enumerate()
+        {
             if let Some(form) = normal.output_form(row) {
-                for (to, &from) in input[..RAM_LFE_V1_INPUT_SLOTS]
-                    .iter_mut()
-                    .zip(&form[RAM_LFE_V1_NORMAL_INPUT_COLUMN..RAM_LFE_V1_NORMAL_LANE_COLUMN])
-                {
-                    *to = u32::from(from);
-                }
-                let start = row * MEMORY_COLUMNS;
-                memory_coefficients[start] = form[0];
-                memory_coefficients[start + 1..start + MEMORY_COLUMNS]
-                    .copy_from_slice(&form[RAM_LFE_V1_NORMAL_LANE_COLUMN..]);
+                coefficients[0] = form[0];
+                coefficients[1..].copy_from_slice(&form[RAM_LFE_V1_NORMAL_LANE_COLUMN..]);
             }
-            Ok(())
-        })?;
+        }
+        let input_row = |row| {
+            normal
+                .output_form(row)
+                .map(|form| &form[RAM_LFE_V1_NORMAL_INPUT_COLUMN..RAM_LFE_V1_NORMAL_LANE_COLUMN])
+        };
+        let inputs = match &plan.schedule {
+            AffineSchedule::Packed(routing) => {
+                AffineInputMap::Packed(SlotLinearMap::prepare_rows(routing, |row, input| {
+                    if let Some(values) = input_row(row) {
+                        for (to, &from) in input[..RAM_LFE_V1_INPUT_SLOTS].iter_mut().zip(values) {
+                            *to = u32::from(from);
+                        }
+                    }
+                    Ok(())
+                })?)
+            }
+            AffineSchedule::Proof(_) => {
+                let mut columns = ClearingArray::<u16, INPUT_COEFFICIENTS>::try_zeroed()
+                    .map_err(|_| SlotLinearError::Allocation)?;
+                for row in 0..RAM_LFE_V1_MAX_OUTPUTS {
+                    if let Some(values) = input_row(row) {
+                        for (column, &from) in
+                            columns.chunks_exact_mut(RAM_LFE_V1_MAX_OUTPUTS).zip(values)
+                        {
+                            column[row] = from;
+                        }
+                    }
+                }
+                AffineInputMap::Proof(columns)
+            }
+        };
         Ok(Self {
             identity: plan.identity,
-            routing,
+            inputs,
             memory_coefficients,
         })
     }
 
-    /// Evaluate the complete packed affine map through shared BGV routing.
+    /// Evaluate the complete affine map with its prepared public schedule.
     ///
     /// The result contains all 64 padded outputs, followed by 64 zero slots.
     /// The evaluator knows the initialized lanes, but never obtains an input
@@ -338,18 +517,41 @@ impl RamLfeBgvAffineProgramV1 {
         keys: &EvaluationKeys,
     ) -> Result<Ciphertext, RamLfeBgvAffineErrorV1> {
         let encoding = SlotEncoding::new(profile, plan.input.plaintext_precision())?;
-        let lowered;
-        let input = if input.level() == plan.output.level() {
-            input
-        } else {
-            lowered = profile.switch_to_level(input, plan.output.level())?;
-            &lowered
+        let lowered = plan.lowered_input(profile, input)?;
+        let routed = match (&self.inputs, &plan.schedule) {
+            (AffineInputMap::Packed(map), AffineSchedule::Packed(routing)) => {
+                let [routed]: [Ciphertext; 1] = map
+                    .evaluate(
+                        profile,
+                        routing,
+                        std::array::from_ref(lowered.as_ref()),
+                        keys,
+                    )?
+                    .try_into()
+                    .map_err(|_| BgvError::Kernel)?;
+                routed
+            }
+            (AffineInputMap::Proof(columns), AffineSchedule::Proof(shape)) => {
+                let zero = Plaintext::constant(profile, plan.input.plaintext_precision(), 0)?;
+                let mut sum = Ciphertext::trivial(profile, &zero, plan.output.level())?;
+                let mut slots = ClearingArray::<u64, SLOTS>::zeroed();
+                for (slot, column) in columns.chunks_exact(RAM_LFE_V1_MAX_OUTPUTS).enumerate() {
+                    let broadcast = RamLfeBgvAffinePlanV1::broadcast_at_level(
+                        profile, &encoding, &lowered, keys, slot, shape,
+                    )?;
+                    // Upper slots stay zero for every column, including the
+                    // all-zero columns that still take the full public path.
+                    for (to, &from) in slots.iter_mut().zip(column) {
+                        *to = u64::from(from);
+                    }
+                    let vector = encoding.encode(profile, &*slots)?;
+                    let term = profile.mul_plain(&broadcast, &vector)?;
+                    sum = profile.add(&sum, &term)?;
+                }
+                sum
+            }
+            _ => return Err(RamLfeBgvAffineErrorV1::ScheduleMismatch),
         };
-        let [routed]: [Ciphertext; 1] = self
-            .routing
-            .evaluate(profile, &plan.routing, std::array::from_ref(input), keys)?
-            .try_into()
-            .map_err(|_| BgvError::Kernel)?;
         let mut slots = ClearingArray::<u64, SLOTS>::zeroed();
         for (slot, coefficients) in slots
             .iter_mut()
@@ -360,7 +562,9 @@ impl RamLfeBgvAffineProgramV1 {
         }
         let offset = encoding.encode(profile, &*slots)?;
         let output = profile.add_plain(&routed, &offset)?;
-        debug_assert_eq!(output.shape(), plan.output);
+        if output.shape() != plan.output {
+            return Err(BgvError::Kernel.into());
+        }
         Ok(output)
     }
 }
@@ -585,7 +789,8 @@ pub struct RamLfeBgvAffineEvaluationV1 {
 }
 
 impl RamLfeBgvAffineEvaluatorV1<'_> {
-    /// Evaluate a locally trusted input and bind the exact native ciphertext frames.
+    /// Evaluate a locally encrypted input and bind the exact native ciphertext frames.
+    /// Only this transition constructs the result accepted by the local opener.
     ///
     /// # Errors
     /// Rejects an invalid shape or associated data and propagates arithmetic and
@@ -595,7 +800,7 @@ impl RamLfeBgvAffineEvaluatorV1<'_> {
         input: &RamLfeBgvAffineInputV1,
         associated_data: &[u8],
         context: RamLfeExecutionContextIdV1,
-    ) -> Result<(Ciphertext, RamLfeBgvAffineEvaluationV1), RamLfeBgvAffineFunctionErrorV1> {
+    ) -> Result<RamLfeBgvAffineResultV1, RamLfeBgvAffineFunctionErrorV1> {
         if input.policy != self.policy {
             return Err(RamLfeError::CommitmentMismatch.into());
         }
@@ -619,7 +824,342 @@ impl RamLfeBgvAffineEvaluatorV1<'_> {
                     .map_err(RamLfeBgvAffineErrorV1::from)?,
             )?,
         };
-        Ok((output, evaluation))
+        Ok(RamLfeBgvAffineResultV1 {
+            ciphertext: output,
+            statement: evaluation,
+        })
+    }
+}
+
+/// Ciphertext produced by the policy-bound evaluator from locally encrypted input.
+///
+/// The ciphertext and statement can be borrowed for receipt construction.
+/// No decoder or parts constructor can turn a submitted frame into this owner.
+pub struct RamLfeBgvAffineResultV1 {
+    ciphertext: Ciphertext,
+    statement: RamLfeBgvAffineEvaluationV1,
+}
+
+impl RamLfeBgvAffineResultV1 {
+    /// Exact evaluated ciphertext, with its complete public noise metadata.
+    #[must_use]
+    pub const fn ciphertext(&self) -> &Ciphertext {
+        &self.ciphertext
+    }
+
+    /// Public commitments to this execution and both ciphertexts.
+    #[must_use]
+    pub const fn statement(&self) -> &RamLfeBgvAffineEvaluationV1 {
+        &self.statement
+    }
+}
+
+/// Local single-key opener for one generated affine BGV key set.
+///
+/// The secret stays in the clearing owner created by BGV key generation.
+/// The encryption and opening commitments use the same canonical public frame
+/// under distinct domains. Neither contains the secret's custody encoding.
+/// The opener has no API for decrypting arbitrary ciphertexts.
+pub struct RamLfeBgvAffineOpeningKeyV1 {
+    secret: SecretKey,
+    public: PublicKey,
+    witness: DecryptionKeyWitness,
+    profile: RamLfeProfileIdV1,
+    encryption_key: RamLfeEncryptionKeyCommitmentV1,
+    evaluation_key: RamLfeEvaluationKeyCommitmentV1,
+    opening_key: RamLfeOpeningKeyCommitmentV1,
+    shape: CiphertextShape,
+}
+
+impl RamLfeBgvAffineOpeningKeyV1 {
+    /// Generate the opener and return the public encryption and evaluation
+    /// keys separately for the client and evaluator. Keep the opener private.
+    ///
+    /// # Errors
+    /// Rejects a plan of another profile or a key generation or encoding failure.
+    pub fn generate(
+        profile: &BgvProfile,
+        plan: &RamLfeBgvAffinePlanV1,
+    ) -> Result<(Self, PublicKey, EvaluationKeys), RamLfeBgvAffineFunctionErrorV1> {
+        if profile.identity() != &plan.identity {
+            return Err(RamLfeBgvAffineErrorV1::Bgv(BgvError::ProfileMismatch).into());
+        }
+        let (
+            KeySet {
+                secret,
+                public,
+                evaluation,
+            },
+            witness,
+        ) = KeySet::generate_with_decryption_witness(profile, plan.galois_elements())
+            .map_err(RamLfeBgvAffineErrorV1::from)?;
+        let frame = public
+            .to_bytes(profile)
+            .map_err(RamLfeBgvAffineErrorV1::from)?;
+        let encryption_key = RamLfeEncryptionKeyCommitmentV1::commit(&frame)?;
+        let opening_key = RamLfeOpeningKeyCommitmentV1::commit(&frame)?;
+        drop(frame);
+        let evaluation_key = RamLfeEvaluationKeyCommitmentV1::commit(
+            &evaluation
+                .to_bytes(profile)
+                .map_err(RamLfeBgvAffineErrorV1::from)?,
+        )?;
+        let opener = Self {
+            secret,
+            public: public.clone(),
+            witness,
+            profile: RamLfeProfileIdV1::from_descriptor(&profile.parameters().canonical_bytes())?,
+            encryption_key,
+            evaluation_key,
+            opening_key,
+            shape: plan.output_shape().clone(),
+        };
+        Ok((opener, public, evaluation))
+    }
+
+    /// Commitment to the public encryption key generated with this secret.
+    #[must_use]
+    pub const fn encryption_key(&self) -> RamLfeEncryptionKeyCommitmentV1 {
+        self.encryption_key
+    }
+
+    /// Commitment to the full evaluation key set generated with this secret.
+    #[must_use]
+    pub const fn evaluation_key(&self) -> RamLfeEvaluationKeyCommitmentV1 {
+        self.evaluation_key
+    }
+
+    /// Public verification material for this local single-key opening.
+    #[must_use]
+    pub const fn opening_key(&self) -> RamLfeOpeningKeyCommitmentV1 {
+        self.opening_key
+    }
+
+    /// Decrypt only a locally evaluated result for the exact expected statement.
+    ///
+    /// The caller supplies the authoritative policy, the execution fields of
+    /// the checked request and receipt, and a fresh blinding. Before decryption
+    /// this checks all generated keys, the complete policy, the output shape
+    /// and the canonical frame. Before decoding slots it checks the generated
+    /// key relation, bounded decryption phase and complete plaintext. The local
+    /// witness retains the 64 padded slots for derivation. It grants no remote
+    /// proof, authorization or replay clearance.
+    ///
+    /// # Errors
+    /// Rejects any mismatch, decryption failure, noncanonical slot or
+    /// commitment encoding failure.
+    pub fn open(
+        &self,
+        profile: &BgvProfile,
+        policy: &RamLfePolicyV1,
+        expected: &RamLfeBgvAffineEvaluationV1,
+        result: &RamLfeBgvAffineResultV1,
+        blinding: &RamLfeOutputBlindingV1,
+    ) -> Result<RamLfeBgvAffineOpeningWitnessV1, RamLfeBgvAffineFunctionErrorV1> {
+        let plaintext = self.checked_plaintext(profile, policy, expected, result)?;
+        self.witness
+            .check(
+                profile,
+                &self.secret,
+                &self.public,
+                result.ciphertext(),
+                &self.shape,
+                &plaintext,
+            )
+            .map_err(RamLfeBgvAffineErrorV1::from)?;
+        Self::opening_witness(profile, expected, &plaintext, blinding)
+    }
+
+    fn checked_plaintext(
+        &self,
+        profile: &BgvProfile,
+        policy: &RamLfePolicyV1,
+        expected: &RamLfeBgvAffineEvaluationV1,
+        result: &RamLfeBgvAffineResultV1,
+    ) -> Result<Plaintext, RamLfeBgvAffineFunctionErrorV1> {
+        if result.statement() != expected
+            || policy.function.class != RamLfeClassV1::Affine
+            || self.secret.profile_identity() != profile.identity()
+            || policy.profile != self.profile
+            || policy.encryption_key != self.encryption_key
+            || policy.evaluation_key != self.evaluation_key
+            || policy.opening_key != self.opening_key
+            || policy.commitment()? != expected.policy
+            || result.ciphertext().shape() != self.shape
+            || RamLfeOutputCiphertextCommitmentV1::commit(
+                &result
+                    .ciphertext()
+                    .to_bytes(profile)
+                    .map_err(RamLfeBgvAffineErrorV1::from)?,
+            )? != expected.output_ciphertext
+        {
+            return Err(RamLfeError::CommitmentMismatch.into());
+        }
+        Ok(self
+            .secret
+            .decrypt(profile, result.ciphertext())
+            .map_err(RamLfeBgvAffineErrorV1::from)?)
+    }
+
+    fn opening_witness(
+        profile: &BgvProfile,
+        expected: &RamLfeBgvAffineEvaluationV1,
+        plaintext: &Plaintext,
+        blinding: &RamLfeOutputBlindingV1,
+    ) -> Result<RamLfeBgvAffineOpeningWitnessV1, RamLfeBgvAffineFunctionErrorV1> {
+        let output = RamLfeOrderedOutputV1::from_bgv_plaintext(profile, plaintext)?;
+        // The decoder above requires 128 scalar slots and zero off-stride
+        // coefficients. Commit directly to the retained plaintext, before
+        // dropping it, independently of the prover's slot interpolation.
+        let mut packed = Sha3_384::new()
+            .chain_update(RamLfeBgvAffineOpeningWitnessV1::PACKED_DOMAIN)
+            .chain_update(blinding.expose());
+        for &value in plaintext
+            .coefficients()
+            .iter()
+            .step_by(profile.degree() / SLOTS)
+        {
+            packed.update((value as u16).to_le_bytes());
+        }
+        let packed = packed.finalize().into();
+        let commitment = RamLfeOutputCommitmentV1::commit(&output, blinding)?;
+        Ok(RamLfeBgvAffineOpeningWitnessV1 {
+            statement: *expected,
+            packed,
+            output,
+            commitment,
+        })
+    }
+}
+
+/// Single-key BGV prover with full custody of its generated secret.
+///
+/// Retain this move-only owner inside trusted proving code. Lend only
+/// [`Self::opening_key`] for ordinary local openings. A borrowed opener has
+/// no access to this owner's proving callback.
+pub struct RamLfeBgvAffineProverV1 {
+    opener: RamLfeBgvAffineOpeningKeyV1,
+}
+
+impl RamLfeBgvAffineProverV1 {
+    /// Generate a fresh private prover and the client's and evaluator's keys.
+    ///
+    /// # Errors
+    /// As for [`RamLfeBgvAffineOpeningKeyV1::generate`].
+    pub fn generate(
+        profile: &BgvProfile,
+        plan: &RamLfeBgvAffinePlanV1,
+    ) -> Result<(Self, PublicKey, EvaluationKeys), RamLfeBgvAffineFunctionErrorV1> {
+        let (opener, public, evaluation) = RamLfeBgvAffineOpeningKeyV1::generate(profile, plan)?;
+        Ok((Self { opener }, public, evaluation))
+    }
+
+    /// Lend the restricted opening interface without granting prover access.
+    #[must_use]
+    pub const fn opening_key(&self) -> &RamLfeBgvAffineOpeningKeyV1 {
+        &self.opener
+    }
+
+    /// Lend a local opening, ternary secret, sampled public-key error and
+    /// centered phase to trusted proving code for one exact affine result.
+    ///
+    /// The callback has secret-key privileges and is responsible for clearing
+    /// any copies it creates. Its arguments cannot be borrowed beyond the call.
+    /// Local checks do not by themselves produce a publicly verifiable proof.
+    ///
+    /// # Errors
+    /// Refuses a different statement, policy, shape or ciphertext, a failed
+    /// key or decryption equation, invalid scalar packing or nonzero upper
+    /// padding before invoking the callback.
+    pub fn with_decryption_witness<T>(
+        &self,
+        profile: &BgvProfile,
+        policy: &RamLfePolicyV1,
+        expected: &RamLfeBgvAffineEvaluationV1,
+        result: &RamLfeBgvAffineResultV1,
+        blinding: &RamLfeOutputBlindingV1,
+        callback: impl FnOnce(&RamLfeBgvAffineOpeningWitnessV1, &[i64], &[i64], &CenteredPhase) -> T,
+    ) -> Result<T, RamLfeBgvAffineFunctionErrorV1> {
+        let owner = &self.opener;
+        let plaintext = owner.checked_plaintext(profile, policy, expected, result)?;
+        owner
+            .witness
+            .with_witness(
+                profile,
+                (&owner.secret, &owner.public),
+                result.ciphertext(),
+                &owner.shape,
+                &plaintext,
+                |secret, error, phase| {
+                    let opening = RamLfeBgvAffineOpeningKeyV1::opening_witness(
+                        profile, expected, &plaintext, blinding,
+                    )?;
+                    Ok(callback(&opening, secret, error, phase))
+                },
+            )
+            .map_err(RamLfeBgvAffineErrorV1::from)?
+    }
+}
+
+/// Private opening material derived from one exact local evaluation.
+/// The output allocation clears on drop, including error and unwind paths.
+/// Only the statement and commitments are public. This owner has no wire form.
+pub struct RamLfeBgvAffineOpeningWitnessV1 {
+    statement: RamLfeBgvAffineEvaluationV1,
+    packed: [u8; 48],
+    output: RamLfeOrderedOutputV1,
+    commitment: RamLfeOutputCommitmentV1,
+}
+
+impl RamLfeBgvAffineOpeningWitnessV1 {
+    /// Domain for the blinded SHA3-384 commitment to the 128 little-endian
+    /// F257 coefficients in stride order. The policy fixes the ring degree.
+    pub const PACKED_DOMAIN: &'static [u8] = b"iroha.ram_lfe.v1.affine_packed_plaintext";
+
+    /// Hiding commitment to the decoded plaintext before slot extraction.
+    /// A verifier still needs the decryption equation for this commitment.
+    #[must_use]
+    pub const fn packed_commitment(&self) -> &[u8; 48] {
+        &self.packed
+    }
+
+    /// Evaluation whose ciphertext was decrypted.
+    #[must_use]
+    pub const fn statement(&self) -> &RamLfeBgvAffineEvaluationV1 {
+        &self.statement
+    }
+
+    /// Borrow all 64 ordered F257 slots, including trailing zeros.
+    #[must_use]
+    pub const fn output(&self) -> &RamLfeOrderedOutputV1 {
+        &self.output
+    }
+
+    /// Hiding commitment to the exact padded output.
+    #[must_use]
+    pub const fn commitment(&self) -> RamLfeOutputCommitmentV1 {
+        self.commitment
+    }
+
+    /// Check a prover-held blinding against the same 64 decrypted slots.
+    ///
+    /// The prover retains its original clearing owner throughout opening.
+    ///
+    /// # Errors
+    /// Rejects a different blinding or a canonical encoding failure.
+    pub fn verify_blinding(&self, blinding: &RamLfeOutputBlindingV1) -> Result<(), RamLfeError> {
+        self.verify_output(RamLfeOutputCommitmentV1::commit(self.output(), blinding)?)
+    }
+
+    /// Bind this private witness to the expected public opening commitment.
+    ///
+    /// # Errors
+    /// Rejects a changed output, length, order or blinding.
+    pub fn verify_output(&self, expected: RamLfeOutputCommitmentV1) -> Result<(), RamLfeError> {
+        if self.commitment != expected {
+            return Err(RamLfeError::CommitmentMismatch);
+        }
+        Ok(())
     }
 }
 

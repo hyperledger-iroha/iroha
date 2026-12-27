@@ -29,6 +29,11 @@ def test_each_stage_is_a_prefix_or_a_shortened_run():
         assert allocations.requests(*shape, "proof") == complete[:-2]
         network = allocations.requests(*shape, "context_network")
         digest = allocations.requests(*shape, "list_digest")
+        body = allocations.requests(*shape, "body_digest")
+        policy = allocations.requests(*shape, "policy_hash")
+        assert body == digest[:-3] and body[-1][0] == "body"
+        assert policy == complete[:len(digest) + 1] and policy[-1][0] == "policy"
+        assert complete[len(policy)][0] == "scope.input"
         assert network == complete[:len(network)] and network[-1] == ("bond.limit", 16, 8)
         assert digest == complete[:len(digest)] and digest[-1] == ("list.concat", 128 * shape[0], 1)
         assert complete[len(digest)][0] == "policy"

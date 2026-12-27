@@ -4965,11 +4965,15 @@ impl Telemetry {
     ) {
         if self.enabled {
             let method = http_method_label(method);
-            let status_label = status.as_u16().to_string();
+            let status_label = status.as_str();
+            let normalized;
             let content_label = if content_type.is_empty() {
-                String::from("unknown")
+                "unknown"
+            } else if content_type.bytes().any(|b| b.is_ascii_uppercase()) {
+                normalized = content_type.to_ascii_lowercase();
+                normalized.as_str()
             } else {
-                content_type.to_ascii_lowercase()
+                content_type
             };
             self.metrics
                 .torii_http_requests_total
@@ -4979,9 +4983,9 @@ impl Telemetry {
                     surface,
                     representation,
                     error_code,
-                    content_label.as_str(),
+                    content_label,
                     method,
-                    status_label.as_str(),
+                    status_label,
                 ])
                 .inc();
             self.metrics
@@ -4991,7 +4995,7 @@ impl Telemetry {
                     route_template,
                     surface,
                     representation,
-                    content_label.as_str(),
+                    content_label,
                     method,
                 ])
                 .observe(duration.as_secs_f64());
@@ -5003,7 +5007,7 @@ impl Telemetry {
                         route_template,
                         surface,
                         representation,
-                        content_label.as_str(),
+                        content_label,
                         method,
                     ])
                     .inc_by(bytes);
@@ -5017,9 +5021,9 @@ impl Telemetry {
                         surface,
                         representation,
                         error_code,
-                        content_label.as_str(),
+                        content_label,
                         method,
-                        status_label.as_str(),
+                        status_label,
                     ])
                     .inc_by(bytes);
             }
@@ -5118,10 +5122,9 @@ impl Telemetry {
                 .with_label_values(&[scheme])
                 .observe(duration.as_secs_f64());
             if status.is_client_error() || status.is_server_error() {
-                let status_label = status.as_u16().to_string();
                 self.metrics
                     .torii_request_failures_total
-                    .with_label_values(&[scheme, status_label.as_str()])
+                    .with_label_values(&[scheme, status.as_str()])
                     .inc();
             }
         }
@@ -5562,7 +5565,7 @@ impl Actor {
                         } else {
                             self.sync(false)
                                 .await
-                                .and_then(|target| self.sample_status(&target))
+                                .and_then(|target| self.sample_status(&target, &build))
                                 .inspect(|sample| classified = Some(Arc::clone(sample)))
                         };
                         // Each caller keeps its own build identity and absolute
@@ -5587,6 +5590,9 @@ impl Actor {
         if !self.enabled {
             return Err(StatusSnapshotError::Disabled);
         }
+        // Bracket the original nonblocking capture. A hot read can validate
+        // the same publication at the end without acquiring every table twice.
+        let generation = self.state.state_view_generation();
         // Release this exact sample before any actor await or history read.
         let local_removed = with_status_world(&self.state, |height, world| {
             refresh_sumeragi_mode(&self.metrics, height, world);
@@ -5690,6 +5696,8 @@ impl Actor {
             .state
             .telemetry_status_target()
             .map_err(StatusSnapshotError::from)?;
+        let already_classified =
+            target.height == self.last_sync_block && self.genesis_creation_time.is_some();
         self.classify_status_target(&target).await?;
         #[allow(clippy::cast_possible_truncation)]
         if self.state.committed_height() > 0 {
@@ -5721,8 +5729,20 @@ impl Actor {
                 iroha_logger::error!("Failed to get genesis block from Kura.");
             }
         }
-        // Always revalidate publication after catch-up, even when the caller
-        // does not consume Prometheus domain, ABI or cache gauges.
+        // No guard crosses classification. For a fully classified prefix with
+        // cached genesis, the actor did no history work or suspension. If the
+        // original publication is still stable, the prelude validated this
+        // exact World. After catch-up, a publication change or a cold read,
+        // reacquire it with the original fail-fast refusal semantics.
+        if !include_export_gauges
+            && already_classified
+            && crate::state::is_stable_state_view_generation(
+                generation,
+                self.state.state_view_generation(),
+            )
+        {
+            return Ok(target);
+        }
         with_status_world(&self.state, |_, world_view| {
             if !include_export_gauges {
                 return;
@@ -6390,7 +6410,7 @@ mod tests {
             "public",
             &Method::GET,
             StatusCode::NOT_FOUND,
-            "application/json",
+            "Application/JSON",
             "json",
             "block_not_found",
             Duration::from_millis(3),

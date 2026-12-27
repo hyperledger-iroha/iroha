@@ -63908,7 +63908,7 @@ pub async fn handle_status(
         Ok(owned) => owned,
         Err(error) => return Ok(status_snapshot_failure_response(&error)),
     };
-    let (status, classified_height) = owned.into_parts();
+    let (status, classified_height) = owned.as_parts();
     ensure_status_metrics_match_authoritative_height(&status, classified_height)?;
     iroha_logger::debug!(
         blocks = status.blocks,
@@ -63923,8 +63923,8 @@ pub async fn handle_status(
     };
     match format {
         crate::utils::ResponseFormat::Norito => {
-            let bytes =
-                norito::to_bytes(&status).map_err(|err| Error::StatusFailure(eyre!(err)))?;
+            let bytes = norito::to_bytes(status.as_ref())
+                .map_err(|err| Error::StatusFailure(eyre!(err)))?;
             let mut resp = axum::response::Response::new(axum::body::Body::from(bytes));
             resp.headers_mut().insert(
                 axum::http::header::CONTENT_TYPE,
@@ -63932,8 +63932,9 @@ pub async fn handle_status(
             );
             Ok(resp)
         }
-        crate::utils::ResponseFormat::Json => norito::json::to_json(&status)
-            .map(application_json_response)
+        crate::utils::ResponseFormat::Json => owned
+            .json_bytes()
+            .map(|bytes| application_json_response(axum::body::Bytes::from_owner(bytes)))
             .map_err(|e| Error::StatusFailure(eyre!(e))),
     }
 }

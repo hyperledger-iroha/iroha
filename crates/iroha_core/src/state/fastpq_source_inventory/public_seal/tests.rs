@@ -526,28 +526,58 @@ fn scoped_census_keeps_the_exact_seal_and_joins_on_refusal_and_unwind() {
         if index >= 126 {
             let expected = seal_public_transcripts(&map).unwrap();
             for workers in [None, Some(&pool)] {
-                let (count, seal) = seal_during_census(&map, workers, || {
-                    assert_eq!(owner, std::thread::current().id());
-                    Ok(map.len())
-                })
+                let (count, seal, quota) = seal_during_census(
+                    &map,
+                    workers,
+                    || {
+                        assert_eq!(owner, std::thread::current().id());
+                        Ok(map.len())
+                    },
+                    |count| {
+                        assert_eq!(owner, std::thread::current().id());
+                        Ok(*count)
+                    },
+                )
                 .unwrap();
                 assert_eq!(count, map.len());
+                assert_eq!(quota, count);
                 assert_eq!(seal, expected);
             }
         }
     }
-    let refusal = seal_during_census(&map, Some(&pool), || {
-        Err::<(), _>("owner refused".to_owned())
-    });
-    assert_eq!(refusal.unwrap_err(), "owner refused");
+    for workers in [None, Some(&pool)] {
+        let refusal = seal_during_census(
+            &map,
+            workers,
+            || Err::<(), _>("owner refused".to_owned()),
+            |_| -> Result<(), String> { panic!("quota after failed census") },
+        );
+        assert_eq!(refusal.unwrap_err(), "owner refused");
+        let refusal = seal_during_census(
+            &map,
+            workers,
+            || Ok(()),
+            |_| Err::<(), _>("quota refused".to_owned()),
+        );
+        assert_eq!(refusal.unwrap_err(), "quota refused");
+    }
     let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let _ = seal_during_census::<()>(&map, Some(&pool), || panic!("owner unwind"));
+        let _ =
+            seal_during_census::<(), ()>(&map, Some(&pool), || panic!("owner unwind"), |_| Ok(()));
     }));
     assert!(unwind.is_err());
     let expected = seal_public_transcripts(&map).unwrap();
     let limits = norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, usize::MAX, 64);
-    let (_, seal) = norito::core::with_decode_limits_scope(limits, || {
-        seal_during_census(&map, Some(&pool), || Ok(()))
+    let (_, seal, ()) = norito::core::with_decode_limits_scope(limits, || {
+        seal_during_census(
+            &map,
+            Some(&pool),
+            || Ok(()),
+            |_| {
+                assert!(norito::core::decode_limits_active());
+                Ok(())
+            },
+        )
     })
     .unwrap();
     assert_eq!(seal, expected);

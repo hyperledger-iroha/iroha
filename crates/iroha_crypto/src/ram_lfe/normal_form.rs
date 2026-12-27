@@ -29,9 +29,10 @@
 //!
 //! The sibling `bgv_affine` module consumes affine forms with genuine RNS-BGV
 //! arithmetic under a fixed padded 64-output schedule and public noise plan.
-//! TODO(R.3, R.11): prove normalization and the encrypted relation, authenticate
-//! client inputs and keys, sanitize outputs and qualify privacy/resources.
-//! R.7 and R.9 must extend encrypted evaluation to nonlinear and refresh gates.
+//! The experimental affine verifier checks the hidden map one column at a time.
+//! TODO(R.3, R.11): bound proof volume, authenticate client inputs and keys,
+//! sanitize outputs and qualify privacy and resources. R.7 and R.9 still need
+//! proofs of the nonlinear and refresh lowerings.
 
 use super::{
     HiddenRamFheInstruction, HiddenRamFheProgram, RamLfeError,
@@ -800,9 +801,8 @@ impl Drop for Folding {
     }
 }
 
-// TODO: R.3 must prove that the encrypted affine evaluation uses the committed
-// tape's normal form. Owner-side normalization supplies coefficients but is not
-// that proof. R.7 and R.9 extend encrypted evaluation and its proof to the gates.
+// The owner derives private columns from this normal form. The experimental
+// broadcast proof checks those columns against the committed tape.
 /// Normalize a hidden program of a declared class on plaintext.
 ///
 /// The program must be a member of `class`; the class is decided on the tape

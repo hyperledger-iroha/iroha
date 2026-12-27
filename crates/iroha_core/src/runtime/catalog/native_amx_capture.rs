@@ -84,6 +84,35 @@ mod tests {
             .selection
     }
     #[test]
+    fn native_capture_checks_follow_the_selected_profile_after_warming() {
+        use crate::runtime::{native_amx_capture, native_escrow_capture, native_game_capture};
+
+        type Enabled = fn(&RootSelectionV1) -> Result<bool, String>;
+        let checks: [(&str, Enabled); 3] = [
+            (
+                additions::NATIVE_AMX_CAPTURE.module,
+                native_amx_capture::enabled,
+            ),
+            (
+                additions::NATIVE_GAME_CAPTURE.module,
+                native_game_capture::enabled,
+            ),
+            (
+                additions::NATIVE_ESCROW_CAPTURE.module,
+                native_escrow_capture::enabled,
+            ),
+        ];
+        let catalog = release_catalog().unwrap();
+        let base = &catalog.baseline;
+        for (module, check) in checks {
+            let selected = select(catalog, base, module);
+            assert!(!check(base).unwrap());
+            assert!(check(&selected).unwrap());
+            assert!(!check(base).unwrap());
+        }
+    }
+
+    #[test]
     fn native_amx_composes_after_other_services_and_kernel_lifecycle_in_either_order() {
         let catalog = release_catalog().unwrap();
         for family in [&catalog.baseline, &catalog.lifecycle] {

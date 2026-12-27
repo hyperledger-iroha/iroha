@@ -214,13 +214,17 @@ private parent outside the checkout. From the workspace root run
 python3.12 -B scripts/prepare_parliament_ballot_workers.py --workers "$WORKERS"
 ```
 
-The driver builds the release workers one at a time in a private target and
-records their Cargo artifacts, local sources, compiler and flags. It mines
+The driver builds each mode serially in a private target and records Cargo
+artifacts, local sources, compiler and flags for all three examples. It mines
 the six public fixtures once, including both maximum contexts, and runs each
 mode on the same files. Each of the four strict gates has its own stdout,
 stderr and exit record. The optional stages are `build`, `counter`, `fixtures`,
-`capture` and `check` in that order. Each stage writes fresh files. Use a new
-directory after input drift or a failed build.
+`capture`, `registration` and `check` in that order. Each stage writes fresh
+files. Use a new directory after input drift or a failed build. Keep the
+retained executables, build and counter records, campaign manifests and
+their members as independent regular files. Replay refuses symbolic and
+hard links even when the bytes match. The inventory of checkout sources
+is separate from these recorded files.
 
 Keep `fixtures.json`, `mining.json`, all six `mine-*` transcripts and
 the original public fixture directories. The driver and the ledger
@@ -232,9 +236,9 @@ eligibility.
 
 After the primary campaign, `capture` writes a separate `refusals/`
 directory in each mode. The [supplement](../../../../scripts/parliament_ballot_worker_refusals.py)
-replays 13 controls for each accepted fixture. It checks the two
+replays 15 controls for each accepted fixture. It checks the two
 input copy boundaries, one byte below the observed peak, acceptance
-at that peak with the same allocation trace, three semantic refusals
+at that peak with the same allocation trace, five semantic refusals
 and two wrong proof lengths with recomputed frame checksums. It also
 supplies each input once as a missing file and once as a directory.
 All four retrieval errors must identify the failed input and leave
@@ -242,9 +246,47 @@ the debit and arena allocation count at zero.
 The ledger checks the exact copy and drop order and rejects any
 intervening reuse of either input address. It replays the
 commands, child output, fatal control pages and journals from these
-39 calls per mode. They never enter the cold samples.
-The independent site counter also runs the five reframed controls for
-each valid fixture, bringing the counter series to 72 cases per mode.
+45 calls per mode. They never enter the cold samples.
+The independent site counter also runs the seven reframed controls for
+each valid fixture, bringing the counter series to 78 cases per mode.
+The three derived-field mismatches all return `context_check`. The
+ledger distinguishes them by reconstructing the exact changed field
+and checking its allocation and Keccak prefix.
+
+The `registration` stage uses the standalone release `resource_contract`
+executables from the [timing build](../../../iroha_parliament_ballot_proof/examples/QUALIFICATION.md#paired-cold-measurements-on-apple-silicon).
+It starts that serial build if `timing/` is absent. Keep the same directory
+and run the timing driver's `--stage measure` and `--stage reconcile`
+separately after the canonical cold calls. Do not rebuild over the capture.
+The instrumented process contributes no elapsed-time observations.
+Reconciliation reads the standalone Cargo message streams again and
+checks each selected example, profile, feature set, path and executable
+digest. Keep the raw logs and binaries as separate, unlinked files.
+
+Each mode stores `registration/identity.json`, the seven candidate
+`TEST_RECORD` inputs, ordered control pages, commands, raw child replies
+and `SHA256SUMS`. The ledger reconstructs the public inputs, checks each
+debit and compares the counts with the schedule for the actual field widths.
+Both malformed lengths stop after the first profile. Work and byte refusals
+and exhaustion on the input copy precede profile construction. The valid and
+late-invalid cases run the registration verifier once and the vote verifier
+zero times. The portable counters check both halves of each scalar field
+product in the disassembly and compare actual inner-loop hits with the
+schedule. A zero vector count alone cannot establish portable work.
+This covers the proof backend on the observed inputs.
+
+The same stage runs the separate [signed registration diagnostic](../canonical_registration.rs).
+Each mode retains a public body and five sets of instruction, signed frame
+and transaction wire bytes in `signed-registration/inputs/`. The
+[reader](../../../../scripts/parliament_ballot_signed_sites.py) compares
+the two modes and checks the canonical frames, the coefficient mutation,
+the raw exits, control pages and site counts. Both the valid and the
+re-signed late-invalid input must pass admission and reach exactly one
+registration verification. A different signer, a different body and
+an altered wire must stop at their respective guards. Every admission-only
+control must have zero proof work. No measured prefix is subtracted.
+These local signed fixtures cannot stand in for State authorization,
+credential custody, journal coverage or an all-input bound.
 
 The image reader checks Xcode's import and fixup tables against each
 other and the Mach-O sections. The native ledger reports the main
@@ -267,7 +309,8 @@ counter record binds both C sources, both native files and all seven
 compiler and self-test transcripts. Replaying the ledger checks commands,
 observer paths, environment, output, exit status and both control pages.
 The instrumented site runs load `site_counter.c` as a private diagnostic library
-only in the local probe. Before collection, the driver checks all six
+only in the local probe, the two named standalone registration workers and
+the counter self-test. Before collection, the driver checks all six
 adjacent breakpoints on the initial thread and a new pthread. A hit requires
 an EL0 hardware breakpoint followed by an EL0 single step on that thread
 at the next sequential instruction. The self-test requires stale-page
@@ -287,12 +330,12 @@ journal nor site counts close the native memory and stack obligations.
 ### Individual portable diagnostics
 
 Use a 64-bit Linux or macOS host and Python 3.11 or later. From a retained source
-checkout, build both examples into a dedicated target directory:
+checkout, build the examples into a dedicated target directory.
 
 ```sh
 CARGO_TARGET_DIR="$PWD/target/parliament-canonical-portable" cargo build --jobs 1 --locked --release \
   -p iroha_parliament_ballot \
-  --example canonical_resource_fixtures --example canonical_resource_probe
+  --example canonical_resource_fixtures --example canonical_resource_probe --example canonical_registration
 ```
 
 Record the actual build command, compiler/target, dependency features and build
@@ -376,7 +419,7 @@ journaling and native stack placement from the workspace root.
 
 ```sh
 cargo test --jobs 1 --locked -p iroha_parliament_ballot \
-  --example canonical_resource_probe --example canonical_resource_fixtures
+  --example canonical_resource_probe --example canonical_resource_fixtures --example canonical_registration
 python3.12 -B -m pytest -q scripts/tests/check_parliament_ballot_canonical_resources_test.py \
   scripts/tests/parliament_ballot_memory_supervisor_test.py
 ```

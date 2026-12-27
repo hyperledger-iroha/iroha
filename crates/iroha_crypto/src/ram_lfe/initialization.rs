@@ -88,6 +88,18 @@ super::canonical::commitment_frame! {
     }
 }
 
+pub(super) fn probe_frame(
+    function_identity: [u8; 48],
+    associated_data_hash: [u8; 48],
+    marker: u8,
+) -> Result<Vec<u8>, norito::core::Error> {
+    norito::encode_canonical(&RamLfeInitializationInputV1 {
+        function_identity,
+        associated_data_hash,
+        program_key: &[marker; 32],
+    })
+}
+
 /// Field order of the canonical V1 initializer frame.
 #[cfg(test)]
 pub(super) const INITIALIZATION_FRAME: (&str, &[&str]) = (

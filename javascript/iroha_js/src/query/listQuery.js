@@ -83,11 +83,12 @@ function rejectUnknownMembers(record, allowed, parameter, noun) {
   }
 }
 
-function fieldError(parameter, path) {
+function requireField(parameter, path) {
   const problem = fieldPathProblem(path);
-  return problem === null
-    ? null
-    : new ListQueryError(parameter, `invalid field \`${path}\`: ${problem}`);
+  if (problem !== null) {
+    throw new ListQueryError(parameter, `invalid field \`${path}\`: ${problem}`);
+  }
+  return path;
 }
 
 // --- normalization of JavaScript inputs ---------------------------------------
@@ -131,24 +132,35 @@ function checkMetricFunction(metric) {
   }
 }
 
-function normalizeMetricInput(metric, index) {
+function normalizeMetric(metric, index, fromJSON) {
+  const name = `metrics[${index}]`;
   if (!isPlainRecord(metric)) {
-    throw new ListQueryError("aggregate", `metrics[${index}] must be an object such as {alias: "n", fn: "count"}`);
+    const hint = fromJSON ? "" : ' such as {alias: "n", fn: "count"}';
+    throw new ListQueryError("aggregate", `${name} must be an object${hint}`);
   }
-  rejectUnknownMembers(metric, METRIC_INPUT_MEMBERS, "aggregate", `metrics[${index}] member`);
-  if (typeof metric.alias !== "string" || metric.alias.length === 0) {
-    throw new ListQueryError("aggregate", `metrics[${index}].alias must be a non-empty string`);
+  rejectUnknownMembers(metric, METRIC_INPUT_MEMBERS, "aggregate", `${name} member`);
+  // The JS builder disallows empty aliases and checks paths immediately.
+  // Wire bodies accept any string alias and defer path checks to validateQuery.
+  if (typeof metric.alias !== "string" || (!fromJSON && metric.alias.length === 0)) {
+    const expected = fromJSON ? "a string" : "a non-empty string";
+    throw new ListQueryError("aggregate", `${name}.alias must be ${expected}`);
   }
   checkMetricFunction(metric);
-  if (metric.field !== undefined && metric.field !== null) {
-    if (typeof metric.field !== "string") {
-      throw new ListQueryError("aggregate", `metrics[${index}].field must be a field name`);
-    }
-    const error = fieldError("aggregate", metric.field);
-    if (error) throw error;
-    return Object.freeze({ alias: metric.alias, fn: metric.fn, field: metric.field });
+  if (metric.field === undefined || metric.field === null) {
+    return Object.freeze({ alias: metric.alias, fn: metric.fn });
   }
-  return Object.freeze({ alias: metric.alias, fn: metric.fn });
+  if (typeof metric.field !== "string") {
+    throw new ListQueryError("aggregate", `${name}.field must be a field name`);
+  }
+  if (!fromJSON) requireField("aggregate", metric.field);
+  return Object.freeze({ alias: metric.alias, fn: metric.fn, field: metric.field });
+}
+
+function normalizeMetrics(metrics, { fromJSON }) {
+  if (!Array.isArray(metrics)) {
+    throw new ListQueryError("aggregate", "`metrics` must be an array of metrics");
+  }
+  return Object.freeze(metrics.map((metric, index) => normalizeMetric(metric, index, fromJSON)));
 }
 
 function normalizeAggregateInput(aggregate) {
@@ -157,28 +169,14 @@ function normalizeAggregateInput(aggregate) {
     throw new ListQueryError("aggregate", "`aggregate` must be an object such as {groupBy: [...], metrics: [...]}");
   }
   rejectUnknownMembers(aggregate, AGGREGATE_INPUT_MEMBERS, "aggregate", "member");
-  let groupBy = Object.freeze([]);
-  if (aggregate.groupBy !== undefined && aggregate.groupBy !== null) {
-    if (!Array.isArray(aggregate.groupBy)) {
-      throw new ListQueryError("aggregate", "`groupBy` must be an array of field names");
-    }
-    groupBy = Object.freeze(
-      aggregate.groupBy.map((path) => {
-        if (typeof path !== "string") {
-          throw new ListQueryError("aggregate", "`groupBy` must be an array of field names");
-        }
-        const error = fieldError("aggregate", path);
-        if (error) throw error;
-        return path;
-      }),
-    );
-  }
-  if (aggregate.metrics !== undefined && aggregate.metrics !== null && !Array.isArray(aggregate.metrics)) {
-    throw new ListQueryError("aggregate", "`metrics` must be an array of metrics");
-  }
-  const metrics = Object.freeze(
-    (aggregate.metrics ?? []).map((metric, index) => normalizeMetricInput(metric, index)),
-  );
+  const paths = aggregate.groupBy ?? [];
+  const message = "`groupBy` must be an array of field names";
+  if (!Array.isArray(paths)) throw new ListQueryError("aggregate", message);
+  const groupBy = Object.freeze(paths.map((path) => {
+    if (typeof path !== "string") throw new ListQueryError("aggregate", message);
+    return requireField("aggregate", path);
+  }));
+  const metrics = normalizeMetrics(aggregate.metrics ?? [], { fromJSON: false });
   const having = normalizeFilterInput(aggregate.having, "aggregate");
   return Object.freeze({ groupBy, metrics, having });
 }
@@ -201,16 +199,16 @@ function normalizeLimitInput(limit) {
   return value;
 }
 
-function normalizeCursorInput(cursor) {
-  if (cursor === undefined || cursor === null) return undefined;
+function decodeCursorMember(cursor) {
+  if (cursor === null) return undefined;
   if (typeof cursor !== "string") {
     throw new ListQueryError("cursor", "`cursor` must be the string returned as `next_cursor`");
   }
   return cursor;
 }
 
-function normalizeIncludeTotalInput(includeTotal) {
-  if (includeTotal === undefined || includeTotal === null) return false;
+function decodeIncludeTotalMember(includeTotal) {
+  if (includeTotal === null) return false;
   if (typeof includeTotal !== "boolean") {
     throw new ListQueryError("include_total", "`include_total` must be true or false");
   }
@@ -279,8 +277,7 @@ function validateQuery(query) {
     }
     const selected = new Set();
     query.select.forEach((path) => {
-      const error = fieldError("select", path);
-      if (error) throw error;
+      requireField("select", path);
       if (selected.has(path)) {
         throw new ListQueryError("select", `field \`${renderFieldPath(path)}\` is selected more than once`);
       }
@@ -309,16 +306,10 @@ function validateQuery(query) {
         `\`metrics\` lists at most ${AGGREGATE_MAX_METRICS} metrics`,
       );
     }
-    const paths = [
-      ...query.aggregate.groupBy,
-      ...query.aggregate.metrics
-        .filter((metric) => metric.field !== undefined)
-        .map((metric) => metric.field),
-    ];
-    for (const path of paths) {
-      const error = fieldError("aggregate", path);
-      if (error) throw error;
-    }
+    for (const path of query.aggregate.groupBy) requireField("aggregate", path);
+    query.aggregate.metrics.forEach((metric) => {
+      if (metric.field !== undefined) requireField("aggregate", metric.field);
+    });
     if (query.aggregate.having instanceof Filter) {
       try {
         query.aggregate.having.validate();
@@ -390,8 +381,8 @@ export class ListQuery {
       select: decodeSelectMember(input.select ?? null),
       aggregate: normalizeAggregateInput(input.aggregate),
       limit: normalizeLimitInput(input.limit),
-      cursor: normalizeCursorInput(input.cursor),
-      includeTotal: normalizeIncludeTotalInput(input.includeTotal),
+      cursor: decodeCursorMember(input.cursor ?? null),
+      includeTotal: decodeIncludeTotalMember(input.includeTotal ?? null),
     });
   }
 
@@ -427,16 +418,10 @@ export class ListQuery {
           fields.limit = value === null ? undefined : decodeLimitMember(value);
           break;
         case "cursor":
-          if (value !== null && typeof value !== "string") {
-            throw new ListQueryError("cursor", "`cursor` must be the string returned as `next_cursor`");
-          }
-          fields.cursor = value === null ? undefined : value;
+          fields.cursor = decodeCursorMember(value);
           break;
         case "include_total":
-          if (value !== null && typeof value !== "boolean") {
-            throw new ListQueryError("include_total", "`include_total` must be true or false");
-          }
-          fields.includeTotal = value === true;
+          fields.includeTotal = decodeIncludeTotalMember(value);
           break;
         default:
           throw new ListQueryError(
@@ -505,7 +490,7 @@ export class ListQuery {
 
   /** The same query continued after a page's `nextCursor`. */
   withCursor(cursor) {
-    return new ListQuery(QUERY_TOKEN, { ...this, cursor: normalizeCursorInput(cursor) });
+    return new ListQuery(QUERY_TOKEN, { ...this, cursor: decodeCursorMember(cursor ?? null) });
   }
 
   /**
@@ -566,11 +551,7 @@ const EMPTY_QUERY = new ListQuery(QUERY_TOKEN, emptyQueryFields());
 function aggregateToJson(aggregate) {
   const out = {};
   if (aggregate.groupBy.length > 0) out.group_by = [...aggregate.groupBy];
-  out.metrics = aggregate.metrics.map((metric) =>
-    metric.field === undefined
-      ? { alias: metric.alias, fn: metric.fn }
-      : { alias: metric.alias, fn: metric.fn, field: metric.field },
-  );
+  out.metrics = aggregate.metrics.map((metric) => ({ ...metric }));
   if (aggregate.having !== undefined) {
     out.having = typeof aggregate.having === "string" ? aggregate.having : aggregate.having.toJSON();
   }
@@ -654,33 +635,14 @@ function decodeAggregateMember(value) {
   if (!Array.isArray(groupByValue) || groupByValue.some((path) => typeof path !== "string")) {
     throw new ListQueryError("aggregate", "`group_by` must be an array of field names");
   }
-  const metricsValue = value.metrics ?? [];
-  if (!Array.isArray(metricsValue)) {
-    throw new ListQueryError("aggregate", "`metrics` must be an array of metrics");
-  }
-  const metrics = metricsValue.map((metric, index) => {
-    if (!isPlainRecord(metric)) {
-      throw new ListQueryError("aggregate", `metrics[${index}] must be an object`);
-    }
-    rejectUnknownMembers(metric, METRIC_INPUT_MEMBERS, "aggregate", `metrics[${index}] member`);
-    if (typeof metric.alias !== "string") {
-      throw new ListQueryError("aggregate", `metrics[${index}].alias must be a string`);
-    }
-    checkMetricFunction(metric);
-    if (metric.field !== undefined && metric.field !== null && typeof metric.field !== "string") {
-      throw new ListQueryError("aggregate", `metrics[${index}].field must be a field name`);
-    }
-    return metric.field === undefined || metric.field === null
-      ? Object.freeze({ alias: metric.alias, fn: metric.fn })
-      : Object.freeze({ alias: metric.alias, fn: metric.fn, field: metric.field });
-  });
+  const metrics = normalizeMetrics(value.metrics ?? [], { fromJSON: true });
   const having =
     value.having === undefined || value.having === null
       ? undefined
       : decodeFilterMember(value.having, "aggregate");
   return Object.freeze({
     groupBy: Object.freeze([...groupByValue]),
-    metrics: Object.freeze(metrics),
+    metrics,
     having,
   });
 }

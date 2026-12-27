@@ -40,11 +40,11 @@ fn fixture() -> Value {
             .expect("native owner input"),
         associated_data: program_frame.clone(),
     };
-    let mut evaluated = evaluate_commitment(PUBLIC_POLICY_SECRET, &commitment, &request)
+    let evaluated = evaluate_commitment(PUBLIC_POLICY_SECRET, &commitment, &request)
         .expect("native HKDF public DATA evaluation");
-    // Mirror owner_prf: opaque32 is the output; the evaluator echo is not exposed.
-    evaluated.output.fill(0);
-    let opaque_output = evaluated.opaque_id.as_ref();
+    let opaque_output = evaluated.output.as_slice();
+    assert_eq!(opaque_output, evaluated.opaque_id.as_ref());
+    assert_ne!(opaque_output, request.normalized_input.as_slice());
     let output_hash = ram_lfe_output_hash(opaque_output);
     let (opaque_hash, receipt_hash) =
         identifier_hashes_from_output_hash(&program_frame, &output_hash);

@@ -4,10 +4,11 @@
 The compiler emits both libraries using the pinned development profile
 without test configuration. Each reviewed function must have the same normal basic
 blocks, including operands, branch destinations and result writes. The
-projection retains fallible calls and the observer boundary. Two normal
-control-flow tables are executed in Lean. The transcript and opening
-algorithms have separate source checks. Rust library semantics, storage,
-resource accounting and panics lie outside this normal-return comparison.
+projection retains fallible calls and the observer boundary. Lean parses the captured
+normal instructions, checks the guard tables and lowers the resulting register
+programs through normal return. Transcript,
+opening and resource models have separate proofs or replays. This script
+checks compiler output and the translation inputs, not native instructions.
 """
 
 from __future__ import annotations
@@ -22,6 +23,8 @@ import tempfile
 import tomllib
 
 from isi_catalog import ROOT
+import fastpq_mir_blocks
+import fastpq_mir_extract
 from sumeragi_reducer_mir import Unsupported, blocks
 
 LEAN = ROOT / "formal/lean/Fastpq/Security/CompiledVerifier.lean"
@@ -581,6 +584,8 @@ def check(prover: str, codec: str) -> None:
             raise Unsupported(f"review changed MIR instructions in {name}")
     for name, body in bodies.items():
         print(f"{name}  {len(graphs[name])} blocks  {digest(body)}")
+    fastpq_mir_blocks.check(graphs)
+    fastpq_mir_extract.check(graphs)
     count = sum(map(len, graphs.values()))
     print(f"The MIR comparison matched {len(bodies)} FASTPQ and Norito functions and closures across "
           f"{count} normal blocks, the five final checks and the return after the callback.")

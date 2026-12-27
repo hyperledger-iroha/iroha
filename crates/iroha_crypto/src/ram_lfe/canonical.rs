@@ -590,6 +590,98 @@ commitment_frame! {
     }
 }
 
+/// Public inputs for constructing the fixed V1 framing of a private affine proof.
+/// Each probe substitutes a repeated byte for every secret. The resulting bytes
+/// include the Norito header and checksum. No probe accepts an actual key or tape.
+#[derive(Clone, Copy, Debug)]
+pub enum RamLfeAffineFrameV1 {
+    /// Function commitment with the given instruction count.
+    Function(u16),
+    /// Initializer key commitment for an already committed tape.
+    Initializer(RamLfeFunctionCommitmentV1),
+    /// BLAKE3 input for this function and associated data.
+    State(RamLfeFunctionIdV1, RamLfeAssociatedDataHashV1),
+    /// Blinding derivation for this execution.
+    Blinding(
+        RamLfeFunctionIdV1,
+        RamLfeAssociatedDataHashV1,
+        RamLfeExecutionContextIdV1,
+    ),
+    /// Initialized lane commitment.
+    Memory(RamLfeFunctionIdV1, RamLfeAssociatedDataHashV1),
+    /// Ordered commitment to the 64 slots of a padded opening.
+    OrderedOutput,
+}
+
+impl RamLfeAffineFrameV1 {
+    /// Domain of the digest or BLAKE3 derive-key context.
+    #[must_use]
+    pub const fn context(self) -> &'static str {
+        match self {
+            Self::Function(_) => FUNCTION_CONTEXT,
+            Self::Initializer(_) => INITIALIZER_KEY_CONTEXT,
+            Self::State(..) => super::initialization::CONTEXT_V1,
+            Self::Blinding(..) => MEMORY_BLINDING_CONTEXT,
+            Self::Memory(..) => INITIALIZED_MEMORY_CONTEXT,
+            Self::OrderedOutput => ORDERED_OUTPUT_CONTEXT,
+        }
+    }
+
+    /// Encode the header and payload under the same schema as the native owner.
+    ///
+    /// # Errors
+    /// Rejects an impossible tape size or a canonical encoding failure.
+    pub fn probe(self, marker: u8) -> Result<Vec<u8>, RamLfeError> {
+        let program_key = &[marker; 32];
+        let class = RamLfeClassV1::Affine;
+        let plaintext_semantics = ram_lfe_v1_plaintext_semantics_hash();
+        match self {
+            Self::Function(instruction_count) => {
+                let count = usize::from(instruction_count);
+                if !(1..=super::RAM_LFE_V1_MAX_INSTRUCTIONS).contains(&count) {
+                    return Err(RamLfeError::InvalidCanonicalValue("affine probe tape size"));
+                }
+                norito::encode_canonical(&FunctionCommitmentInputV1 {
+                    plaintext_semantics,
+                    class,
+                    program_key,
+                    instruction_count,
+                    tape: &vec![marker; count * super::program::BYTES_PER_INSTRUCTION],
+                })
+            }
+            Self::Initializer(function) => norito::encode_canonical(&InitializerKeyInputV1 {
+                plaintext_semantics,
+                class,
+                function_commitment: function.as_bytes(),
+                program_key,
+            }),
+            Self::State(function, ad) => {
+                super::initialization::probe_frame(function.0, ad.0, marker)
+            }
+            Self::Blinding(function, ad, execution) => {
+                norito::encode_canonical(&MemoryBlindingInputV1 {
+                    function_identity: function.0,
+                    associated_data_hash: ad.0,
+                    execution_context: execution.0,
+                    program_key,
+                })
+            }
+            Self::Memory(function, ad) => norito::encode_canonical(&InitializedMemoryInputV1 {
+                function_identity: function.0,
+                associated_data_hash: ad.0,
+                blinding: &[marker; 48],
+                lanes: &[marker; 2 * super::RAM_LFE_V1_STATE_LANES],
+            }),
+            Self::OrderedOutput => norito::encode_canonical(&OrderedOutputInputV1 {
+                blinding: &[marker; 32],
+                output_count: super::RAM_LFE_V1_MAX_OUTPUTS as u16,
+                scalars: &[marker; 2 * super::RAM_LFE_V1_MAX_OUTPUTS],
+            }),
+        }
+        .map_err(|e| encoding_error(&e))
+    }
+}
+
 /// Serialize scalars as consecutive little-endian `u16` values in a clearing owner.
 fn scalar_bytes(scalars: &[u16]) -> Zeroizing<Vec<u8>> {
     let mut bytes = Zeroizing::new(Vec::with_capacity(scalars.len() * 2));

@@ -93,7 +93,9 @@ directly behind the Data header and nonce slot in the final record buffer.
 An exact authenticated Grant permits in-place sealing. Successful flush
 acknowledges that post. An already queued successor in the same class with
 the same canonical length can then reuse the cleared allocation and writer
-charge. It gets its own header, nonce and tag. Otherwise the writer releases
+charge. An isolated public gossip run can also reuse one raw allocation
+while it holds an authenticated successor grant, as described below.
+Each post gets its own header, nonce and tag. Otherwise the writer releases
 both storage and charge before another encoding.
 
 The receiver grants a contiguous prefix in FIFO order. Each grant charges
@@ -140,13 +142,16 @@ to the interval. It guides compression and idle tail markers on this stream.
 |---|---:|---|
 | Two of at least 20 ms | 4 KiB | −7 from 128 KiB, otherwise 1 |
 | Two of at most 4 ms | 16 KiB | −7 from 64 KiB, otherwise 1 |
-| All other cases | 16 KiB | −7 from 128 KiB, −3 from 64 KiB, otherwise 1 |
+| All other cases | 16 KiB | −7 from 128 KiB, −7 for queued successors from 64 KiB, −3 for immediate posts from 64 KiB, otherwise 1 |
 
 A single observation outside the active range restores the default.
-At negative levels the sender uses a 4,096-entry match table below 128 KiB
-and 1,024 entries from 128 KiB to limit setup work for each independent
-frame. For 64 to <128 KiB, variable waits
-favor lower codec CPU cost at the expense of potentially more wire bytes.
+At negative levels the sender uses a 1,024-entry match table to limit setup
+work for each independent frame. Below 128 KiB it sets the zstd minimum
+match parameter to six bytes at these levels. A queued successor waits
+behind a previous post of the same class. Its synchronous preparation at
+flush delays the next read or write on that connection. For 64 to <128 KiB
+and variable waits, it uses the faster setting at the expense of potentially
+more wire bytes. An immediate post keeps level −3 under these conditions.
 Consistently delayed grants keep the denser level 1 encoding in this range.
 The hint does not estimate available bandwidth. No extra probe is sent.
 The receiver checks the entire negotiated range independently.
@@ -173,10 +178,12 @@ and signatures are unchanged.
 The sender keeps the raw record intact while compressing into the body slot
 of a second record. The second allocation, including its header, nonce and
 tag, fits in `L` bytes within the existing two-body charge. On success that
-allocation becomes the record for sealing. When promoting a queued Low
-post with another equal-length post behind it, the writer can keep the
-cleared canonical buffer under the same charge. Only a successful flush
-allows the next post to reuse both allocations. The native codec uses transient
+allocation becomes the record for sealing. The writer keeps the cleared
+canonical buffer under the same charge when the next Low post has equal
+length. From 64 KiB it also keeps the buffer through this flush if the
+next post has yet to arrive. Only a successful flush with a matching
+successor transfers both allocations. With no successor the writer releases
+them at flush. The native codec uses transient
 workspace during a synchronous one-shot call on the executing worker. No
 codec state survives a call.
 
@@ -219,6 +226,13 @@ to FIFO delivery. A later request or Return cannot move the boundary back.
 Credit never expires by time. Closing the stream releases unspent grants
 and leaves delivered owners intact.
 
+After flushing an isolated raw record, the sender may keep its cleared
+buffer under the existing Low writer charge while the next grant remains
+available. Only an exact public gossip successor can reuse it. A mismatched
+Low post releases the buffer and charge before preparing its record.
+Returning the advance, spending the last grant or closing the stream ends
+this reuse. The sender keeps no extra compressed allocation for an idle run.
+
 ### Idle tail marker
 
 On a delayed stream, after flushing a GrantPair or GrantRun Data record
@@ -254,26 +268,37 @@ per turn. Only when there is no scheduled writer can a Low Data record
 with a canonical length of at least 128 KiB use up to eight ready fragments.
 After the first fragment, a pending read immediately returns control to the
 scheduler. The parser retains at most 16 KiB of body storage between records.
+While a grant funds a larger body, the parser can set aside its cleared
+control buffer of at most 64 bytes. It restores that buffer when the
+larger allocation is released or transferred to the next grant.
 After successful authentication and decoding, a larger cleared buffer can
 pass to the next real Low request only if it already holds an equal-length
 grant. The reader checks the new wire extent and alignment before reuse.
 It drops an undersized buffer before allocating a replacement. For compressed
-bodies above the retention limit it rounds the allocation up to a multiple
-of 1 KiB within the original grant, using part of the required compression
-savings to accommodate small changes in wire length.
+bodies above the retention limit the reader normally rounds allocations
+up to a multiple of 1 KiB. For canonical sizes of at least 64 KiB with a
+matching real successor already granted, it rounds to 4 KiB instead.
+Even with a fixed compression level, equal-size inputs can have different
+compressed extents.
+The required compression savings cover this space within the original
+grant. Neither the read limit nor the grant charge changes.
 
 When both halves are ready, the stream alternates read and write turns.
 A blocked half lets the other proceed immediately. The writer marks ready
 positions in the weighted schedule from the ends of each FIFO and the
 pending controls. It starts at the current cursor and tries the shared
 grant ledger at most once per turn. Queued eligible posts keep priority
-up to the post burst limit. When those FIFOs are empty, the peer can take
-a ready I/O step immediately. If I/O stalls it polls the eligible FIFOs
-before parking so a concurrent post can wake it.
+up to the post burst limit. The peer checks nonempty eligible FIFOs in
+weighted order and polls the selected FIFO directly. With none queued,
+it can take a ready I/O step immediately. Before parking it polls all
+eligible FIFOs so a concurrent post can wake it.
 
-When an ordinary Low Request is the only ready rank, the writer can send
-up to four consecutive waiting Low Requests in one write and flush. Each
-must name a canonical frame above 16 KiB. The group fits one fixed control
+When only ordinary Low Requests are ready, the writer can send up to four
+consecutive requests for canonical frames above 16 KiB in one write and
+flush. If Low Data is also ready and a Request wins its turn, the writer
+can group requests only when the granted head and every grouped request
+are at least 128 KiB. Otherwise it sends just the winning request before
+serving Data. A competing class or control disables grouping. The group fits one fixed control
 cell and never waits for more posts. The writer seals the group directly
 into one allocation. Each Request keeps its own framing,
 sequence, nonce, tag and grant. A partial write resumes at the byte offset
@@ -301,7 +326,10 @@ values captured at delivery. Relayed targets use their own encoding and
 are hashed at delivery. Reconnecting creates a fresh cache.
 
 All transport controls, including run grants, returns and Tail, use fixed,
-independently precharged cells. Remote Ping requests retain a two-token
+independently precharged cells. The writer can reuse one cleared control
+buffer after a successful flush. Scheduled writes share the reader's fixed
+Norito header layout. Each control is independently encoded and sealed.
+Remote Ping requests retain a two-token
 burst and one-token refill per half idle interval. An exact authenticated Pong
 retires the sole outstanding local probe without spending remote Ping credit.
 Unknown, duplicate and substituted Pongs fail. Grant/control progress never waits

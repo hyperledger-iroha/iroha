@@ -94,6 +94,7 @@ isi "iroha.mint" / "Asset" where
     "crates/iroha_core/src/state/fastpq_quantity_capture.rs::pub(crate) fn asset_definition_metadata_mut(",
     "crates/iroha_data_model/src/asset/definition.rs::pub fn consume_one(",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::pub(crate) fn precheck_numeric_asset_credit_exact(",
+    "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn ensure_numeric_asset_holding_limit_for_account(",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn apply_prechecked_numeric_asset_credit_exact(",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn apply_with_supply_quantity_candidate<T>(",
     "crates/iroha_core/src/state.rs::pub(crate) fn precheck_asset_total_amount_change(",

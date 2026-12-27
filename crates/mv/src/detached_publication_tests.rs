@@ -225,6 +225,31 @@ fn detached_slots_preserve_exact_originals_retry_and_publication_in_both_modes()
 }
 
 #[test]
+fn refused_slots_allow_recovery_once_and_released_slots_allow_only_drop() {
+    let target = seeded();
+    let (c, m) = originals(&target, BlockMode::Ordinary);
+    let mut cell = c.publication_slot::<()>(&target.cell);
+    let mut map = m.publication_slot::<()>(&target.map);
+
+    assert_eq!(
+        cell.try_prepare(|_, _| Err("capacity")),
+        Err(Refusal::Admission("capacity"))
+    );
+    assert!(catch_unwind(AssertUnwindSafe(|| cell.try_prepare(|_, _| Ok::<_, ()>(())))).is_err());
+    let journal = cell.recover_original();
+    assert_eq!(*journal.touched_value().unwrap().after, 33);
+    assert!(catch_unwind(AssertUnwindSafe(|| cell.recover_original())).is_err());
+    cell.release_writers();
+    drop(cell.into_cleanup());
+
+    map.try_prepare(|_, _| Ok::<_, ()>(())).unwrap();
+    map.release_writers();
+    map.release_writers();
+    assert!(catch_unwind(AssertUnwindSafe(|| map.recover_original())).is_err());
+    assert!(catch_unwind(AssertUnwindSafe(|| map.into_cleanup())).is_err());
+}
+
+#[test]
 fn detached_slots_retain_late_admission_refusal_and_caught_panic_cleanup() {
     let helper_release_budget = iroha_allocation::AllocationBudget::new(
         2 * iroha_allocation::release::ReleaseRegistration::allocation_layout().size(),

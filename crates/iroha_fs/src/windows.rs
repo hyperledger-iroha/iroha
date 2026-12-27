@@ -937,113 +937,15 @@ impl Directory {
         Ok(())
     }
 
-    pub(super) fn child_reader(&self, name: &OsStr) -> io::Result<Self> {
-        match self.child_reader_admission(name)? {
-            NativeChildOutcome::Present(child) => Ok(child),
-            NativeChildOutcome::InitialAbsence(error) => Err(error),
-        }
-    }
-
-    pub(super) fn child_reader_optional(&self, name: &OsStr) -> io::Result<Option<Self>> {
-        let result = match self.child_reader_admission(name) {
-            Ok(NativeChildOutcome::Present(child)) => return Ok(Some(child)),
-            Ok(NativeChildOutcome::InitialAbsence(_)) => Ok(None),
-            Err(error) => Err(error),
-        };
-        self.revalidate()?;
-        result
-    }
-
-    fn child_reader_admission(&self, name: &OsStr) -> io::Result<NativeChildOutcome<Self>> {
-        self.revalidate()?;
-        let path = self.path().join(name);
-        let file = match open_file(
-            &path,
-            FILE_READ_ATTRIBUTES,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
-            OPEN_EXISTING,
-            true,
-            false,
-        ) {
-            Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return Ok(NativeChildOutcome::InitialAbsence(error));
-            }
-            Err(error) => return Err(error),
-        };
-        snapshot(&file, false, true)?;
-        let mut links = self.links.clone();
-        if links.len() >= 128 {
-            return Err(invalid("private directory depth bound exceeded"));
-        }
-        links.push(Arc::new(Link {
-            sealed: None,
-            path,
-            file,
-            private: false,
-        }));
-        let result = Self { links };
-        result.revalidate()?;
-        Ok(NativeChildOutcome::Present(result))
-    }
-
-    pub(super) fn child(&self, name: &OsStr, create: bool, exclusive: bool) -> io::Result<Self> {
-        self.child_policy(name, create, exclusive, true)
-    }
-
-    pub(super) fn child_owned(
+    pub(super) fn child_admission(
         &self,
         name: &OsStr,
+        policy: ChildPolicy,
         create: bool,
         exclusive: bool,
-    ) -> io::Result<Self> {
-        self.child_policy(name, create, exclusive, false)
-    }
-
-    fn child_policy(
-        &self,
-        name: &OsStr,
-        create: bool,
-        exclusive: bool,
-        private: bool,
-    ) -> io::Result<Self> {
-        match self.child_admission(name, create, exclusive, private)? {
-            NativeChildOutcome::Present(child) => Ok(child),
-            NativeChildOutcome::InitialAbsence(error) => Err(error),
-        }
-    }
-
-    pub(super) fn child_optional(&self, name: &OsStr) -> io::Result<Option<Self>> {
-        self.child_optional_policy(name, true)
-    }
-
-    pub(super) fn child_owned_optional(&self, name: &OsStr) -> io::Result<Option<Self>> {
-        self.child_optional_policy(name, false)
-    }
-
-    fn child_optional_policy(&self, name: &OsStr, private: bool) -> io::Result<Option<Self>> {
-        let result = match self.child_admission(name, false, false, private) {
-            // The admitted child already closed its complete retained ancestry.
-            Ok(NativeChildOutcome::Present(child)) => return Ok(Some(child)),
-            Ok(NativeChildOutcome::InitialAbsence(_)) => Ok(None),
-            Err(error) => Err(error),
-        };
-        // No body failure or initial absence may skip the original parent exit.
-        if let Err(error) = self.revalidate() {
-            drop(result);
-            return Err(error);
-        }
-        result
-    }
-
-    fn child_admission(
-        &self,
-        name: &OsStr,
-        create: bool,
-        exclusive: bool,
-        private: bool,
-    ) -> io::Result<NativeChildOutcome<Self>> {
+    ) -> io::Result<NativeAdmission<Self>> {
         self.revalidate()?;
+        let private = policy == ChildPolicy::Private;
         let path = self.path().join(name);
         let created = if create {
             match create_directory(&path) {
@@ -1054,9 +956,15 @@ impl Directory {
         } else {
             false
         };
+        let access = match policy {
+            ChildPolicy::Reader => FILE_READ_ATTRIBUTES,
+            ChildPolicy::Owned | ChildPolicy::Private => {
+                FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES
+            }
+        };
         let file = match open_file(
             &path,
-            FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
+            access,
             FILE_SHARE_READ | FILE_SHARE_WRITE,
             OPEN_EXISTING,
             true,
@@ -1064,12 +972,14 @@ impl Directory {
         ) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return Ok(NativeChildOutcome::InitialAbsence(error));
+                return Ok(NativeAdmission::InitialAbsence(error));
             }
             Err(error) => return Err(error),
         };
         snapshot(&file, private, true)?;
-        validate_current_owner(&file)?;
+        if policy != ChildPolicy::Reader {
+            validate_current_owner(&file)?;
+        }
         // Match open_with_policy: order a new directory's creation, but never
         // advance an existing directory's write time during another reader's
         // inventory. Recovery callers request their own explicit sync.
@@ -1088,16 +998,7 @@ impl Directory {
         }));
         let result = Self { links };
         result.revalidate()?;
-        Ok(NativeChildOutcome::Present(result))
-    }
-
-    pub(super) fn open_readonly(&self, name: &OsStr) -> io::Result<File> {
-        self.revalidate()?;
-        let file = self
-            .open_readonly_native(name, false)?
-            .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
-        self.revalidate()?;
-        Ok(file)
+        Ok(NativeAdmission::Present(result))
     }
 
     // Sole original readonly-open admission, with no ancestry observation. Only the initial
@@ -1158,78 +1059,15 @@ impl Directory {
         )
     }
 
-    pub(super) fn read(
-        &self,
-        name: &OsStr,
-        maximum: usize,
-        private: bool,
-    ) -> io::Result<Zeroizing<Vec<u8>>> {
-        self.revalidate()?;
-        self.read_native(name, maximum, private, |bytes| {
-            self.revalidate()?;
-            Ok(bytes)
-        })
-    }
-
-    pub(super) fn read_optional(
-        &self,
-        name: &OsStr,
-        maximum: usize,
-        private: bool,
-    ) -> io::Result<Option<Zeroizing<Vec<u8>>>> {
-        self.revalidate()?;
-        let mut exit_checked = false;
-        let result = checked_name(name).and_then(|name| {
-            self.read_optional_native(name, maximum, private, |bytes| {
-                exit_checked = true;
-                self.revalidate()?;
-                Ok(bytes)
-            })
-        });
-        if !exit_checked {
-            self.revalidate()?;
-        }
-        result
-    }
-
-    // Required admission over the sole native leaf recipe. Initial absence retains the
-    // original native error; file/snapshot owners remain live through the internal consumer.
-    // No consumer or file descriptor is exposed by the closed public comparison API.
-    pub(super) fn read_native<T>(
-        &self,
-        name: &OsStr,
-        maximum: usize,
-        private: bool,
-        consume: impl FnOnce(Zeroizing<Vec<u8>>) -> io::Result<T>,
-    ) -> io::Result<T> {
-        match self.read_leaf_native(name, maximum, private, consume)? {
-            NativeReadOutcome::InitialAbsence(error) => Err(error),
-            NativeReadOutcome::Present(value) => Ok(value),
-        }
-    }
-
-    pub(super) fn read_optional_native<T>(
-        &self,
-        name: &OsStr,
-        maximum: usize,
-        private: bool,
-        consume: impl FnOnce(Zeroizing<Vec<u8>>) -> io::Result<T>,
-    ) -> io::Result<Option<T>> {
-        match self.read_leaf_native(name, maximum, private, consume)? {
-            NativeReadOutcome::InitialAbsence(_) => Ok(None),
-            NativeReadOutcome::Present(value) => Ok(Some(value)),
-        }
-    }
-
     // Sole leaf recipe: every error after the first open remains a native refusal.
     // Its original held/named owners stay live through the internal consumer.
-    fn read_leaf_native<T>(
+    pub(super) fn read_leaf_native<T>(
         &self,
         name: &OsStr,
         maximum: usize,
         private: bool,
         consume: impl FnOnce(Zeroizing<Vec<u8>>) -> io::Result<T>,
-    ) -> io::Result<NativeReadOutcome<T>> {
+    ) -> io::Result<NativeAdmission<T>> {
         let mut file = match open_file(
             &self.path().join(name),
             GENERIC_READ,
@@ -1240,7 +1078,7 @@ impl Directory {
         ) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return Ok(NativeReadOutcome::InitialAbsence(error));
+                return Ok(NativeAdmission::InitialAbsence(error));
             }
             Err(error) => return Err(error),
         };
@@ -1249,7 +1087,7 @@ impl Directory {
         if before != snapshot(&file, private, false)? {
             return Err(changed());
         }
-        consume(bytes).map(NativeReadOutcome::Present)
+        consume(bytes).map(NativeAdmission::Present)
     }
 
     pub(super) fn open_regular_native(&self, name: &OsStr) -> io::Result<Option<File>> {

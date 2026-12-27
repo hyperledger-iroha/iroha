@@ -8,7 +8,7 @@ use crate::{
     },
     query::store::LiveQueryStore,
     smartcontracts::Execute,
-    state::{DEFAULT_TEST_NETWORK_ID, State, World},
+    state::{DEFAULT_TEST_CHAIN_ID, State, World},
 };
 use iroha_crypto::{Algorithm, Hash, HashOf, KeyPair};
 use iroha_data_model::{
@@ -44,10 +44,10 @@ pub(in crate::state) struct Fixture {
 pub(in crate::state) fn issuer_world(
     issuer: &KeyPair,
     definitions: Vec<AssetDefinition>,
+    dsid: DataSpaceId,
 ) -> (World, [u8; 32]) {
     let issuer_account = AccountId::new(issuer.public_key().clone());
     let issuer_uaid = UniversalAccountId::from_hash(Hash::new(b"axt-current-issuer"));
-    let dsid = DataSpaceId::UNIVERSAL;
     let lane = LaneId::new(0);
     let account = Account::new(issuer_account.clone())
         .with_uaid(Some(issuer_uaid))
@@ -93,12 +93,20 @@ pub(in crate::state) fn issuer_world(
 }
 
 pub(in crate::state) fn fixture() -> Fixture {
+    fixture_for(DataSpaceId::UNIVERSAL)
+}
+
+/// Bind the issuer, manifest, proof template and handle to the executing data space.
+pub(in crate::state) fn fixture_for(dsid: DataSpaceId) -> Fixture {
     let issuer = KeyPair::from_seed(vec![0x33; 32], Algorithm::Ed25519);
     let issuer_account = AccountId::new(issuer.public_key().clone());
     let issuer_uaid = UniversalAccountId::from_hash(Hash::new(b"axt-current-issuer"));
-    let dsid = DataSpaceId::UNIVERSAL;
     let lane = LaneId::new(0);
-    let network_id = *DEFAULT_TEST_NETWORK_ID;
+    // The generic test network is logical zero, which cannot identify a
+    // permanent replay entry. Bind the issuer, source and State to one root.
+    let network_id = iroha_data_model::NetworkId::from_genesis_hash(
+        HashOf::<BlockHeader>::from_untyped_unchecked(Hash::new(b"AXT current issuer genesis")),
+    );
     let binding = AxtBinding::new([0xA5; 32]);
     let program = kotodama_lang::compiler::Compiler::new()
         .compile_source(
@@ -124,7 +132,7 @@ pub(in crate::state) fn fixture() -> Fixture {
         None,
     )
     .build(&issuer_account);
-    let (mut world, manifest_root) = issuer_world(&issuer, vec![definition]);
+    let (mut world, manifest_root) = issuer_world(&issuer, vec![definition], dsid);
     // The standalone fixture has no signed genesis to supply the root scope.
     world
         .set_parameter_for_testing(crate::sumeragi::lanes::routing::test_support::metadata(
@@ -265,10 +273,12 @@ pub(in crate::state) fn fixture() -> Fixture {
         issuer.private_key(),
     )
     .expect("sign spend");
-    let state = State::new_for_testing(
+    let state = State::new_with_chain_and_network_id_for_testing(
         world,
         Kura::blank_kura_for_testing(),
         LiveQueryStore::start_test(),
+        (*DEFAULT_TEST_CHAIN_ID).clone(),
+        network_id,
     );
     {
         let mut nexus = state.nexus.write();
@@ -544,6 +554,9 @@ fn assert_unspent(tx: &StateTransaction<'_, '_>) {
 #[test]
 fn current_issuer_publishes_ordered_pairs_once_and_rolls_back_with_transaction() {
     let fixture = fixture();
+    let source = AxtSourceTransferReplayKeyV1::from_spend_v1(&fixture.spend).unwrap();
+    source.validate().expect("persistent source identity");
+    assert_eq!(&source.network_id, fixture.state.network_id_ref());
     let mut block = fixture.state.block(header(100));
     let mut tx = block.transaction();
     let (leaf, _) = deploy(&mut tx, &fixture);

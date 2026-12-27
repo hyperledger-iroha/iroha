@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 """Validate repository Markdown links and checksum-bound archive citations."""
+# Run with Python 3.11+ from a local checkout. No environment variables are
+# required. This check reads local files and prints diagnostics only.
 import argparse
 import hashlib
 import re
@@ -82,77 +84,51 @@ def strip_quotes(value: str) -> str:
         return value[1:-1].strip()
     return value
 
-def extract_front_matter(text: str):
-    lines = text.splitlines()
-    i = 0
-    while i < len(lines):
-        line = lines[i].strip()
-        if not line:
-            i += 1
-            continue
-        if line.startswith("<!--"):
-            if "-->" in line:
-                i += 1
-                continue
-            i += 1
-            while i < len(lines) and "-->" not in lines[i]:
-                i += 1
-            if i < len(lines):
-                i += 1
-            continue
-        break
-    if i >= len(lines) or lines[i].strip() != "---":
-        return {}
-    i += 1
-    fm_lines = []
-    while i < len(lines) and lines[i].strip() != "---":
-        fm_lines.append(lines[i])
-        i += 1
-    if i >= len(lines):
-        return {}
-    data = {}
-    for line in fm_lines:
-        if ":" not in line:
-            continue
-        key, value = line.split(":", 1)
-        key = key.strip()
-        if key not in {"id", "slug"}:
-            continue
-        data[key] = strip_quotes(value)
-    return data
+def extract_front_matter(text: str) -> dict[str, str]:
+    lines = iter(text.splitlines())
+    in_comment = False
+    for raw in lines:
+        line = raw.strip()
+        if in_comment or line.startswith("<!--"):
+            in_comment = "-->" not in line
+        elif line == "---":
+            break
+        elif line:
+            return {}
 
-def normalize_doc_id(value: str) -> str:
-    value = strip_quotes(value)
-    if not value:
-        return ""
-    value = value.replace("\\", "/").strip()
-    path = PurePosixPath(value)
+    data = {}
+    for line in lines:
+        if line.strip() == "---":
+            return data
+        key, separator, value = line.partition(":")
+        key = key.strip()
+        if separator and key in {"id", "slug"}:
+            data[key] = strip_quotes(value)
+    # Discard partial metadata if the closing delimiter is missing.
+    return {}
+
+
+def _collapse_doc_path(path: PurePosixPath) -> str:
+    """Collapse parent segments without walking above the documentation root."""
     parts = []
     for part in path.parts:
-        if part in ("", ".", "/"):
-            continue
         if part == "..":
             if parts:
                 parts.pop()
-            continue
-        parts.append(part)
+        elif part != "/":
+            parts.append(part)
     return "/".join(parts)
+
+
+def normalize_doc_id(value: str) -> str:
+    return _collapse_doc_path(PurePosixPath(strip_quotes(value).replace("\\", "/")))
+
 
 def resolve_relative_doc_id(path_part: str, base_dir: str) -> str:
     if not path_part:
         return ""
-    base = PurePosixPath(base_dir) if base_dir else PurePosixPath(".")
-    combined = base / path_part
-    parts = []
-    for part in combined.parts:
-        if part in ("", ".", "/"):
-            continue
-        if part == "..":
-            if parts:
-                parts.pop()
-            continue
-        parts.append(part)
-    return "/".join(parts)
+    return _collapse_doc_path(PurePosixPath(base_dir) / path_part)
+
 
 def iter_md_files(root: Path):
     seen = set()
@@ -169,50 +145,28 @@ def find_doc_roots():
 
 def build_doc_id_map(doc_root: Path):
     mapping = {}
-    for ext in DOC_EXTS:
-        for doc_path in doc_root.rglob(f"*{ext}"):
-            if should_skip_path(doc_path):
-                continue
-            text = doc_path.read_text(encoding="utf-8", errors="ignore")
-            front = extract_front_matter(text)
-            doc_ids = set()
-            relative = doc_path.relative_to(doc_root).with_suffix("")
-            default_id = relative.as_posix()
-            doc_ids.add(default_id)
-            lower_default = default_id.lower()
-            if lower_default.endswith("/index"):
-                doc_ids.add(default_id[: -len("/index")])
-            if lower_default.endswith("/readme"):
-                doc_ids.add(default_id[: -len("/readme")])
-            parent = relative.parent.as_posix()
-            if parent == ".":
-                parent = ""
-            id_value = front.get("id")
-            if id_value:
-                normalized = normalize_doc_id(id_value)
-                if normalized:
-                    if parent:
-                        doc_ids.add(f"{parent}/{normalized}")
-                    doc_ids.add(normalized)
-            slug_value = front.get("slug")
-            if slug_value:
-                normalized = normalize_doc_id(slug_value)
-                if normalized:
-                    doc_ids.add(normalized)
-            for doc_id in doc_ids:
-                if doc_id and doc_id not in mapping:
-                    mapping[doc_id] = doc_path
+    for doc_path in iter_md_files(doc_root):
+        front = extract_front_matter(doc_path.read_text(encoding="utf-8", errors="ignore"))
+        relative = doc_path.relative_to(doc_root).with_suffix("")
+        parent = relative.parent.as_posix()
+        doc_ids = {relative.as_posix()}
+        if parent != "." and relative.name.lower() in {"index", "readme"}:
+            doc_ids.add(parent)
+        for key in ("id", "slug"):
+            normalized = normalize_doc_id(front.get(key, ""))
+            if normalized:
+                if key == "id" and parent != ".":
+                    doc_ids.add(f"{parent}/{normalized}")
+                doc_ids.add(normalized)
+        for doc_id in doc_ids:
+            mapping.setdefault(doc_id, doc_path)
     return mapping
 
+
 def find_doc_root(path: Path, doc_roots):
-    ordered_roots = sorted(doc_roots, key=lambda p: len(p.parts), reverse=True)
-    for root in ordered_roots:
-        try:
-            path.relative_to(root)
-            return root
-        except ValueError:
-            continue
-    return None
+    roots = (root for root in doc_roots if path.is_relative_to(root))
+    return max(roots, key=lambda root: len(root.parts), default=None)
+
 
 def resolve_path_target(md_path: Path, path_part: str):
     base = (ROOT / path_part.lstrip("/")) if path_part.startswith("/") else (md_path.parent / path_part)
@@ -239,36 +193,22 @@ def resolve_path_target(md_path: Path, path_part: str):
 
 def resolve_doc_id_target(md_path: Path, path_part: str, doc_roots, doc_id_maps):
     normalized = normalize_doc_id(path_part)
-    if not normalized:
+    if not normalized or Path(normalized).suffix:
         return None
-    if Path(normalized).suffix:
-        return None
-    candidates = []
-    if "/" in normalized:
-        last_segment = normalized.rsplit("/", 1)[-1]
-    else:
-        last_segment = None
-    roots = []
+
+    # Prefer the document's own root, then try the other roots in their given order.
     doc_root = find_doc_root(md_path, doc_roots)
-    if doc_root:
-        roots.append(doc_root)
-        if not path_part.startswith("/"):
-            rel_dir = md_path.relative_to(doc_root).parent.as_posix()
-            rel_candidate = resolve_relative_doc_id(path_part, rel_dir)
-            if rel_candidate:
-                candidates.append(rel_candidate)
-    if normalized not in candidates:
-        candidates.append(normalized)
-    if last_segment and last_segment not in candidates:
-        candidates.append(last_segment)
+    roots = [doc_root] if doc_root else []
     roots.extend(root for root in doc_roots if root not in roots)
+    relative = ""
+    if doc_root and not path_part.startswith("/"):
+        rel_dir = md_path.relative_to(doc_root).parent.as_posix()
+        relative = resolve_relative_doc_id(path_part, rel_dir)
+    candidates = dict.fromkeys(filter(None, (relative, normalized, normalized.rpartition("/")[2])))
     for root in roots:
-        doc_map = doc_id_maps.get(root)
-        if not doc_map:
-            continue
+        doc_map = doc_id_maps.get(root) or {}
         for candidate in candidates:
-            target = doc_map.get(candidate)
-            if target:
+            if target := doc_map.get(candidate):
                 return target
     return None
 

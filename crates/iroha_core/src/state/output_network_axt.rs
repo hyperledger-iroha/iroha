@@ -210,6 +210,7 @@ mod tests {
                 if reason.contains("committed root fee policy is missing")));
         };
         assert!(overlay.world.parameters.get().root_fees().is_none());
+        assert!(overlay.axt_source_receipts_selected().unwrap());
         // Match the production output phase, which stages the signed membership
         // before opening the first receipt.
         overlay
@@ -316,7 +317,7 @@ mod tests {
     #[test]
     fn receipt_effects_bind_the_ordered_events_transfers_quantity_tape_and_result() {
         let _guard = exec_witness::begin_exec_witness_capture().unwrap();
-        let receipt = SourceReceipt {
+        let mut receipt = SourceReceipt {
             genesis: None,
             capture: exec_witness::current_exec_witness_capture_identity().unwrap(),
             index: 0,
@@ -364,6 +365,13 @@ mod tests {
         ] {
             assert_ne!(digest, changed.unwrap());
         }
+        receipt.before[0] ^= 1;
+        assert_ne!(
+            digest,
+            receipt
+                .effects_digest([2; 32], &result, &events, &transfers, tape)
+                .unwrap()
+        );
     }
 
     #[test]

@@ -4,6 +4,7 @@ mod config;
 mod dedicated_read;
 #[cfg(unix)]
 mod disposable_runtime_provider_broker;
+mod network_test_stack;
 mod private_settlement_route_control;
 #[cfg(unix)]
 pub use disposable_runtime_provider_broker::{
@@ -119,6 +120,7 @@ use iroha_test_samples::{
     SAMPLE_GENESIS_ACCOUNT_KEYPAIR,
 };
 use iroha_torii_shared::status::Status;
+pub use network_test_stack::run_on_network_test_stack;
 use norito::json::{self, Value as JsonValue};
 pub use private_settlement_route_control::{
     PrivateSettlementRouteControl, PrivateSettlementRouteControlAck,

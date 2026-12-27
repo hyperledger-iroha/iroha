@@ -9,8 +9,8 @@ built. Each run is a fresh supervised worker and changes no file but --output.
 The executable is searched as a whole for AES, Keccak, SHA-256 and carry-less
 multiplication kernels. Hardware breakpoints count their basic blocks on a
 separate worker invocation per group of sites. Counts are checked against the
-fixture and reviewed source. Portable AES reports fixslice calls, and portable
-field products are scheduled in software. Neither is a count of hardware work.
+fixture and reviewed source. Portable AES reports fixslice calls. Scalar
+field products count verified loop bodies independently of vector PMULL.
 
     parliament_ballot_site_counts.py --worker W --mode accel --counter LIB \\
         --fixture DIR [--fixture DIR ...] --output NEW_FILE
@@ -32,6 +32,7 @@ if __package__:
     from . import (check_parliament_ballot_canonical_resources as probe,
                    check_parliament_ballot_resource_accounting as model,
                    parliament_ballot_field_products as field_products,
+                   parliament_ballot_scalar_sites as scalar,
                    parliament_ballot_worker_image as worker_image,
                    parliament_ballot_worker_refusals as refusals,
                    parliament_ballot_worker_shapes as worker_shapes)
@@ -39,6 +40,7 @@ else:
     import check_parliament_ballot_canonical_resources as probe
     import check_parliament_ballot_resource_accounting as model
     import parliament_ballot_field_products as field_products
+    import parliament_ballot_scalar_sites as scalar
     import parliament_ballot_worker_image as worker_image
     import parliament_ballot_worker_refusals as refusals
     import parliament_ballot_worker_shapes as worker_shapes
@@ -74,7 +76,8 @@ def family(op: str) -> str:
     return "sha256" if base == "sha256h" else ""
 
 
-def inventory(image: worker_image.Image, mode: str) -> list[Site]:
+def inventory(image: worker_image.Image, mode: str, *, registration_worker: bool = False,
+              signed_registration: bool = False) -> list[Site]:
     """List every kernel block of the executable and refuse an unreviewed provider.
 
     A run of instructions without a branch or a call executes as a whole, so its
@@ -93,6 +96,11 @@ def inventory(image: worker_image.Image, mode: str) -> list[Site]:
             sites.append(Site(function.start, function.name, 0, {f"soft_aes{soft[1]}_{soft[2]}": 1}))
         if VERIFY.search(function.name):
             verify.append(function)
+        products = scalar.sites(image, function)
+        if products:
+            levels = worker_image.repeated(function)
+            for head, address in products.items():
+                sites.append(Site(address, function.name, levels[head], {"scalar_clmul64": 1}))
         found = []
         for head, members in function.blocks.items():
             kernels = []
@@ -125,11 +133,25 @@ def inventory(image: worker_image.Image, mode: str) -> list[Site]:
             sites.append(Site(kernels[0], function.name, depth[head], {k: v for k, v in sorted(units.items()) if v}))
     require(len({function.start for function in keccak}) == 1, "expected one compiled Keccak kernel")
     sites.append(Site(keccak[0].start, keccak[0].name, 0, {"keccak_f1600": 1}))
-    require(len(verify) == 1, "expected one compiled verifier")
-    sites.append(Site(verify[0].start, verify[0].name, 0, {"proof_verifications": 1}))
+    prefix = "iroha_zkp_vole::proof::verify::<iroha_zkp_vole::field::Gf256, iroha_parliament_ballot_proof::"
+    registration, vote = prefix + "registration::RegistrationRelation>", prefix + "vote::VoteRelation>"
+    require(not (registration_worker and signed_registration), "ambiguous registration worker")
+    if registration_worker:
+        # resource_contract links both generic instantiations. Require each
+        # exactly once. A registration must never count a vote as its proof.
+        roles = {registration: "proof_verifications", vote: "unexpected_vote_verifications"}
+        require(len(verify) == 2 and {f.name for f in verify} == roles.keys(),
+                "expected distinct registration and vote verifiers")
+        for function in verify:
+            sites.append(Site(function.start, function.name, 0, {roles[function.name]: 1}))
+    else:
+        require(len(verify) == 1 and verify[0].name == (registration if signed_registration else vote),
+                "expected one compiled verifier for the correct proof role")
+        sites.append(Site(verify[0].start, verify[0].name, 0, {"proof_verifications": 1}))
     names = Counter(unit for site in sites for unit in site.units)
     provider = ("aesmc", "aese") if mode == "accel" else ("soft_aes256_key_schedule", "soft_aes256_encrypt")
     require(all(names[unit] for unit in provider), "the reviewed AES provider is absent")
+    require(mode != "portable" or names["scalar_clmul64"], "the reviewed scalar provider is absent")
     # Two sites can share an address, such as a function whose first block is a kernel.
     merged: dict[int, Site] = {}
     for site in sites:
@@ -394,16 +416,18 @@ def compare(mode: str, measured: dict[str, int], wanted: dict[str, int]) -> dict
     require((keys, blocks) == (wanted["aes256_keys"], wanted["aes256_blocks"]),
             f"{keys} AES-256 keys and {blocks} blocks differ from the schedule")
     products = used.pop("clmul64", 0)
-    # Portable field arithmetic uses the scalar limb schedule and shift-based
-    # reduction. Only the vector path can be measured directly from PMULL.
     scheduled = wanted["field_word_products"] if mode == "accel" else 0
     require(products == scheduled, f"{products} carry-less products differ from the scheduled {scheduled}")
+    scalar_products = used.pop("scalar_clmul64", 0)
+    expected = wanted["scalar_word_products"] if mode == "portable" else 0
+    require(scalar_products == expected,
+            f"{scalar_products} scalar products differ from the scheduled {expected}")
     # The codec's checksum and the hashes of schema names are not proof work.
     other = {name: used.pop(name, 0) for name in ("checksum_clmul64", "sha256")}
     require(not used, f"unscheduled kernels ran: {sorted(used)}")
     return {"aes256_keys": keys, "aes256_blocks": blocks, "keccak_f1600": permutations,
             "field_word_products": products, "soft_aes256_encrypt": calls,
-            "scheduled_scalar_word_products": wanted["scalar_word_products"] if mode == "portable" else 0,
+            "scalar_word_products": scalar_products,
             **other}
 
 

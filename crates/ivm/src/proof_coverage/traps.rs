@@ -649,6 +649,11 @@ pub const VM_ERROR_PRODUCERS: &[ProducerFile] = &[
         "crates/ivm/src/memory/write_log/storage.rs",
         LocalDeferral: [AllocationDeferred],
     ),
+    // Reserving the returned sibling buffer can fail before the tracked append.
+    producer!(
+        "crates/ivm/src/merkle_utils.rs",
+        LocalDeferral: [ExecutionDeferred],
+    ),
     producer!(
         "crates/ivm/src/mock_wsv.rs",
         SyscallTrap: [

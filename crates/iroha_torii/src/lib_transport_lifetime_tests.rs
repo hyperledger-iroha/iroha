@@ -749,7 +749,78 @@ mod preauth_connection_lifetime_tests {
         assert_eq!(valid.status(), StatusCode::OK);
     }
     #[tokio::test]
+    async fn guarded_http_body_keeps_its_exact_size_and_permit_without_upgrade_handoff() {
+        use axum::body::HttpBody as _;
+
+        let app = app_with_scheme_cap("http");
+        let router = Router::new()
+            .route(
+                "/livez",
+                get(
+                    |handoff: Option<Extension<PreAuthGuardHandoff>>| async move {
+                        assert!(handoff.is_none());
+                        handler_livez().await
+                    },
+                ),
+            )
+            .layer(axum::middleware::from_fn_with_state(
+                Arc::clone(&app),
+                enforce_preauth,
+            ))
+            .layer(axum::middleware::from_fn_with_state(
+                Arc::clone(&app),
+                record_http_metrics,
+            ));
+        let mut probe = request("/livez", false);
+        probe
+            .extensions_mut()
+            .insert(MatchedRouteMetadata::from_descriptor(
+                route_catalog::core::LIVEZ,
+            ));
+        let response = router.oneshot(probe).await.expect("liveness response");
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut body = response.into_body();
+        assert_eq!(body.size_hint().exact(), Some(5));
+        #[cfg(feature = "telemetry")]
+        assert_eq!(
+            app.telemetry
+                .metrics()
+                .torii_http_response_bytes_total
+                .with_label_values(&[
+                    "protocol.livez",
+                    "/livez",
+                    "protocol",
+                    "text",
+                    "none",
+                    "text/plain",
+                    "GET",
+                    "200",
+                ])
+                .get(),
+            5
+        );
+        let data = body.frame().await.expect("frame").expect("data");
+        assert_eq!(
+            data.into_data().expect("payload"),
+            Bytes::from_static(b"Alive")
+        );
+        assert_eq!(body.size_hint().exact(), Some(0));
+        assert_eq!(
+            app.preauth_gate
+                .acquire(None, Some("http"))
+                .await
+                .unwrap_err(),
+            limits::RejectReason::SchemeCap
+        );
+        drop(body);
+        app.preauth_gate
+            .acquire(None, Some("http"))
+            .await
+            .expect("body drop releases capacity");
+    }
+    #[tokio::test]
     async fn partially_consumed_sse_body_holds_http_capacity_until_drop() {
+        use axum::body::HttpBody as _;
         let app = app_with_scheme_cap("http");
         let router = Router::new()
             .route(
@@ -776,6 +847,7 @@ mod preauth_connection_lifetime_tests {
             .expect("first response");
         assert_eq!(first.status(), StatusCode::OK);
         let mut first_body = first.into_body();
+        assert_eq!(first_body.size_hint().exact(), None);
         let first_frame = first_body
             .frame()
             .await

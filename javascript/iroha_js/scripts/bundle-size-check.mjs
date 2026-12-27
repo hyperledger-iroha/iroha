@@ -12,6 +12,27 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = resolve(__filename, "..");
 const ROOT = resolve(__dirname, "..");
 
+function lazyChunk(directory, filename, edgeCount) {
+  return Object.freeze({
+    specifier: `./${filename}`,
+    entryPoint: join(ROOT, directory, filename),
+    edgeCount,
+  });
+}
+
+// Browser targets audit the files shipped in dist.
+function browserTarget(filename, kind = "browser", lazyChunks) {
+  return Object.freeze({
+    label: `${filename} (${kind})`,
+    entryPoint: join(ROOT, "dist", filename),
+    platform: "browser",
+    target: "es2020",
+    ...(lazyChunks ? { lazyChunks: Object.freeze(lazyChunks) } : {}),
+    forbidNodeInputs: true,
+    forbidGlobalBuffer: true,
+  });
+}
+
 export const BUNDLE_TARGETS = Object.freeze([
   Object.freeze({
     label: "toriiClient.js",
@@ -21,82 +42,20 @@ export const BUNDLE_TARGETS = Object.freeze([
     // Keep optional validation behind its declared module boundary. Report
     // eager and deferred bytes independently without enforcing code-size caps.
     lazyChunks: Object.freeze([
-      Object.freeze({
-        specifier: "./toriiOptional.js",
-        entryPoint: join(ROOT, "src", "toriiOptional.js"),
-        edgeCount: 1,
-      }),
-      Object.freeze({
-        specifier: "./sumeragiTyped.js",
-        entryPoint: join(ROOT, "src", "sumeragiTyped.js"),
-        edgeCount: 2,
-      }),
+      lazyChunk("src", "toriiOptional.js", 1),
+      lazyChunk("src", "sumeragiTyped.js", 2),
     ]),
   }),
-  Object.freeze({
-    label: "transactionCodec.js (browser)",
-    entryPoint: join(ROOT, "dist", "transactionCodec.js"),
-    platform: "browser",
-    target: "es2020",
-    // Audit the shipped browser entrypoint rather than the Node-capable source graph.
-    forbidNodeInputs: true,
-    forbidGlobalBuffer: true,
-  }),
-  Object.freeze({
-    label: "nexusApp.js (browser)",
-    entryPoint: join(ROOT, "dist", "nexusApp.js"),
-    platform: "browser",
-    target: "es2020",
-    forbidNodeInputs: true,
-    forbidGlobalBuffer: true,
-  }),
-  Object.freeze({
-    label: "canonicalRequest.js (browser)",
-    entryPoint: join(ROOT, "dist", "canonicalRequest.js"),
-    platform: "browser",
-    target: "es2020",
-    forbidNodeInputs: true,
-    forbidGlobalBuffer: true,
-  }),
-  Object.freeze({
-    label: "ivmArtifact.js (browser)",
-    entryPoint: join(ROOT, "dist", "ivmArtifact.js"),
-    platform: "browser",
-    target: "es2020",
-    // This leaf helper must remain suitable for strict-DOM browser consumers.
-    forbidNodeInputs: true,
-    forbidGlobalBuffer: true,
-  }),
-  Object.freeze({
-    label: "kotodamaCompiler/browser.js (browser)",
-    entryPoint: join(ROOT, "dist", "kotodamaCompiler", "browser.js"),
-    platform: "browser",
-    target: "es2020",
-    forbidNodeInputs: true,
-    forbidGlobalBuffer: true,
-  }),
-  Object.freeze({
-    label: "browser.js (public aggregate)",
-    entryPoint: join(ROOT, "dist", "browser.js"),
-    platform: "browser",
-    target: "es2020",
-    // Inventory eager and deferred outputs separately so module ownership and
-    // browser isolation remain verifiable as the implementation grows.
-    lazyChunks: Object.freeze([
-      Object.freeze({
-        specifier: "./sumeragiTyped.js",
-        entryPoint: join(ROOT, "dist", "sumeragiTyped.js"),
-        edgeCount: 2,
-      }),
-      Object.freeze({
-        specifier: "./smartContractDeploymentSubmit.js",
-        entryPoint: join(ROOT, "dist", "smartContractDeploymentSubmit.js"),
-        edgeCount: 1,
-      }),
-    ]),
-    forbidNodeInputs: true,
-    forbidGlobalBuffer: true,
-  }),
+  browserTarget("transactionCodec.js"),
+  browserTarget("nexusApp.js"),
+  browserTarget("canonicalRequest.js"),
+  browserTarget("ivmArtifact.js"),
+  browserTarget("kotodamaCompiler/browser.js"),
+  // Inventory eager and deferred outputs separately to verify module ownership.
+  browserTarget("browser.js", "public aggregate", [
+    lazyChunk("dist", "sumeragiTyped.js", 2),
+    lazyChunk("dist", "smartContractDeploymentSubmit.js", 1),
+  ]),
 ]);
 
 const NODE_ONLY_BROWSER_INPUT_PATTERNS = Object.freeze([

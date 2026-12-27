@@ -666,6 +666,7 @@ seiyaku DedicatedQueryContract {
         .memory
         .validate_tlv(vm.register(10))
         .expect("parameter output");
+    assert_eq!(parameter_tlv.type_id, PointerType::NoritoBytes);
     let parameter_out: Parameter =
         norito::decode_from_bytes(parameter_tlv.payload).expect("decode parameter");
     assert!(matches!(parameter_out, Parameter::Block(_)));
@@ -709,6 +710,7 @@ seiyaku DedicatedQueryContract {
         .memory
         .validate_tlv(vm.register(10))
         .expect("contract instance output");
+    assert_eq!(contract_tlv.type_id, PointerType::NoritoBytes);
     let instance_out: ContractInstance =
         norito::decode_from_bytes(contract_tlv.payload).expect("decode contract instance");
     assert_eq!(instance_out.contract_address, contract_address);
@@ -737,6 +739,7 @@ seiyaku DedicatedQueryContract {
         .memory
         .validate_tlv(vm.register(10))
         .expect("contract alias output");
+    assert_eq!(alias_contract_tlv.type_id, PointerType::NoritoBytes);
     let alias_instance_out: ContractInstance =
         norito::decode_from_bytes(alias_contract_tlv.payload)
             .expect("decode contract alias instance");
@@ -799,11 +802,12 @@ seiyaku DedicatedQueryContract {
         vm.select_entrypoint(selector)?;
         vm.run_with_host(&mut host)?;
         let result = vm.validate_tlv(vm.public_call_result_word(0)?)?;
+        assert_eq!(result.type_id, PointerType::Blob, "{selector}");
         Ok(result.payload.to_vec())
     };
     for selector in ["by_address", "by_alias"] {
         assert_eq!(
-            run(selector).unwrap(),
+            run(selector).unwrap_or_else(|err| panic!("{selector} failed with {err:?}")),
             norito::encode_canonical(&instance_out).unwrap()
         );
     }
