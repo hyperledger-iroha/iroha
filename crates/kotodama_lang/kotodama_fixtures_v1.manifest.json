@@ -2070,7 +2070,7 @@
     {
       "asset": "crates/kotodama_lang/src/compiler/fixtures/v1/c148.ko",
       "byte_len": 256,
-      "content_sha256": "dbcd7a919208ec2fc3f260b5e38fcda6c0eb2847224ee5d50b759551d06b0225",
+      "content_sha256": "024928b426c00f109e0e1297619b6a1a6d15b34408bad7b50f10c26991394573",
       "ends_with_lf": true,
       "include_path": "compiler/fixtures/v1/c148.ko",
       "newline_count": 12,
@@ -2083,7 +2083,7 @@
     {
       "asset": "crates/kotodama_lang/src/compiler/fixtures/v1/c149.ko",
       "byte_len": 242,
-      "content_sha256": "a66083cccd3e2558bf6ad77ca32d38489efe6c54bc9663c430461b08c5bf4dc6",
+      "content_sha256": "52c9306071cfd392adde7381a49825196dd6837cb0ca191bd0fcdd8e2b3f05e2",
       "ends_with_lf": true,
       "include_path": "compiler/fixtures/v1/c149.ko",
       "newline_count": 10,
@@ -4122,7 +4122,7 @@
       "starts_with_lf": false
     }
   ],
-  "fixtures_sha256": "e8f369eb446574bdd695fce744507d69cfb7a3b3c1ee35dc3d6ee16665484372",
+  "fixtures_sha256": "aea3a0ce0af3182d04fb3762eca243ce5c67b65d89ba67ddb36a3fcc93b4932e",
   "format": "iroha.kotodama.test-sources",
   "schema_version": 1,
   "source_files": [
