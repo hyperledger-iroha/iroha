@@ -8,10 +8,10 @@ use iroha_data_model::nexus::{
 use iroha_model_base::topology::{DataSpaceId, LaneId};
 use iroha_primitives::json::Json;
 
-fn run_startup_catalog_test(test: impl FnOnce() + Send + 'static) {
+pub(crate) fn run_startup_test(test: impl FnOnce() + Send + 'static) {
     // Debug State construction uses a large stack; keep the fixture independent of harness defaults.
     let result = std::thread::Builder::new()
-        .name("startup-runtime-catalog".to_owned())
+        .name("startup-test".to_owned())
         .stack_size(32 * 1024 * 1024)
         .spawn(test)
         .expect("bounded-stack startup fixture")
@@ -107,7 +107,7 @@ fn seed_committed_catalog(state: &mut State, runtime: NexusRuntimeCatalogV1) {
 
 #[test]
 fn startup_catalog_freezes_only_baseline_files_and_reconstructs_world_manifest() {
-    run_startup_catalog_test(|| {
+    run_startup_test(|| {
         let directory = tempfile::tempdir().expect("public fixture directory");
         let mut configured = iroha_config::parameters::actual::Nexus::default();
         configured.registry.manifest_directory = Some(directory.path().to_path_buf());
@@ -161,7 +161,7 @@ fn startup_catalog_freezes_only_baseline_files_and_reconstructs_world_manifest()
 
 #[test]
 fn startup_catalog_handoff_includes_additions_committed_during_replay() {
-    run_startup_catalog_test(|| {
+    run_startup_test(|| {
         let configured = iroha_config::parameters::actual::Nexus::default();
         let baseline = freeze_lane_manifests_for_startup_replay(&configured).expect("baseline");
         let (mut effective, mut runtime) = effective_catalog(&configured, &baseline);

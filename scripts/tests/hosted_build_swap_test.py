@@ -27,7 +27,10 @@ def test_pr_node_build_reclaims_only_hosted_linux_tools_before_cache_restore():
     steps = re.split(r"(?m)^      - ", job)[1:]
     (reserve,) = (step for step in steps if "sudo rm" in step)
     assert "if: matrix.lane == 'node'" in reserve
-    assert "timeout-minutes: ${{ startsWith(matrix.lane, 'node') && 360 || 240 }}" in job
+    assert (
+        "timeout-minutes: ${{ startsWith(matrix.lane, 'node') && 360 || "
+        "matrix.lane == 'execution-kagemusha' && 300 || 240 }}"
+    ) in job
     assert workflow.count('--deploy-slice "${{ matrix.deploy_slice }}"') == 1
     assert '--checks clippy,build,test,doc\n          --deploy-slice "${{ matrix.deploy_slice }}"' in job
     assert "RUNNER_ENVIRONMENT: ${{ runner.environment }}" in reserve
@@ -39,6 +42,21 @@ def test_pr_node_build_reclaims_only_hosted_linux_tools_before_cache_restore():
     assert strict < commands.index('test "$RUNNER_ENVIRONMENT" = github-hosted') < cleanup
     assert strict < commands.index('test "$RUNNER_OS" = Linux') < cleanup
     assert job.index(reserve) < job.index("Swatinem/rust-cache@") < job.index("start-core-test-container")
+
+
+def test_node_fixture_root_is_private_and_belongs_to_the_container_user():
+    """Keep the entire fixture path private without changing the runner's shared /tmp."""
+    workflow = (ROOT / ".github/workflows/pr.yml").read_text(encoding="utf-8")
+    job = workflow.split("\n  rust_affected_swap:\n", 1)[1].split("\n  rust_privacy:\n", 1)[0]
+    steps = re.split(r"(?m)^      - ", job)[1:]
+    (setup,) = (step for step in steps if "install -d" in step)
+    assert "if: matrix.lane == 'node'" in setup
+    assert "docker exec --user 0 --workdir / iroha-core-tests" in setup
+    assert 'install -d -m 0700 -o "$(id -u)" -g "$(id -g)" /iroha-tmp' in setup
+    assert "docker exec iroha-core-tests test -w /iroha-tmp" in setup
+    tmpdir = job.index('--env TMPDIR="${{ matrix.lane == \'node\' && \'/iroha-tmp\' || \'/tmp\' }}"')
+    run = job.index("iroha-core-tests\n          python3 scripts/rust_ci.py run", tmpdir)
+    assert job.index("start-core-test-container") < job.index(setup) < tmpdir < run
 
 
 def test_formal_lean_provisions_both_core_builds_before_cache_restore():

@@ -181,9 +181,10 @@ fn descriptor_identity(value: &DefinitionDescriptorV1) -> Result<DefinitionId, A
 
 fn validate_definitions<'a>(
     definitions: impl Iterator<Item = (&'a DefinitionId, &'a DefinitionDescriptorV1)>,
+    capacity: usize,
 ) -> Result<(), Attempt<Error>> {
     for (index, (id, value)) in definitions.enumerate() {
-        if index >= MAX_RETIREMENT_DEFINITIONS {
+        if index >= capacity {
             return Err(invalid("source candidate definition census exceeds capacity").into());
         }
         if descriptor_identity(value)? != *id {
@@ -348,10 +349,18 @@ pub(crate) fn verify_source_candidate<'view, 'state, 'review>(
     let cuts = RootCuts::new(parent, children)?;
     let catalog =
         crate::runtime::release_catalog().map_err(|error| Attempt::Rejected(invalid(error)))?;
-    parent.with_census_scope(|| validate_definitions(catalog.definitions.iter()))??;
+    // The immutable release catalog spans all compiled service profiles. It can
+    // exceed the history of any one root. Check every compiled descriptor and
+    // keep the independent per-root history and per-owner alias limits.
+    parent.with_census_scope(|| {
+        validate_definitions(catalog.definitions.iter(), catalog.definitions.len())
+    })??;
     for cut in std::iter::once(parent).chain(children.iter()) {
         cut.with_census_scope(|| {
-            validate_definitions(cut.view().world().runtime_definitions().iter())
+            validate_definitions(
+                cut.view().world().runtime_definitions().iter(),
+                MAX_RETIREMENT_DEFINITIONS,
+            )
         })??;
     }
     let mut aliases = 0usize;

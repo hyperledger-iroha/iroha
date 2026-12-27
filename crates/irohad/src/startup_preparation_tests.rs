@@ -2,6 +2,7 @@ mod startup_preparation_tests {
     //! Actual prepared-state custody across provider refusal, replay and emergency admission.
 
     use super::*;
+    use crate::startup_runtime_catalog_tests::run_startup_test;
     use std::{
         cell::Cell,
         net::TcpListener,
@@ -363,6 +364,12 @@ mod startup_preparation_tests {
 
     #[test]
     fn original_prepared_state_survives_provider_boundary_and_joins_before_release() {
+        run_startup_test(
+            check_original_prepared_state_survives_provider_boundary_and_joins_before_release,
+        );
+    }
+
+    fn check_original_prepared_state_survives_provider_boundary_and_joins_before_release() {
         let _serial = crate::tests::serial_test_guard();
         let _registry = instruction_registry_test_guard();
         iroha_genesis::init_instruction_registry();
@@ -448,6 +455,10 @@ mod startup_preparation_tests {
 
     #[test]
     fn provider_refusal_retains_valid_genesis_but_releases_native_owners() {
+        run_startup_test(check_provider_refusal_retains_valid_genesis_but_releases_native_owners);
+    }
+
+    fn check_provider_refusal_retains_valid_genesis_but_releases_native_owners() {
         let _serial = crate::tests::serial_test_guard();
         let _registry = instruction_registry_test_guard();
         iroha_genesis::init_instruction_registry();
@@ -484,6 +495,10 @@ mod startup_preparation_tests {
 
     #[test]
     fn signed_tle_policy_mismatch_survives_fresh_startup_and_strict_replay() {
+        run_startup_test(check_signed_tle_policy_mismatch_survives_fresh_startup_and_strict_replay);
+    }
+
+    fn check_signed_tle_policy_mismatch_survives_fresh_startup_and_strict_replay() {
         use iroha_core::{
             block::BlockValidationError,
             sumeragi::{node::NodeError, startup::StartupError},
@@ -538,6 +553,10 @@ mod startup_preparation_tests {
 
     #[test]
     fn invalid_native_genesis_never_resolves_a_provider_or_publishes_h1() {
+        run_startup_test(check_invalid_native_genesis_never_resolves_a_provider_or_publishes_h1);
+    }
+
+    fn check_invalid_native_genesis_never_resolves_a_provider_or_publishes_h1() {
         let _serial = crate::tests::serial_test_guard();
         let _registry = instruction_registry_test_guard();
         iroha_genesis::init_instruction_registry();
@@ -584,6 +603,10 @@ mod startup_preparation_tests {
 
     #[test]
     fn late_prepare_refusal_joins_before_native_storage_can_be_reopened() {
+        run_startup_test(check_late_prepare_refusal_joins_before_native_storage_can_be_reopened);
+    }
+
+    fn check_late_prepare_refusal_joins_before_native_storage_can_be_reopened() {
         let _serial = crate::tests::serial_test_guard();
         let _registry = instruction_registry_test_guard();
         iroha_genesis::init_instruction_registry();
@@ -614,17 +637,12 @@ mod startup_preparation_tests {
 
     #[test]
     fn activation_provider_preflight_keeps_original_custody_until_children_exit() {
-        // Preparation and activation share one large debug fixture and current-thread runtime.
-        std::thread::Builder::new()
-            .name("startup-custody".to_owned())
-            .stack_size(32 * 1024 * 1024)
-            .spawn(check_activation_provider_custody)
-            .expect("spawn startup-custody fixture")
-            .join()
-            .unwrap_or_else(|failure| std::panic::resume_unwind(failure));
+        run_startup_test(
+            check_activation_provider_preflight_keeps_original_custody_until_children_exit,
+        );
     }
 
-    fn check_activation_provider_custody() {
+    fn check_activation_provider_preflight_keeps_original_custody_until_children_exit() {
         let _serial = crate::tests::serial_test_guard();
         let _registry = instruction_registry_test_guard();
         iroha_genesis::init_instruction_registry();
@@ -709,6 +727,10 @@ mod startup_preparation_tests {
 
     #[test]
     fn late_activation_refusal_joins_manifest_watchers_before_release() {
+        run_startup_test(check_late_activation_refusal_joins_manifest_watchers_before_release);
+    }
+
+    fn check_late_activation_refusal_joins_manifest_watchers_before_release() {
         let _serial = crate::tests::serial_test_guard();
         let _registry = instruction_registry_test_guard();
         iroha_genesis::init_instruction_registry();
@@ -770,6 +792,12 @@ mod startup_preparation_tests {
 
     #[test]
     fn emergency_fast_requires_its_exact_snapshot_without_replay_or_provider_resolution() {
+        run_startup_test(
+            check_emergency_fast_requires_its_exact_snapshot_without_replay_or_provider_resolution,
+        );
+    }
+
+    fn check_emergency_fast_requires_its_exact_snapshot_without_replay_or_provider_resolution() {
         let _serial = crate::tests::serial_test_guard();
         let _registry = instruction_registry_test_guard();
         iroha_genesis::init_instruction_registry();

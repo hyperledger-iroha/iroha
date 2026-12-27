@@ -851,17 +851,46 @@ mod tests {
             }],
         }
     }
-    fn write_secure_fixture(bytes: &[u8]) -> (tempfile::TempDir, PathBuf) {
-        // The loader checks every ancestor. A private directory under a
-        // world-writable system temp root would fail before inspecting the file.
-        #[cfg(unix)]
-        let dir = {
-            use std::os::unix::fs::PermissionsExt as _;
+    #[cfg(unix)]
+    fn private_site_directory(
+        temp_root: &Path,
+        home: impl FnOnce() -> Option<PathBuf>,
+    ) -> tempfile::TempDir {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        // CI provides a private temp root and may run without a writable home.
+        // On hosts with a shared temp root, apply the same checks to the home.
+        let create = |parent: &Path| {
+            let root = fs::canonicalize(parent).ok()?;
+            pin_binding_ancestors(&root.join("bindings.json")).ok()?;
             tempfile::Builder::new()
                 .permissions(fs::Permissions::from_mode(0o700))
-                .tempdir_in(std::env::home_dir().expect("home for private site fixtures"))
-                .expect("create private site binding directory")
+                .tempdir_in(root)
+                .ok()
         };
+        create(temp_root)
+            .or_else(|| home().as_deref().and_then(create))
+            .expect("site fixtures require a private writable temp root or home")
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn site_fixture_prefers_private_temp_and_rejects_shared_ancestors() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let parent = private_site_directory(&std::env::temp_dir(), std::env::home_dir);
+        let preferred = private_site_directory(parent.path(), || None);
+        assert_eq!(preferred.path().parent(), Some(parent.path()));
+        let shared = parent.path().join("shared");
+        fs::create_dir(&shared).unwrap();
+        fs::set_permissions(&shared, fs::Permissions::from_mode(0o777)).unwrap();
+        let alternative = private_site_directory(&shared, || Some(parent.path().to_owned()));
+        assert_eq!(alternative.path().parent(), Some(parent.path()));
+    }
+
+    fn write_secure_fixture(bytes: &[u8]) -> (tempfile::TempDir, PathBuf) {
+        #[cfg(unix)]
+        let dir = private_site_directory(&std::env::temp_dir(), std::env::home_dir);
         #[cfg(not(unix))]
         let dir = tempfile::tempdir().expect("create temporary site binding directory");
         let canonical_dir = fs::canonicalize(dir.path()).expect("canonical temporary directory");

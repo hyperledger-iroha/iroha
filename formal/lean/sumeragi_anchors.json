@@ -989,7 +989,7 @@
     "crates/iroha_core/src/state/carrier_source_admission.rs::pub(crate) fn stage_prepaid_ordinary_carrier_membership(": "a5c12eaa0718c6ef71c4fe6d286561a31ce3ca8899812d7bbb681146ee7b5214",
     "crates/iroha_core/src/state/fastpq_source_inventory.rs::pub(super) fn finalize_owned_fastpq_source_inventory_with_pending(": "59458fe7a914501238e3dedf92a8f8ca0a36cc5eb154ab9f7953aaf986025a67",
     "crates/iroha_core/src/state/output_capacity.rs::fn frozen_output_capacity(": "0cdf9d033000bdcf7e42ebd01b3b9954ecf03772a28b2ceb6ba83987d0a86521",
-    "crates/iroha_core/src/state/output_capacity.rs::pub(super) fn capture_execution_output_capacity(": "03522dab58a4d98ae66284a612b11d4229d3d39a4be7a5bb820d200cb393a035",
+    "crates/iroha_core/src/state/output_capacity.rs::pub(super) fn capture_execution_output_capacity(": "07d6c5fa549426510c0e4354f19e99dcfdd377e6449465da29f6dce7d8c2e7c8",
     "crates/iroha_core/src/state/output_network.rs::pub(super) fn axt_source_receipts_selected(": "0838f252fb899b491fe13bbb9fd62d078fef2d535d2236255788da481c24e2c2",
     "crates/iroha_core/src/state/output_seal.rs::fn after_append(": "51417a69a8f4832cf7b477ce8a3e8c95da7e1fed4ccb3185cb090e99775f9cfd",
     "crates/iroha_core/src/state/output_seal.rs::fn appended_outputs_revalidate(": "2023f1bd740bb02d9283fa62b5ee1de26c66a2a5710e2f71f2b5f5e0e151e693",
