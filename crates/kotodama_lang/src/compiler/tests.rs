@@ -7423,6 +7423,35 @@ fn code_syscalls(code: &[u8]) -> Vec<u32> {
         .collect()
 }
 #[test]
+fn query_get_loads_literal_keys_before_publication() {
+    use ir::DataRefKind;
+
+    let source = r#"seiyaku LiteralQueries {
+        view fn by_alias() authorize(anyone) -> bytes {
+            return ledger::query::seiyaku_instance(Name::parse("router::universal"));
+        }
+        view fn by_artifact() authorize(anyone) -> bytes {
+            return ledger::query::seiyaku_manifest(b"\x00\xff");
+        }
+        view fn by_domain() authorize(anyone) -> Option<DomainView> {
+            return ledger::query::domain(DomainId::parse("wonderland.universal"));
+        }
+    }"#;
+    let cases = [
+        ("by_alias", DataRefKind::Name, "router::universal"),
+        ("by_artifact", DataRefKind::Blob, "0x00ff"),
+        ("by_domain", DataRefKind::Domain, "wonderland.universal"),
+    ]
+    .map(|(name, kind, key)| {
+        (
+            name,
+            LiteralKindV1::PointerTlv,
+            super::encode_pointer_tlv_bytes(kind, key, false).unwrap(),
+        )
+    });
+    assert_compiled_literal_loads(source, &cases);
+}
+#[test]
 fn specialist_query_keys_normalize_only_byte_arguments() {
     use syscalls::{
         SYSCALL_INPUT_PUBLISH_TLV as PUBLISH, SYSCALL_NORMALIZE_NORITO_BYTES as NORMALIZE,

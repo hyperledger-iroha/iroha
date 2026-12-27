@@ -3,7 +3,7 @@
 use super::*;
 use crate::{
     corpus::{CorpusAccumulatorV1, build_closure_record_v1},
-    test_support::{proposal_content_id, signed_fixture_ballot},
+    test_support::{proposal_content_id, selective_finality_fixture, signed_fixture_ballot},
 };
 use iroha_data_model::{
     block::{
@@ -112,8 +112,8 @@ fn set_outputs(block: &mut SignedBlock, rows: Vec<ExecutionOutputV1>) {
 
 #[test]
 fn full_native_interval_authenticates_the_seal_physical_inputs_clock_and_closure() {
-    let mut native = NativeFinalityFixture::start_at("parliament-selective", 1000);
-    let reader = || NativeFinalityFixture::start_at("parliament-selective", 1000).verifier();
+    let mut native = selective_finality_fixture();
+    let reader = || selective_finality_fixture().verifier();
     let (context, ballot) = signed_fixture_ballot(native.network_id());
     let h2 = native.next_header().creation_time_ms;
     let h3 = h2 + context.policy().binding.vote_notice_ms + 1;

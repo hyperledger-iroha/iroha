@@ -66,12 +66,18 @@ static PROCESS_SCRATCH: SharedState = SharedState::new(PROCESS_MSM_SCRATCH_BYTES
 #[derive(Clone, Debug, Default)]
 pub struct SharedMemoryBudget {
     local: Option<Arc<SharedState>>,
+    #[cfg(feature = "test-scratch-observation")]
+    admitted: Option<std::sync::mpsc::Sender<(usize, std::sync::mpsc::Sender<()>)>>,
 }
 
 impl SharedMemoryBudget {
     /// Share the process-wide cap without an additional caller ceiling.
     pub const fn process_default() -> Self {
-        Self { local: None }
+        Self {
+            local: None,
+            #[cfg(feature = "test-scratch-observation")]
+            admitted: None,
+        }
     }
 
     /// Add a caller ceiling of `bytes`, shared by clones of this budget.
@@ -80,7 +86,23 @@ impl SharedMemoryBudget {
             local: Some(Arc::new(SharedState::new(
                 bytes.min(PROCESS_MSM_SCRATCH_BYTES),
             ))),
+            #[cfg(feature = "test-scratch-observation")]
+            admitted: None,
         }
+    }
+
+    /// Pause workers after real scratch admission for a test of cooperative cancellation.
+    ///
+    /// Each event identifies the charged byte count. Dropping its sender or sending
+    /// a unit value resumes that worker. Dropping the receiver releases queued workers
+    /// and ends observation.
+    #[cfg(feature = "test-scratch-observation")]
+    pub fn pause_reservations_for_testing(
+        &mut self,
+    ) -> std::sync::mpsc::Receiver<(usize, std::sync::mpsc::Sender<()>)> {
+        let (admitted, events) = std::sync::mpsc::channel();
+        self.admitted = Some(admitted);
+        events
     }
 
     /// The effective ceiling, independent of current reservations.
@@ -128,7 +150,16 @@ impl SharedMemoryBudget {
             PROCESS_SCRATCH.release(bytes);
             return None;
         }
-        Some(ScratchReservation { owner: self, bytes })
+        let reservation = ScratchReservation { owner: self, bytes };
+        #[cfg(feature = "test-scratch-observation")]
+        if let Some(admitted) = &self.admitted {
+            let (resume, waiting) = std::sync::mpsc::channel();
+            if admitted.send((bytes, resume)).is_ok() {
+                // The original reservation stays on this worker until it resumes.
+                let _ = waiting.recv();
+            }
+        }
+        Some(reservation)
     }
 }
 
@@ -222,6 +253,29 @@ impl std::error::Error for BudgetExceeded {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "test-scratch-observation")]
+    #[test]
+    fn observed_reservation_stays_charged_until_resumed() {
+        let budget = SharedMemoryBudget::new(64);
+        let mut worker = budget.clone();
+        let admissions = worker.pause_reservations_for_testing();
+        std::thread::scope(|scope| {
+            let task = scope.spawn(move || {
+                assert!(worker.try_reserve(65).is_none());
+                drop(worker.try_reserve(64).expect("admitted"));
+                drop(worker.try_reserve(32).expect("observer closed"));
+            });
+            let (bytes, resume) = admissions
+                .recv_timeout(std::time::Duration::from_secs(30))
+                .expect("first successful admission");
+            assert_eq!(bytes, 64);
+            assert_eq!(budget.in_use_bytes(), bytes);
+            drop((admissions, resume));
+            task.join().unwrap();
+        });
+        assert_eq!(budget.in_use_bytes(), 0);
+    }
 
     #[test]
     fn cloned_caller_budget_admits_and_releases_exactly() {

@@ -2070,7 +2070,7 @@
     {
       "asset": "crates/kotodama_lang/src/compiler/fixtures/v1/c148.ko",
       "byte_len": 256,
-      "content_sha256": "dbcd7a919208ec2fc3f260b5e38fcda6c0eb2847224ee5d50b759551d06b0225",
+      "content_sha256": "024928b426c00f109e0e1297619b6a1a6d15b34408bad7b50f10c26991394573",
       "ends_with_lf": true,
       "include_path": "compiler/fixtures/v1/c148.ko",
       "newline_count": 12,
@@ -2083,7 +2083,7 @@
     {
       "asset": "crates/kotodama_lang/src/compiler/fixtures/v1/c149.ko",
       "byte_len": 242,
-      "content_sha256": "a66083cccd3e2558bf6ad77ca32d38489efe6c54bc9663c430461b08c5bf4dc6",
+      "content_sha256": "52c9306071cfd392adde7381a49825196dd6837cb0ca191bd0fcdd8e2b3f05e2",
       "ends_with_lf": true,
       "include_path": "compiler/fixtures/v1/c149.ko",
       "newline_count": 10,
@@ -4122,7 +4122,7 @@
       "starts_with_lf": false
     }
   ],
-  "fixtures_sha256": "e8f369eb446574bdd695fce744507d69cfb7a3b3c1ee35dc3d6ee16665484372",
+  "fixtures_sha256": "aea3a0ce0af3182d04fb3762eca243ce5c67b65d89ba67ddb36a3fcc93b4932e",
   "format": "iroha.kotodama.test-sources",
   "schema_version": 1,
   "source_files": [
@@ -4474,6 +4474,7 @@
         "source_string_pointer_encoding_keeps_hex_prefix_literal",
         "state_codegen_rejects_legacy_name_literal_carrier",
         "entry_spills_use_stack_frame",
+        "query_get_loads_literal_keys_before_publication",
         "specialist_query_keys_normalize_only_byte_arguments",
         "json_string_and_bool_getters_emit_their_registry_syscalls",
         "ledger_builtin_codegen_emits_exactly_the_registry_operation_syscalls",
@@ -4525,7 +4526,7 @@
         "compile_report_sidecars_are_hash_bound_and_preserve_locations",
         "legacy_source_facade_cannot_bypass_canonical_resolution_audits"
       ],
-      "test_names_sha256": "55a84121444d0321ec43812f8ab26623f56a9ea7b39f9575a25328dea3095326"
+      "test_names_sha256": "8f9b8897e0e822c6327ca10599a54576364596f5d3edc41e8f74f85b881d999e"
     },
     {
       "external_fixtures": [],
@@ -4946,5 +4947,5 @@
       "test_names_sha256": "191e4c5c351ad9843550a8e0bca414e2c55111269acea8494473816fc0c096ad"
     }
   ],
-  "test_inventory_sha256": "a6331bdb398a795abe8b3a434d89e48097dab6a172b945d839069ab5fbdcee0f"
+  "test_inventory_sha256": "3da6c99a3e3d3042de4c2a6e5e394b57dfefcd75cde895f7daf3de4b9af910fc"
 }
