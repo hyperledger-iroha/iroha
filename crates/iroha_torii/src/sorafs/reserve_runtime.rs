@@ -2393,7 +2393,7 @@ mod tests {
     }
     #[tokio::test]
     async fn reserves_governance_has_not_activated_are_no_failure() {
-        // Without a finalized tip we cannot infer that governance is inactive.
+        // An unavailable tip and an inactive policy at a committed tip are distinct.
         let empty = crate::mk_app_state_for_tests();
         assert_eq!(
             refresh_sorafs_reserve_finalized_telemetry(&empty, &mut Default::default()),

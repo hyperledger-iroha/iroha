@@ -5263,6 +5263,12 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
             "61CtjvNd9T3THAR65GsMVHr82Bjc".into(),
         );
         fs::write(&config_path, toml::to_string(&table).unwrap()).unwrap();
+        // The strict peer schema rejects the retired key before runtime parsing.
+        let expected = format!("peer config {} is invalid", config_path.display());
+        assert_eq!(
+            load_peer_config(&config_path).unwrap_err().to_string(),
+            expected
+        );
         let args = Args {
             genesis_file,
             out_file: None,
@@ -5278,19 +5284,14 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
             expected_public_key: None,
             creation_time_ms: None,
             amx: amx::Args::default(),
-            config: Some(config_path.clone()),
+            config: Some(config_path),
         };
         let mut writer = BufWriter::new(Vec::new());
         let err = args
             .run(&mut writer)
             .expect_err("node config cannot override the original stake asset");
-        // The retired key is rejected while reading the peer configuration,
-        // before the signing loader can choose a runtime or unpublished context.
-        assert_eq!(
-            err.to_string(),
-            format!("peer config {} is invalid", config_path.display()),
-            "unexpected error: {err}"
-        );
+        assert_eq!(err.to_string(), expected, "unexpected error: {err}");
+        assert!(writer.buffer().is_empty() && writer.get_ref().is_empty());
     }
     #[test]
     fn public_taira_auto_bootstrap_rejects_conflicting_xor_alias_bindings() {

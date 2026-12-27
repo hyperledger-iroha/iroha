@@ -10,7 +10,10 @@ async fn mounted_da_ingest_auth_and_size_errors_are_private_and_negotiated() {
 
     const CHAIN: &str = "da-ingest-http-rejections";
     let mut body_limit = 0;
-    let (kura, state) = RuntimeApiRouterFixture::native_state(CHAIN, World::default());
+    let signer = checked_torii_test_ed25519_keypair(0xB2, "DA ingest request signer");
+    let account = AccountId::new(signer.public_key().clone());
+    let (kura, state) = RuntimeApiRouterFixture::native_state(CHAIN, world_with_account(&account));
+    let network_id = *state.network_id_ref();
     let fixture = RuntimeApiRouterFixture::with_configured_runtime(
         CHAIN,
         kura,
@@ -27,14 +30,13 @@ async fn mounted_da_ingest_auth_and_size_errors_are_private_and_negotiated() {
     let router = fixture.router.router();
     let oversized = Bytes::from(vec![b' '; body_limit + 1]);
     for path in ["/v1/da/ingest", "/v1/da/ingest/parts"] {
-        for (body, sign, status, code) in [
+        for (body, signed, status, code) in [
             (
                 Bytes::from_static(b"{}"),
                 false,
                 StatusCode::UNAUTHORIZED,
                 "canonical_authentication_required",
             ),
-            // An unsigned request is rejected before Torii reads its body.
             (
                 oversized.clone(),
                 false,
@@ -59,11 +61,12 @@ async fn mounted_da_ingest_auth_and_size_errors_are_private_and_negotiated() {
                     .header(header::CONTENT_TYPE, "application/json")
                     .header(header::ACCEPT, accept)
                     .body(Body::from(body.clone()))
-                    .expect("DA request");
-                if sign {
-                    let headers = signed_app_headers(
-                        &ALICE_ID,
-                        &ALICE_KEYPAIR,
+                    .expect("DA ingest request");
+                if signed {
+                    let headers = signed_network_app_headers(
+                        &network_id,
+                        &account,
+                        &signer,
                         request.method(),
                         request.uri(),
                         &body,
