@@ -6828,6 +6828,7 @@ mod tests {
     static PANIC_ON_SERIALIZE: AtomicBool = AtomicBool::new(false);
 
     #[derive(Clone, Debug, PartialEq, Eq, NoritoSerialize, NoritoDeserialize)]
+    #[cfg_attr(feature = "schema-structural", derive(iroha_schema::IntoSchema))]
     struct CanonicalStruct {
         a: u32,
         b: Vec<u64>,
@@ -6888,10 +6889,54 @@ mod tests {
     }
 
     #[derive(Clone, Debug, PartialEq, Eq, NoritoSerialize, NoritoDeserialize)]
+    #[cfg_attr(feature = "schema-structural", derive(iroha_schema::TypeId))]
     enum CanonicalEnum {
         Unit,
         One(u32),
         Many { a: u32, b: Vec<u8> },
+    }
+
+    // Preserve the named codec variant while describing its actual schema fields.
+    #[cfg(feature = "schema-structural")]
+    #[derive(iroha_schema::IntoSchema)]
+    #[allow(dead_code)]
+    struct CanonicalEnumManyFields {
+        a: u32,
+        b: Vec<u8>,
+    }
+
+    #[cfg(feature = "schema-structural")]
+    impl iroha_schema::IntoSchema for CanonicalEnum {
+        fn type_name() -> String {
+            "CanonicalEnum".to_owned()
+        }
+
+        fn update_schema_map(map: &mut iroha_schema::MetaMap) {
+            if map.contains_key::<Self>() {
+                return;
+            }
+            map.insert::<Self>(iroha_schema::Metadata::Enum(iroha_schema::EnumMeta {
+                variants: vec![
+                    iroha_schema::EnumVariant {
+                        tag: "Unit".to_owned(),
+                        discriminant: 0,
+                        ty: None,
+                    },
+                    iroha_schema::EnumVariant {
+                        tag: "One".to_owned(),
+                        discriminant: 1,
+                        ty: Some(std::any::TypeId::of::<u32>()),
+                    },
+                    iroha_schema::EnumVariant {
+                        tag: "Many".to_owned(),
+                        discriminant: 2,
+                        ty: Some(std::any::TypeId::of::<CanonicalEnumManyFields>()),
+                    },
+                ],
+            }));
+            <u32 as iroha_schema::IntoSchema>::update_schema_map(map);
+            CanonicalEnumManyFields::update_schema_map(map);
+        }
     }
 
     #[repr(transparent)]
@@ -7027,6 +7072,11 @@ mod tests {
     }
 
     #[derive(Clone, Copy, Debug, PartialEq)]
+    #[cfg_attr(
+        feature = "schema-structural",
+        derive(iroha_schema::IntoSchema),
+        schema(transparent)
+    )]
     struct BadExactLen(u32);
 
     impl crate::NoritoSerialize for BadExactLen {
@@ -7080,11 +7130,13 @@ mod tests {
     }
 
     #[derive(Clone, Debug, PartialEq, crate::Encode, crate::Decode)]
+    #[cfg_attr(feature = "schema-structural", derive(iroha_schema::IntoSchema))]
     struct BadExactWrapper {
         inner: BadExactLen,
     }
 
     #[derive(Clone, Debug, PartialEq, crate::Encode, crate::Decode)]
+    #[cfg_attr(feature = "schema-structural", derive(iroha_schema::IntoSchema))]
     enum BadExactEnum {
         One(BadExactLen),
     }

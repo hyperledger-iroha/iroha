@@ -150,6 +150,8 @@ pub enum Metadata {
     Enum(EnumMeta),
     /// Integer
     Int(IntMode),
+    /// IEEE 754 floating-point number
+    Float(FloatMode),
     /// String
     String,
     /// Bool
@@ -262,6 +264,15 @@ pub enum IntMode {
     Compact,
 }
 
+/// Width of a floating-point field in the structural schema.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FloatMode {
+    /// IEEE 754 binary32.
+    Binary32,
+    /// IEEE 754 binary64.
+    Binary64,
+}
+
 /// Bitmap metadata
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct BitmapMeta {
@@ -338,6 +349,28 @@ macro_rules! impl_schema_int {
     )*};
 }
 impl_schema_int!(u128, u64, u32, u16, u8, i128, i64, i32, i16, i8);
+
+macro_rules! impl_schema_float {
+    ($ty:ty, $mode:ident) => {
+        impl TypeId for $ty {
+            fn id() -> String {
+                stringify!($ty).to_owned()
+            }
+        }
+        impl IntoSchema for $ty {
+            fn type_name() -> String {
+                <Self as TypeId>::id()
+            }
+            fn update_schema_map(map: &mut MetaMap) {
+                if !map.contains_key::<Self>() {
+                    map.insert::<Self>(Metadata::Float(FloatMode::$mode));
+                }
+            }
+        }
+    };
+}
+impl_schema_float!(f32, Binary32);
+impl_schema_float!(f64, Binary64);
 
 macro_rules! impl_schema_non_zero_int {
     ($($src:ty => $dst:ty),*) => {$(

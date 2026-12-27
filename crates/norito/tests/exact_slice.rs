@@ -2,6 +2,7 @@
 
 #[derive(Debug, PartialEq, norito::derive::NoritoSerialize, norito::derive::NoritoDeserialize)]
 #[norito(decode_from_slice)]
+#[cfg_attr(feature = "schema-structural", derive(iroha_schema::IntoSchema))]
 struct ExactPayload {
     label: String,
     data: Vec<u8>,

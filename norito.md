@@ -181,7 +181,10 @@ The 16-byte schema hash is computed as:
   `core::any::type_name::<T>()`), duplicated to fill 16 bytes.
 - With `schema-structural`: canonical JSON schema produced by
   `iroha_schema::IntoSchema`, serialized with Norito’s JSON writer and hashed
-  with the same FNV-1a routine.
+  with the same FNV-1a routine. Floating-point schema entries identify IEEE 754
+  widths with `{"Float":"Binary32"}` for `f32` and `{"Float":"Binary64"}` for
+  `f64`. The streaming encoder identifies ANS tables by their precision,
+  checksum and maximum width. Derived lookup caches stay local.
 
 Typed decoders must reject payloads whose header schema hash does not match the
 expected type. `ArchiveView::decode` enforces this check; `decode_unchecked`

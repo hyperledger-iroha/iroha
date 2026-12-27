@@ -2746,7 +2746,7 @@ pub mod chunk {
                 }
 
                 #[cfg(feature = "streaming-neural-filter")]
-                apply_neural_filter(&mut reconstructed, aligned_dims);
+                super::codec::apply_neural_filter(&mut reconstructed, aligned_dims);
 
                 let cropped =
                     crate::streaming::codec::crop_frame_luma(&reconstructed, dims, aligned_dims);
@@ -2956,6 +2956,8 @@ pub mod chunk {
 }
 
 pub mod codec {
+    #[cfg(feature = "schema-structural")]
+    mod schema;
     use std::{
         collections::{BTreeMap, VecDeque},
         convert::TryInto,
@@ -3172,6 +3174,7 @@ pub mod codec {
 
     /// Mapping from raw bundle contexts to a pruned/remapped domain.
     #[derive(Clone, Debug)]
+    #[cfg_attr(feature = "schema-structural", derive(::iroha_schema::IntoSchema))]
     pub struct BundleContextRemap {
         mapping: BTreeMap<BundleContextId, BundleContextId>,
         escape_context: BundleContextId,
@@ -3275,10 +3278,13 @@ pub mod codec {
     }
 
     #[derive(Clone, Debug)]
+    #[cfg_attr(feature = "schema-structural", derive(::iroha_schema::IntoSchema))]
     pub struct BundleAnsTables {
         precision_bits: u8,
         checksum: Hash,
         max_width: u8,
+        // Derived lookup caches are identified by the table checksum.
+        #[cfg_attr(feature = "schema-structural", codec(skip))]
         tables: [SymbolTable; MAX_BUNDLE_WIDTH],
     }
 
@@ -4652,7 +4658,7 @@ pub mod codec {
 
     /// Errors emitted when validating a manifest against an encoded segment.
     #[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
-    #[cfg_attr(feature = "schema-structural", derive(::iroha_schema::IntoSchema))]
+    #[cfg_attr(feature = "schema-structural", derive(::iroha_schema::TypeId))]
     pub enum ManifestError {
         #[error(transparent)]
         Segment(#[from] SegmentError),
@@ -5901,7 +5907,7 @@ pub mod codec {
     }
 
     #[derive(Clone, Copy, Debug, NoritoSerialize, NoritoDeserialize)]
-    #[cfg_attr(feature = "schema-structural", derive(::iroha_schema::IntoSchema))]
+    #[cfg_attr(feature = "schema-structural", derive(::iroha_schema::TypeId))]
     pub enum BundledToken {
         DcDiff(i16),
         Ac { run: u8, value: i16 },
@@ -7681,7 +7687,7 @@ pub mod codec {
     }
 
     #[cfg(feature = "streaming-neural-filter")]
-    fn apply_neural_filter(frame: &mut [u8], dims: FrameDimensions) {
+    pub(super) fn apply_neural_filter(frame: &mut [u8], dims: FrameDimensions) {
         let width = usize::from(dims.width);
         let height = usize::from(dims.height);
         if width == 0 || height == 0 {

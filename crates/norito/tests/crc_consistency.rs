@@ -6,6 +6,7 @@ use norito::{
 };
 
 #[derive(Debug, PartialEq, NoritoSerialize, NoritoDeserialize)]
+#[cfg_attr(feature = "schema-structural", derive(iroha_schema::IntoSchema))]
 struct Sample {
     a: u64,
     b: String,

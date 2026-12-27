@@ -578,6 +578,10 @@ public final class NoritoTests {
     };
     byte[] actual = SchemaHash.hash16FromStructural(schema);
     assert Arrays.equals(expected, actual) : "Structural schema hash mismatch";
+    assert toHex(SchemaHash.hash16FromStructural(Map.of("f32", Map.of("Float", "Binary32"))))
+        .equals("867d77a614143366867d77a614143366") : "Structural f32 schema hash mismatch";
+    assert toHex(SchemaHash.hash16FromStructural(Map.of("f64", Map.of("Float", "Binary64"))))
+        .equals("7224de014cfd287e7224de014cfd287e") : "Structural f64 schema hash mismatch";
   }
 
   private static void testCompression() {
