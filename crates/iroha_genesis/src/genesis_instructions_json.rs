@@ -863,9 +863,16 @@ fn instruction_to_value(instruction: &InstructionBox) -> Option<Value> {
             RegisterBox::Domain(domain) => norito::json::value::to_value(domain.object())
                 .ok()
                 .map(|value| wrap("Register", "Domain", value)),
-            RegisterBox::Account(account) => norito::json::value::to_value(account.object())
-                .ok()
-                .map(|value| wrap("Register", "Account", value)),
+            RegisterBox::Account(account) => {
+                let account = account.object();
+                let mut value = norito::json::value::to_value(account).ok()?;
+                // The genesis manifest uses the domain name, without the
+                // AccountAliasDomain tuple wrapper, just as parse_account_alias expects.
+                if let Some(domain) = account.label().and_then(|alias| alias.domain.as_ref()) {
+                    *value.get_mut("label")?.get_mut("domain")? = Value::String(domain.to_string());
+                }
+                Some(wrap("Register", "Account", value))
+            }
             RegisterBox::AssetDefinition(asset_definition) => {
                 norito::json::value::to_value(asset_definition.object())
                     .ok()

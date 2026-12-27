@@ -385,7 +385,7 @@ test("canonical request signing: headers include a verifiable signature", () => 
 });
 
 test("canonical request signing: JSON helper renders I105 header identity as canonical hex", async () => {
-  const { privateKey } = deterministicKeyPair(13);
+  const { privateKey, publicKey } = deterministicKeyPair(13);
   const request = await buildCanonicalJsonRequest({
     accountId: SHARED_I105_ACCOUNT,
     networkId: TEST_NETWORK_ID,
@@ -398,6 +398,7 @@ test("canonical request signing: JSON helper renders I105 header identity as can
   });
 
   assert.equal(request.headers["X-Iroha-Account"], SHARED_CANONICAL_ACCOUNT_HEX);
+  assert.equal(request.headers["X-Iroha-Public-Key"], publicKey.toString("base64"));
   assert.match(request.headers["X-Iroha-Account"], /^0x[0-9a-f]+$/u);
 });
 
@@ -565,6 +566,7 @@ test("canonical request signing: JSON helper signs the exact request body with c
   assert.equal(request.headers.Accept, "application/json");
   assert.equal(request.headers["X-Request-Id"], "req_1");
   assert.equal(request.headers["X-Iroha-Account"], accountId);
+  assert.equal(request.headers["X-Iroha-Public-Key"], publicKey.toString("base64"));
   assert.equal(request.headers["X-Iroha-Timestamp-Ms"], String(timestampMs));
   assert.equal(request.headers["X-Iroha-Nonce"], nonce);
   assert.ok(signerInput);

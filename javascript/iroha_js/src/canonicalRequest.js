@@ -121,12 +121,8 @@ export function canonicalRequestSignatureMessage({
  * header names the key and is not signed; every other header and the signature
  * are the same with and without it. It is off by default.
  *
- * TODO(account-id cutover): browser entry points leave the switch off. The
- * deployed Taira edge's CORS allow-list (`configs/soranexus/taira/config.toml`,
- * `configs/soranexus/taira/taira-explorer.nginx.conf`,
- * `scripts/render_taira_edge_nginx_conf.py`) does not name the header yet, so a
- * browser preflight would refuse the request. Once that allow-list is deployed,
- * the header is sent unconditionally and the switch is removed.
+ * Set this option for Torii single-key authentication. The higher-level
+ * `buildCanonicalJsonRequest` helper always sends the signing key.
  * @param {{accountId: string, networkId: import("./networkId.js").NetworkId, method: string, path: string, query?: string | URLSearchParams, body?: Buffer | ArrayBuffer | ArrayBufferView | string, privateKey: Buffer | ArrayBuffer | ArrayBufferView, includePublicKeyHeader?: boolean, timestampMs?: number, nonce?: string}} params
  * @returns {{ "X-Iroha-Account": string, "X-Iroha-Signature": string, "X-Iroha-Timestamp-Ms": string, "X-Iroha-Nonce": string, "X-Iroha-Public-Key"?: string }}
  */
@@ -338,10 +334,7 @@ function canonicalTargetFromPath({ path, query, baseUrl }) {
  * `privateKey` path derives it; a `publicKey` given with it must match.
  * `accountId` must be the exact canonical I105 account or active canonical
  * ASCII alias used as the auth header.
- *
- * TODO(account-id cutover, section 6.7 item 3): send the key as
- * `X-Iroha-Public-Key` once Taira's Torii and edge CORS allow-lists name the
- * header and are deployed.
+ * `X-Iroha-Public-Key` carries the signing key as padded standard base64.
  *
  * @param {{accountId: string, networkId: import("./networkId.js").NetworkId, method?: string, path: string, baseUrl?: string, query?: string | URLSearchParams, body?: unknown, headers?: Headers | Array<[string, string]> | Record<string, string>, privateKey?: Buffer | ArrayBuffer | ArrayBufferView, sign?: (input: {message: Buffer, messageBase64: string, networkId: import("./networkId.js").NetworkId, method: string, path: string, query?: string | URLSearchParams, body: string, timestampMs: number, nonce: string}) => Promise<Buffer | ArrayBuffer | ArrayBufferView | string> | Buffer | ArrayBuffer | ArrayBufferView | string, publicKey?: Buffer | ArrayBuffer | ArrayBufferView, timestampMs?: number, nonce?: string}} params
  * @returns {Promise<{method: string, headers: Record<string, string>, body: string}>}
@@ -428,6 +421,9 @@ export async function buildCanonicalJsonRequest({
       ...DEFAULT_JSON_HEADERS,
       ...normalizeHeadersInit(headers),
       "X-Iroha-Account": inspected?.canonicalHex ?? canonicalAuthAccountHeaderValue(checkedAccount),
+      [CANONICAL_REQUEST_PUBLIC_KEY_HEADER]: canonicalRequestPublicKeyHeaderValue(
+        signerPublicKey ?? ed25519SigningPublicKey(privateKey),
+      ),
       "X-Iroha-Signature": signatureBase64,
       "X-Iroha-Timestamp-Ms": String(timestampMs),
       "X-Iroha-Nonce": checkedNonce,

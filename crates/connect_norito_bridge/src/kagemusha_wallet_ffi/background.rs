@@ -202,7 +202,10 @@ impl Background {
         self.inner.ready.notify_all();
     }
     pub(super) fn join(&self) -> Result<()> {
-        let mut state = self.join.lock().map_err(|_| Failure::code(INTERNAL))?;
+        let state = self.join.lock().map_err(|_| Failure::code(INTERNAL))?;
+        self.join_locked(state)
+    }
+    fn join_locked(&self, mut state: std::sync::MutexGuard<'_, WorkerJoin>) -> Result<()> {
         let handle = loop {
             match &*state {
                 WorkerJoin::NeverStarted | WorkerJoin::Joined => {
