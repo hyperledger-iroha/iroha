@@ -262,11 +262,13 @@ fn impl_metrics(emitter: &mut Emitter, specs: &MetricSpecs, func: &syn::ItemFn) 
     } = func;
 
     match sig.output.clone() {
-        syn::ReturnType::Default => emit!(
-            emitter,
-            sig.output,
-            "`Fn` must return `Result`. Returns nothing instead. "
-        ),
+        syn::ReturnType::Default => {
+            emit!(
+                emitter,
+                sig.output,
+                "`Fn` must return `Result`. Returns nothing instead. "
+            );
+        }
         #[allow(clippy::implicit_clone)]
         syn::ReturnType::Type(_, typ) => match *typ {
             Type::Path(pth) => {
@@ -281,11 +283,13 @@ fn impl_metrics(emitter: &mut Emitter, specs: &MetricSpecs, func: &syn::ItemFn) 
                     );
                 }
             }
-            _ => emit!(
-                emitter,
-                typ,
-                "Should return `Result`. Non-path result type specification found"
-            ),
+            _ => {
+                emit!(
+                    emitter,
+                    typ,
+                    "Should return `Result`. Non-path result type specification found"
+                );
+            }
         },
     }
 
@@ -391,6 +395,27 @@ fn wrap_metrics(metric_arg_ident: &proc_macro2::Ident, body: &TokenStream) -> To
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn metrics_reports_missing_and_non_path_results() {
+        let specs: MetricSpecs = syn::parse_str(r#""requests""#).expect("metric");
+        for (signature, expected) in [
+            (
+                "fn run(state: &StateTransaction) {}",
+                "Returns nothing instead",
+            ),
+            (
+                "fn run(state: &StateTransaction) -> () {}",
+                "Non-path result type",
+            ),
+        ] {
+            let func = syn::parse_str(signature).expect("function");
+            let mut emitter = Emitter::new();
+            let _ = impl_metrics(&mut emitter, &specs, &func);
+            let diagnostic = emitter.finish_token_stream().to_string();
+            assert!(diagnostic.contains(expected), "{diagnostic}");
+        }
+    }
 
     #[test]
     fn metric_spec_parses_plus_prefix() {

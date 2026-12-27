@@ -23,7 +23,7 @@ pub fn impl_entrypoint(emitter: &mut Emitter, item: syn::ItemFn) -> TokenStream 
             emitter,
             sig.output,
             "Trigger `main()` function must not have a return type"
-        )
+        );
     }
 
     let fn_name = &sig.ident;
@@ -47,5 +47,24 @@ pub fn impl_entrypoint(emitter: &mut Emitter, item: syn::ItemFn) -> TokenStream 
         #[inline]
         #vis #sig
         #block
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::emitter_ext::EmitterExt;
+
+    #[test]
+    fn trigger_rejects_an_explicit_return_type() {
+        let mut emitter = Emitter::new();
+        let input = syn::parse_quote!(
+            fn main() -> u32 {
+                1
+            }
+        );
+        let _ = impl_entrypoint(&mut emitter, input);
+        let diagnostic = emitter.finish_token_stream().to_string();
+        assert!(diagnostic.contains("Trigger `main()` function must not have a return type"));
     }
 }
