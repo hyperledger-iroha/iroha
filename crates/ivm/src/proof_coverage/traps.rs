@@ -332,6 +332,10 @@ pub const VM_ERROR_PRODUCERS: &[ProducerFile] = &[
         LocalDeferral: [ExecutionDeferred],
     ),
     producer!(
+        "crates/iroha_core/src/smartcontracts/ivm/host/oracle_reading.rs",
+        SyscallTrap: [NotImplemented],
+    ),
+    producer!(
         "crates/iroha_core/src/smartcontracts/ivm/host/same_uid.rs",
         SyscallTrap: [DecodeError, NotImplemented, PermissionDenied],
     ),
@@ -683,6 +687,10 @@ pub const VM_ERROR_PRODUCERS: &[ProducerFile] = &[
     producer!(
         "crates/ivm/src/numeric_v1.rs",
         SyscallTrap: [GasCostOverflow, NumericFault, PointerAbiFault, UnknownSyscall],
+    ),
+    producer!(
+        "crates/ivm/src/oracle.rs",
+        SyscallTrap: [DecodeError, OutOfGas],
     ),
     producer!(
         "crates/ivm/src/pointer_abi.rs",
