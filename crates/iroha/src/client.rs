@@ -14074,6 +14074,34 @@ pub(crate) fn test_network_id() -> NetworkId {
         )),
     )
 }
+/// Convert different instruction types to one concrete type for a transaction batch.
+///
+/// Import this trait when constructing a heterogeneous array for
+/// [`crate::blocking::Client::submit_all`]. The result type is fixed even when
+/// each instruction supports several conversions.
+///
+/// ```
+/// use iroha::{client::IntoIsiExt, data_model::prelude::{Level, Log, Register}};
+///
+/// # fn batch(domain: iroha::data_model::NewDomain) {
+/// let instructions = [
+///     Register::domain(domain).into_isi(),
+///     Log::new(Level::INFO, "domain registered".to_owned()).into_isi(),
+/// ];
+/// # }
+/// ```
+pub trait IntoIsiExt {
+    /// Convert this instruction into its canonical [`InstructionBox`].
+    #[must_use]
+    fn into_isi(self) -> InstructionBox;
+}
+
+impl<T: Into<InstructionBox>> IntoIsiExt for T {
+    fn into_isi(self) -> InstructionBox {
+        self.into()
+    }
+}
+
 /// Iroha client.
 ///
 /// Main entry point used by external applications to communicate with an Iroha
@@ -24095,6 +24123,24 @@ mod tests {
         "soraQﾌﾛﾇ5ﾊ1r8LﾋNyZﾎtヰEﾈﾀﾜヰﾍﾚﾜｹｸ3kDNBﾏﾊ3wﾘﾘpﾄﾈﾆBAﾜEbtﾔﾐDTﾗpnｳ3ｴDSWJ6B3";
     const TEST_AUDITOR_I105: &str =
         "soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8";
+    #[test]
+    fn mixed_batch_infers_instruction_boxes_and_preserves_order() {
+        use super::IntoIsiExt;
+        use iroha_data_model::{Domain, isi::Register};
+        use iroha_model_base::domain::DomainId;
+
+        let id = DomainId::try_new("example", "universal").expect("valid domain");
+        let registration = Register::domain(Domain::new(id));
+        let log = Log::new(Level::INFO, "domain registered".to_owned());
+        let expected = [
+            InstructionBox::from(registration.clone()),
+            InstructionBox::from(log.clone()),
+        ];
+        let batch = [registration.into_isi(), log.into_isi()];
+        assert_eq!(batch, expected);
+        assert_eq!(batch.map(IntoIsiExt::into_isi), expected);
+    }
+
     #[test]
     fn http_transport_is_shared_by_clones_and_isolated_between_contexts() {
         let config = config_factory();
