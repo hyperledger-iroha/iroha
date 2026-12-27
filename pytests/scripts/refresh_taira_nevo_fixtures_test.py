@@ -35,6 +35,28 @@ def test_current_fixtures_are_exact(source):
     assert all((source / path).read_bytes() == data for path, data in expected.items())
 
 
+def test_public_overlay_uses_only_declared_authorities_and_direct_fees(source):
+    generated = REFRESH.expected_fixtures(source)
+    public = json.loads((source / REFRESH.FIXTURES / 'public-inputs.json').read_bytes())
+    review = json.loads(generated[REFRESH.FIXTURES / 'review.json'])
+    assert review['credential_hash_bindings'] == [{
+        'scope': {'dataspace': 'universal'}, 'token_hash': public['universal_onboarding_token_hash'],
+    }]
+    genesis = json.loads(generated[REFRESH.FIXTURES / 'unsigned-genesis.template.json'])
+    transactions = genesis['transactions']
+    for transaction in transactions:
+        assert all('FeeSponsor' not in name for instruction in transaction['instructions'] for name in instruction)
+    instructions = transactions[-1]['instructions']
+    identities = [public['onboarding_authority_account_id'], public['api_signer_account_id']]
+    assert [item['Register']['Account']['id'] for item in instructions[:2]] == identities
+    assert [item['Mint']['Asset']['destination'].split('#')[1] for item in instructions[2:4]] == identities
+    assert instructions[7]['Grant']['Permission'] == {
+        'destination': identities[0],
+        'object': {'name': 'CanRegisterAccount', 'payload': {'domain': 'taira.universal'}},
+    }
+    assert instructions[8]['Grant']['Permission']['destination'] == identities[1]
+
+
 def test_base_changes_preserve_overlay_and_bind_actual_bytes(source):
     path = source / REFRESH.TAIRA / 'genesis.template.json'
     base = json.loads(path.read_bytes())

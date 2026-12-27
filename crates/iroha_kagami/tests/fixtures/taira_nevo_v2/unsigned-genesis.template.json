@@ -73,7 +73,7 @@
             "Account": {
               "id": "testQﾌTﾕﾈﾋpM2bﾗLY7ﾅﾓ6ｱBｼcヱGﾃ9Aﾌrﾛw6bﾑﾘﾘQｼﾕﾊqｦ4ﾄｼﾄHｽAVXﾖYDoﾐScgﾃT7WF6F",
               "metadata": {
-                "purpose": "taira_fee_sponsor_program_owner"
+                "purpose": "taira_genesis_authority"
               },
               "label": null,
               "uaid": null,
@@ -194,37 +194,6 @@
           "SetAssetDefinitionAlias": {
             "alias": "xor#universal",
             "asset_definition_id": "6TEAJqbb8oEPmLncoNiMRbLEK6tw",
-            "lease_expiry_ms": null
-          }
-        },
-        {
-          "Register": {
-            "AssetDefinition": {
-              "alias": null,
-              "description": null,
-              "balance_scope_policy": "Global",
-              "id": "7ZepsJTHCVLKsrFFNZGSRGZgvBhv",
-              "logo": null,
-              "metadata": {
-                "currency_code": "DS",
-                "display_code": "DS",
-                "display_name": "Digital Shekel",
-                "iso_currency_code": "ILS",
-                "symbol": "₪"
-              },
-              "mintable": "Infinitely",
-              "owning_domain": null,
-              "spec": {
-                "scale": 2
-              },
-              "name": "ds"
-            }
-          }
-        },
-        {
-          "SetAssetDefinitionAlias": {
-            "alias": "ds#boi.is",
-            "asset_definition_id": "7ZepsJTHCVLKsrFFNZGSRGZgvBhv",
             "lease_expiry_ms": null
           }
         },
@@ -677,15 +646,7 @@
           "Mint": {
             "Asset": {
               "destination": "6TEAJqbb8oEPmLncoNiMRbLEK6tw#testQﾌTﾕﾈﾋpM2bﾗLY7ﾅﾓ6ｱBｼcヱGﾃ9Aﾌrﾛw6bﾑﾘﾘQｼﾕﾊqｦ4ﾄｼﾄHｽAVXﾖYDoﾐScgﾃT7WF6F",
-              "object": "100000001"
-            }
-          }
-        },
-        {
-          "Mint": {
-            "Asset": {
-              "destination": "7ZepsJTHCVLKsrFFNZGSRGZgvBhv#testQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
-              "object": "1000000000.00"
+              "object": "1"
             }
           }
         },
@@ -694,217 +655,6 @@
             "Asset": {
               "destination": "4wunkFvKZdcBcHKFCQ9QHfAMy3p4#testQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
               "object": "1000000000"
-            }
-          }
-        },
-        {
-          "CreateFeeSponsorProgram": {
-            "program": {
-              "id": {
-                "sponsor": "testQﾌTﾕﾈﾋpM2bﾗLY7ﾅﾓ6ｱBｼcヱGﾃ9Aﾌrﾛw6bﾑﾘﾘQｼﾕﾊqｦ4ﾄｼﾄHｽAVXﾖYDoﾐScgﾃT7WF6F",
-                "name": "cbsi_web"
-              },
-              "payout_account": "testQﾌTﾕﾈﾋpM2bﾗLY7ﾅﾓ6ｱBｼcヱGﾃ9Aﾌrﾛw6bﾑﾘﾘQｼﾕﾊqｦ4ﾄｼﾄHｽAVXﾖYDoﾐScgﾃT7WF6F",
-              "lifecycle": {
-                "state": "staged",
-                "value": null
-              }
-            }
-          }
-        },
-        {
-          "StageFeeSponsorProgramRevision": {
-            "revision": {
-              "program_id": {
-                "sponsor": "testQﾌTﾕﾈﾋpM2bﾗLY7ﾅﾓ6ｱBｼcヱGﾃ9Aﾌrﾛw6bﾑﾘﾘQｼﾕﾊqｦ4ﾄｼﾄHｽAVXﾖYDoﾐScgﾃT7WF6F",
-                "name": "cbsi_web"
-              },
-              "revision": 1,
-              "eligibility": {
-                "mode": "enrolled_or_route_default",
-                "value": null
-              },
-              "rules": [
-                {
-                  "id": "taira_writes",
-                  "effect": {
-                    "effect": "allow",
-                    "value": null
-                  },
-                  "selectors": [
-                    {
-                      "kind": "native_instruction",
-                      "value": {
-                        "wire_id": "iroha.log"
-                      }
-                    },
-                    {
-                      "kind": "native_instruction",
-                      "value": {
-                        "wire_id": "iroha.register"
-                      }
-                    },
-                    {
-                      "kind": "native_instruction",
-                      "value": {
-                        "wire_id": "iroha.grant"
-                      }
-                    },
-                    {
-                      "kind": "native_instruction",
-                      "value": {
-                        "wire_id": "iroha.alias.ensure"
-                      }
-                    },
-                    {
-                      "kind": "native_instruction",
-                      "value": {
-                        "wire_id": "nexus::EnrollFeeSponsorBeneficiary"
-                      }
-                    },
-                    {
-                      "kind": "native_instruction",
-                      "value": {
-                        "wire_id": "iroha.instruction.v1::space_directory::PublishSpaceDirectoryManifest"
-                      }
-                    },
-                    {
-                      "kind": "native_instruction",
-                      "value": {
-                        "wire_id": "iroha.account.alias.primary.compare_and_set"
-                      }
-                    },
-                    {
-                      "kind": "native_instruction",
-                      "value": {
-                        "wire_id": "iroha.instruction.v1::smart_contract_code::UploadSmartContractCodeChunk"
-                      }
-                    },
-                    {
-                      "kind": "native_instruction",
-                      "value": {
-                        "wire_id": "iroha.instruction.v1::smart_contract_code::FinalizeSmartContractCodeUpload"
-                      }
-                    },
-                    {
-                      "kind": "native_instruction",
-                      "value": {
-                        "wire_id": "iroha.instruction.v1::smart_contract_code::RegisterSmartContractCode"
-                      }
-                    },
-                    {
-                      "kind": "native_instruction",
-                      "value": {
-                        "wire_id": "iroha.instruction.v1::smart_contract_code::CommitContractDeployment"
-                      }
-                    },
-                    {
-                      "kind": "native_instruction",
-                      "value": {
-                        "wire_id": "iroha.contract.alias.set"
-                      }
-                    },
-                    {
-                      "kind": "native_instruction",
-                      "value": {
-                        "wire_id": "iroha.instruction.v1::sorafs::RegisterCapacityDeclaration"
-                      }
-                    },
-                    {
-                      "kind": "native_instruction",
-                      "value": {
-                        "wire_id": "iroha.set_key_value"
-                      }
-                    },
-                    {
-                      "kind": "native_instruction",
-                      "value": {
-                        "wire_id": "soracloud::AdvertiseSoracloudInrouHost"
-                      }
-                    },
-                    {
-                      "kind": "native_instruction",
-                      "value": {
-                        "wire_id": "soracloud::ReconcileSoracloudInrouPlacements"
-                      }
-                    },
-                    {
-                      "kind": "native_instruction",
-                      "value": {
-                        "wire_id": "soracloud::SetSoracloudInrouReplicaRuntimeState"
-                      }
-                    },
-                    {
-                      "kind": "native_instruction",
-                      "value": {
-                        "wire_id": "soracloud::ClearSoracloudInrouReplicaRuntimeState"
-                      }
-                    },
-                    {
-                      "kind": "native_instruction",
-                      "value": {
-                        "wire_id": "soracloud::ReportSoracloudServiceLeaseUsage"
-                      }
-                    }
-                  ]
-                }
-              ],
-              "asset_budgets": [
-                {
-                  "asset_definition_id": "6TEAJqbb8oEPmLncoNiMRbLEK6tw",
-                  "per_transaction": "1000000",
-                  "per_block": "10000000",
-                  "per_program_epoch": "1000000000",
-                  "per_beneficiary_epoch": "50000000",
-                  "reserve_floor": "10000000",
-                  "epoch_length_blocks": 3600
-                }
-              ]
-            }
-          }
-        },
-        {
-          "EnrollFeeSponsorBeneficiary": {
-            "program_id": {
-              "sponsor": "testQﾌTﾕﾈﾋpM2bﾗLY7ﾅﾓ6ｱBｼcヱGﾃ9Aﾌrﾛw6bﾑﾘﾘQｼﾕﾊqｦ4ﾄｼﾄHｽAVXﾖYDoﾐScgﾃT7WF6F",
-              "name": "cbsi_web"
-            },
-            "beneficiary": "testQﾌTﾕﾈﾋpM2bﾗLY7ﾅﾓ6ｱBｼcヱGﾃ9Aﾌrﾛw6bﾑﾘﾘQｼﾕﾊqｦ4ﾄｼﾄHｽAVXﾖYDoﾐScgﾃT7WF6F"
-          }
-        },
-        {
-          "FundFeeSponsorProgram": {
-            "program_id": {
-              "sponsor": "testQﾌTﾕﾈﾋpM2bﾗLY7ﾅﾓ6ｱBｼcヱGﾃ9Aﾌrﾛw6bﾑﾘﾘQｼﾕﾊqｦ4ﾄｼﾄHｽAVXﾖYDoﾐScgﾃT7WF6F",
-              "name": "cbsi_web"
-            },
-            "asset_definition_id": "6TEAJqbb8oEPmLncoNiMRbLEK6tw",
-            "amount": "100000000"
-          }
-        },
-        {
-          "ActivateFeeSponsorProgramRevision": {
-            "program_id": {
-              "sponsor": "testQﾌTﾕﾈﾋpM2bﾗLY7ﾅﾓ6ｱBｼcヱGﾃ9Aﾌrﾛw6bﾑﾘﾘQｼﾕﾊqｦ4ﾄｼﾄHｽAVXﾖYDoﾐScgﾃT7WF6F",
-              "name": "cbsi_web"
-            },
-            "revision": 1,
-            "activate_at_height": 1
-          }
-        },
-        {
-          "Grant": {
-            "Permission": {
-              "destination": "testQﾌTﾕﾈﾋpM2bﾗLY7ﾅﾓ6ｱBｼcヱGﾃ9Aﾌrﾛw6bﾑﾘﾘQｼﾕﾊqｦ4ﾄｼﾄHｽAVXﾖYDoﾐScgﾃT7WF6F",
-              "object": {
-                "name": "CanEnrollFeeSponsorProgram",
-                "payload": {
-                  "program_id": {
-                    "sponsor": "testQﾌTﾕﾈﾋpM2bﾗLY7ﾅﾓ6ｱBｼcヱGﾃ9Aﾌrﾛw6bﾑﾘﾘQｼﾕﾊqｦ4ﾄｼﾄHｽAVXﾖYDoﾐScgﾃT7WF6F",
-                    "name": "cbsi_web"
-                  }
-                }
-              }
             }
           }
         },
@@ -1004,7 +754,7 @@
         {
           "Register": {
             "Account": {
-              "id": "testQｺK1ｽevヰhﾄヰKｱCﾀpFﾊsｾW3mヱSPJﾚqｦﾖｾB2ﾉｿWeﾔﾊhpﾒfQqﾓｷScｺｽｶdﾜﾖｽﾇﾂYQFBX1",
+              "id": "testQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E",
               "metadata": {
                 "purpose": "nevo_taira_onboarding_authority"
               },
@@ -1017,35 +767,9 @@
         {
           "Register": {
             "Account": {
-              "id": "testQｺGSﾜjﾐﾆｷQｼsLﾘKmﾚeUdｿｴﾉﾋﾁﾑﾆﾉﾂﾎR5EU9yﾁC6ｶNKdﾅUﾚﾘﾂunヱKwfxhﾌ8nJBLCRB",
+              "id": "testQｹvDﾍVaﾇ9qQﾅwｴMy57TEﾛﾔﾋﾕｽRbGﾌﾚﾂﾂﾘﾏWPSDﾌwｳﾄwPpﾂｽWｻwnｻy8tyﾘcdXG4F44",
               "metadata": {
-                "purpose": "nevo_dpn_contract_admin_api_signer"
-              },
-              "label": null,
-              "uaid": null,
-              "opaque_ids": []
-            }
-          }
-        },
-        {
-          "Register": {
-            "Account": {
-              "id": "testQｹTﾜyﾙ4ｷﾉﾚNWｼﾌjﾘJnﾕﾒMﾎ4ｹﾛLfSｵdAJｹﾜｸｹEJﾈｳXﾅｱﾎHihｿﾐwｺ3ctヰ5ﾉﾛxH3E7FV",
-              "metadata": {
-                "purpose": "nevo_dpn_inori_controller"
-              },
-              "label": null,
-              "uaid": null,
-              "opaque_ids": []
-            }
-          }
-        },
-        {
-          "Register": {
-            "Account": {
-              "id": "testQｹxM8ﾑXﾒZｲkﾔRaﾘ3ﾛﾁJﾄ66ﾏｺdｵﾚnERSVﾓXﾙ5ｷﾜﾜｼCxPﾔﾅｼﾄXwｽcｺDﾏnﾈMｽKB5WF79",
-              "metadata": {
-                "purpose": "nevo_dpn_epr_source_guard"
+                "purpose": "taira_contract_admin_api_signer"
               },
               "label": null,
               "uaid": null,
@@ -1056,7 +780,7 @@
         {
           "Mint": {
             "Asset": {
-              "destination": "6TEAJqbb8oEPmLncoNiMRbLEK6tw#testQｺK1ｽevヰhﾄヰKｱCﾀpFﾊsｾW3mヱSPJﾚqｦﾖｾB2ﾉｿWeﾔﾊhpﾒfQqﾓｷScｺｽｶdﾜﾖｽﾇﾂYQFBX1",
+              "destination": "6TEAJqbb8oEPmLncoNiMRbLEK6tw#testQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E",
               "object": "1000000"
             }
           }
@@ -1064,23 +788,7 @@
         {
           "Mint": {
             "Asset": {
-              "destination": "6TEAJqbb8oEPmLncoNiMRbLEK6tw#testQｺGSﾜjﾐﾆｷQｼsLﾘKmﾚeUdｿｴﾉﾋﾁﾑﾆﾉﾂﾎR5EU9yﾁC6ｶNKdﾅUﾚﾘﾂunヱKwfxhﾌ8nJBLCRB",
-              "object": "1000000"
-            }
-          }
-        },
-        {
-          "Mint": {
-            "Asset": {
-              "destination": "6TEAJqbb8oEPmLncoNiMRbLEK6tw#testQｹTﾜyﾙ4ｷﾉﾚNWｼﾌjﾘJnﾕﾒMﾎ4ｹﾛLfSｵdAJｹﾜｸｹEJﾈｳXﾅｱﾎHihｿﾐwｺ3ctヰ5ﾉﾛxH3E7FV",
-              "object": "1000000"
-            }
-          }
-        },
-        {
-          "Mint": {
-            "Asset": {
-              "destination": "6TEAJqbb8oEPmLncoNiMRbLEK6tw#testQｹxM8ﾑXﾒZｲkﾔRaﾘ3ﾛﾁJﾄ66ﾏｺdｵﾚnERSVﾓXﾙ5ｷﾜﾜｼCxPﾔﾅｼﾄXwｽcｺDﾏnﾈMｽKB5WF79",
+              "destination": "6TEAJqbb8oEPmLncoNiMRbLEK6tw#testQｹvDﾍVaﾇ9qQﾅwｴMy57TEﾛﾔﾋﾕｽRbGﾌﾚﾂﾂﾘﾏWPSDﾌwｳﾄwPpﾂｽWｻwnｻy8tyﾘcdXG4F44",
               "object": "1000000"
             }
           }
@@ -1105,140 +813,9 @@
                       }
                     }
                   }
-                },
-                {
-                  "name": "CanManageAccountAlias",
-                  "payload": {
-                    "scope": {
-                      "scope": "alias",
-                      "value": {
-                        "canonical_name": {
-                          "label": "inori",
-                          "domain": null,
-                          "dataspace": "universal"
-                        },
-                        "dataspace_id": 0
-                      }
-                    }
-                  }
-                },
-                {
-                  "name": "CanManageAccountAlias",
-                  "payload": {
-                    "scope": {
-                      "scope": "alias",
-                      "value": {
-                        "canonical_name": {
-                          "label": "source_guard",
-                          "domain": null,
-                          "dataspace": "universal"
-                        },
-                        "dataspace_id": 0
-                      }
-                    }
-                  }
-                },
-                {
-                  "name": "CanManageAccountAlias",
-                  "payload": {
-                    "scope": {
-                      "scope": "dataspace",
-                      "value": 10
-                    }
-                  }
-                },
-                {
-                  "name": "CanManageAccountAlias",
-                  "payload": {
-                    "scope": {
-                      "scope": "dataspace",
-                      "value": 8477022798449861195
-                    }
-                  }
-                },
-                {
-                  "name": "CanManageAccountAlias",
-                  "payload": {
-                    "scope": {
-                      "scope": "domain",
-                      "value": "nevo.dpn"
-                    }
-                  }
                 }
               ],
               "grant_to": "testQｹｦﾜvﾓﾖﾙ7e91G9FｼaTEﾋﾒQojrﾈmpiｳkﾜDNﾗﾀZﾈwヰｦﾃVｱｿ5BYヱヰﾌﾃ5MHRヱﾛf27CW1C"
-            }
-          }
-        },
-        {
-          "EnsureAlias": {
-            "intent": {
-              "kind": "dataspace",
-              "intent": {
-                "dataspace": {
-                  "canonical_name": "dpn",
-                  "dataspace_id": 10
-                },
-                "owner": "testQｺK1ｽevヰhﾄヰKｱCﾀpFﾊsｾW3mヱSPJﾚqｦﾖｾB2ﾉｿWeﾔﾊhpﾒfQqﾓｷScｺｽｶdﾜﾖｽﾇﾂYQFBX1"
-              }
-            },
-            "acquisition": {
-              "term_years": 1,
-              "pricing_class_hint": null
-            },
-            "quote_guard": {
-              "expected_policy_version": 2,
-              "expected_payment_asset": "6TEAJqbb8oEPmLncoNiMRbLEK6tw",
-              "max_amount": "0.5",
-              "valid_until_ms": 18446744073709551615
-            }
-          }
-        },
-        {
-          "EnsureAlias": {
-            "intent": {
-              "kind": "dataspace",
-              "intent": {
-                "dataspace": {
-                  "canonical_name": "is2",
-                  "dataspace_id": 8477022798449861195
-                },
-                "owner": "testQｺK1ｽevヰhﾄヰKｱCﾀpFﾊsｾW3mヱSPJﾚqｦﾖｾB2ﾉｿWeﾔﾊhpﾒfQqﾓｷScｺｽｶdﾜﾖｽﾇﾂYQFBX1"
-              }
-            },
-            "acquisition": {
-              "term_years": 1,
-              "pricing_class_hint": null
-            },
-            "quote_guard": {
-              "expected_policy_version": 2,
-              "expected_payment_asset": "6TEAJqbb8oEPmLncoNiMRbLEK6tw",
-              "max_amount": "0.5",
-              "valid_until_ms": 18446744073709551615
-            }
-          }
-        },
-        {
-          "EnsureAlias": {
-            "intent": {
-              "kind": "domain",
-              "intent": {
-                "domain": {
-                  "canonical_name": "nevo.dpn",
-                  "dataspace_id": 10
-                },
-                "owner": "testQｺK1ｽevヰhﾄヰKｱCﾀpFﾊsｾW3mヱSPJﾚqｦﾖｾB2ﾉｿWeﾔﾊhpﾒfQqﾓｷScｺｽｶdﾜﾖｽﾇﾂYQFBX1"
-              }
-            },
-            "acquisition": {
-              "term_years": 1,
-              "pricing_class_hint": null
-            },
-            "quote_guard": {
-              "expected_policy_version": 2,
-              "expected_payment_asset": "6TEAJqbb8oEPmLncoNiMRbLEK6tw",
-              "max_amount": "0.5",
-              "valid_until_ms": 18446744073709551615
             }
           }
         },
@@ -1255,79 +832,7 @@
                   },
                   "dataspace_id": 0
                 },
-                "target_account": "testQｺGSﾜjﾐﾆｷQｼsLﾘKmﾚeUdｿｴﾉﾋﾁﾑﾆﾉﾂﾎR5EU9yﾁC6ｶNKdﾅUﾚﾘﾂunヱKwfxhﾌ8nJBLCRB",
-                "provision": {
-                  "kind": "existing",
-                  "value": null
-                },
-                "role": {
-                  "kind": "primary",
-                  "value": null
-                }
-              }
-            },
-            "acquisition": {
-              "term_years": 1,
-              "pricing_class_hint": null
-            },
-            "quote_guard": {
-              "expected_policy_version": 2,
-              "expected_payment_asset": "6TEAJqbb8oEPmLncoNiMRbLEK6tw",
-              "max_amount": "0.5",
-              "valid_until_ms": 18446744073709551615
-            }
-          }
-        },
-        {
-          "EnsureAlias": {
-            "intent": {
-              "kind": "account_alias",
-              "intent": {
-                "alias": {
-                  "canonical_name": {
-                    "label": "inori",
-                    "domain": null,
-                    "dataspace": "universal"
-                  },
-                  "dataspace_id": 0
-                },
-                "target_account": "testQｹTﾜyﾙ4ｷﾉﾚNWｼﾌjﾘJnﾕﾒMﾎ4ｹﾛLfSｵdAJｹﾜｸｹEJﾈｳXﾅｱﾎHihｿﾐwｺ3ctヰ5ﾉﾛxH3E7FV",
-                "provision": {
-                  "kind": "existing",
-                  "value": null
-                },
-                "role": {
-                  "kind": "primary",
-                  "value": null
-                }
-              }
-            },
-            "acquisition": {
-              "term_years": 1,
-              "pricing_class_hint": null
-            },
-            "quote_guard": {
-              "expected_policy_version": 2,
-              "expected_payment_asset": "6TEAJqbb8oEPmLncoNiMRbLEK6tw",
-              "max_amount": "0.5",
-              "valid_until_ms": 18446744073709551615
-            }
-          }
-        },
-        {
-          "EnsureAlias": {
-            "intent": {
-              "kind": "account_alias",
-              "intent": {
-                "alias": {
-                  "canonical_name": {
-                    "label": "source_guard",
-                    "domain": null,
-                    "dataspace": "universal"
-                  },
-                  "dataspace_id": 0
-                },
-                "target_account": "testQｹxM8ﾑXﾒZｲkﾔRaﾘ3ﾛﾁJﾄ66ﾏｺdｵﾚnERSVﾓXﾙ5ｷﾜﾜｼCxPﾔﾅｼﾄXwｽcｺDﾏnﾈMｽKB5WF79",
+                "target_account": "testQｹvDﾍVaﾇ9qQﾅwｴMy57TEﾛﾔﾋﾕｽRbGﾌﾚﾂﾂﾘﾏWPSDﾌwｳﾄwPpﾂｽWｻwnｻy8tyﾘcdXG4F44",
                 "provision": {
                   "kind": "existing",
                   "value": null
@@ -1360,11 +865,11 @@
         {
           "Grant": {
             "Permission": {
-              "destination": "testQｺK1ｽevヰhﾄヰKｱCﾀpFﾊsｾW3mヱSPJﾚqｦﾖｾB2ﾉｿWeﾔﾊhpﾒfQqﾓｷScｺｽｶdﾜﾖｽﾇﾂYQFBX1",
+              "destination": "testQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E",
               "object": {
                 "name": "CanRegisterAccount",
                 "payload": {
-                  "domain": "nevo.dpn"
+                  "domain": "taira.universal"
                 }
               }
             }
@@ -1373,130 +878,12 @@
         {
           "Grant": {
             "Permission": {
-              "destination": "testQｺK1ｽevヰhﾄヰKｱCﾀpFﾊsｾW3mヱSPJﾚqｦﾖｾB2ﾉｿWeﾔﾊhpﾒfQqﾓｷScｺｽｶdﾜﾖｽﾇﾂYQFBX1",
-              "object": {
-                "name": "CanEnrollFeeSponsorProgram",
-                "payload": {
-                  "program_id": {
-                    "sponsor": "testQﾌTﾕﾈﾋpM2bﾗLY7ﾅﾓ6ｱBｼcヱGﾃ9Aﾌrﾛw6bﾑﾘﾘQｼﾕﾊqｦ4ﾄｼﾄHｽAVXﾖYDoﾐScgﾃT7WF6F",
-                    "name": "cbsi_web"
-                  }
-                }
-              }
-            }
-          }
-        },
-        {
-          "Grant": {
-            "Permission": {
-              "destination": "testQｺGSﾜjﾐﾆｷQｼsLﾘKmﾚeUdｿｴﾉﾋﾁﾑﾆﾉﾂﾎR5EU9yﾁC6ｶNKdﾅUﾚﾘﾂunヱKwfxhﾌ8nJBLCRB",
+              "destination": "testQｹvDﾍVaﾇ9qQﾅwｴMy57TEﾛﾔﾋﾕｽRbGﾌﾚﾂﾂﾘﾏWPSDﾌwｳﾄwPpﾂｽWｻwnｻy8tyﾘcdXG4F44",
               "object": {
                 "name": "CanManageSmartContractCode",
                 "payload": null
               }
             }
-          }
-        },
-        {
-          "Grant": {
-            "Permission": {
-              "destination": "testQｺGSﾜjﾐﾆｷQｼsLﾘKmﾚeUdｿｴﾉﾋﾁﾑﾆﾉﾂﾎR5EU9yﾁC6ｶNKdﾅUﾚﾘﾂunヱKwfxhﾌ8nJBLCRB",
-              "object": {
-                "name": "DpnAdmin",
-                "payload": null
-              }
-            }
-          }
-        },
-        {
-          "Grant": {
-            "Permission": {
-              "destination": "testQｺGSﾜjﾐﾆｷQｼsLﾘKmﾚeUdｿｴﾉﾋﾁﾑﾆﾉﾂﾎR5EU9yﾁC6ｶNKdﾅUﾚﾘﾂunヱKwfxhﾌ8nJBLCRB",
-              "object": {
-                "name": "DpnUser",
-                "payload": null
-              }
-            }
-          }
-        },
-        {
-          "Grant": {
-            "Permission": {
-              "destination": "testQｹTﾜyﾙ4ｷﾉﾚNWｼﾌjﾘJnﾕﾒMﾎ4ｹﾛLfSｵdAJｹﾜｸｹEJﾈｳXﾅｱﾎHihｿﾐwｺ3ctヰ5ﾉﾛxH3E7FV",
-              "object": {
-                "name": "DpnInori",
-                "payload": null
-              }
-            }
-          }
-        },
-        {
-          "Grant": {
-            "Permission": {
-              "destination": "testQｹTﾜyﾙ4ｷﾉﾚNWｼﾌjﾘJnﾕﾒMﾎ4ｹﾛLfSｵdAJｹﾜｸｹEJﾈｳXﾅｱﾎHihｿﾐwｺ3ctヰ5ﾉﾛxH3E7FV",
-              "object": {
-                "name": "DpnSettlement",
-                "payload": null
-              }
-            }
-          }
-        },
-        {
-          "Grant": {
-            "Permission": {
-              "destination": "testQｹTﾜyﾙ4ｷﾉﾚNWｼﾌjﾘJnﾕﾒMﾎ4ｹﾛLfSｵdAJｹﾜｸｹEJﾈｳXﾅｱﾎHihｿﾐwｺ3ctヰ5ﾉﾛxH3E7FV",
-              "object": {
-                "name": "DpnUser",
-                "payload": null
-              }
-            }
-          }
-        },
-        {
-          "Grant": {
-            "Permission": {
-              "destination": "testQｹxM8ﾑXﾒZｲkﾔRaﾘ3ﾛﾁJﾄ66ﾏｺdｵﾚnERSVﾓXﾙ5ｷﾜﾜｼCxPﾔﾅｼﾄXwｽcｺDﾏnﾈMｽKB5WF79",
-              "object": {
-                "name": "DpnEprGuard",
-                "payload": null
-              }
-            }
-          }
-        },
-        {
-          "EnrollFeeSponsorBeneficiary": {
-            "program_id": {
-              "sponsor": "testQﾌTﾕﾈﾋpM2bﾗLY7ﾅﾓ6ｱBｼcヱGﾃ9Aﾌrﾛw6bﾑﾘﾘQｼﾕﾊqｦ4ﾄｼﾄHｽAVXﾖYDoﾐScgﾃT7WF6F",
-              "name": "cbsi_web"
-            },
-            "beneficiary": "testQｺK1ｽevヰhﾄヰKｱCﾀpFﾊsｾW3mヱSPJﾚqｦﾖｾB2ﾉｿWeﾔﾊhpﾒfQqﾓｷScｺｽｶdﾜﾖｽﾇﾂYQFBX1"
-          }
-        },
-        {
-          "EnrollFeeSponsorBeneficiary": {
-            "program_id": {
-              "sponsor": "testQﾌTﾕﾈﾋpM2bﾗLY7ﾅﾓ6ｱBｼcヱGﾃ9Aﾌrﾛw6bﾑﾘﾘQｼﾕﾊqｦ4ﾄｼﾄHｽAVXﾖYDoﾐScgﾃT7WF6F",
-              "name": "cbsi_web"
-            },
-            "beneficiary": "testQｺGSﾜjﾐﾆｷQｼsLﾘKmﾚeUdｿｴﾉﾋﾁﾑﾆﾉﾂﾎR5EU9yﾁC6ｶNKdﾅUﾚﾘﾂunヱKwfxhﾌ8nJBLCRB"
-          }
-        },
-        {
-          "EnrollFeeSponsorBeneficiary": {
-            "program_id": {
-              "sponsor": "testQﾌTﾕﾈﾋpM2bﾗLY7ﾅﾓ6ｱBｼcヱGﾃ9Aﾌrﾛw6bﾑﾘﾘQｼﾕﾊqｦ4ﾄｼﾄHｽAVXﾖYDoﾐScgﾃT7WF6F",
-              "name": "cbsi_web"
-            },
-            "beneficiary": "testQｹTﾜyﾙ4ｷﾉﾚNWｼﾌjﾘJnﾕﾒMﾎ4ｹﾛLfSｵdAJｹﾜｸｹEJﾈｳXﾅｱﾎHihｿﾐwｺ3ctヰ5ﾉﾛxH3E7FV"
-          }
-        },
-        {
-          "EnrollFeeSponsorBeneficiary": {
-            "program_id": {
-              "sponsor": "testQﾌTﾕﾈﾋpM2bﾗLY7ﾅﾓ6ｱBｼcヱGﾃ9Aﾌrﾛw6bﾑﾘﾘQｼﾕﾊqｦ4ﾄｼﾄHｽAVXﾖYDoﾐScgﾃT7WF6F",
-              "name": "cbsi_web"
-            },
-            "beneficiary": "testQｹxM8ﾑXﾒZｲkﾔRaﾘ3ﾛﾁJﾄ66ﾏｺdｵﾚnERSVﾓXﾙ5ｷﾜﾜｼCxPﾔﾅｼﾄXwｽcｺDﾏnﾈMｽKB5WF79"
           }
         }
       ],

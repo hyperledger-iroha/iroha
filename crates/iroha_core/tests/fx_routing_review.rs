@@ -94,13 +94,13 @@ fn dataspace_catalog() -> DataSpaceCatalog {
         DataSpaceMetadata::default(),
         DataSpaceMetadata {
             id: SOURCE_DATASPACE,
-            alias: "cbuae".to_owned(),
+            alias: "settlenet".to_owned(),
             description: None,
             fault_tolerance: 1,
         },
         DataSpaceMetadata {
             id: DESTINATION_DATASPACE,
-            alias: "sbp".to_owned(),
+            alias: "retailnet".to_owned(),
             description: None,
             fault_tolerance: 1,
         },
@@ -136,13 +136,13 @@ fn routing_policy() -> LaneRoutingPolicy {
 }
 fn source_asset_definition_id() -> AssetDefinitionId {
     AssetDefinitionId::derive_from_components(
-        DomainId::try_new("cbuae", "universal").expect("source asset domain"),
+        DomainId::try_new("settlenet", "universal").expect("source asset domain"),
         "aed".parse().expect("source asset name"),
     )
 }
 fn destination_asset_definition_id() -> AssetDefinitionId {
     AssetDefinitionId::derive_from_components(
-        DomainId::try_new("sbp", "universal").expect("destination asset domain"),
+        DomainId::try_new("retailnet", "universal").expect("destination asset domain"),
         "pkr".parse().expect("destination asset name"),
     )
 }
@@ -156,8 +156,8 @@ fn corridor() -> FxCorridorPolicy {
         destination_dataspace: DESTINATION_DATASPACE,
         destination_asset_definition_id: destination_asset_definition_id(),
         allowed_destination_alias_domains: BTreeSet::from([
-            DomainId::try_new("hbl", "sbp").expect("HBL alias domain"),
-            DomainId::try_new("ubl", "sbp").expect("UBL alias domain"),
+            DomainId::try_new("banka", "retailnet").expect("BANKA alias domain"),
+            DomainId::try_new("bankb", "retailnet").expect("BANKB alias domain"),
         ]),
         oracle_feed_id: "mobile_aed_pkr_rate".parse().expect("FX oracle feed id"),
         max_oracle_age_ms: 60_000,
@@ -192,8 +192,9 @@ fn seed_active_sns_dataspace(world: &mut World, alias: &str) {
     );
 }
 fn fixture(active_sns_alias: Option<&str>) -> Fixture {
-    let source_domain = DomainId::try_new("cbuae", "universal").expect("source domain");
-    let destination_domain = DomainId::try_new("sbp", "universal").expect("destination domain");
+    let source_domain = DomainId::try_new("settlenet", "universal").expect("source domain");
+    let destination_domain =
+        DomainId::try_new("retailnet", "universal").expect("destination domain");
     let mut world = World::with_assets(
         [
             Domain::new(source_domain.clone()).build(&ALICE_ID),
@@ -395,7 +396,7 @@ fn participant_routes(plan: &RoutingPlan) -> BTreeSet<(LaneId, DataSpaceId)> {
 #[test]
 fn domain_retirement_rejects_governed_fx_corridor_backing_atomically() {
     let fixture = fixture(None);
-    let domain_id = DomainId::try_new("cbuae", "universal").expect("FX source asset domain");
+    let domain_id = DomainId::try_new("settlenet", "universal").expect("FX source asset domain");
     let definition_id = fixture.corridor.source_asset_definition_id.clone();
     let header = BlockHeader::new(
         NonZeroU64::new(2).expect("second block height"),

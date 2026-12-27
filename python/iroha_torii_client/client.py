@@ -237,9 +237,6 @@ class TairaTestnetProfile:
     torii_base_url: str = "https://taira.sora.org"
     chain_id: str = "fc56984b-2be7-431d-840e-21514d1883f0"
     i105_discriminant: int = 369
-    ds_asset_definition_id: str = "7ZepsJTHCVLKsrFFNZGSRGZgvBhv"
-    ds_asset_alias: str = "ds#boi.is"
-    ds_asset_scale: int = 2
     xor_asset_definition_id: str = "6TEAJqbb8oEPmLncoNiMRbLEK6tw"
     xor_asset_alias: str = "xor#universal"
     xor_asset_scale: int = 9
@@ -1950,7 +1947,6 @@ _RUNTIME_RELEASE_FIELDS = ("build", "release_digest_hex", "selection", "schedule
 _RUNTIME_RELEASE_BUILD_FIELDS = (
     "version",
     "git_commit_sha",
-    "dpn_validator_release_commit",
     "cargo_features",
     "target_triple",
     "wire_schema_hash",

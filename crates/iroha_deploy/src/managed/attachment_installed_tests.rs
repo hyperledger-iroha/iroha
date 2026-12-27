@@ -453,7 +453,7 @@ impl Harness {
             .as_ref()
             .map(|timing| timing.start("disposable_loopback_attachment"))
             .transpose()?;
-        let up = self.command(&["dataspace", "up", "dpn", "--network", "fixture"]);
+        let up = self.command(&["dataspace", "up", "acme", "--network", "fixture"]);
         if let Some(timing) = attachment_timing.as_mut() {
             timing.command_finished(up.is_ok());
         }
@@ -461,7 +461,7 @@ impl Harness {
         let up: ManagedDataspaceStatus = json::from_value(up)?;
         require_attached(&up)?;
         eprintln!("ATTACHMENT_CHILD_ATTACHED peers=4");
-        let child_prepared = self.child.prepared("dpn")?;
+        let child_prepared = self.child.prepared("acme")?;
         let private_config = child_prepared.context.load_client_config()?;
         let listener_token = zeroize::Zeroizing::new(
             private_config
@@ -484,16 +484,16 @@ impl Harness {
             "parent owner differs from generated child owner"
         );
         ensure!(
-            registered.record.alias == "dpn",
+            registered.record.alias == "acme",
             "parent registered another SNS alias"
         );
         // Read both paid leases and resolve the owner label through native account
-        // authentication. This parent has no physical `dpn` catalog or execution lane.
+        // authentication. This parent has no physical `acme` catalog or execution lane.
         // The installed CLI has already discovered this exact network through its explicit loopback profile
         // and retained its native verified checkpoint. Reopen that original owner here.
         let bootstrap_deadline = Instant::now() + Duration::from_secs(10);
         let bootstrap_store = loop {
-            match BootstrapStore::open(&self.child.root().join("parents/dpn")) {
+            match BootstrapStore::open(&self.child.root().join("parents/acme")) {
                 Ok(store) => break store,
                 Err(BootstrapError::Busy) if Instant::now() < bootstrap_deadline => {
                     thread::sleep(Duration::from_millis(25));
@@ -521,7 +521,7 @@ impl Harness {
             "native loopback discovery changed the original parent faucet policy"
         );
         let mut owner_parent = crate::provisioning::RemoteProvisioning::load_parent_config(
-            &self.child.root().join("attachments/dpn/provisioning"),
+            &self.child.root().join("attachments/acme/provisioning"),
             &read_bootstrap,
             &child_prepared,
             "admin",
@@ -531,10 +531,10 @@ impl Harness {
         let owner_client = Client::builder(owner_parent)
             .build()?
             .with_request_deadline(Instant::now() + Duration::from_secs(10));
-        let owner_alias = iroha_wallet::namespace::resolve_private_owner_alias("dpn", "admin")?;
+        let owner_alias = iroha_wallet::namespace::resolve_private_owner_alias("acme", "admin")?;
         for (namespace, literal) in [
-            (iroha::sns::SnsNamespacePath::Dataspace, "dpn"),
-            (iroha::sns::SnsNamespacePath::AccountAlias, "admin@dpn"),
+            (iroha::sns::SnsNamespacePath::Dataspace, "acme"),
+            (iroha::sns::SnsNamespacePath::AccountAlias, "admin@acme"),
         ] {
             let lease = owner_client.sns().get_name(namespace, literal)?;
             ensure!(
@@ -557,7 +557,7 @@ impl Harness {
                 .get()?
                 .dataspace_catalog
                 .iter()
-                .all(|entry| entry.alias != "dpn"
+                .all(|entry| entry.alias != "acme"
                     && entry.dataspace_id != owner_alias.dataspace_id.as_u64()),
             "private namespace acquisition created a physical parent catalog entry"
         );
@@ -608,7 +608,7 @@ impl Harness {
             "deploy",
             "secret.to",
             "--alias",
-            "PrivateBytecode::dpn",
+            "PrivateBytecode::acme",
         ];
         let mut bytecode_timing = self
             .timing
@@ -672,7 +672,7 @@ impl Harness {
         let mutated = self.command(&[
             "contract",
             "call",
-            "PrivateSecret::dpn",
+            "PrivateSecret::acme",
             "--entrypoint",
             "set",
             "--args",
@@ -703,7 +703,7 @@ impl Harness {
         let viewed = self.command(&[
             "contract",
             "view",
-            "PrivateSecret::dpn",
+            "PrivateSecret::acme",
             "--entrypoint",
             "current",
         ])?;
@@ -730,7 +730,7 @@ impl Harness {
         let anchored = loop {
             let status = self
                 .child
-                .dataspace_status("dpn")?
+                .dataspace_status("acme")?
                 .ok_or_else(|| eyre!("private attachment disappeared"))?;
             if status
                 .attachment
@@ -837,7 +837,7 @@ impl Harness {
     fn stop(&mut self) -> TestResult<()> {
         self.shutdown_confirmed = false;
         let mut failures = Vec::new();
-        let name = "dpn";
+        let name = "acme";
         match self.child.down(name) {
             Ok(stopped) if stopped.phase == ManagedPhase::Stopped && stopped.running_peers == 0 => {
             }

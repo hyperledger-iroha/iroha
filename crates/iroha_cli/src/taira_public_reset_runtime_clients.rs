@@ -10,6 +10,7 @@
 use super::*;
 use iroha::{config::HttpTransportPolicy, data_model::NetworkId};
 use iroha_crypto::{ExposedPrivateKey, KeyPair};
+use iroha_model_base::topology::LaneId;
 use zeroize::Zeroizing;
 
 const RUNTIME_ROOT: &str = "/private/runtime/taira-public-reset";
@@ -295,21 +296,137 @@ pub(super) struct PrepareRuntimeClients {
     output_dir: PathBuf,
 }
 
-#[derive(JsonDeserialize)]
-#[norito(deny_unknown_fields)]
-struct LaneManifestValidator {
-    validator: String,
-    peer_id: String,
+/// The generator publishes one signer per slot in lane-zero registration order.
+/// Governance and ZK use that pool. The separate public lane must bind the same pairs.
+#[derive(Debug, PartialEq, Eq)]
+struct ValidatorSlot {
+    validator: AccountId,
+    peer_id: PeerId,
 }
 
-#[derive(JsonDeserialize)]
-#[norito(deny_unknown_fields)]
-struct LaneManifest {
-    lane: String,
-    governance: String,
-    version: u32,
-    validators: Vec<LaneManifestValidator>,
-    quorum: u32,
+fn validator_slots(genesis: &iroha_genesis::ValidatedGenesisBundle) -> Result<Vec<ValidatorSlot>> {
+    use iroha_data_model::{
+        block::consensus::SumeragiRootScope, parameter::system::SumeragiConsensusMode,
+        transaction::Executable,
+    };
+
+    let metadata = genesis.consensus_metadata();
+    if metadata.mode != SumeragiConsensusMode::Npos
+        || metadata.sumeragi_context.root_scope != SumeragiRootScope::Global
+    {
+        return Err(eyre!("runtime clients require a global NPoS genesis"));
+    }
+    let roster = iroha_core::sumeragi::startup::genesis_committee_peers(genesis.block())?;
+    let proofs = genesis
+        .validator_pops()
+        .keys()
+        .cloned()
+        .map(PeerId::from)
+        .collect::<BTreeSet<_>>();
+    if roster.len() != VALIDATOR_SLUGS.len()
+        || proofs.len() != VALIDATOR_SLUGS.len()
+        || roster.into_iter().collect::<BTreeSet<_>>() != proofs
+    {
+        return Err(eyre!(
+            "signed genesis validator proofs differ from the four voting seats"
+        ));
+    }
+    let mut lanes = ValidatorLanes::default();
+    for transaction in genesis.block().external_transactions() {
+        let Executable::Instructions(instructions) = transaction.instructions() else {
+            return Err(eyre!(
+                "runtime clients require explicit genesis instructions"
+            ));
+        };
+        for instruction in instructions {
+            lanes.apply(instruction, &proofs)?;
+        }
+    }
+    lanes.slots()
+}
+
+#[derive(Default)]
+struct ValidatorLanes {
+    universal: Vec<ValidatorSlot>,
+    public: Vec<ValidatorSlot>,
+    active: BTreeSet<(LaneId, AccountId)>,
+}
+
+impl ValidatorLanes {
+    fn apply(
+        &mut self,
+        instruction: &iroha_data_model::isi::InstructionBox,
+        roster: &BTreeSet<PeerId>,
+    ) -> Result<()> {
+        use iroha_data_model::isi::{
+            ActivatePublicLaneValidator, ExitPublicLaneValidator, RebindPublicLaneValidatorPeer,
+            RegisterPublicLaneCandidate, RegisterPublicLaneValidator, SlashPublicLaneValidator,
+        };
+        let any = instruction.as_any();
+        let register = any.downcast_ref::<RegisterPublicLaneValidator>();
+        let activate = any.downcast_ref::<ActivatePublicLaneValidator>();
+        let lane = if let Some(register) = register {
+            register.lane_id
+        } else if let Some(activate) = activate {
+            activate.lane_id
+        } else if any.is::<RebindPublicLaneValidatorPeer>()
+            || any.is::<ExitPublicLaneValidator>()
+            || any.is::<SlashPublicLaneValidator>()
+            || any.is::<RegisterPublicLaneCandidate>()
+        {
+            return Err(eyre!(
+                "signed genesis changes its initial validator bindings"
+            ));
+        } else {
+            return Ok(());
+        };
+        let slots = if lane == LaneId::SINGLE {
+            &mut self.universal
+        } else if lane == LaneId::new(3) {
+            &mut self.public
+        } else {
+            return Err(eyre!("unexpected Taira validator pool"));
+        };
+        if let Some(registration) = register {
+            if !roster.contains(&registration.peer_id)
+                || slots.len() >= VALIDATOR_SLUGS.len()
+                || slots.iter().any(|slot| {
+                    slot.peer_id == registration.peer_id || slot.validator == registration.validator
+                })
+            {
+                return Err(eyre!(
+                    "signed genesis must register distinct validator accounts and voting peers"
+                ));
+            }
+            slots.push(ValidatorSlot {
+                validator: registration.validator.clone(),
+                peer_id: registration.peer_id.clone(),
+            });
+        } else if let Some(activation) = activate
+            && (!slots
+                .iter()
+                .any(|slot| slot.validator == activation.validator)
+                || !self.active.insert((lane, activation.validator.clone())))
+        {
+            return Err(eyre!(
+                "signed genesis must activate each account once after registration"
+            ));
+        }
+        Ok(())
+    }
+
+    fn slots(self) -> Result<Vec<ValidatorSlot>> {
+        if self.universal.len() != VALIDATOR_SLUGS.len()
+            || self.public.len() != VALIDATOR_SLUGS.len()
+            || self.active.len() != 2 * VALIDATOR_SLUGS.len()
+            || !self.universal.iter().all(|slot| self.public.contains(slot))
+        {
+            return Err(eyre!(
+                "signed genesis must activate the same four account and peer pairs on both Taira validator pools"
+            ));
+        }
+        Ok(self.universal)
+    }
 }
 
 #[derive(JsonSerialize)]
@@ -351,41 +468,6 @@ fn private_bytes(path: &Path, maximum: u64, label: &str) -> Result<Zeroizing<Vec
         &pinned.snapshot,
         maximum,
     )?))
-}
-
-fn public_manifest(path: &Path) -> Result<LaneManifest> {
-    let (file, snapshot) = open_pinned_regular(path, "generated lane manifest")?;
-    #[cfg(unix)]
-    if snapshot.uid != rustix::process::geteuid().as_raw()
-        || !matches!(snapshot.mode & 0o7777, 0o600 | 0o644)
-    {
-        return Err(eyre!("generated lane manifest custody differs"));
-    }
-    let bytes = read_pinned_bytes(
-        path,
-        "generated lane manifest",
-        file,
-        &snapshot,
-        MAX_CLIENT_INPUT_BYTES,
-    )?;
-    let manifest: LaneManifest = json::from_slice(&bytes)
-        .map_err(|_| eyre!("generated lane manifest is not exact V1 JSON"))?;
-    validate_manifest(&manifest)?;
-    Ok(manifest)
-}
-
-fn validate_manifest(manifest: &LaneManifest) -> Result<()> {
-    if manifest.lane != "is"
-        || manifest.governance != "parliament"
-        || manifest.version != 1
-        || manifest.quorum != 3
-        || manifest.validators.len() != VALIDATOR_SLUGS.len()
-    {
-        return Err(eyre!(
-            "generated lane manifest is not the four-validator IS committee"
-        ));
-    }
-    Ok(())
 }
 
 fn toml_table<'a>(root: &'a toml::Table, path: &[&str]) -> Result<&'a toml::Table> {
@@ -576,7 +658,7 @@ fn canonical_account(text: &str, public: &PublicKey, label: &str) -> Result<()> 
 /// configured faucet authority.
 fn peer_config(
     config: &[u8],
-    row: &LaneManifestValidator,
+    row: &ValidatorSlot,
     index: usize,
     staging: Option<&StagedRuntimeLayout>,
     faucet_public_key: &str,
@@ -597,16 +679,8 @@ fn peer_config(
         let peer_public: PublicKey = toml_text(&table, "public_key")?
             .parse()
             .map_err(|_| eyre!("generated peer public key is invalid"))?;
-        let peer_id: PeerId = row
-            .peer_id
-            .parse()
-            .map_err(|_| eyre!("generated manifest peer identity is invalid"))?;
-        if peer_id.to_string() != row.peer_id
-            || PeerId::from(peer_public).to_string() != row.peer_id
-        {
-            return Err(eyre!(
-                "generated manifest peer identity differs from peer config"
-            ));
+        if PeerId::from(peer_public) != row.peer_id {
+            return Err(eyre!("generated peer identity differs from signed genesis"));
         }
         let signer = toml_table(&table, &["soracloud_runtime", "submission", "signer"])?;
         let hex = toml_text(signer, "public_key_hex")?;
@@ -625,8 +699,10 @@ fn peer_config(
             &public,
             "generated validator",
         )?;
-        if row.validator != toml_text(signer, "authority")? {
-            return Err(eyre!("generated runtime signer differs from lane manifest"));
+        if row.validator != AccountId::new(public.clone()) {
+            return Err(eyre!(
+                "generated runtime signer differs from signed genesis"
+            ));
         }
         let faucet = toml_table(&table, &["torii", "faucet"])?;
         if faucet.get("enabled").and_then(toml::Value::as_bool) != Some(true) {
@@ -645,7 +721,7 @@ fn peer_config(
                 .map_err(|_| eyre!("generated faucet amount is invalid"))?,
         };
         validate_faucet_policy(&policy)?;
-        if policy.authority == row.validator {
+        if policy.authority == row.validator.to_string() {
             return Err(eyre!("faucet authority must differ from validator signer"));
         }
         let expected_port = if let Some(layout) = staging {
@@ -763,7 +839,8 @@ pub(super) fn prepare(args: &PrepareRuntimeClients, output: &mut impl Write) -> 
         .parent()
         .ok_or_else(|| eyre!("runtime client output has no parent"))?;
     validate_owner_private_dir(parent, "runtime client output parent")?;
-    let public = public_inputs::load(&args.public_inputs_dir)?;
+    let (public, genesis) = public_inputs::load_with_genesis(&args.public_inputs_dir)?;
+    let slots = validator_slots(&genesis)?;
     let network_path = args.localnet_dir.join("genesis.expected_hash");
     let network_line = private_bytes(&network_path, MAX_KEY_BYTES, "generated genesis identity")?;
     if network_line.as_slice() != format!("{}\n", public.network_id).as_bytes()
@@ -808,7 +885,6 @@ pub(super) fn prepare(args: &PrepareRuntimeClients, output: &mut impl Write) -> 
                 "canary identity differs from native public inputs or maintenance admin"
             ));
         }
-        let manifest = public_manifest(&args.localnet_dir.join("lane-manifests/is.manifest.json"))?;
         let canary_origin = staging
             .as_ref()
             .map(|layout| layout.local_origin(0))
@@ -828,7 +904,7 @@ pub(super) fn prepare(args: &PrepareRuntimeClients, output: &mut impl Write) -> 
         let mut faucet: Option<FaucetPolicyV1> = None;
         let mut accounts = BTreeSet::new();
         let mut peers = BTreeSet::new();
-        for (index, row) in manifest.validators.iter().enumerate() {
+        for (index, row) in slots.iter().enumerate() {
             let path = args.localnet_dir.join(format!("peer{index}.toml"));
             let config =
                 private_bytes(&path, MAX_CLIENT_INPUT_BYTES, "generated validator config")?;
@@ -852,7 +928,7 @@ pub(super) fn prepare(args: &PrepareRuntimeClients, output: &mut impl Write) -> 
             )?;
             if signer_public == canary_public
                 || signer_public.to_string() == admin
-                || !accounts.insert(row.validator.clone())
+                || !accounts.insert(row.validator.to_string())
                 || !peers.insert(row.peer_id.clone())
             {
                 return Err(eyre!(
@@ -886,8 +962,8 @@ pub(super) fn prepare(args: &PrepareRuntimeClients, output: &mut impl Write) -> 
                 slug: VALIDATOR_SLUGS[index].into(),
                 torii_origin: origin,
                 probe_origin,
-                account_id: row.validator.clone(),
-                peer_id: row.peer_id.clone(),
+                account_id: row.validator.to_string(),
+                peer_id: row.peer_id.to_string(),
             });
         }
         let faucet = faucet.ok_or_else(|| eyre!("generated faucet policy is absent"))?;
@@ -977,6 +1053,52 @@ pub(super) fn prepare(_args: &PrepareRuntimeClients, _output: &mut impl Write) -
     ))
 }
 
+/// Exercise reset signer admission on the independently generated network used for node join.
+#[cfg(test)]
+pub(crate) fn check_generated_validator_slots(
+    dir: &Path,
+    network_id: NetworkId,
+    api_base_port: u16,
+    p2p_base_port: u16,
+) -> Result<()> {
+    let _guard = ChainDiscriminantGuard::enter(CHAIN_DISCRIMINANT);
+    let genesis = iroha_genesis::validate_prepared_genesis_bundle(
+        &fs::read(dir.join("genesis.signed.nrt"))?,
+        &json::from_slice(&fs::read(dir.join("genesis.json"))?)?,
+        &fs::read_to_string(dir.join("genesis.public_key"))?
+            .trim()
+            .parse()?,
+        network_id.into_genesis_hash(),
+    )?;
+    let layout = StagedRuntimeLayout {
+        root: dir.parent().expect("generated localnet root").to_owned(),
+        api_base_port,
+        p2p_base_port,
+    };
+    let base = iroha_fs::read_private(dir.join("client.toml"), 1024 * 1024)?;
+    let mut account = parse_base(&base, Some(&layout))?;
+    let admin = toml_text(toml_table(&account, &["account"])?, "public_key")?.to_owned();
+    crate::soracloud::zeroize_taira_toml_table(&mut account);
+    for (index, slot) in validator_slots(&genesis)?.iter().enumerate() {
+        let config = iroha_fs::read_private(dir.join(format!("peer{index}.toml")), 1024 * 1024)?;
+        let (signer, _) = peer_config(&config, slot, index, Some(&layout), &admin)?;
+        let bytes = iroha_fs::read_private(
+            dir.join(format!(
+                "runtime/taira-runtime-signers/peer{index}.private_key"
+            )),
+            128,
+        )?;
+        let private = parse_private_text(&bytes, "validator runtime signer key")?;
+        checked_key_pair(
+            &signer.to_string(),
+            &private,
+            Algorithm::Ed25519,
+            "validator runtime signer",
+        )?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1025,32 +1147,93 @@ mod tests {
     }
 
     #[test]
-    fn manifest_requires_exact_four_validator_is_committee() {
-        let correct = r#"{"lane":"is","governance":"parliament","version":1,"validators":[{"validator":"one","peer_id":"peer1"},{"validator":"two","peer_id":"peer2"},{"validator":"three","peer_id":"peer3"},{"validator":"four","peer_id":"peer4"}],"quorum":3}"#;
-        let decoded: LaneManifest = json::from_str(correct).unwrap();
-        validate_manifest(&decoded).unwrap();
-        for wrong in [
-            correct.replace("\"quorum\":3", "\"quorum\":1"),
-            correct.replace("\"lane\":\"is\"", "\"lane\":\"paynet\""),
-        ] {
-            let parsed: LaneManifest = json::from_str(&wrong).unwrap();
-            assert!(validate_manifest(&parsed).is_err());
+    fn signed_registrations_require_one_activation_per_pair_and_preserve_generator_order() {
+        use iroha_data_model::{
+            asset::AssetId,
+            isi::{ActivatePublicLaneValidator, InstructionBox, RegisterPublicLaneValidator},
+            nexus::PublicLaneMonetaryPlanV1,
+            parameter::system::SumeragiNposParameters,
+        };
+        use iroha_model_base::metadata::Metadata;
+
+        let key = crate::deployment_genesis_fixture::key;
+        let account = |seed| AccountId::new(key(seed, Algorithm::Ed25519).public_key().clone());
+        let peer = |seed| PeerId::from(key(seed, Algorithm::BlsNormal).public_key().clone());
+        let roster = (1..=4).map(peer).collect::<BTreeSet<_>>();
+        let register = |lane, seed, id| {
+            let asset = SumeragiNposParameters::default().xor_asset_definition_id;
+            InstructionBox::from(RegisterPublicLaneValidator::new(
+                lane,
+                account(seed),
+                peer(id),
+                account(seed),
+                Quantity::from(1_u64),
+                Metadata::default(),
+                PublicLaneMonetaryPlanV1::genesis_registration(
+                    AssetId::of(asset.clone(), account(seed)),
+                    AssetId::of(asset, account(99)),
+                    Quantity::from(1_u64),
+                ),
+            ))
+        };
+        let activate = |lane, seed| {
+            InstructionBox::from(ActivatePublicLaneValidator::new(lane, account(seed)))
+        };
+        let global = LaneId::SINGLE;
+        let public = LaneId::new(3);
+        let mut lanes = ValidatorLanes::default();
+        assert!(lanes.apply(&activate(global, 1), &roster).is_err());
+        assert!(lanes.apply(&register(global, 1, 5), &roster).is_err());
+        assert!(
+            lanes
+                .apply(&register(LaneId::new(1), 1, 1), &roster)
+                .is_err()
+        );
+        lanes.apply(&register(global, 1, 1), &roster).unwrap();
+        assert!(lanes.apply(&register(global, 1, 2), &roster).is_err());
+        assert!(lanes.apply(&register(global, 2, 1), &roster).is_err());
+        lanes.apply(&activate(global, 1), &roster).unwrap();
+        assert!(lanes.apply(&activate(global, 1), &roster).is_err());
+        assert!(lanes.slots().is_err());
+
+        let assemble = |swap: bool, omit: bool| {
+            let mut lanes = ValidatorLanes::default();
+            for (lane, order) in [(global, [4, 3, 1, 2]), (public, [1, 2, 3, 4])] {
+                for seed in order {
+                    let id = if lane == public && swap && seed <= 2 {
+                        3 - seed
+                    } else {
+                        seed
+                    };
+                    lanes.apply(&register(lane, seed, id), &roster).unwrap();
+                    if !omit || lane == global || seed != 4 {
+                        lanes.apply(&activate(lane, seed), &roster).unwrap();
+                    }
+                }
+            }
+            lanes.slots()
+        };
+        let slots = assemble(false, false).unwrap();
+        assert_eq!(slots.len(), 4);
+        for (slot, seed) in slots.iter().zip([4, 3, 1, 2]) {
+            assert_eq!(slot.validator, account(seed));
+            assert_eq!(slot.peer_id, peer(seed));
         }
-        let unknown = correct.replace("\"peer_id\":\"peer4\"", "\"peer_id\":\"peer4\",\"extra\":1");
-        assert!(json::from_str::<LaneManifest>(&unknown).is_err());
+        assert!(assemble(true, false).is_err());
+        assert!(assemble(false, true).is_err());
     }
 
     #[test]
-    fn peer_parser_binds_manifest_signer_socket_and_faucet() {
+    fn peer_parser_binds_genesis_signer_socket_and_faucet() {
         let _guard = ChainDiscriminantGuard::enter(CHAIN_DISCRIMINANT);
         let peer = KeyPair::from_seed(b"peer-fixture".to_vec(), Algorithm::BlsNormal);
         let signer = KeyPair::from_seed(b"runtime-signer-fixture".to_vec(), Algorithm::Ed25519);
         let faucet = KeyPair::from_seed(b"faucet-fixture".to_vec(), Algorithm::MlDsa);
         let (_, bytes) = signer.public_key().try_to_bytes().unwrap();
         let account = AccountId::new(signer.public_key().clone()).to_string();
-        let row = LaneManifestValidator {
-            validator: account.clone(),
-            peer_id: PeerId::from(peer.public_key().clone()).to_string(),
+        let row = ValidatorSlot {
+            validator: AccountId::new(signer.public_key().clone()),
+            peer_id: PeerId::from(peer.public_key().clone()),
         };
         let address = json::to_json(&iroha_primitives::addr::SocketAddr::from((
             [127, 0, 0, 1],
@@ -1088,8 +1271,13 @@ mod tests {
         .unwrap();
         let wrong_port = config.replace(&address, &wrong_address);
         assert!(peer_config(wrong_port.as_bytes(), &row, 0, None, &faucet_key).is_err());
-        let wrong_account = LaneManifestValidator {
-            validator: AccountId::new(faucet.public_key().clone()).to_string(),
+        let wrong_peer = ValidatorSlot {
+            validator: row.validator.clone(),
+            peer_id: PeerId::from(faucet.public_key().clone()),
+        };
+        assert!(peer_config(config.as_bytes(), &wrong_peer, 0, None, &faucet_key).is_err());
+        let wrong_account = ValidatorSlot {
+            validator: AccountId::new(faucet.public_key().clone()),
             peer_id: row.peer_id.clone(),
         };
         assert!(peer_config(config.as_bytes(), &wrong_account, 0, None, &faucet_key).is_err());

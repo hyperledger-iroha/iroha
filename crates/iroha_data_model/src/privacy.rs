@@ -362,7 +362,7 @@ impl PrivacyRuntimeProtocolIdV1 {
     /// Explicit V1 catalog roster for version-bound validation and release evidence.
     pub const EXACT12_PROTOCOLS: [Self; Self::EXACT12_COUNT] = Self::ALL;
     /// Exact external identifier used by SDK catalogs, governance tooling, and
-    /// the BOI Privacy Lab.
+    /// the privacy test harness.
     ///
     /// These labels are part of the first-release contract. Callers must not
     /// trim, case-fold, normalize, or accept aliases for them.

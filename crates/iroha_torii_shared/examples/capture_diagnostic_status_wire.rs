@@ -1,9 +1,9 @@
-//! Capture native diagnostic status DTO frames and the composed `/status` fixture.
+//! Capture executable identity and native diagnostic status frames and the composed `/status` fixture.
 
 use std::{fs, path::PathBuf};
 
 use anyhow::{Context as _, Result, ensure};
-use iroha_torii_shared::status::{CryptoStatus, DiagnosticTraceStatus, Status};
+use iroha_torii_shared::status::{BuildStatus, CryptoStatus, DiagnosticTraceStatus, Status};
 use norito::{
     NoritoSchema,
     core::{NoritoDeserialize, NoritoSerialize},
@@ -53,6 +53,7 @@ fn main() -> Result<()> {
         "fixture exceeds 1 MiB"
     );
     let mut fixtures: Value = json::from_slice(&fs::read(input)?)?;
+    capture::<BuildStatus>(&mut fixtures, "BuildStatus")?;
     capture::<DiagnosticTraceStatus>(&mut fixtures, "DiagnosticTraceStatus")?;
     capture::<CryptoStatus>(&mut fixtures, "CryptoStatus")?;
     capture::<Status>(&mut fixtures, "Status")?;

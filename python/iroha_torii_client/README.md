@@ -143,7 +143,7 @@ numeric coercion, aggregate overflow and inconsistent block coordinates, and
 consumes each response under a 4 KiB actual-byte limit.
 
 Use the public Taira profile instead of copying its origin, address
-discriminant, Digital Shekel, and XOR metadata. The deployment's exact
+discriminant and XOR fee asset metadata. The deployment's exact
 genesis-derived `NetworkId` remains caller-supplied because public resets can
 change it:
 

@@ -7123,7 +7123,6 @@ mod tests {
                 "test-executable",
                 Some("1111111111111111111111111111111111111111"),
                 None,
-                None,
                 Some("telemetry"),
                 Some("test-target"),
             )

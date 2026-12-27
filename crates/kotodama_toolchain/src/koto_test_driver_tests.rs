@@ -2485,7 +2485,7 @@ fn transfer_control_effects_require_exact_subject_asset_domain_and_dataspace_sco
             .clone(),
     );
     let asset = AssetDefinitionId::derive_from_components(
-        DomainId::try_new("currency", "sbp").expect("asset domain"),
+        DomainId::try_new("currency", "retailnet").expect("asset domain"),
         "pkr".parse().expect("asset name"),
     );
     let asset_literal = asset.canonical_address();
@@ -2519,7 +2519,7 @@ fn transfer_control_effects_require_exact_subject_asset_domain_and_dataspace_sco
         &FixtureAction {
             name: "register_account_alias".to_owned(),
             args: vec![
-                Expr::String("target@hbl.sbp".to_owned()),
+                Expr::String("target@banka.retailnet".to_owned()),
                 Expr::String("target".to_owned()),
                 Expr::IntLiteral(10_i64.into()),
             ],
@@ -2654,7 +2654,7 @@ fn transfer_control_effects_require_exact_subject_asset_domain_and_dataspace_sco
             name: "grant_seiyaku_effect_permission".to_owned(),
             args: vec![scoped_permission_expr(
                 "CanSetAssetTransferDailyLimit",
-                "hbl",
+                "banka",
             )],
         },
         &mut host,
@@ -2761,7 +2761,7 @@ fn fixture_account_alias_registration_is_canonical_unique_and_resolvable() {
     let registration = FixtureAction {
         name: "register_account_alias".to_owned(),
         args: vec![
-            Expr::String("merchant@hbl.sbp".to_owned()),
+            Expr::String("merchant@banka.retailnet".to_owned()),
             Expr::String("merchant".to_owned()),
         ],
     };
@@ -2774,7 +2774,7 @@ fn fixture_account_alias_registration_is_canonical_unique_and_resolvable() {
     .expect("register canonical domain-scoped account alias");
     let mut vm = IVM::new(u64::MAX);
     let pointer = vm
-        .alloc_input_tlv(&make_tlv(PointerType::Blob, b"merchant@hbl.sbp"))
+        .alloc_input_tlv(&make_tlv(PointerType::Blob, b"merchant@banka.retailnet"))
         .expect("allocate alias argument");
     vm.set_register(10, pointer);
     host.inner
@@ -2799,7 +2799,7 @@ fn fixture_account_alias_registration_is_canonical_unique_and_resolvable() {
         &FixtureAction {
             name: "register_account_alias".to_owned(),
             args: vec![
-                Expr::String("merchant@hbl.sbp".to_owned()),
+                Expr::String("merchant@banka.retailnet".to_owned()),
                 Expr::String("other".to_owned()),
             ],
         },
@@ -2811,12 +2811,12 @@ fn fixture_account_alias_registration_is_canonical_unique_and_resolvable() {
     assert!(conflict.contains("conflicting account alias registration"));
     for alias in [
         "merchant",
-        "merchant@@sbp",
+        "merchant@@retailnet",
         "merchant@",
-        "@sbp",
-        "merchant@hbl.sbp.extra",
-        " merchant@sbp",
-        "merchant@sbp ",
+        "@retailnet",
+        "merchant@banka.retailnet.extra",
+        " merchant@retailnet",
+        "merchant@retailnet ",
     ] {
         let error = apply_fixture_action(
             &FixtureAction {
@@ -2919,7 +2919,7 @@ fn parse_permission_helpers_cover_targeted_and_json_forms() {
         } if account == availability_account && asset_definition == asset
     ));
     let daily_limit = parse_permission_token_json(&format!(
-            r#"{{"type":"CanSetAssetTransferDailyLimit","asset_definition":"{}","account_domain":"hbl","account_dataspace":10}}"#,
+            r#"{{"type":"CanSetAssetTransferDailyLimit","asset_definition":"{}","account_domain":"banka","account_dataspace":10}}"#,
             asset.canonical_address(),
         ), &parse_account_literal)
         .expect("parse scoped daily-limit permission");
@@ -2930,7 +2930,7 @@ fn parse_permission_helpers_cover_targeted_and_json_forms() {
             account_domain,
             account_dataspace,
         } if asset_definition == asset
-            && account_domain.as_ref() == "hbl"
+            && account_domain.as_ref() == "banka"
             && account_dataspace == DataSpaceId::new(10)
     ));
     let holding_limit = parse_permission_token_json(&format!(

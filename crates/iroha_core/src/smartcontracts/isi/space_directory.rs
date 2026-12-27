@@ -314,7 +314,6 @@ fn uaid_is_bound_to_account_domain(
         return false;
     };
     let mut matched_domain = false;
-    let mut retail_fi_home = None;
     for alias in aliases {
         if !matches!(
             crate::sns::resolve_active_account_alias(
@@ -332,20 +331,12 @@ fn uaid_is_bound_to_account_domain(
         else {
             continue;
         };
-        if alias_domain.dataspace().as_ref() == "sbp"
-            && matches!(alias_domain.name().as_ref(), "hbl" | "ubl")
-        {
-            if retail_fi_home
-                .as_ref()
-                .is_some_and(|home| home != &alias_domain)
-            {
-                // A retail account must have exactly one FI home. Legacy or adversarial state
-                // containing both HBL and UBL aliases must not authorize either FI.
-                return false;
-            }
-            retail_fi_home.get_or_insert_with(|| alias_domain.clone());
+        // Domain-scoped delegation requires an unambiguous live domain in this data space.
+        // An account with multiple domains needs a more specific grant.
+        if &alias_domain != domain {
+            return false;
         }
-        matched_domain |= &alias_domain == domain;
+        matched_domain = true;
     }
     matched_domain
 }
@@ -505,9 +496,9 @@ mod tests {
         let customer = account(43);
         let manifest_hash = [91; 32];
         let dataspace = DataSpaceId::from_hash(&manifest_hash);
-        let domain = DomainId::try_new("company", "dpn").unwrap();
-        let foreign_domain = DomainId::try_new("foreign", "dpn").unwrap();
-        let uaid = UniversalAccountId::from_hash(Hash::new(b"current-dpn-customer"));
+        let domain = DomainId::try_new("company", "lab").unwrap();
+        let foreign_domain = DomainId::try_new("foreign", "lab").unwrap();
+        let uaid = UniversalAccountId::from_hash(Hash::new(b"current-lab-customer"));
         for authority in [&registrar, &foreign_registrar] {
             let (id, value) = Account::new(authority.clone())
                 .build(authority)
@@ -540,7 +531,7 @@ mod tests {
             dataspaces: vec![iroha_data_model::nexus::RuntimeDataSpaceAdditionV1 {
                 descriptor: DataSpaceMetadata {
                     id: dataspace,
-                    alias: "dpn".to_owned(),
+                    alias: "lab".to_owned(),
                     description: None,
                     fault_tolerance: 1,
                 },
@@ -560,7 +551,7 @@ mod tests {
             runtime.get_mut().owner_policy.dataspaces.push(
                 crate::state::SnapshotDataSpaceMetadata {
                     id: dataspace,
-                    alias: "dpn".to_owned(),
+                    alias: "lab".to_owned(),
                     fault_tolerance: 1,
                 },
             );
@@ -570,7 +561,7 @@ mod tests {
                 .lanes
                 .push(iroha_data_model::nexus::LaneConfig {
                     id: iroha_model_base::topology::LaneId::new(1),
-                    alias: "dpn-lane".to_owned(),
+                    alias: "lab-lane".to_owned(),
                     dataspace_id: dataspace,
                     ..Default::default()
                 });
@@ -580,7 +571,7 @@ mod tests {
                 crate::state::SnapshotLaneIncarnationLineage {
                     lane_id: iroha_model_base::topology::LaneId::new(1),
                     generation: 1,
-                    incarnation: Hash::new(b"space-directory current DPN lane fixture"),
+                    incarnation: Hash::new(b"space-directory current private lane fixture"),
                     activation_height: 1,
                 },
             );
@@ -592,7 +583,7 @@ mod tests {
         Register::account(NewAccount::new(customer.clone()).with_uaid(Some(uaid)))
             .execute(&registrar, &mut tx)
             .unwrap();
-        let alias = AccountAlias::from_literal("customer@company.dpn", &tx.nexus.dataspace_catalog)
+        let alias = AccountAlias::from_literal("customer@company.lab", &tx.nexus.dataspace_catalog)
             .unwrap();
         tx.world
             .insert_account_alias_binding(&(alias.clone()), &(customer.clone()));
@@ -718,27 +709,27 @@ mod tests {
     #[test]
     fn uaid_scoped_manifest_permission_rejects_cross_registrar_publish_revoke_and_expire() {
         let mut state = test_state();
-        let hbl_registrar = checked_account_id();
-        let ubl_registrar = checked_account_id();
-        let hbl_uaid = UniversalAccountId::from_hash(Hash::new(b"uaid::hbl-customer"));
-        let ubl_uaid = UniversalAccountId::from_hash(Hash::new(b"uaid::ubl-customer"));
+        let banka_registrar = checked_account_id();
+        let bankb_registrar = checked_account_id();
+        let banka_uaid = UniversalAccountId::from_hash(Hash::new(b"uaid::banka-customer"));
+        let bankb_uaid = UniversalAccountId::from_hash(Hash::new(b"uaid::bankb-customer"));
         let dataspace = DataSpaceId::new(10);
-        seed_dataspace_catalog_with_alias(&mut state, dataspace, "sbp");
-        grant_uaid_manifest_permission(&mut state.world, &hbl_registrar, dataspace, hbl_uaid);
-        grant_uaid_manifest_permission(&mut state.world, &ubl_registrar, dataspace, ubl_uaid);
+        seed_dataspace_catalog_with_alias(&mut state, dataspace, "retailnet");
+        grant_uaid_manifest_permission(&mut state.world, &banka_registrar, dataspace, banka_uaid);
+        grant_uaid_manifest_permission(&mut state.world, &bankb_registrar, dataspace, bankb_uaid);
         let header = BlockHeader::new(nonzero!(1_u64), None, None, 0, 0);
         let mut block = state.block(header);
         let mut tx = block.transaction();
         PublishSpaceDirectoryManifest {
-            manifest: sample_manifest(ubl_uaid, dataspace, 1),
+            manifest: sample_manifest(bankb_uaid, dataspace, 1),
         }
-        .execute(&ubl_registrar, &mut tx)
-        .expect("UBL registrar publishes its exact customer manifest");
+        .execute(&bankb_registrar, &mut tx)
+        .expect("BANKB registrar publishes its exact customer manifest");
         let publish_err = PublishSpaceDirectoryManifest {
-            manifest: sample_manifest(ubl_uaid, dataspace, 2),
+            manifest: sample_manifest(bankb_uaid, dataspace, 2),
         }
-        .execute(&hbl_registrar, &mut tx)
-        .expect_err("HBL registrar must not replace a UBL customer manifest");
+        .execute(&banka_registrar, &mut tx)
+        .expect_err("BANKA registrar must not replace a BANKB customer manifest");
         assert!(
             publish_err
                 .to_string()
@@ -746,180 +737,181 @@ mod tests {
             "cross-FI publish rejection must identify the missing scoped permission: {publish_err}"
         );
         RevokeSpaceDirectoryManifest {
-            uaid: ubl_uaid,
+            uaid: bankb_uaid,
             dataspace,
             revoked_epoch: 6,
             reason: Some("cross-FI attempt".to_owned()),
         }
-        .execute(&hbl_registrar, &mut tx)
-        .expect_err("HBL registrar must not revoke a UBL customer manifest");
+        .execute(&banka_registrar, &mut tx)
+        .expect_err("BANKA registrar must not revoke a BANKB customer manifest");
         ExpireSpaceDirectoryManifest {
-            uaid: ubl_uaid,
+            uaid: bankb_uaid,
             dataspace,
             expired_epoch: 6,
         }
-        .execute(&hbl_registrar, &mut tx)
-        .expect_err("HBL registrar must not expire a UBL customer manifest");
+        .execute(&banka_registrar, &mut tx)
+        .expect_err("BANKA registrar must not expire a BANKB customer manifest");
         PublishSpaceDirectoryManifest {
-            manifest: sample_manifest(hbl_uaid, dataspace, 3),
+            manifest: sample_manifest(banka_uaid, dataspace, 3),
         }
-        .execute(&hbl_registrar, &mut tx)
-        .expect("HBL registrar keeps access to its exact customer manifest");
+        .execute(&banka_registrar, &mut tx)
+        .expect("BANKA registrar keeps access to its exact customer manifest");
     }
     #[test]
     fn account_domain_manifest_permission_rejects_cross_fi_customer_management() {
         let mut state = test_state();
-        let hbl_registrar = checked_account_id();
-        let ubl_registrar = checked_account_id();
-        let hbl_customer = checked_account_id();
-        let ubl_customer = checked_account_id();
-        let hbl_uaid = UniversalAccountId::from_hash(Hash::new(b"uaid::hbl-domain-customer"));
-        let ubl_uaid = UniversalAccountId::from_hash(Hash::new(b"uaid::ubl-domain-customer"));
+        let banka_registrar = checked_account_id();
+        let bankb_registrar = checked_account_id();
+        let banka_customer = checked_account_id();
+        let bankb_customer = checked_account_id();
+        let banka_uaid = UniversalAccountId::from_hash(Hash::new(b"uaid::banka-domain-customer"));
+        let bankb_uaid = UniversalAccountId::from_hash(Hash::new(b"uaid::bankb-domain-customer"));
         let dataspace = DataSpaceId::new(10);
-        let hbl_domain = DomainId::try_new("hbl", "sbp").expect("HBL domain");
-        let ubl_domain = DomainId::try_new("ubl", "sbp").expect("UBL domain");
-        seed_dataspace_catalog_with_alias(&mut state, dataspace, "sbp");
-        seed_domain(&mut state, &hbl_domain, &hbl_registrar);
-        seed_domain(&mut state, &ubl_domain, &ubl_registrar);
+        let banka_domain = DomainId::try_new("banka", "retailnet").expect("BANKA domain");
+        let bankb_domain = DomainId::try_new("bankb", "retailnet").expect("BANKB domain");
+        seed_dataspace_catalog_with_alias(&mut state, dataspace, "retailnet");
+        seed_domain(&mut state, &banka_domain, &banka_registrar);
+        seed_domain(&mut state, &bankb_domain, &bankb_registrar);
         grant_account_domain_manifest_permission(
             &mut state.world,
-            &hbl_registrar,
+            &banka_registrar,
             dataspace,
-            hbl_domain.clone(),
+            banka_domain.clone(),
         );
         grant_account_domain_manifest_permission(
             &mut state.world,
-            &ubl_registrar,
+            &bankb_registrar,
             dataspace,
-            ubl_domain,
+            bankb_domain,
         );
         let header = BlockHeader::new(nonzero!(1_u64), None, None, 0, 0);
         let mut block = state.block(header);
         let mut tx = block.transaction();
-        Register::account(NewAccount::new(hbl_customer.clone()).with_uaid(Some(hbl_uaid)))
-            .execute(&hbl_registrar, &mut tx)
-            .expect("register HBL customer UAID");
-        Register::account(NewAccount::new(ubl_customer.clone()).with_uaid(Some(ubl_uaid)))
-            .execute(&ubl_registrar, &mut tx)
-            .expect("register UBL customer UAID");
-        let hbl_alias = iroha_data_model::account::rekey::AccountAlias::from_literal(
-            "customer@hbl.sbp",
+        Register::account(NewAccount::new(banka_customer.clone()).with_uaid(Some(banka_uaid)))
+            .execute(&banka_registrar, &mut tx)
+            .expect("register BANKA customer UAID");
+        Register::account(NewAccount::new(bankb_customer.clone()).with_uaid(Some(bankb_uaid)))
+            .execute(&bankb_registrar, &mut tx)
+            .expect("register BANKB customer UAID");
+        let banka_alias = iroha_data_model::account::rekey::AccountAlias::from_literal(
+            "customer@banka.retailnet",
             &tx.nexus.dataspace_catalog,
         )
-        .expect("HBL customer alias");
-        let ubl_alias = iroha_data_model::account::rekey::AccountAlias::from_literal(
-            "customer@ubl.sbp",
+        .expect("BANKA customer alias");
+        let bankb_alias = iroha_data_model::account::rekey::AccountAlias::from_literal(
+            "customer@bankb.retailnet",
             &tx.nexus.dataspace_catalog,
         )
-        .expect("UBL customer alias");
-        tx.world
-            .account_aliases_by_account
-            .insert(hbl_customer.clone(), BTreeSet::from([hbl_alias.clone()]));
+        .expect("BANKB customer alias");
+        tx.world.account_aliases_by_account.insert(
+            banka_customer.clone(),
+            BTreeSet::from([banka_alias.clone()]),
+        );
         PublishSpaceDirectoryManifest {
-            manifest: sample_manifest(hbl_uaid, dataspace, 1),
+            manifest: sample_manifest(banka_uaid, dataspace, 1),
         }
-        .execute(&hbl_registrar, &mut tx)
-        .expect_err("a stale reverse-only alias index must not authorize an HBL manifest");
+        .execute(&banka_registrar, &mut tx)
+        .expect_err("a stale reverse-only alias index must not authorize an BANKA manifest");
         tx.world
-            .insert_account_alias_binding(&(hbl_alias.clone()), &(hbl_customer.clone()));
+            .insert_account_alias_binding(&(banka_alias.clone()), &(banka_customer.clone()));
         tx.world
-            .insert_account_alias_binding(&(ubl_alias.clone()), &(ubl_customer.clone()));
+            .insert_account_alias_binding(&(bankb_alias.clone()), &(bankb_customer.clone()));
         tx.world.replace_account_rekey_record(
             iroha_data_model::account::rekey::AccountRekeyRecord::new(
-                hbl_alias.clone(),
-                hbl_customer.clone(),
+                banka_alias.clone(),
+                banka_customer.clone(),
             ),
         );
         tx.world.replace_account_rekey_record(
             iroha_data_model::account::rekey::AccountRekeyRecord::new(
-                ubl_alias.clone(),
-                ubl_customer.clone(),
+                bankb_alias.clone(),
+                bankb_customer.clone(),
             ),
         );
-        seed_account_alias_lease(&mut tx, &hbl_alias, &hbl_customer);
-        seed_account_alias_lease(&mut tx, &ubl_alias, &ubl_customer);
+        seed_account_alias_lease(&mut tx, &banka_alias, &banka_customer);
+        seed_account_alias_lease(&mut tx, &bankb_alias, &bankb_customer);
         PublishSpaceDirectoryManifest {
-            manifest: sample_manifest(ubl_uaid, dataspace, 1),
+            manifest: sample_manifest(bankb_uaid, dataspace, 1),
         }
-        .execute(&ubl_registrar, &mut tx)
-        .expect("UBL registrar publishes its own domain customer manifest");
+        .execute(&bankb_registrar, &mut tx)
+        .expect("BANKB registrar publishes its own domain customer manifest");
         PublishSpaceDirectoryManifest {
-            manifest: sample_manifest(ubl_uaid, dataspace, 2),
+            manifest: sample_manifest(bankb_uaid, dataspace, 2),
         }
-        .execute(&hbl_registrar, &mut tx)
-        .expect_err("HBL domain permission must not replace a UBL customer manifest");
+        .execute(&banka_registrar, &mut tx)
+        .expect_err("BANKA domain permission must not replace a BANKB customer manifest");
         RevokeSpaceDirectoryManifest {
-            uaid: ubl_uaid,
+            uaid: bankb_uaid,
             dataspace,
             revoked_epoch: 7,
             reason: Some("cross-FI attempt".to_owned()),
         }
-        .execute(&hbl_registrar, &mut tx)
-        .expect_err("HBL domain permission must not revoke a UBL customer manifest");
+        .execute(&banka_registrar, &mut tx)
+        .expect_err("BANKA domain permission must not revoke a BANKB customer manifest");
         ExpireSpaceDirectoryManifest {
-            uaid: ubl_uaid,
+            uaid: bankb_uaid,
             dataspace,
             expired_epoch: 7,
         }
-        .execute(&hbl_registrar, &mut tx)
-        .expect_err("HBL domain permission must not expire a UBL customer manifest");
+        .execute(&banka_registrar, &mut tx)
+        .expect_err("BANKA domain permission must not expire a BANKB customer manifest");
         PublishSpaceDirectoryManifest {
-            manifest: sample_manifest(hbl_uaid, dataspace, 3),
+            manifest: sample_manifest(banka_uaid, dataspace, 3),
         }
-        .execute(&hbl_registrar, &mut tx)
-        .expect("HBL registrar keeps access to its own domain customer manifest");
+        .execute(&banka_registrar, &mut tx)
+        .expect("BANKA registrar keeps access to its own domain customer manifest");
     }
     #[test]
     fn account_domain_manifest_permission_fails_closed_for_dual_fi_alias_state() {
         let mut state = test_state();
-        let hbl_registrar = checked_account_id();
-        let ubl_registrar = checked_account_id();
+        let banka_registrar = checked_account_id();
+        let bankb_registrar = checked_account_id();
         let customer = checked_account_id();
         let uaid = UniversalAccountId::from_hash(Hash::new(b"uaid::dual-fi-domain-customer"));
         let dataspace = DataSpaceId::new(10);
-        let hbl_domain = DomainId::try_new("hbl", "sbp").expect("HBL domain");
-        let ubl_domain = DomainId::try_new("ubl", "sbp").expect("UBL domain");
-        seed_dataspace_catalog_with_alias(&mut state, dataspace, "sbp");
-        seed_domain(&mut state, &hbl_domain, &hbl_registrar);
-        seed_domain(&mut state, &ubl_domain, &ubl_registrar);
+        let banka_domain = DomainId::try_new("banka", "retailnet").expect("BANKA domain");
+        let bankb_domain = DomainId::try_new("bankb", "retailnet").expect("BANKB domain");
+        seed_dataspace_catalog_with_alias(&mut state, dataspace, "retailnet");
+        seed_domain(&mut state, &banka_domain, &banka_registrar);
+        seed_domain(&mut state, &bankb_domain, &bankb_registrar);
         grant_account_domain_manifest_permission(
             &mut state.world,
-            &hbl_registrar,
+            &banka_registrar,
             dataspace,
-            hbl_domain,
+            banka_domain,
         );
         grant_account_domain_manifest_permission(
             &mut state.world,
-            &ubl_registrar,
+            &bankb_registrar,
             dataspace,
-            ubl_domain,
+            bankb_domain,
         );
         let header = BlockHeader::new(nonzero!(1_u64), None, None, 0, 0);
         let mut block = state.block(header);
         let mut tx = block.transaction();
         Register::account(NewAccount::new(customer.clone()).with_uaid(Some(uaid)))
-            .execute(&hbl_registrar, &mut tx)
+            .execute(&banka_registrar, &mut tx)
             .expect("register customer UAID");
-        let hbl_alias = iroha_data_model::account::rekey::AccountAlias::from_literal(
-            "dualhome@hbl.sbp",
+        let banka_alias = iroha_data_model::account::rekey::AccountAlias::from_literal(
+            "dualhome@banka.retailnet",
             &tx.nexus.dataspace_catalog,
         )
-        .expect("HBL customer alias");
-        let ubl_alias = iroha_data_model::account::rekey::AccountAlias::from_literal(
-            "dualhome@ubl.sbp",
+        .expect("BANKA customer alias");
+        let bankb_alias = iroha_data_model::account::rekey::AccountAlias::from_literal(
+            "dualhome@bankb.retailnet",
             &tx.nexus.dataspace_catalog,
         )
-        .expect("UBL customer alias");
+        .expect("BANKB customer alias");
         tx.world
-            .insert_account_alias_binding(&(hbl_alias), &(customer.clone()));
+            .insert_account_alias_binding(&(banka_alias), &(customer.clone()));
         tx.world
-            .insert_account_alias_binding(&(ubl_alias), &(customer.clone()));
+            .insert_account_alias_binding(&(bankb_alias), &(customer.clone()));
         let mut set = SpaceDirectoryManifestSet::default();
         let mut existing = SpaceDirectoryManifestRecord::new(sample_manifest(uaid, dataspace, 1));
         existing.lifecycle.mark_activated(5);
         set.upsert(existing);
         tx.world.space_directory_manifests.insert(uaid, set);
-        for registrar in [&hbl_registrar, &ubl_registrar] {
+        for registrar in [&banka_registrar, &bankb_registrar] {
             PublishSpaceDirectoryManifest {
                 manifest: sample_manifest(uaid, dataspace, 2),
             }
@@ -1064,14 +1056,14 @@ mod tests {
         let operator = checked_account_id();
         let owner = checked_account_id();
         let registrar = checked_account_id();
-        let domain = DomainId::try_new("inoridpn", "universal").unwrap();
+        let domain = DomainId::try_new("merchant", "universal").unwrap();
         let other = DomainId::try_new("other", "universal").unwrap();
         seed_domain(&mut state, &domain, &owner);
         seed_domain(&mut state, &other, &owner);
         grant_manifest_permission(&mut state.world, &operator, universal);
         let [seller, buyer, outsider] = [
-            "seller@inoridpn.universal",
-            "buyer@inoridpn.universal",
+            "seller@merchant.universal",
+            "buyer@merchant.universal",
             "customer@other.universal",
         ]
         .map(|alias| {
@@ -1390,13 +1382,14 @@ mod tests {
 
     #[test]
     fn cross_dataspace_domain_manifest_preserves_current_sibling_fi_exclusion() {
-        let (mut state, hbl, customer, uaid, _) = cross_dataspace_domain_fixture("sbp", "hbl");
-        let ubl = checked_account_id();
-        let domain = DomainId::try_new("ubl", "sbp").unwrap();
-        seed_domain(&mut state, &domain, &ubl);
+        let (mut state, banka, customer, uaid, _) =
+            cross_dataspace_domain_fixture("retailnet", "banka");
+        let bankb = checked_account_id();
+        let domain = DomainId::try_new("bankb", "retailnet").unwrap();
+        seed_domain(&mut state, &domain, &bankb);
         grant_account_domain_manifest_permission(
             &mut state.world,
-            &ubl,
+            &bankb,
             DataSpaceId::UNIVERSAL,
             domain,
         );
@@ -1406,14 +1399,14 @@ mod tests {
             PublishSpaceDirectoryManifest::new(sample_manifest(uaid, DataSpaceId::UNIVERSAL, 2));
         publish
             .clone()
-            .execute(&ubl, &mut tx)
+            .execute(&bankb, &mut tx)
             .expect_err("sibling FI cannot manage home customer");
         publish
             .clone()
-            .execute(&hbl, &mut tx)
+            .execute(&banka, &mut tx)
             .expect("the sole FI home is authorized");
         let other_alias = iroha_data_model::account::rekey::AccountAlias::from_literal(
-            "customer@ubl.sbp",
+            "customer@bankb.retailnet",
             &tx.nexus.dataspace_catalog,
         )
         .unwrap();
@@ -1424,7 +1417,7 @@ mod tests {
             .get(&uaid)
             .unwrap()
             .clone();
-        for authority in [&hbl, &ubl] {
+        for authority in [&banka, &bankb] {
             publish
                 .clone()
                 .execute(authority, &mut tx)

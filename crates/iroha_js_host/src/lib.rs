@@ -14718,11 +14718,11 @@ seiyaku Privacy { permission CanCommitPrivateInput;
             policy_id: "aed_pkr".parse().expect("policy name"),
             expected_policy_revision: 3,
             source_asset_definition_id: AssetDefinitionId::derive_from_components(
-                DomainId::try_new("cbuae", "universal").expect("source asset domain"),
+                DomainId::try_new("settlenet", "universal").expect("source asset domain"),
                 "aed".parse().expect("source asset name"),
             ),
             destination_asset_definition_id: AssetDefinitionId::derive_from_components(
-                DomainId::try_new("sbp", "universal").expect("destination asset domain"),
+                DomainId::try_new("retailnet", "universal").expect("destination asset domain"),
                 "pkr".parse().expect("destination asset name"),
             ),
             settlement_id: iroha_data_model::isi::SettlementId::new(

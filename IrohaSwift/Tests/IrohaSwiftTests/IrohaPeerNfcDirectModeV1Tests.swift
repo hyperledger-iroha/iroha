@@ -6,7 +6,7 @@ import XCTest
 /// durable acknowledgement. Also the app-supplied application identifier and the byte-exact
 /// spec vectors that the Kotlin SDK asserts too (`specs/kagemusha_wallet_wire_v1.md` §6).
 final class IrohaPeerNfcDirectModeV1Tests: XCTestCase {
-    private let bpng = try! IrohaPeerNfcApplicationIdentifierV1(hex: "F05047444B4E464301")
+    private let sample = try! IrohaPeerNfcApplicationIdentifierV1(hex: "F04558414D504C4501")
     private let policy = IrohaPeerNfcProfilePolicyV1(profile: .kagemushaWalletV1)
     private let s = Data(repeating: 0x11, count: 16)
 
@@ -21,7 +21,7 @@ final class IrohaPeerNfcDirectModeV1Tests: XCTestCase {
         let chunk200 = Data((0..<200).map { UInt8($0) })
         let chunk300 = Data((0..<300).map { UInt8(truncatingIfNeeded: $0 * 7) })
         let commands: [(String, IrohaPeerNfcCommandV1)] = [
-            ("selectBpng", .selectApplication(bpng)),
+            ("selectSample", .selectApplication(sample)),
             ("selectProtocol", .selectApplication(.protocolDefault)),
             ("getIntake", .getIntake),
             ("getInfo", .getInfo),
@@ -73,9 +73,9 @@ final class IrohaPeerNfcDirectModeV1Tests: XCTestCase {
     }
 
     func testApplicationIdentifierIsFiveToSixteenStrictHexBytes() throws {
-        XCTAssertEqual(bpng.hex, "F05047444B4E464301")
-        XCTAssertEqual(try IrohaPeerNfcApplicationIdentifierV1(hex: "f05047444b4e464301"), bpng)
-        for invalid in ["", "F0504", "F05047444B4E46430", "F0504744 4B4E464301", "+F5047444B4E464301",
+        XCTAssertEqual(sample.hex, "F04558414D504C4501")
+        XCTAssertEqual(try IrohaPeerNfcApplicationIdentifierV1(hex: "f04558414d504c4501"), sample)
+        for invalid in ["", "F0455", "F04558414D504C450", "F0455841 4D504C4501", "+F4558414D504C4501",
                         String(repeating: "AB", count: 4), String(repeating: "AB", count: 17)] {
             XCTAssertThrowsError(try IrohaPeerNfcApplicationIdentifierV1(hex: invalid), invalid)
         }
@@ -83,7 +83,7 @@ final class IrohaPeerNfcDirectModeV1Tests: XCTestCase {
         XCTAssertNoThrow(try IrohaPeerNfcApplicationIdentifierV1(Data(repeating: 0xF0, count: 16)))
         // SELECT carries any registered identifier; only the card's own is answered.
         var card = try directCard(message(kind: .request, byte: 0x41, count: 200))
-        XCTAssertEqual(step(&card, .selectApplication(bpng)).statusWord, .success)
+        XCTAssertEqual(step(&card, .selectApplication(sample)).statusWord, .success)
         XCTAssertEqual(step(&card, .selectApplication(.protocolDefault)).statusWord, .notFound)
     }
 
@@ -93,7 +93,7 @@ final class IrohaPeerNfcDirectModeV1Tests: XCTestCase {
         let request = try message(kind: .request, byte: 0x71, count: 400)
         var card = try directCard(request)
         XCTAssertEqual(card.sessionID, s)
-        XCTAssertEqual(IrohaPeerNfcCardEndpointV1.route(.selectApplication(bpng)), .select)
+        XCTAssertEqual(IrohaPeerNfcCardEndpointV1.route(.selectApplication(sample)), .select)
         XCTAssertEqual(IrohaPeerNfcCardEndpointV1.route(.getIntake), .request)
         XCTAssertEqual(IrohaPeerNfcCardEndpointV1.route(.getInfo), .request)
 
@@ -168,11 +168,11 @@ final class IrohaPeerNfcDirectModeV1Tests: XCTestCase {
         let credited = try message(kind: .credited, byte: 0x84, count: 300)
         let policy = self.policy
         let card = try IrohaPeerNfcDirectCardV1(
-            applicationIdentifier: bpng, sessionID: s, limits: limits, request: request, credited: credited)
+            applicationIdentifier: sample, sessionID: s, limits: limits, request: request, credited: credited)
         let persisted = IrohaPeerNfcPersistedDataV1()
 
         let result = try await IrohaPeerNfcReaderExchangeV1.run(
-            applicationIdentifier: bpng, profilePolicy: policy, limits: limits,
+            applicationIdentifier: sample, profilePolicy: policy, limits: limits,
             transceive: { command in
                 if case .beginPayment = command {
                     XCTAssertEqual(persisted.values.count, 1, "Payment must already be durable")
@@ -215,10 +215,10 @@ final class IrohaPeerNfcDirectModeV1Tests: XCTestCase {
         let request = try message(kind: .request, byte: 0x82, count: 100)
         let credited = try message(kind: .credited, byte: 0x84, count: 100)
         let card = try IrohaPeerNfcDirectCardV1(
-            applicationIdentifier: bpng, sessionID: s, limits: .default, request: request, credited: credited)
+            applicationIdentifier: sample, sessionID: s, limits: .default, request: request, credited: credited)
         do {
             _ = try await IrohaPeerNfcReaderExchangeV1.run(
-                applicationIdentifier: bpng, profilePolicy: policy,
+                applicationIdentifier: sample, profilePolicy: policy,
                 transceive: { try await card.transceive($0) },
                 loadOrCreateDurableCheckpoint: { _, _ in throw CancellationError() },
                 updateDurableCheckpoint: { _ in XCTFail("no ACK after cancelled approval") })
@@ -236,10 +236,10 @@ final class IrohaPeerNfcDirectModeV1Tests: XCTestCase {
         let credited = try message(kind: .credited, byte: 0x84, count: 100)
         let policy = self.policy
         let card = try IrohaPeerNfcDirectCardV1(
-            applicationIdentifier: bpng, sessionID: s, limits: .default, request: request, credited: credited)
+            applicationIdentifier: sample, sessionID: s, limits: .default, request: request, credited: credited)
         do {
             _ = try await IrohaPeerNfcReaderExchangeV1.run(
-                applicationIdentifier: bpng, profilePolicy: policy,
+                applicationIdentifier: sample, profilePolicy: policy,
                 transceive: { try await card.transceive($0) },
                 loadOrCreateDurableCheckpoint: { info, _ in
                     try IrohaPeerNfcSenderCheckpointV1(
@@ -258,9 +258,9 @@ final class IrohaPeerNfcDirectModeV1Tests: XCTestCase {
         let payment = try message(kind: .payment, byte: 0x83, count: 100)
         let credited = try message(kind: .credited, byte: 0x84, count: 100)
         let policy = self.policy
-        let applicationIdentifier = bpng
+        let applicationIdentifier = sample
         let card = try IrohaPeerNfcDirectCardV1(
-            applicationIdentifier: bpng, sessionID: s, limits: .default, request: request, credited: credited)
+            applicationIdentifier: sample, sessionID: s, limits: .default, request: request, credited: credited)
         let persisted = IrohaPeerNfcPersistedDataV1()
         let operation = Task {
             try await IrohaPeerNfcReaderExchangeV1.run(
@@ -294,12 +294,12 @@ final class IrohaPeerNfcDirectModeV1Tests: XCTestCase {
         let credited = try message(kind: .credited, byte: 0x84, count: 300)
         let policy = self.policy
         let card = try IrohaPeerNfcDirectCardV1(
-            applicationIdentifier: bpng, sessionID: s, limits: limits, request: request, credited: credited,
+            applicationIdentifier: sample, sessionID: s, limits: limits, request: request, credited: credited,
             dropAfterPaymentWrites: 2)
         let persisted = IrohaPeerNfcPersistedDataV1()
         do {
             _ = try await IrohaPeerNfcReaderExchangeV1.run(
-                applicationIdentifier: bpng, profilePolicy: policy, limits: limits,
+                applicationIdentifier: sample, profilePolicy: policy, limits: limits,
                 transceive: { try await card.transceive($0) },
                 loadOrCreateDurableCheckpoint: { info, received in
                     let checkpoint = try IrohaPeerNfcSenderCheckpointV1(
@@ -315,7 +315,7 @@ final class IrohaPeerNfcDirectModeV1Tests: XCTestCase {
         let commandsBeforeRetry = await card.commands.count
         let result = try await IrohaPeerNfcReaderExchangeV1.run(
             restoredCheckpoint: try XCTUnwrap(persisted.values.first),
-            applicationIdentifier: bpng, profilePolicy: policy, limits: limits,
+            applicationIdentifier: sample, profilePolicy: policy, limits: limits,
             transceive: { try await card.transceive($0) },
             loadOrCreateDurableCheckpoint: { _, _ in
                 XCTFail("retry must never debit again")
@@ -343,10 +343,10 @@ final class IrohaPeerNfcDirectModeV1Tests: XCTestCase {
         let payment = try message(kind: .payment, byte: 0x83, count: 1_500)
         let credited = try message(kind: .credited, byte: 0x84, count: 300)
         let card = try IrohaPeerNfcDirectCardV1(
-            applicationIdentifier: bpng, sessionID: s, limits: limits, request: request, credited: credited)
+            applicationIdentifier: sample, sessionID: s, limits: limits, request: request, credited: credited)
 
         let read = try await IrohaPeerNfcReaderExchangeV1.readRequest(
-            applicationIdentifier: bpng, profilePolicy: policy, limits: limits,
+            applicationIdentifier: sample, profilePolicy: policy, limits: limits,
             transceive: { try await card.transceive($0) })
         XCTAssertEqual(read.request, request)
         XCTAssertEqual(read.intake.state, .requestReady)
@@ -366,7 +366,7 @@ final class IrohaPeerNfcDirectModeV1Tests: XCTestCase {
         let persisted = IrohaPeerNfcPersistedDataV1()
         let before = await card.commands.count
         let result = try await IrohaPeerNfcReaderExchangeV1.run(
-            restoredCheckpoint: checkpoint.encoded, applicationIdentifier: bpng, profilePolicy: policy,
+            restoredCheckpoint: checkpoint.encoded, applicationIdentifier: sample, profilePolicy: policy,
             limits: limits, transceive: { try await card.transceive($0) },
             loadOrCreateDurableCheckpoint: { _, _ in throw IrohaPeerNfcErrorV1.stateMismatch },
             updateDurableCheckpoint: { persisted.append($0) })
@@ -384,7 +384,7 @@ final class IrohaPeerNfcDirectModeV1Tests: XCTestCase {
         let beforeFreshRead = await card.commands.count
         do {
             _ = try await IrohaPeerNfcReaderExchangeV1.readRequest(
-                applicationIdentifier: bpng, profilePolicy: policy, limits: limits,
+                applicationIdentifier: sample, profilePolicy: policy, limits: limits,
                 transceive: { try await card.transceive($0) })
             XCTFail("A completed payment cannot authorize a fresh request")
         } catch IrohaPeerNfcErrorV1.stateMismatch { }
@@ -394,7 +394,7 @@ final class IrohaPeerNfcDirectModeV1Tests: XCTestCase {
         let beforeRecovery = await card.commands.count
         let recovered = try await IrohaPeerNfcReaderExchangeV1.run(
             restoredCheckpoint: result.checkpoint.encoded,
-            applicationIdentifier: bpng, profilePolicy: policy, limits: limits,
+            applicationIdentifier: sample, profilePolicy: policy, limits: limits,
             transceive: { try await card.transceive($0) },
             loadOrCreateDurableCheckpoint: { _, _ in
                 XCTFail("Final response recovery cannot create another payment")
@@ -418,7 +418,7 @@ final class IrohaPeerNfcDirectModeV1Tests: XCTestCase {
         let policy = self.policy
         func read(_ card: IrohaPeerNfcDirectCardV1) async throws -> IrohaPeerNfcRequestReadV1 {
             try await IrohaPeerNfcReaderExchangeV1.readRequest(
-                applicationIdentifier: bpng, profilePolicy: policy, limits: limits,
+                applicationIdentifier: sample, profilePolicy: policy, limits: limits,
                 transceive: { try await card.transceive($0) })
         }
 
@@ -433,7 +433,7 @@ final class IrohaPeerNfcDirectModeV1Tests: XCTestCase {
         let otherSession = try IrohaPeerNfcIntakeRecordV1(
             profile: .kagemushaWalletV1, sessionID: Data(repeating: 0x12, count: 16), maximumWriteChunkBytes: 240)
         let mismatched = try IrohaPeerNfcDirectCardV1(
-            applicationIdentifier: bpng, sessionID: s, limits: limits, request: request, credited: credited,
+            applicationIdentifier: sample, sessionID: s, limits: limits, request: request, credited: credited,
             intakeResponse: IrohaPeerNfcAPDUResponseV1(data: otherSession.encode(), statusWord: .success))
         do {
             _ = try await read(mismatched)
@@ -446,7 +446,7 @@ final class IrohaPeerNfcDirectModeV1Tests: XCTestCase {
             profile: .kagemushaWalletV1, sessionID: s, maximumWriteChunkBytes: 240).encode()
         reserved[40] = 1
         let hostile = try IrohaPeerNfcDirectCardV1(
-            applicationIdentifier: bpng, sessionID: s, limits: limits, request: request, credited: credited,
+            applicationIdentifier: sample, sessionID: s, limits: limits, request: request, credited: credited,
             intakeResponse: IrohaPeerNfcAPDUResponseV1(data: reserved, statusWord: .success))
         do {
             _ = try await read(hostile)
@@ -455,7 +455,7 @@ final class IrohaPeerNfcDirectModeV1Tests: XCTestCase {
 
         // A started exchange resumes only from the payer's retained checkpoint.
         let started = try IrohaPeerNfcDirectCardV1(
-            applicationIdentifier: bpng, sessionID: s, limits: limits, request: request, credited: credited)
+            applicationIdentifier: sample, sessionID: s, limits: limits, request: request, credited: credited)
         let admitted = try await started.transceive(.beginPayment(
             sessionID: s, requestCanonicalHash: request.canonicalHash, paymentHeader: payment.header.bytes))
         XCTAssertEqual(admitted.statusWord, .success)
@@ -498,7 +498,7 @@ final class IrohaPeerNfcDirectModeV1Tests: XCTestCase {
 
     private func directCard(_ request: IrohaPeerWireMessageV1) throws -> IrohaPeerNfcCardEndpointV1 {
         IrohaPeerNfcCardEndpointV1(receiver: try IrohaPeerNfcReceiverSessionV1(
-            sessionID: s, receiveRequest: request.encoded, applicationIdentifier: bpng))
+            sessionID: s, receiveRequest: request.encoded, applicationIdentifier: sample))
     }
 
     private func step(
@@ -534,7 +534,7 @@ final class IrohaPeerNfcDirectModeV1Tests: XCTestCase {
 
     /// Generated from the spec layout; the Kotlin SDK test asserts the same bytes.
     private static let vectors: [String: String] = [
-        "selectBpng": "00A4040009F05047444B4E46430100",
+        "selectSample": "00A4040009F04558414D504C450100",
         "selectProtocol": "00A404000BF0504B45504B524E46430100",
         "getIntake": "8030000044",
         "getInfo": "8010000062",

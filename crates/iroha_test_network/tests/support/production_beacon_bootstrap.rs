@@ -60,7 +60,7 @@ mod public_sequence;
 const CHAIN: &str = "fc56984b-2be7-431d-840e-21514d1883f0";
 // Use the public test data space in a fresh Taira catalog. Only the
 // fixture's funded account receives the exact non-default route.
-const ROUTED_LANE: u32 = 5;
+const ROUTED_LANE: u32 = 3;
 const ROUTED_SPACE: &str = "public";
 const PHASE_BUDGET: Duration = Duration::from_secs(180);
 

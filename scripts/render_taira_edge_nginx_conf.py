@@ -65,16 +65,6 @@ PUBLIC_TORII_CORS_ORIGINS = [
     "https://cloudflare-ipfs.com",
     "https://w3s.link",
     "https://nftstorage.link",
-    "https://bokolo.soramitsu.io",
-    "https://cbsi-banking.soramitsu.io",
-    "https://cbsi-core.soramitsu.io",
-    "https://bokolo-pob.soramitsu.io",
-    "https://bokolo-bred.soramitsu.io",
-    "https://bokolo-anz.soramitsu.io",
-    "https://bokolo-bsp.soramitsu.io",
-    "https://bokolo-m-selen.soramitsu.io",
-    "https://bokolo-ezipei.soramitsu.io",
-    "https://bokolo-explorer.soramitsu.io",
     # SORA CARS November 10 game release. Replace this exact origin here and
     # in the Taira Torii config when the next game package is published.
     "https://bafyr6icusmk4k2dh3drw5rk33c5rzsr3v7rrzayynseefdilzhbithiw4u.sorafs.taira.sora.org",

@@ -7,13 +7,7 @@ use iroha_data_model::block::consensus::PublicLaneStakingPolicyError;
 fn localnet_selects_the_complete_compiled_recipe_before_custody_authoring() {
     use iroha_config::profile::{Profile, ProfileId};
     let key = KeyPair::from_seed(vec![0x58; 32], iroha_crypto::Algorithm::Ed25519);
-    for selected in [
-        None,
-        Some(SoraProfile::Dataspace),
-        Some(SoraProfile::PrivateSbp),
-        Some(SoraProfile::PrivateCbuae),
-        Some(SoraProfile::Nexus),
-    ] {
+    for selected in [None, Some(SoraProfile::Dataspace), Some(SoraProfile::Nexus)] {
         for sccp in [false, true] {
             let id = if selected.is_some() || sccp {
                 ProfileId::SoraNexusV1

@@ -44,20 +44,20 @@ pub fn fixture_dataspace_id(alias: &str) -> DataSpaceId {
     dataspace_id_for_alias(alias).expect("canonical fixture dataspace alias")
 }
 
-/// Fresh Taira participants in lane order: (lane, alias, visibility).
-pub const TAIRA_FIXTURE_PARTICIPANTS: [(u32, &str, LaneVisibility); 5] = [
-    (3, "dpn", LaneVisibility::Restricted),
-    (4, "is2", LaneVisibility::Restricted),
+/// Synthetic participants in lane order: (lane, alias, visibility).
+pub const MIXED_FIXTURE_PARTICIPANTS: [(u32, &str, LaneVisibility); 5] = [
+    (3, "lab", LaneVisibility::Restricted),
+    (4, "testnet", LaneVisibility::Restricted),
     (5, "public", LaneVisibility::Public),
-    (6, "cbsi", LaneVisibility::Restricted),
-    (7, "is", LaneVisibility::Restricted),
+    (6, "demo", LaneVisibility::Restricted),
+    (7, "testwest", LaneVisibility::Restricted),
 ];
 
 impl NexusAmxContextFixture {
-    /// The fresh eight-lane Taira shape: universal core/governance/zk lanes, Restricted
+    /// The synthetic eight-lane layout: universal core/governance/zk lanes, Restricted
     /// participant lanes routed by account, and the Public `public` lane 5 with no account route.
     #[must_use]
-    pub fn taira() -> Self {
+    pub fn mixed_visibility() -> Self {
         let lane = |id: u32, alias: &str, dataspace, visibility| LaneConfig {
             id: LaneId::new(id),
             dataspace_id: dataspace,
@@ -86,7 +86,7 @@ impl NexusAmxContextFixture {
                 Some("smartcontract::deploy".to_owned()),
             ),
         ];
-        for (index, alias, visibility) in TAIRA_FIXTURE_PARTICIPANTS {
+        for (index, alias, visibility) in MIXED_FIXTURE_PARTICIPANTS {
             let id = fixture_dataspace_id(alias);
             lanes.push(lane(index, alias, id, visibility));
             dataspaces.push((id, alias.to_owned()));
@@ -177,14 +177,14 @@ impl NexusAmxContextFixture {
     }
 }
 
-/// A valid lane policy whose fixed lanes are the Taira participants, each pinned to the
+/// A valid lane policy whose fixed lanes are the Mixed visibility participants, each pinned to the
 /// given committee.
 ///
 /// # Panics
 /// Panics if a committee key cannot produce its proof of possession or the
 /// committee does not contain a valid `3f + 1` number of distinct members.
 #[must_use]
-pub fn taira_fixture_lane_policy(committee: &[KeyPair]) -> SumeragiLanePolicy {
+pub fn mixed_fixture_lane_policy(committee: &[KeyPair]) -> SumeragiLanePolicy {
     let mut members = committee
         .iter()
         .map(|key| SumeragiLaneMember {
@@ -197,7 +197,7 @@ pub fn taira_fixture_lane_policy(committee: &[KeyPair]) -> SumeragiLanePolicy {
         SumeragiParameters::default(),
         iroha_sumeragi::availability::recommended_data_availability_layout(),
     );
-    policy.fixed = TAIRA_FIXTURE_PARTICIPANTS
+    policy.fixed = MIXED_FIXTURE_PARTICIPANTS
         .iter()
         .map(|(lane, alias, _)| SumeragiFixedLane {
             lane: LaneId::new(*lane),

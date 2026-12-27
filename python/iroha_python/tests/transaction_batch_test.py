@@ -509,7 +509,7 @@ def test_wallet_transfer_controls_chain_into_one_atomic_draft(
     returned = (
         draft.set_asset_transfer_availability(
             "wallet",
-            "digital_shekel",
+            "rose",
             0,
             tx_module.AssetTransferAvailability.DISABLED,
             tx_module.AssetTransferAvailability.DISABLED,
@@ -517,15 +517,15 @@ def test_wallet_transfer_controls_chain_into_one_atomic_draft(
         )
         .set_asset_transfer_blacklist(
             "wallet",
-            "digital_shekel",
+            "rose",
             False,
         )
         .set_asset_transfer_control(
             "wallet",
-            "digital_shekel",
+            "rose",
             [{"window": "day", "cap_amount": 50}],
         )
-        .set_asset_holding_limit("wallet", "digital_shekel", 0)
+        .set_asset_holding_limit("wallet", "rose", 0)
     )
 
     assert returned is draft
@@ -534,20 +534,20 @@ def test_wallet_transfer_controls_chain_into_one_atomic_draft(
         (
             "availability",
             "wallet",
-            "digital_shekel",
+            "rose",
             0,
             "Disabled",
             "Disabled",
             {"reason": "operator close"},
         ),
-        ("blacklist", "wallet", "digital_shekel", False),
+        ("blacklist", "wallet", "rose", False),
         (
             "transfer_control",
             "wallet",
-            "digital_shekel",
+            "rose",
             [{"window": "DAY", "cap_amount": "50"}],
         ),
-        ("holding_limit", "wallet", "digital_shekel", "0"),
+        ("holding_limit", "wallet", "rose", "0"),
     ]
 
 
@@ -573,7 +573,7 @@ def test_asset_transfer_availability_rejects_noncanonical_reason_before_native_c
     with pytest.raises(ValueError):
         TransactionDraft(config()).set_asset_transfer_availability(
             "wallet",
-            "digital_shekel",
+            "rose",
             0,
             tx_module.AssetTransferAvailability.DISABLED,
             tx_module.AssetTransferAvailability.DISABLED,
@@ -595,7 +595,7 @@ def test_asset_transfer_caps_reject_duplicate_windows_before_native_call(
     with pytest.raises(ValueError, match="duplicates"):
         draft.set_asset_transfer_control(
             "wallet",
-            "digital_shekel",
+            "rose",
             [
                 {"window": "DAY", "cap_amount": 50},
                 {"window": "day", "cap_amount": 25},

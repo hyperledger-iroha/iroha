@@ -2,7 +2,6 @@
   "build": {
     "version": "",
     "git_commit_sha": "",
-    "dpn_validator_release_commit": "",
     "cargo_features": "",
     "target_triple": "",
     "wire_schema_hash": ""

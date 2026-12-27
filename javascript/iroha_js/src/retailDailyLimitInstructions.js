@@ -3,7 +3,7 @@ import { NumericV1 } from "./numericV1.js";
 import { stringifyStrictLosslessIntegerJson } from "./strictLosslessJson.js";
 
 const U64_MAX = 0xffff_ffff_ffff_ffffn;
-const IDENTITY_DOMAIN_V1 = "iroha.bpng.retail-identity.v1";
+const IDENTITY_DOMAIN_V1 = "iroha.retail-identity.v1";
 const MONETARY_PURPOSES_V1 = new Set([
   "mint_to_reserve",
   "credit_retail",

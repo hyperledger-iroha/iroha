@@ -6858,7 +6858,7 @@ mod tests_null_decode {
                 "app",
             );
             let asset = AssetDefinitionId::derive_from_components(
-                DomainId::try_new("currency", "sbp").expect("asset domain"),
+                DomainId::try_new("currency", "retailnet").expect("asset domain"),
                 "pkr".parse().expect("asset name"),
             );
             let mut wsv = MockWorldStateView::with_balances(&[

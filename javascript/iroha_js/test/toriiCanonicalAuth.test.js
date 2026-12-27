@@ -13,7 +13,7 @@ import {
 } from "../src/index.js";
 import { AccountAddress } from "../src/address.js";
 
-const AUTH_ALIAS = "operator-1@hbl.sbp";
+const AUTH_ALIAS = "operator-1@banka.retailnet";
 const NETWORK_ID = NetworkId.fromBytes(Buffer.alloc(32, 0xa5));
 const LOCAL_SIGNING_CONTEXT = new LocalSigningContext(NETWORK_ID, 753);
 
@@ -108,10 +108,10 @@ test("ToriiClient rejects every noncanonical canonical-auth credential before fe
   const invalidCredentials = [
     ` ${AUTH_ALIAS}`,
     `${AUTH_ALIAS} `,
-    "Operator-1@hbl.sbp",
-    "operator-1@HBL.SBP",
-    "opérator-1@hbl.sbp",
-    "operator-1%40hbl.sbp",
+    "Operator-1@banka.retailnet",
+    "operator-1@BANKA.RETAILNET",
+    "opérator-1@banka.retailnet",
+    "operator-1%40hbl.retailnet",
     Buffer.from(AUTH_ALIAS, "utf8").toString("base64"),
   ];
 
@@ -165,7 +165,7 @@ test("ToriiClient uses its configured signer for optional account reads", async 
     });
   };
   const privateKey = Buffer.alloc(32, 12);
-  const targetAccountId = "target-1@hbl.sbp";
+  const targetAccountId = "target-1@banka.retailnet";
   const client = new ToriiClient("https://localhost:8080", {
     fetchImpl,
     canonicalRequestAuth: { accountId: AUTH_ALIAS, privateKey },
@@ -202,7 +202,7 @@ test("ToriiClient permits explicit anonymous optional account reads", async () =
     });
   };
   const privateKey = Buffer.alloc(32, 13);
-  const targetAccountId = "target-2@hbl.sbp";
+  const targetAccountId = "target-2@banka.retailnet";
   const client = new ToriiClient("https://localhost:8080", {
     fetchImpl,
     canonicalRequestAuth: { accountId: AUTH_ALIAS, privateKey },

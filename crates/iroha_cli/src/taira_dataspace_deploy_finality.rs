@@ -44,7 +44,7 @@ fn read_four_peers<T: Sync, R: Send>(
             .enumerate()
             .map(|(index, input)| {
                 std::thread::Builder::new()
-                    .name(format!("dpn-finality-peer-{index}"))
+                    .name(format!("deployment-finality-peer-{index}"))
                     .spawn_scoped(scope, move || {
                         // Account JSON codecs use a thread-local profile, not inherited state.
                         let _profile =

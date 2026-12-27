@@ -6,7 +6,6 @@ pub fn build_identity() -> iroha_core::release_identity::BuildIdentity {
         "test-executable",
         Some("1111111111111111111111111111111111111111"),
         None,
-        None,
         Some("test-features"),
         Some("test-target"),
     )

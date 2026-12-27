@@ -7347,7 +7347,7 @@ mod tests {
         report("baseline", &backend, started.elapsed());
         let mut next = rows;
         for block in 1..=20 {
-            // Thirty updates and three new rows, about one BOI payment block.
+            // Thirty updates and three new rows, about one payment block.
             let mut touched = (0..30)
                 .map(|step| {
                     let index = (block * 7_919 + step * 104_729) % rows;

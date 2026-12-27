@@ -157,8 +157,8 @@ commitment. Sending a second copy of those deterministic tables is unnecessary.
    operation composition with all required material local, including
    Send/Receive and onward spending, and verify that missing or changed material
    fails closed.
-5. **Delivery:** rebuild the canonical native/SDK and BPNG consumers, publish
-   the compact generation through `png2-deploy` on the approved OVH host, and
+5. **Delivery:** rebuild the canonical native/SDK and downstream consumers, publish
+   the compact generation through the application owner’s deployment process, and
    verify the deployed sizes and signed runtime selection. Report separately
    any physical-device checks that cannot be performed here.
 
@@ -180,11 +180,7 @@ qualified profile except source identity and equivalent numeric formatting.
 Matching generated DATA has SHA-256
 `2e0876c7fb0693c1608cee3064956dd82abca6f717d55eec237319ab7dc29df5`.
 The ABI 29 Android three-ABI and host libraries and both Apple iOS 18 slices
-are rebuilt and accepted against that pair. The selected native handoffs are
-`android-sdk-current-source-20261015-v10`,
-`android-host-current-source-20261015-v5` and
-`apple-sdk-current-source-20261015-v5` under
-`../bpng/png2-deploy/output/compact-wallet-20261012/`.
+are rebuilt and accepted against that pair. The application owner retains the native handoffs.
 
 These captured binaries pass 93 focused tests: three complete-graph/wrapper/H4
 regressions, 43 private-store controls plus one verification-count baseline,
@@ -332,8 +328,7 @@ Earlier source `491cc207` / generated DATA `dffe37c1` results are retained in
 `production-strict-v5/`, `engineering-strict-v5/`,
 `native-admission-current-v5/` and `completion-source-audit-v1/` under the same
 current-source output directory. Carrier counts, all decoded hashes and the
-runtime signature were checked in
-`../bpng/png2-deploy/output/current-source-20261014/gen4-carrier-local-validation-v1/result.json`.
+runtime signature were checked in the external validation record.
 Independent reads of Android 39's AAB and Play-signed APK and iPhone 80107's IPA
 confirm all 1,033 carrier files are byte-identical to this generation. All 1,029
 single-frame originals also pass bounded decompression, raw-length and raw-hash
@@ -457,14 +452,8 @@ handoff records `uploaded=false` and `hardware_setup_verified=false`. The
 clock refusal. Diagnostic build 20261013040510 confirmed the sandbox denied
 `kern.bootsessionuuid` while the sleep-inclusive Mach clock remained available.
 These dated observations do not establish hardware enrollment or an offline
-payment. The retained app record is
-`../bpng/png2-ios/output/iphone-offline-setup-20261013/final-build-handoff.json`;
-Android publication is recorded in
-`../bpng/png2-android/output/sogeri-final-release/android38-20261013/play38-publication-install-completion.json`.
-Those package records contain no whole-app startup or payment timing. Subsequent
-package, complete-bundle and physical acceptance results belong in the immutable
-`final-delivery-evidence-index-*.json` records under
-`../bpng/png2-deploy/output/compact-wallet-20261012/`; they must identify the exact
+payment. The application owner retains the package records. Subsequent acceptance
+records must identify the exact
 app, native library, carrier and actual operation observed.
 
 The records are in `output/compact-wallet-phone-20261012/phone-v8/` and
@@ -581,8 +570,7 @@ pass one selected test with zero failures; the aggregate result is
 This is real proof/ledger/finality composition with software hardware and
 issuer fixtures and three votes of a four-seat committee. It is not live
 four-validator P2P, physical hardware or disk/power-loss qualification.
-No successful enrollment, Load, Send or Receive is repeated. Records are in
-`../bpng/png2-deploy/output/compact-wallet-native-journey-20261013/` and
+No successful enrollment, Load, Send or Receive is repeated. See
 `output/compiled-source-registry-20261013/fee-recovery-core-v2/`.
 
 ### Delivery acceptance

@@ -22,7 +22,7 @@ import kotlin.test.assertTrue
  * BEGIN_PAYMENT and COMMIT replies gated by the RF activation epoch, and the durable deadline.
  */
 class IrohaPeerNfcCardBridgeV1Test {
-    private val aid = IrohaPeerNfcApplicationIdentifierV1.fromHex("F05047444B4E464301")
+    private val aid = IrohaPeerNfcApplicationIdentifierV1.fromHex("F04558414D504C4501")
     private val policy = IrohaPeerNfcProfilePolicyV1(IrohaPeerPayloadProfile.KAGEMUSHA_WALLET_V1)
     private val session = ByteArray(16) { 0x42 }
     private val scheduler: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor()

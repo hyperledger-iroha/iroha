@@ -9,6 +9,7 @@ import pytest
 
 from iroha_python._privacy_backends import (
     _VERIFIER_BACKEND_REGISTRY_LABELS_V1,
+    _is_production_claim_backend_label,
     _is_verifier_backend_registry_label_v1,
     _require_verifier_backend_registry_label_v1,
     _verifier_backend_registry_tag_v1,
@@ -74,6 +75,13 @@ def test_each_sdk_registry_mirror_matches_the_exact_rust_owner(
         if subset == "pipa-r" else canonical
     )
     assert _registry_literals(path, marker, end) == expected, path
+
+
+def test_audit_claims_are_independent_of_issuer_and_spelling() -> None:
+    for label in ("stark/fri/example-audited", "stark/fri/A.u.D.i.T.e.D", "halo2/ipa:third-party-audited"):
+        assert _is_production_claim_backend_label(label), label
+    for label in (*_VERIFIER_BACKEND_REGISTRY_LABELS_V1, "stark/fri/audit-proof-v1"):
+        assert not _is_production_claim_backend_label(label), label
 
 
 def test_privacy_verifier_registry_is_closed_exact_and_engine_typed() -> None:
@@ -191,7 +199,7 @@ def test_privacy_verifier_registry_rejects_aliases_retired_and_hostile_labels() 
         "pq-masp-stark-fri:kzg",
         "stark/fri/audit-signoff",
         "stark/fri/externally-audited",
-        "stark/fri/boi-audited",
+        "stark/fri/example-audited",
         "stark/fri/external-security-review",
         "stark/fri/security-review-passed",
         "stark/fri/S.e.c.u.r.i.t.yReviewPassed",

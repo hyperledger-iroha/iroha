@@ -1466,7 +1466,7 @@ mod tests {
         // Every preexisting leaf except an explicit request budget remains identical.
 
         compare(&retained, &table, "", &budgets);
-        let mut optional: toml::Table = toml::from_str("[torii.recipient_lookup]\nrequests_per_minute=30\npolicy_id='cbuae_aed_sbp_pkr'\nrequest_timeout_ms=4000\nroutes=[]\n").unwrap();
+        let mut optional: toml::Table = toml::from_str("[torii.recipient_lookup]\nrequests_per_minute=30\npolicy_id='retail_recipient_lookup'\nrequest_timeout_ms=4000\nroutes=[]\n").unwrap();
         amend_request_rates(
             &mut optional,
             &[ToriiRateSection::RecipientLookup],
@@ -1481,7 +1481,7 @@ mod tests {
         );
         assert_eq!(
             optional["torii"]["recipient_lookup"]["policy_id"].as_str(),
-            Some("cbuae_aed_sbp_pkr")
+            Some("retail_recipient_lookup")
         );
     }
 

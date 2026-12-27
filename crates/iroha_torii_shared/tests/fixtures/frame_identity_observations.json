@@ -21,6 +21,15 @@
       "owner": "iroha_torii_shared::status::common::DiagnosticTraceStatus",
       "scope": "The two DiagnosticTraceStatus directions replace the retired Halo2Status owner. Actual compiled Rust codecs regenerated DiagnosticTraceStatus, CryptoStatus and the enclosing Status frames; earlier capture provenance remains historical for unchanged owners. This is codec evidence, not SDK artifact or protocol qualification.",
       "source_sha256": "dfecabfe48ee5dd15229cc39d6929142432d99b3aefff9d2690d28e7bac1606d"
+    },
+    {
+      "capture_log_sha256": "cf70f45a5d0da4005bd5533df971539f97538cb90bcac6cafe62aad563878eab",
+      "capture_source_sha256": "03e6b7e845c22984ed3f9ce2f3a0eb6e70d2db4e496d89a54b210ecff847d56f",
+      "codec_fixture_sha256": "45d0bde8592d442b1d0c21ac17b46561fa45bd7f2277415999d78ae576d95b0a",
+      "compiled_capture_binary_sha256": "fecfcf3d49374111d7878b7f31b7642c3e729b773665ad0a42fd892afa30d8cf",
+      "owner": "iroha_torii_shared::status::common::BuildStatus",
+      "scope": "The compiled status module and Norito codec recaptured BuildStatus and the enclosing Status with deployment-neutral build metadata. Both named frame identities remain unchanged. Earlier captures describe the preceding field sets.",
+      "source_sha256": "075a675fb9bd776e04a6e461d0891911e2d41fbf3c443a77331600e840d7423e"
     }
   ],
   "features": [

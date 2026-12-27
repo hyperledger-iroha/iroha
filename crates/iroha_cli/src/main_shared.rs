@@ -137,7 +137,6 @@ fn build_metadata() -> CompiledBuildMetadata {
             None,
             None,
             None,
-            None,
         )
     })
 }
@@ -5396,7 +5395,7 @@ mod multisig {
         fn selector_explicit_collection_merges_pages_and_authorities_deterministically() {
             let first_account = AccountId::new(fixture_key_pair(0x51).public_key().clone());
             let second_account = AccountId::new(fixture_key_pair(0x52).public_key().clone());
-            let selectors = vec!["first@sbp".to_owned(), "second@sbp".to_owned()];
+            let selectors = vec!["first@retailnet".to_owned(), "second@retailnet".to_owned()];
             let mut requests = Vec::new();
             let mut fetch_page = |request: iroha::client::MultisigProposalsQueryRequest| {
                 let selector = request
@@ -5405,19 +5404,19 @@ mod multisig {
                     .expect("alias selector");
                 requests.push((selector.clone(), request.cursor.clone(), request.limit));
                 let page = match (selector.as_str(), request.cursor.as_deref()) {
-                    ("first@sbp", None) => iroha::client::MultisigProposalsQueryResponse {
+                    ("first@retailnet", None) => iroha::client::MultisigProposalsQueryResponse {
                         resolved_multisig_account_id: first_account.clone(),
                         proposals: vec![sample_proposal_entry("0", 5)],
                         next_cursor: Some("first-next".to_owned()),
                     },
-                    ("first@sbp", Some("first-next")) => {
+                    ("first@retailnet", Some("first-next")) => {
                         iroha::client::MultisigProposalsQueryResponse {
                             resolved_multisig_account_id: first_account.clone(),
                             proposals: vec![sample_proposal_entry("2", 3)],
                             next_cursor: None,
                         }
                     }
-                    ("second@sbp", None) => iroha::client::MultisigProposalsQueryResponse {
+                    ("second@retailnet", None) => iroha::client::MultisigProposalsQueryResponse {
                         resolved_multisig_account_id: second_account.clone(),
                         proposals: vec![
                             sample_proposal_entry("1", 4),
@@ -5439,13 +5438,13 @@ mod multisig {
             assert_eq!(
                 requests,
                 vec![
-                    ("first@sbp".to_owned(), None, Some(2)),
+                    ("first@retailnet".to_owned(), None, Some(2)),
                     (
-                        "first@sbp".to_owned(),
+                        "first@retailnet".to_owned(),
                         Some("first-next".to_owned()),
                         Some(2),
                     ),
-                    ("second@sbp".to_owned(), None, Some(2)),
+                    ("second@retailnet".to_owned(), None, Some(2)),
                 ]
             );
         }
@@ -5458,7 +5457,7 @@ mod multisig {
             assert!(collect_multisig_proposals_with(&[], None, &mut never_fetch).is_err());
             assert!(
                 collect_multisig_proposals_with(
-                    &["same@sbp".to_owned(), "same@sbp".to_owned()],
+                    &["same@retailnet".to_owned(), "same@retailnet".to_owned()],
                     None,
                     &mut |request| Ok(iroha::client::MultisigProposalsQueryResponse {
                         resolved_multisig_account_id: AccountId::new(
@@ -5478,14 +5477,15 @@ mod multisig {
                     next_cursor: Some("loop".to_owned()),
                 })
             };
-            let error = collect_multisig_proposals_with(&["loop@sbp".to_owned()], None, &mut fetch)
-                .expect_err("repeated cursor must fail closed");
+            let error =
+                collect_multisig_proposals_with(&["loop@retailnet".to_owned()], None, &mut fetch)
+                    .expect_err("repeated cursor must fail closed");
             assert!(error.to_string().contains("repeated cursor"));
         }
         #[test]
         fn selector_explicit_collection_deduplicates_identical_entries_and_rejects_conflicts() {
             let account = AccountId::new(fixture_key_pair(0x56).public_key().clone());
-            let selectors = vec!["first@sbp".to_owned(), "second@sbp".to_owned()];
+            let selectors = vec!["first@retailnet".to_owned(), "second@retailnet".to_owned()];
             let identical = sample_proposal_entry("b", 7);
             let mut fetch_identical = |_request| {
                 Ok(iroha::client::MultisigProposalsQueryResponse {

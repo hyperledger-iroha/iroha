@@ -6,24 +6,15 @@ error; they do not gain compatibility aliases.
 
 ## Review
 
-The first distinction is ownership. A private DPN dataspace on existing Taira
-validators is not a validator process or a separate network. Its owner should
-not configure public Parliament, faucet, SoraFS discovery/repair, Inrou, NTS,
-global consensus, validator identities, other customers' lanes or network fees.
-Removing defaults from a whole-validator file does not fix that scope error.
+A data space owner using an existing parent committee supplies the name,
+parent, owner key, optional account alias and fee cap. The parent operator
+owns validator configuration, network services, consensus and governance.
+The public repository includes fictional examples. Operators retain their
+deployment definitions separately.
 
-There is no tracked `dpn.config.toml` in this checkout. Its configuration
-surface is owned here by `iroha_config`; the corresponding Iroha Taira template
-started at **805 lines and 431 scalar values**. It mixes
-node identity, deployment policy, network topology, protocol constants and
-optional subsystem tuning. An operator cannot tell which values need a decision.
-
-The downstream DPN repository also carried an actual
-`ops/taira/dpn.config.toml`: a 472-line whole-network validator template. That
-consumer is now a seven-line, five-input dataspace definition. The unchanged
-network settings live in `ops/taira/validator.config.toml`; its native checker
-and topology tests use that explicitly named parent-network file. Keeping a
-short example in Iroha alone did not address this downstream ownership error.
+The Taira validator template combines node identity, deployment policy,
+network topology, protocol constants and optional subsystem tuning.
+Several sources of duplication complicate review.
 
 1. **Defaults masquerade as decisions.** Disabled SoraFS repair/GC workers,
    DA geometry, empty metadata and several ingress limits repeat Rust defaults.
@@ -38,10 +29,9 @@ short example in Iroha alone did not address this downstream ownership error.
    large flat configuration. Another configuration language would compound this.
 4. **Repetition hides the topology.** A long series of nested routing matcher
    tables and default collection fields obscures actual lane/dataspace choices.
-5. **A short file is not sufficient.** The newer profile has four baseline lanes;
-   the flat Taira example has seven. Swapping them would change the network.
-   Consensus settings, authority bindings, fees and custody are not optional
-   just because their configuration is inconvenient.
+5. **Topology must agree with signed state.** The public Taira template has
+   four lanes. Check their identities and routing against authenticated genesis.
+   Preserve consensus settings, authority bindings, fees and custody.
 
 Runtime review also found recovery gaps beyond file length. The source now
 keeps the operation lock and validated plan throughout execution, permits only
@@ -64,7 +54,7 @@ operation with a retained plan or signed evidence still reject a changed cap.
 
 | Goal | Acceptance criterion | Scope |
 | --- | --- | --- |
-| C0: Dataspace input contains only dataspace decisions | `dataspaces/dpn.toml` names DPN, its parent, owner, optional account alias and fee cap. Access defaults to restricted and committee to the parent network. Global service/node sections are rejected. `configs/validator.example.toml` is explicitly for a validator process. | Complete; definition contracts and D4 native rehearsal passed |
+| C0: Dataspace input contains only dataspace decisions | `dataspaces/acme-on-taira.toml` names a fictional data space, its parent, owner, optional account alias and fee cap. Access defaults to restricted and committee to the parent network. Global service/node sections are rejected. `configs/validator.example.toml` is explicitly for a validator process. | Complete; definition contracts and D4 native rehearsal passed |
 | C1: One input per fact | `profile`, required `validators`, optional `role` (default `validator`); profile supplies discriminant; role supplies Sumeragi role. Retired selectors and derived overrides fail, including equal-value overrides. | Implemented |
 | C2: Defaults have one owner | Remove only values proven equal to production parser defaults; preserve all non-default policy and topology. Tests compare effective sections against the former explicit settings. | Implemented |
 | C3: A tested starting point | Profile node examples contain only deployment bindings, no tuning checklist or inline secrets. Load the actual example in a parser regression. | Implemented |
@@ -101,7 +91,7 @@ they are trust inputs, not sensible defaults the loader can invent.
   SSH/edge provisioning and any
   explicit monitoring section fail before credential access; parser support for
   future owner topology is not a claim that this command provisions it.
-- The DPN example is a dataspace definition, never an input for `iroha3d`.
+- The Acme example is a data space definition for `iroha dataspace`.
   D0–D4 verify its executable existing-parent contract with focused CLI checks
   and a controlled native deployment/private-write rehearsal.
 - Use the existing `iroha_config::node_config` loader and compiled profiles.
@@ -126,23 +116,12 @@ surface, retired-key errors, role/prefix derivation, example loading and default
 equivalence. Generator inputs and their checked-in examples must agree. These
 checks do not establish live rollout or four-validator release qualification.
 
-The four flat templates shrink from 1,254 to 1,014 lines and remove 156
-redundant assignments (22.8%). Taira remains 737 lines, including the explicit
-dataspace/validator scope label, because its seven-lane topology and deployment
-bindings remain; it is not relabelled as the
-35-line validator example.
+The Taira validator template defines the universal and public test data spaces
+and four public lanes. The Acme example relies on parent committee and
+restricted visibility defaults. The parser tests check all five owner inputs
+and reject unrelated global settings.
 
-Validation on this change:
-
-- Actual downstream DPN consumer: 27 configuration tests passed. The current
-  production CLI parses its five-input definition and rejects an added
-  node-only SoraFS section before reading credentials. The renamed validator
-  template preserves every parsed setting and all configuration-body bytes.
-
-- Dataspace/network definition suite: 56 passed, including the five-input DPN
-  example, restricted/parent defaults, explicit owner-only settings, and
-  rejection of irrelevant global configuration. The renamed validator example
-  also passes its focused parser test.
+Previous validation covered the following areas.
 
 - Node-loader tests: 19 passed, including the checked-in example; independent
   profile discriminant protection: 1 passed.

@@ -156,7 +156,7 @@ def installedForSource (l : Ledger) (t : Tables) (k : AssetKey) : Except Err (Op
 
 def boundIdentity (t : Tables) (p : Policy) (a : AccountId) : Except Err Nat := do
   let some (.identity i) ← checkedRow t (.identity p.definition p.space a) | throw .policy
-  ensure (i.domain == "iroha.bpng.retail-identity.v1" && i.revision == p.revision)
+  ensure (i.domain == "iroha.retail-identity.v1" && i.revision == p.revision)
   ensure (i.commitment != 0 && i.uniqueness != 0)
   ensure (t.verifies p.issuerKey i) .verification
   return i.commitment

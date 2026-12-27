@@ -78,12 +78,25 @@ transcoder explicitly.
 
 KAGEMUSHA canonical wallet objects are owned by
 `iroha_data_model::kagemusha::kagemusha_wallet_v1`. The bridge retains one native
-runtime or admitted wallet per opaque handle. Trusted embedding-app initialization
-calls `kagemusha_wallet_ffi::start_native_wallet` with independently deployed
+runtime or admitted wallet per opaque handle.
+
+Public mobile packages ship with no wallet application issuer. Without one, C/JNI installation
+returns `ARTIFACTS_UNAVAILABLE` (-4) for well-formed requests before acquiring a
+platform or creating an owner. Supplying signed originals alone cannot activate
+installation. An application that needs this path must independently bind an
+immutable issuer at trusted Rust startup with
+`kagemusha_wallet_ffi::bind_native_wallet_issuer`. The bridge refuses rebinding.
+Neither C nor JNI exposes this function. The bridge verifies the
+signed `ApplicationReleaseV1`, authenticated genesis, finalized asset registration
+and complete financial graph before acquiring platform custody. Neither build
+environment variables nor account keys establish application trust.
+
+Trusted Rust embedding code can open an existing credential through
+`kagemusha_wallet_ffi::start_native_wallet` with independently deployed
 `NativeInstallationConfigV1`, an authenticated native genesis owner, the signed
-verifier pack/inventory, the exclusive Advance provider and its sole original-key
-source. The loader qualifies the complete 22-route graph before registering a
-runtime; no default trust root or environment-selected installation exists.
+verifier pack and inventory, the exclusive Advance provider and its sole original
+key source. The loader qualifies the complete 22-route graph before registering a
+runtime. This handle lacks the application binding required to start enrollment.
 
 C/JNI open begin (`connect_norito_kagemusha_wallet_open_begin_with_account_key_v1`,
 JNI `openBeginWithAccountKey`) accepts only bounded credential, Enrollment
@@ -203,13 +216,13 @@ or persisted by Native. See `kagemusha_wallet_state_v1/fold_metrics.rs` for fixe
 field names, outcomes and bounds.
 
 
-For initial enrollment, trusted native startup constructs CoreZK `EnrollmentOwnerV1`
-from the approved scheme and exact policy originals; on Apple it also selects the pinned
-App Attestation root DER. Android selects no root original: its leaf-first `KeyMint` chain
-carries its own root, which the issuer matches by SPKI against the policy's root set. A
-policy naming an unimplemented or unqualified vendor adapter fails installation. Native
-then registers `NativeEnrollmentRuntime` through `retain_native_enrollment`. The typed
-C/JNI enrollment begin accepts a retry ID, the account original, the account's 32-byte Ed25519
+Initial enrollment requires an application-bound runtime. Native verifies the signed
+session token and its proof of possession against the application release before
+starting enrollment with the selected scheme and policy originals. Apple requires
+the pinned App Attestation root DER. Android supplies its root in the leaf-first
+`KeyMint` chain, which the issuer checks by SPKI against the policy's root set.
+A policy naming an unimplemented or unqualified vendor adapter fails installation.
+The typed C/JNI enrollment begin accepts a retry ID, the account original, the account's 32-byte Ed25519
 key and the asset original, returning native-selected
 issuer dispatch DATA. The signed pre-key permit must pass native scope, signature and elapsed-time
 checks before the existing-account challenge can authorize hardware generation. Android E5

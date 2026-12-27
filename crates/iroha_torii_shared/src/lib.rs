@@ -1785,7 +1785,7 @@ mod tests {
 
         let sponsor = AccountId::new(checked_test_keypair(0x25).public_key().clone());
         let beneficiary = AccountId::new(checked_test_keypair(0x26).public_key().clone());
-        let program_id = FeeSponsorProgramId::new(sponsor, "dpn".parse().unwrap());
+        let program_id = FeeSponsorProgramId::new(sponsor, "lab".parse().unwrap());
         let request = FeeSponsorEnrollmentByIdRequest::new(&program_id, &beneficiary);
         let request_json = norito::json::to_vec(&request).unwrap();
         assert_eq!(
@@ -2506,7 +2506,7 @@ mod tests {
             r#"{"code":"bad_request","message":"invalid","retired":null}"#,
             r#"{"code":"bad_request","message":"invalid","details":{"retired":null}}"#,
             r#"{"code":"bad_request","message":"invalid","details":{"fee":{"retired":null}}}"#,
-            r#"{"code":"sns_registration_not_found","message":"missing","details":{"sns_registration_not_found":{"suffix_id":4099,"label":"dpn","retired":null}}}"#,
+            r#"{"code":"sns_registration_not_found","message":"missing","details":{"sns_registration_not_found":{"suffix_id":4099,"label":"lab","retired":null}}}"#,
         ] {
             norito::json::from_str::<ErrorEnvelope>(json)
                 .expect_err("error envelopes must reject unknown members at every owned boundary");
@@ -2538,7 +2538,7 @@ mod tests {
         details = ErrorDetails::default();
         details.sns_registration_not_found = Some(crate::sns::SnsRegistrationNotFoundV1::new(
             iroha_data_model::sns::DATASPACE_ALIAS_SUFFIX_ID,
-            "dpn".to_owned(),
+            "lab".to_owned(),
         ));
         assert!(!details.is_empty());
         details.sns_registration_not_found = None;

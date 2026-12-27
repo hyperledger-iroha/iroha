@@ -25,7 +25,7 @@ import { ToriiBrowserClient } from "../src/toriiBrowserClient.js";
 import { LocalSigningContext, ToriiClient } from "../src/toriiClient.js";
 
 const NETWORK = NetworkId.fromBytes(Buffer.alloc(32, 0xa5));
-const ACCOUNT = "operator-1@hbl.sbp";
+const ACCOUNT = "operator-1@banka.retailnet";
 // RFC 8032 section 7.1, TEST 1.
 const SEED = Buffer.from("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60", "hex");
 const PUBLIC_KEY = Buffer.from("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a", "hex");
@@ -159,7 +159,7 @@ test("the Node client names its signing key and the browser client does not", as
       });
     },
   });
-  await node.accountAssets("target-1@hbl.sbp").list();
+  await node.accountAssets("target-1@banka.retailnet").list();
   assert.equal(nodeCaptured.length, 1);
   const { url, init } = nodeCaptured[0];
   assert.deepEqual(headerNames(init.headers).filter((name) => name.startsWith("x-iroha-")), [
@@ -253,7 +253,7 @@ test("the key header is classed with X-Iroha-Account in every caller-header chec
       defaultHeaders,
       fetchImpl,
     });
-    await assert.rejects(() => signed.accountAssets("target-1@hbl.sbp").list(), /cannot be precomputed/u, name);
+    await assert.rejects(() => signed.accountAssets("target-1@banka.retailnet").list(), /cannot be precomputed/u, name);
     // The browser client and the browser operator signer refuse it the same way.
     for (const baseUrl of ["https://localhost:8080", "http://localhost:8080"]) {
       assert.throws(

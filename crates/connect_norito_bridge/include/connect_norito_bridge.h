@@ -2690,12 +2690,12 @@ int32_t connect_norito_kagemusha_wallet_suffix_unload_ingest_finality_v1(uint64_
     const uint8_t *finality, size_t finality_length,
     connect_norito_kagemusha_wallet_result_v1 *out);
 
-// Mandatory original base authenticated under public build-selected Ed25519 trust.
+// Signed application release and verified registration originals.
 // Whole app manifest <=8MiB; envelope <=2048; wallet runtime <=128KiB;
 // signed genesis <=64MiB; root UTF-8 <=4096. Verifier pack/catalog retain Native caps.
-// Four signed base originals are mandatory. BOI signed financialOriginals:null
-// with an absent financial trio returns -4/no attempt after authenticating that base.
-// Partial offers or signed full selections without all originals return -1.
+// Unless the native host bound its application issuer at Rust startup, a
+// bounded offer returns -4 with no attempt or platform upcall. Missing base or
+// partial financial inputs return -1.
 typedef struct {
     const uint8_t* app_manifest; size_t app_manifest_length;
     const uint8_t* envelope; size_t envelope_length;

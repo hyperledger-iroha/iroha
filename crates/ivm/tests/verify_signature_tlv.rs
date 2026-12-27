@@ -386,7 +386,7 @@ fn syscall_verify_signature_ed25519_via_tlv() {
 }
 #[test]
 fn syscall_verify_signature_rejects_norito_message_tlv() {
-    let message = br#"{"amount":123,"dpn_id":"dpn-live"}"#;
+    let message = br#"{"amount":123,"lab_id":"lab-live"}"#;
     assert!(matches!(
         run_syscall_verify_signature_ed25519(PointerType::NoritoBytes, message, 6),
         Err(VMError::Trap(VmTrap::NoritoInvalid))
@@ -394,7 +394,7 @@ fn syscall_verify_signature_rejects_norito_message_tlv() {
 }
 #[test]
 fn syscall_verify_signature_rejects_json_message_tlv() {
-    let message = br#"{"amount":456,"dpn_id":"dpn-json"}"#;
+    let message = br#"{"amount":456,"lab_id":"lab-json"}"#;
     assert!(matches!(
         run_syscall_verify_signature_ed25519(PointerType::Json, message, 7),
         Err(VMError::Trap(VmTrap::NoritoInvalid))

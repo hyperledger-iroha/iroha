@@ -136,8 +136,8 @@ APPLE_ROOT_INPUTS = (
     "scripts/norito_bridge_local_integration.py",
 )
 APPLE_REQUIRED_ROOT_INPUTS = ("IrohaSwift/Package.resolved",)
-# CBSI consumes these Gradle builds directly through composite substitution, so
-# their shipping JVM sources must be bound alongside the native `.so` closure.
+# Gradle composite builds consume these projects through dependency substitution.
+# Bind their shipping JVM sources alongside the native `.so` closure.
 ANDROID_ROOT_INPUTS = (
     "scripts/norito_bridge_local_integration.py",
     "scripts/publish_android_sdk.sh",

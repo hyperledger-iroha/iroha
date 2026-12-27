@@ -1034,11 +1034,11 @@ overrides = [{{ class = "nexus_lane_sidecar", retention = {RETENTION} }}, {{ cla
         });
         user.torii.push.apns_endpoint = Some(credential_url.to_string());
         user.torii.recipient_lookup = Some(super::ToriiRecipientLookup {
-            policy_id: "cbuae_aed_sbp_pkr".to_owned(),
+            policy_id: "retail_recipient_lookup".to_owned(),
             requests_per_minute: 1,
             request_timeout_ms: DurationMs(Duration::from_millis(1)),
             routes: vec![super::ToriiRecipientLookupRoute {
-                fi_id: "hbl.sbp".to_owned(),
+                fi_id: "banka.retailnet".to_owned(),
                 base_url: credential_url.to_string(),
                 bearer_token: BANK_BEARER.to_owned(),
             }],
@@ -1093,7 +1093,7 @@ overrides = [{{ class = "nexus_lane_sidecar", retention = {RETENTION} }}, {{ cla
         });
         actual.torii.push.apns_endpoint = Some(credential_url.clone());
         actual.torii.recipient_lookup.routes = vec![actual::ToriiRecipientLookupRoute {
-            fi_id: "hbl.sbp".to_owned(),
+            fi_id: "banka.retailnet".to_owned(),
             base_url: credential_url,
             bearer_token: BANK_BEARER.to_owned(),
         }];
@@ -2023,7 +2023,7 @@ policy_digest_hex = "{policy_digest_hex}"
         assert!(actual.torii.account_onboarding.is_none());
     }
     #[test]
-    fn account_onboarding_accepts_explicit_dpn_user_permission() {
+    fn account_onboarding_accepts_explicit_unscoped_permission() {
         let key_pair = checked_onboarding_authority_ed25519_key_fixture();
         let key_file = OnboardingKeyFile::new(&key_pair);
         let mut table = table_with_account_onboarding(&key_pair, key_file.path());
@@ -2035,17 +2035,17 @@ policy_digest_hex = "{policy_digest_hex}"
             .expect("account onboarding table")
             .insert(
                 "additional_permissions".into(),
-                Value::Array(vec![Value::String("DpnUser".to_owned())]),
+                Value::Array(vec![Value::String("CanManagePeers".to_owned())]),
             );
         let onboarding = load_user_root(table)
             .parse()
-            .expect("DpnUser is a supported unscoped onboarding permission")
+            .expect("CanManagePeers is a supported unscoped onboarding permission")
             .torii
             .account_onboarding
             .expect("account onboarding configured");
         assert_eq!(
             onboarding.additional_permissions,
-            vec![Name::from_str("DpnUser").expect("permission name")]
+            vec![Name::from_str("CanManagePeers").expect("permission name")]
         );
     }
     #[test]
@@ -2073,7 +2073,7 @@ policy_digest_hex = "{policy_digest_hex}"
         for unsupported in [
             "CanDoThing",
             "DpnAdmin",
-            "DpnInori",
+            "DpnUser",
             "CanManageAccountAlias",
             "CanResolveAccountAlias",
             "CanEnrollFeeSponsorProgram",
@@ -2081,7 +2081,7 @@ policy_digest_hex = "{policy_digest_hex}"
             let mut emitter = Emitter::new();
             assert!(
                 super::AccountOnboarding::parse_permissions(
-                    vec!["DpnUser".to_owned(), unsupported.to_owned()],
+                    vec!["CanManagePeers".to_owned(), unsupported.to_owned()],
                     &mut emitter,
                 )
                 .is_none(),
@@ -2096,11 +2096,11 @@ policy_digest_hex = "{policy_digest_hex}"
         }
     }
     #[test]
-    fn account_onboarding_rejects_duplicate_dpn_user_permission() {
+    fn account_onboarding_rejects_duplicate_unscoped_permission() {
         let mut emitter = Emitter::new();
         assert!(
             super::AccountOnboarding::parse_permissions(
-                vec!["DpnUser".to_owned(), "DpnUser".to_owned()],
+                vec!["CanManagePeers".to_owned(), "CanManagePeers".to_owned()],
                 &mut emitter,
             )
             .is_none()
@@ -2108,7 +2108,10 @@ policy_digest_hex = "{policy_digest_hex}"
         let error = emitter
             .into_result()
             .expect_err("duplicate permission reported");
-        assert!(format!("{error:?}").contains("additional_permissions[1] `DpnUser` is duplicated"));
+        assert!(
+            format!("{error:?}")
+                .contains("additional_permissions[1] `CanManagePeers` is duplicated")
+        );
     }
     #[test]
     fn account_onboarding_parses_structural_credentials_and_native_auto_renew() {
@@ -2217,7 +2220,7 @@ policy_digest_hex = "{policy_digest_hex}"
     #[test]
     fn account_onboarding_aggregates_independent_validation_failures() {
         let mut first_scope = Table::new();
-        first_scope.insert("domain".into(), Value::String("HBL.sbp".to_owned()));
+        first_scope.insert("domain".into(), Value::String("BANKA.retailnet".to_owned()));
         first_scope.insert("dataspace".into(), Value::String("universal".to_owned()));
         let mut first = Table::new();
         first.insert("id".into(), Value::String("duplicate".to_owned()));
@@ -2232,7 +2235,7 @@ policy_digest_hex = "{policy_digest_hex}"
         second.insert("id".into(), Value::String("duplicate".to_owned()));
         second.insert("scope".into(), Value::Table(missing_scope.clone()));
         second.insert("token_hash".into(), Value::String(digest.clone()));
-        missing_scope.insert("domain".into(), Value::String("HBL.sbp".to_owned()));
+        missing_scope.insert("domain".into(), Value::String("BANKA.retailnet".to_owned()));
         let mut third = Table::new();
         third.insert("id".into(), Value::String("third".to_owned()));
         third.insert("scope".into(), Value::Table(missing_scope));

@@ -279,7 +279,7 @@ mod tests {
             Arc,
             atomic::{AtomicUsize, Ordering},
         };
-        let selector = name_selector(SnsNamespacePath::Dataspace, "dpn").expect("selector");
+        let selector = name_selector(SnsNamespacePath::Dataspace, "lab").expect("selector");
         let envelope = ErrorEnvelope::new(
             SNS_REGISTRATION_NOT_FOUND_CODE,
             "The requested SNS registration does not exist.",
@@ -311,7 +311,7 @@ mod tests {
             (
                 StatusCode::NOT_FOUND,
                 APPLICATION_JSON,
-                b"registration `dpn` not found".to_vec(),
+                b"registration `lab` not found".to_vec(),
             ),
             (StatusCode::BAD_REQUEST, APPLICATION_JSON, body.clone()),
             (StatusCode::UNAUTHORIZED, APPLICATION_JSON, body.clone()),
@@ -337,14 +337,14 @@ mod tests {
             r#"{"code":"route_not_found","message":"The requested route does not exist."}"#,
             r#"{"code":"sns_registration_not_found","message":"No registration."}"#,
             r#"{"code":"sns_registration_not_found","message":"No registration.","details":{"sns_registration_not_found":null}}"#,
-            r#"{"code":"other","message":"No registration.","details":{"sns_registration_not_found":{"suffix_id":4099,"label":"dpn"}}}"#,
-            r#"{"code":"sns_registration_not_found","message":"No registration.","details":{"sns_registration_not_found":{"suffix_id":4097,"label":"dpn"}}}"#,
+            r#"{"code":"other","message":"No registration.","details":{"sns_registration_not_found":{"suffix_id":4099,"label":"lab"}}}"#,
+            r#"{"code":"sns_registration_not_found","message":"No registration.","details":{"sns_registration_not_found":{"suffix_id":4097,"label":"lab"}}}"#,
             r#"{"code":"sns_registration_not_found","message":"No registration.","details":{"sns_registration_not_found":{"suffix_id":4099,"label":"other"}}}"#,
             r#"{"code":"sns_registration_not_found","message":"No registration.","details":{"sns_registration_not_found":{"suffix_id":4099}}}"#,
-            r#"{"code":"sns_registration_not_found","message":"No registration.","details":{"sns_registration_not_found":{"suffix_id":4099,"label":"dpn","extra":0}}}"#,
-            r#"{"code":"sns_registration_not_found","message":"No registration.","details":{"sns_registration_not_found":{"suffix_id":4099,"label":"dpn","label":"dpn"}}}"#,
-            r#"{"code":"sns.registration_not_found","suffix_id":4099,"label":"dpn"}"#,
-            r#"{"suffix_id":4099,"label":"dpn"}"#,
+            r#"{"code":"sns_registration_not_found","message":"No registration.","details":{"sns_registration_not_found":{"suffix_id":4099,"label":"lab","extra":0}}}"#,
+            r#"{"code":"sns_registration_not_found","message":"No registration.","details":{"sns_registration_not_found":{"suffix_id":4099,"label":"lab","label":"lab"}}}"#,
+            r#"{"code":"sns.registration_not_found","suffix_id":4099,"label":"lab"}"#,
+            r#"{"suffix_id":4099,"label":"lab"}"#,
         ] {
             let response = Response::builder()
                 .status(StatusCode::NOT_FOUND)
@@ -370,9 +370,9 @@ mod tests {
         // Exercise the actual public SDK path, including its request and error context.
         let client = sns_http_test_client();
         for (namespace, literal) in [
-            (SnsNamespacePath::Dataspace, "dpn"),
-            (SnsNamespacePath::Domain, "bank.dpn"),
-            (SnsNamespacePath::AccountAlias, "admin@dpn"),
+            (SnsNamespacePath::Dataspace, "lab"),
+            (SnsNamespacePath::Domain, "bank.lab"),
+            (SnsNamespacePath::AccountAlias, "admin@lab"),
         ] {
             let selector = name_selector(namespace, literal).expect("selector");
             let expected_path = format!("/{}", name_path(namespace, literal));
@@ -430,10 +430,10 @@ mod tests {
         let error = client
             .with_test_http_transport(transport)
             .sns()
-            .get_name_optional(SnsNamespacePath::Dataspace, "dpn")
+            .get_name_optional(SnsNamespacePath::Dataspace, "lab")
             .expect_err("a generic router 404 is never registration absence");
         let message = format!("{error:#}");
-        assert!(message.contains("SNS optional registration lookup dataspace/dpn"));
+        assert!(message.contains("SNS optional registration lookup dataspace/lab"));
         assert!(message.contains("route_not_found"));
     }
 
@@ -468,9 +468,9 @@ mod tests {
     #[test]
     fn optional_name_http_success_binds_canonical_namespace_and_record() {
         for (namespace, literal) in [
-            (SnsNamespacePath::Dataspace, "dpn"),
-            (SnsNamespacePath::Domain, "bank.dpn"),
-            (SnsNamespacePath::AccountAlias, "admin@dpn"),
+            (SnsNamespacePath::Dataspace, "lab"),
+            (SnsNamespacePath::Domain, "bank.lab"),
+            (SnsNamespacePath::AccountAlias, "admin@lab"),
         ] {
             let selector = name_selector(namespace, literal).expect("selector");
             let record = NameRecordV1::new(

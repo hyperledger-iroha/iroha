@@ -123,7 +123,7 @@ fn derive(
     genesis_key_bytes: &[u8],
     canary_key_bytes: &[u8],
     nexus_context: &[u8],
-) -> Result<PublicInputsV1> {
+) -> Result<(PublicInputsV1, iroha_genesis::ValidatedGenesisBundle)> {
     let _guard = ChainDiscriminantGuard::enter(CHAIN_DISCRIMINANT);
     require(
         !wire.is_empty() && wire.len() as u64 <= MAX_GENESIS_BYTES,
@@ -163,7 +163,7 @@ fn derive(
         "public raw genesis manifest exceeds its bound",
     )?;
     let manifest: iroha_genesis::RawGenesisTransaction = json::from_slice(manifest_bytes)?;
-    iroha_genesis::validate_prepared_genesis_bundle(
+    let genesis = iroha_genesis::validate_prepared_genesis_bundle(
         wire,
         &manifest,
         &genesis_key,
@@ -176,17 +176,20 @@ fn derive(
         &account,
         std::iter::empty(),
     )?;
-    Ok(PublicInputsV1 {
-        schema: SCHEMA.to_owned(),
-        network_id: network,
-        genesis_hash: genesis_hash.to_string(),
-        signed_genesis_sha256: sha256_hex(wire),
-        nexus_amx_context_sha256: sha256_hex(nexus_context),
-        raw_manifest_sha256: sha256_hex(manifest_bytes),
-        genesis_public_key: genesis_key,
-        canary_public_key: canary_key,
-        canary_onboarding_request: request,
-    })
+    Ok((
+        PublicInputsV1 {
+            schema: SCHEMA.to_owned(),
+            network_id: network,
+            genesis_hash: genesis_hash.to_string(),
+            signed_genesis_sha256: sha256_hex(wire),
+            nexus_amx_context_sha256: sha256_hex(nexus_context),
+            raw_manifest_sha256: sha256_hex(manifest_bytes),
+            genesis_public_key: genesis_key,
+            canary_public_key: canary_key,
+            canary_onboarding_request: request,
+        },
+        genesis,
+    ))
 }
 
 fn json_line<T: JsonSerialize>(value: &T) -> Result<Vec<u8>> {
@@ -216,6 +219,13 @@ fn public_file(path: &Path, maximum: u64) -> Result<(PinnedInput, Vec<u8>)> {
 
 /// Revalidate a complete retained bundle before its values enter an inventory.
 pub(super) fn load(directory: &Path) -> Result<PublicInputsV1> {
+    load_with_genesis(directory).map(|(record, _)| record)
+}
+
+/// Retain the validated block from the very same pinned reads as the public identity.
+pub(super) fn load_with_genesis(
+    directory: &Path,
+) -> Result<(PublicInputsV1, iroha_genesis::ValidatedGenesisBundle)> {
     validate_absolute_normal_path(directory, "public input bundle")?;
     validate_owner_private_dir(directory, "public input bundle")?;
     let mut actual: Vec<_> = fs::read_dir(directory)?
@@ -240,7 +250,7 @@ pub(super) fn load(directory: &Path) -> Result<PublicInputsV1> {
         &directory.join("nexus-amx-context.v1.bin"),
         iroha_data_model::nexus::MAX_NEXUS_AMX_CONTEXT_BYTES_V1 as u64,
     )?;
-    let derived = derive(
+    let (derived, genesis) = derive(
         &wire,
         &manifest,
         format!("{}\n", record.network_id).as_bytes(),
@@ -282,7 +292,7 @@ pub(super) fn load(directory: &Path) -> Result<PublicInputsV1> {
         )?;
         revalidate_pinned(pin, "public input bundle")?;
     }
-    Ok(derived)
+    Ok((derived, genesis))
 }
 
 /// Atomically produce a bundle, or verify an identical completed prior invocation.
@@ -359,7 +369,7 @@ pub(super) fn prepare(args: &PreparePublicInputs, output: &mut impl Write) -> Re
             ));
         }
     };
-    let record = derive(
+    let (record, _) = derive(
         &retained[0].1,
         &retained[3].1,
         &retained[1].1,

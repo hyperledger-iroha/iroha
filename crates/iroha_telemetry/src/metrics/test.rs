@@ -4,10 +4,7 @@ use std::time::Duration;
 fn assert_build_status_eq(actual: &BuildStatus, expected: &BuildStatus) {
     assert_eq!(actual.version, expected.version);
     assert_eq!(actual.git_commit_sha, expected.git_commit_sha);
-    assert_eq!(
-        actual.dpn_validator_release_commit,
-        expected.dpn_validator_release_commit
-    );
+    assert_eq!(actual.wire_schema_hash, expected.wire_schema_hash);
     assert_eq!(actual.cargo_features, expected.cargo_features);
     assert_eq!(actual.target_triple, expected.target_triple);
 }
@@ -1793,7 +1790,6 @@ fn sample_status() -> Status {
         build: BuildStatus {
             version: "2.0.0-rc.test".to_owned(),
             git_commit_sha: "deadbeef".to_owned(),
-            dpn_validator_release_commit: "feedface".to_owned(),
             cargo_features: "telemetry,zk-ipa-native".to_owned(),
             target_triple: "aarch64-apple-darwin".to_owned(),
             wire_schema_hash: "ab".repeat(32),
@@ -1998,7 +1994,6 @@ fn serialize_status_json() {
         "build": {
             "version": "2.0.0-rc.test",
             "git_commit_sha": "deadbeef",
-            "dpn_validator_release_commit": "feedface",
             "cargo_features": "telemetry,zk-ipa-native",
             "target_triple": "aarch64-apple-darwin",
             "wire_schema_hash": "abababababababababababababababababababababababababababababababab"

@@ -1069,10 +1069,11 @@ mod tests {
         let genesis =
             Domain::new(DomainId::try_new("genesis", "universal").expect("genesis domain id"))
                 .build(&collector);
-        let leumi = Domain::new(DomainId::try_new("leumi", "is").expect("leumi.is domain id"))
-            .build(&authority);
-        let hapoalim =
-            Domain::new(DomainId::try_new("hapoalim", "is").expect("hapoalim.is domain id"))
+        let bankc =
+            Domain::new(DomainId::try_new("bankc", "labnet").expect("bankc.labnet domain id"))
+                .build(&authority);
+        let bankd =
+            Domain::new(DomainId::try_new("bankd", "labnet").expect("bankd.labnet domain id"))
                 .build(&authority);
         let collector_account = Account::new(collector.clone()).build(&collector);
         let authority_account = Account::new(authority.clone()).build(&collector);
@@ -1086,7 +1087,7 @@ mod tests {
         )
         .build(&collector);
         let mut world = World::with(
-            [genesis, leumi, hapoalim],
+            [genesis, bankc, bankd],
             [
                 collector_account,
                 authority_account,
@@ -1107,8 +1108,8 @@ mod tests {
             scope: AccountAliasPermissionScope::Dataspace(dataspace),
         }));
         for domain in [
-            DomainId::try_new("leumi", "is").expect("leumi.is domain id"),
-            DomainId::try_new("hapoalim", "is").expect("hapoalim.is domain id"),
+            DomainId::try_new("bankc", "labnet").expect("bankc.labnet domain id"),
+            DomainId::try_new("bankd", "labnet").expect("bankd.labnet domain id"),
         ] {
             permissions.insert(Permission::from(CanManageAccountAlias {
                 scope: AccountAliasPermissionScope::Domain(domain),
@@ -1128,7 +1129,7 @@ mod tests {
                 DataSpaceMetadata::default(),
                 DataSpaceMetadata {
                     id: dataspace,
-                    alias: "is".to_owned(),
+                    alias: "labnet".to_owned(),
                     description: None,
                     fault_tolerance: 1,
                 },
@@ -1146,12 +1147,12 @@ mod tests {
             .expect("mint alias payer balance");
             seed_active_domain_lease(
                 &mut stx,
-                &DomainId::try_new("leumi", "is").expect("leumi.is domain id"),
+                &DomainId::try_new("bankc", "labnet").expect("bankc.labnet domain id"),
                 &authority,
             );
             seed_active_domain_lease(
                 &mut stx,
-                &DomainId::try_new("hapoalim", "is").expect("hapoalim.is domain id"),
+                &DomainId::try_new("bankd", "labnet").expect("bankd.labnet domain id"),
                 &authority,
             );
             stx.apply();
@@ -3478,8 +3479,10 @@ mod tests {
         let genesis_domain =
             Domain::new(DomainId::try_new("genesis", "universal").expect("genesis domain id"))
                 .build(&authority);
-        let hbl_domain = Domain::new(DomainId::try_new("hbl", "sbp").expect("hbl.sbp domain id"))
-            .build(&authority);
+        let banka_domain = Domain::new(
+            DomainId::try_new("banka", "retailnet").expect("banka.retailnet domain id"),
+        )
+        .build(&authority);
         let authority_account = Account::new(authority.clone()).build(&authority);
         let payment_definition = AssetDefinition::numeric(
             payment_asset_definition_id.clone(),
@@ -3489,7 +3492,7 @@ mod tests {
         )
         .build(&authority);
         let mut world = World::with(
-            [genesis_domain, hbl_domain],
+            [genesis_domain, banka_domain],
             [authority_account],
             [payment_definition],
         );
@@ -3500,13 +3503,13 @@ mod tests {
             .get(&authority)
             .cloned()
             .unwrap_or_default();
-        let sbp = DataSpaceId::new(10);
+        let retailnet = DataSpaceId::new(10);
         permissions.insert(Permission::from(CanManageAccountAlias {
-            scope: AccountAliasPermissionScope::Dataspace(sbp),
+            scope: AccountAliasPermissionScope::Dataspace(retailnet),
         }));
         permissions.insert(Permission::from(CanManageAccountAlias {
             scope: AccountAliasPermissionScope::Domain(
-                DomainId::try_new("hbl", "sbp").expect("hbl.sbp domain id"),
+                DomainId::try_new("banka", "retailnet").expect("banka.retailnet domain id"),
             ),
         }));
         world
@@ -3534,13 +3537,13 @@ mod tests {
             DataSpaceCatalog::new(vec![
                 DataSpaceMetadata::default(),
                 DataSpaceMetadata {
-                    id: sbp,
-                    alias: "sbp".to_owned(),
+                    id: retailnet,
+                    alias: "retailnet".to_owned(),
                     description: None,
                     fault_tolerance: 1,
                 },
             ])
-            .expect("sbp dataspace catalog"),
+            .expect("retailnet dataspace catalog"),
         );
         {
             let mut block = state.block(next_header(&state));
@@ -3558,8 +3561,8 @@ mod tests {
         }
         let alias = AccountAlias::new(
             "clear-orbit-3941".parse().expect("label"),
-            Some(AccountAliasDomain::new("hbl".parse().expect("domain"))),
-            sbp,
+            Some(AccountAliasDomain::new("banka".parse().expect("domain"))),
+            retailnet,
         );
         {
             let mut block = state.block(next_header(&state));
@@ -3570,7 +3573,7 @@ mod tests {
                 .expect("register retail account");
             seed_active_domain_lease(
                 &mut stx,
-                &DomainId::try_new("hbl", "sbp").expect("hbl.sbp domain id"),
+                &DomainId::try_new("banka", "retailnet").expect("banka.retailnet domain id"),
                 &authority,
             );
             seed_test_call_hash(&mut stx, 0xD2);
@@ -3594,7 +3597,7 @@ mod tests {
         let lease = get_name_record(
             view.world(),
             SnsNamespace::AccountAlias,
-            "clear-orbit-3941@hbl.sbp",
+            "clear-orbit-3941@banka.retailnet",
             0,
         )
         .expect("FI alias lease should be active after the batch");
@@ -3619,7 +3622,7 @@ mod tests {
         let alias = AccountAlias::new(
             "shared3941".parse().expect("alias label"),
             Some(AccountAliasDomain::new(
-                "leumi".parse().expect("PSP domain label"),
+                "bankc".parse().expect("PSP domain label"),
             )),
             dataspace,
         );
@@ -3713,7 +3716,7 @@ mod tests {
         let lease = get_name_record(
             view.world(),
             SnsNamespace::AccountAlias,
-            "shared3941@leumi.is",
+            "shared3941@bankc.labnet",
             0,
         )
         .expect("winning PSP alias lease");
@@ -3730,17 +3733,17 @@ mod tests {
             dataspace,
             ..
         } = psp_alias_fixture();
-        let leumi_alias = AccountAlias::new(
+        let bankc_alias = AccountAlias::new(
             "shared3941".parse().expect("alias label"),
             Some(AccountAliasDomain::new(
-                "leumi".parse().expect("Leumi domain label"),
+                "bankc".parse().expect("Bankc domain label"),
             )),
             dataspace,
         );
-        let hapoalim_alias = AccountAlias::new(
+        let bankd_alias = AccountAlias::new(
             "shared3941".parse().expect("alias label"),
             Some(AccountAliasDomain::new(
-                "hapoalim".parse().expect("Hapoalim domain label"),
+                "bankd".parse().expect("Bankd domain label"),
             )),
             dataspace,
         );
@@ -3751,7 +3754,7 @@ mod tests {
             seed_test_call_hash(&mut stx, 0xE2);
             ensure_account_alias_instruction(
                 &stx,
-                &leumi_alias,
+                &bankc_alias,
                 target_a.clone(),
                 AccountProvisionV1::Existing,
                 AccountAliasRoleV1::Additional,
@@ -3759,10 +3762,10 @@ mod tests {
                 None,
             )
             .execute(&authority, &mut stx)
-            .expect("Leumi-scoped local alias must succeed");
+            .expect("Bankc-scoped local alias must succeed");
             ensure_account_alias_instruction(
                 &stx,
-                &hapoalim_alias,
+                &bankd_alias,
                 target_b.clone(),
                 AccountProvisionV1::Existing,
                 AccountAliasRoleV1::Additional,
@@ -3770,35 +3773,35 @@ mod tests {
                 None,
             )
             .execute(&authority, &mut stx)
-            .expect("Hapoalim-scoped same local alias must succeed");
+            .expect("Bankd-scoped same local alias must succeed");
             stx.apply();
             block
                 .commit_world_overlay_for_testing()
                 .expect("independent PSP aliases commit");
         }
         let view = state.view();
-        let leumi_lease = get_name_record(
+        let bankc_lease = get_name_record(
             view.world(),
             SnsNamespace::AccountAlias,
-            "shared3941@leumi.is",
+            "shared3941@bankc.labnet",
             0,
         )
-        .expect("Leumi alias lease");
-        let hapoalim_lease = get_name_record(
+        .expect("Bankc alias lease");
+        let bankd_lease = get_name_record(
             view.world(),
             SnsNamespace::AccountAlias,
-            "shared3941@hapoalim.is",
+            "shared3941@bankd.labnet",
             0,
         )
-        .expect("Hapoalim alias lease");
-        assert_eq!(leumi_lease.owner, target_a);
-        assert_eq!(hapoalim_lease.owner, target_b);
+        .expect("Bankd alias lease");
+        assert_eq!(bankc_lease.owner, target_a);
+        assert_eq!(bankd_lease.owner, target_b);
         assert_eq!(
-            view.world().account_aliases().get(&leumi_alias),
+            view.world().account_aliases().get(&bankc_alias),
             Some(&target_a)
         );
         assert_eq!(
-            view.world().account_aliases().get(&hapoalim_alias),
+            view.world().account_aliases().get(&bankd_alias),
             Some(&target_b)
         );
     }
@@ -4220,19 +4223,19 @@ mod tests {
         )
         .unwrap();
         let wallet = AccountId::new_multisig(wallet_policy.clone());
-        let domain = DomainId::try_new("leumi", "is2").unwrap();
+        let domain = DomainId::try_new("bankc", "testnet").unwrap();
         let dataspace = DataSpaceId::new(77);
         let catalog = DataSpaceCatalog::new(vec![
             DataSpaceMetadata::default(),
             DataSpaceMetadata {
                 id: dataspace,
-                alias: "is2".into(),
+                alias: "testnet".into(),
                 description: None,
                 fault_tolerance: 1,
             },
         ])
         .unwrap();
-        let alias = ResolvedAccountAliasV1::new("retail@leumi.is2".parse().unwrap(), dataspace);
+        let alias = ResolvedAccountAliasV1::new("retail@bankc.testnet".parse().unwrap(), dataspace);
         let payment: AssetDefinitionId =
             iroha_config::parameters::defaults::nexus::fees::fee_asset_id()
                 .parse()
@@ -4261,7 +4264,7 @@ mod tests {
         .into_key_value();
         world.assets.insert(asset, value);
         seed_default_namespace_policies(&mut world);
-        seed_active_dataspace_lease(&mut world, "is2", dataspace, &registrar);
+        seed_active_dataspace_lease(&mut world, "testnet", dataspace, &registrar);
         let domain_selector = crate::sns::selector_for_domain(&domain).unwrap();
         let controller =
             NameControllerV1::account(&AccountAddress::from_account_id(&registrar).unwrap());
@@ -4371,7 +4374,7 @@ mod tests {
                 iroha_data_model::nexus::LaneConfig {
                     id: iroha_model_base::topology::LaneId::new(1),
                     dataspace_id: dataspace,
-                    alias: "is2".into(),
+                    alias: "testnet".into(),
                     ..iroha_data_model::nexus::LaneConfig::default()
                 },
             ],
@@ -4550,7 +4553,7 @@ mod tests {
         )
         .unwrap();
         let second_wallet = AccountId::new_multisig(second_policy.clone());
-        let second_alias_name: AccountAliasName = "other@leumi.is2".parse().unwrap();
+        let second_alias_name: AccountAliasName = "other@bankc.testnet".parse().unwrap();
         let second_uaid = UniversalAccountId::from_hash(Hash::new(
             format!(
                 "retail_registration|alias={second_alias_name}|account_id={}",
@@ -4561,7 +4564,7 @@ mod tests {
         let mut second_metadata = Metadata::default();
         second_metadata.insert(
             "iroha:multisig_home_domain".parse().unwrap(),
-            Json::new(Some(DomainId::try_new("leumi", "is2").unwrap())),
+            Json::new(Some(DomainId::try_new("bankc", "testnet").unwrap())),
         );
         let second_bare_wallet = Account::new(second_wallet.clone())
             .with_metadata(second_metadata)
@@ -4647,7 +4650,7 @@ mod tests {
         let view = chain.state().view();
         assert!(view.world().account(&second_signer).is_err());
         assert!(view.world().account(&second_wallet).is_err());
-        let second_alias = AccountAlias::from_literal("other@leumi.is2", &catalog).unwrap();
+        let second_alias = AccountAlias::from_literal("other@bankc.testnet", &catalog).unwrap();
         assert!(view.world().account_aliases().get(&second_alias).is_none());
     }
 }

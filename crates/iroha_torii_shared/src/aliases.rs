@@ -79,11 +79,11 @@ mod tests {
     #[test]
     fn alias_error_details_roundtrip_and_reject_unknown_fields() {
         let alias = AccountAliasNotFoundV1 {
-            alias: "admin@dpn".into(),
+            alias: "admin@lab".into(),
         };
         let account = AccountAliasesByAccountNotFoundV1 {
             account_id: "exact-public-account-selector".into(),
-            dataspace: Some("dpn".into()),
+            dataspace: Some("lab".into()),
             domain: None,
         };
         for details in [
@@ -113,12 +113,12 @@ mod tests {
             let decoded: ErrorEnvelope = norito::decode_from_bytes(&native).unwrap();
             assert_eq!(norito::json::to_vec(&decoded).unwrap(), json);
         }
-        assert!(account.matches_selector("exact-public-account-selector", Some("dpn"), None));
-        assert!(!account.matches_selector("other", Some("dpn"), None));
+        assert!(account.matches_selector("exact-public-account-selector", Some("lab"), None));
+        assert!(!account.matches_selector("other", Some("lab"), None));
         assert!(!account.matches_selector("exact-public-account-selector", None, None));
         for malformed in [
-            r#"{"alias":"admin@dpn","extra":true}"#,
-            r#"{"alias":"admin@dpn","alias":"other@dpn"}"#,
+            r#"{"alias":"admin@lab","extra":true}"#,
+            r#"{"alias":"admin@lab","alias":"other@lab"}"#,
         ] {
             assert!(norito::json::from_str::<AccountAliasNotFoundV1>(malformed).is_err());
         }

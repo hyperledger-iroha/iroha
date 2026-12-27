@@ -4214,7 +4214,7 @@ class TairaDevnetTests(unittest.TestCase):
         mutations.append((duplicate, "exactly one canonical entry"))
         unrelated = json.loads(json.dumps(quote))
         unrelated["capacities"][0]["asset_definition_id"] = (
-            "7ZepsJTHCVLKsrFFNZGSRGZgvBhv"
+            "4wunkFvKZdcBcHKFCQ9QHfAMy3p4"
         )
         mutations.append((unrelated, "exactly one canonical entry"))
         short_vault = json.loads(json.dumps(quote))
@@ -4233,7 +4233,7 @@ class TairaDevnetTests(unittest.TestCase):
             ):
                 module._validate_fee_quote_v1(mutated, "fixture.fee_quote")
 
-        second_asset = "7ZepsJTHCVLKsrFFNZGSRGZgvBhv"
+        second_asset = "4wunkFvKZdcBcHKFCQ9QHfAMy3p4"
         ordered = json.loads(json.dumps(quote))
         ordered["intent"]["value"]["charge_limits"][1]["asset_definition_id"] = (
             second_asset
@@ -4250,7 +4250,7 @@ class TairaDevnetTests(unittest.TestCase):
             "program_epoch_remaining": "1",
             "beneficiary_epoch_remaining": "1",
         }
-        ordered["capacities"] = [capacity, second_capacity]
+        ordered["capacities"] = [second_capacity, capacity]
         module._validate_fee_quote_v1(ordered, "fixture.fee_quote")
         ordered["capacities"].reverse()
         with self.assertRaisesRegex(module.DevnetError, "canonical entry"):

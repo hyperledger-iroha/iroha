@@ -9,7 +9,7 @@ consumes `IrohaSwiftMobileTransports` through the SDK. The vendored packages ret
 their exact upstream source inventories and verification scripts.
 
 `TairaTestnetProfile` exposes the public Torii origin, address discriminant,
-Digital Shekel, and XOR metadata. Its client factory still requires the current
+and XOR fee asset metadata. Its client factory still requires the current
 deployment's genesis-derived `NetworkId`; the stable chain UUID is not used for
 signing:
 
@@ -608,10 +608,8 @@ package them. The validator, Swift pin projector, and archive owner require the
 same explicit `--lockfile-path`; omitted, symbolic, source-contained alternate,
 and unreviewed external selections are rejected.
 
-For integration inside this checkout, set the application's independently selected
-`MOBILE_SDK_WALLET_RUNTIME_AUTHORITY` and
-`MOBILE_SDK_WALLET_RUNTIME_TRUST_ED25519_HEX` public signer configuration.
-Prepare the pinned Rust toolchain and its Apple targets, and populate the
+The public bridge ships without an installed wallet issuer. For integration inside
+this checkout, prepare the pinned Rust toolchain and its Apple targets, and populate the
 Cargo cache for offline use. From the canonical repository root, run:
 
 ```bash
@@ -1493,7 +1491,7 @@ let intent = try ToriiContractCallDraftIntent(
 let draft = try await torii.prepareDetachedContractCall(
     ToriiContractCallRequest(
         authority: authority,
-        contractAlias: "bisp::hbl.sbp",
+        contractAlias: "benefit::banka.retailnet",
         entrypoint: "spend_to_merchant",
         payload: .object(["amount": .string("750")]),
         metadata: callerMetadata,

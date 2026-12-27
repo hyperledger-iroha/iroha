@@ -1,6 +1,5 @@
 # Sora Taira (testnet) validator configuration
-# Whole-validator fixture, not a private DPN dataspace definition.
-# Private dataspace input: dataspaces/dpn.toml (iroha dataspace plan/apply/status).
+# Public validator fixture. Independently deployed data spaces supply their own catalogs.
 # Network and deployment overrides; omitted values use iroha_config defaults.
 # Network prefix: `taira`
 # This is a checked-in product-profile fixture consumed by Kagami and tests.
@@ -89,16 +88,6 @@ allowed_origins = [
   "https://cloudflare-ipfs.com",
   "https://w3s.link",
   "https://nftstorage.link",
-  "https://bokolo.soramitsu.io",
-  "https://cbsi-banking.soramitsu.io",
-  "https://cbsi-core.soramitsu.io",
-  "https://bokolo-pob.soramitsu.io",
-  "https://bokolo-bred.soramitsu.io",
-  "https://bokolo-anz.soramitsu.io",
-  "https://bokolo-bsp.soramitsu.io",
-  "https://bokolo-m-selen.soramitsu.io",
-  "https://bokolo-ezipei.soramitsu.io",
-  "https://bokolo-explorer.soramitsu.io",
   # SORA CARS November 10 game release. The retained asset CID needs no Torii access.
   "https://bafyr6icusmk4k2dh3drw5rk33c5rzsr3v7rrzayynseefdilzhbithiw4u.sorafs.taira.sora.org",
 ]
@@ -169,20 +158,9 @@ authority = "REPLACE_WITH_TAIRA_ONBOARDING_AUTHORITY"
 private_key_file = "REPLACE_WITH_TAIRA_ONBOARDING_PRIVATE_KEY_FILE"
 lease_term_years = 1
 additional_permissions = []
-fee_sponsor_program_id = "testQﾌTﾕﾈﾋpM2bﾗLY7ﾅﾓ6ｱBｼcヱGﾃ9Aﾌrﾛw6bﾑﾘﾘQｼﾕﾊqｦ4ﾄｼﾄHｽAVXﾖYDoﾐScgﾃT7WF6F/cbsi_web"
-
-[[torii.account_onboarding.credentials]]
-id = "REPLACE_WITH_TAIRA_BOI_ONBOARDING_CREDENTIAL_ID"
-scope = { dataspace = "is2" }
-token_hash = "REPLACE_WITH_TAIRA_BOI_ONBOARDING_TOKEN_HASH"
-
-[[torii.account_onboarding.credentials]]
-id = "REPLACE_WITH_TAIRA_DPN_ONBOARDING_CREDENTIAL_ID"
-scope = { dataspace = "dpn" }
-token_hash = "REPLACE_WITH_TAIRA_DPN_ONBOARDING_TOKEN_HASH"
 
 # Runtime operators must provision this dedicated token for the public-reset
-# canary alias under the canonical Taira `universal` dataspace. The token
+# canary alias under the canonical Taira `universal` data space. The token
 # itself remains in owner-only runtime custody and is never stored here.
 [[torii.account_onboarding.credentials]]
 id = "REPLACE_WITH_TAIRA_CANARY_ONBOARDING_CREDENTIAL_ID"
@@ -263,9 +241,7 @@ hydration_concurrency = 1
 prepared_runtime_cache_capacity = 1
 
 [soracloud_runtime.submission]
-fee_payer = "sponsor"
-fee_program_id = "testQﾌTﾕﾈﾋpM2bﾗLY7ﾅﾓ6ｱBｼcヱGﾃ9Aﾌrﾛw6bﾑﾘﾘQｼﾕﾊqｦ4ﾄｼﾄHｽAVXﾖYDoﾐScgﾃT7WF6F/cbsi_web"
-fee_program_revision = 1
+fee_payer = "authority"
 
 [soracloud_runtime.submission.signer]
 # Public binding only. The matching private key remains inside the runtime
@@ -320,7 +296,7 @@ identity_private_key_file = "/run/secrets/iroha/taira-streaming-identity-private
 feature_bits = 0b11
 
 [nexus]
-lane_count = 8
+lane_count = 4
 
 [nexus.storage]
 # First-release Taira uses one exact 4 GiB aggregate disk budget per node:
@@ -335,16 +311,6 @@ max_wsv_memory_bytes = 268435456
 kura_blocks_bps = 2500
 wsv_snapshots_bps = 1250
 sorafs_bps = 6250
-
-[nexus.registry]
-# Public Taira governance lanes require a manifest with explicit validator
-# account-to-peer bindings. Each deployment must point these paths at its
-# co-located `manifests` directory.
-manifest_directory = "configs/soranexus/taira/manifests"
-cache_directory = "configs/soranexus/taira/manifests"
-poll_interval_ms = 10000
-
-# The first-release catalog is fixed; no autoscale range can consume a participant lane.
 
 [nexus.staking]
 # Validator modes remain part of the genesis-pinned Nexus consensus policy.
@@ -381,26 +347,6 @@ visibility = "public"
 
 [[nexus.lane_catalog]]
 index = 3
-alias = "dpn"
-description = "Digital payments network lane"
-dataspace = "dpn"
-storage = "full_replica"
-metadata = {}
-visibility = "restricted"
-governance = "parliament"
-
-[[nexus.lane_catalog]]
-index = 4
-alias = "is2"
-description = "Bank of Israel mobile-wallet lane"
-dataspace = "is2"
-storage = "full_replica"
-metadata = {}
-visibility = "restricted"
-governance = "parliament"
-
-[[nexus.lane_catalog]]
-index = 5
 alias = "public"
 description = "Public test lane"
 dataspace = "public"
@@ -408,63 +354,18 @@ storage = "full_replica"
 metadata = {}
 visibility = "public"
 
-[[nexus.lane_catalog]]
-index = 6
-alias = "cbsi"
-description = "Central-bank service integration lane"
-dataspace = "cbsi"
-storage = "full_replica"
-metadata = {}
-visibility = "restricted"
-governance = "parliament"
-
-[[nexus.lane_catalog]]
-index = 7
-alias = "is"
-description = "External proof-of-concept lane"
-dataspace = "is"
-storage = "full_replica"
-metadata = {}
-visibility = "restricted"
-governance = "parliament"
-
-# Physical dataspaces only. Each participant identity derives from the full
-# canonical SNS dataspace-alias hash retained in its genesis catalog.
+# The public test data space derives its identity from the canonical SNS alias.
 [[nexus.dataspace_catalog]]
 alias = "universal"
 id = 0
 fault_tolerance = 1
-description = "Shared public dataspace for core, governance, and zero-knowledge lanes"
-
-[[nexus.dataspace_catalog]]
-alias = "dpn"
-manifest_hash = "b1872b9105f32c896d9b9ca49fa97c9029b090c3905b7a2945260fbc5efc4c87"
-fault_tolerance = 1
-description = "Digital payments network dataspace"
-
-[[nexus.dataspace_catalog]]
-alias = "is2"
-manifest_hash = "9cb8505d4d519e868cf4be6116f1669bda3008c2a044f2b2fcf08a3000dc3670"
-fault_tolerance = 1
-description = "Bank of Israel mobile-wallet dataspace"
+description = "Shared public data space for core, governance, and zero-knowledge lanes"
 
 [[nexus.dataspace_catalog]]
 alias = "public"
 manifest_hash = "5ed4698b1005f52907eeb45c5abd55c8c4716948700d09dd0ab5e74561d689d1"
 fault_tolerance = 1
 description = "Public test data space"
-
-[[nexus.dataspace_catalog]]
-alias = "cbsi"
-manifest_hash = "fc4918b622c5eb60bf6cb1e3ef0e95425c04ec1d14c5bbd651a93631c8bae08e"
-fault_tolerance = 1
-description = "Central-bank service integration dataspace"
-
-[[nexus.dataspace_catalog]]
-alias = "is"
-manifest_hash = "4cbd76b725ef415ca759b86cc07bfb7e5e383309ab8394a3f77307fd057ff1e7"
-fault_tolerance = 1
-description = "External proof-of-concept dataspace"
 
 [nexus.governance]
 default_module = "parliament"
@@ -480,8 +381,8 @@ approval_flow = "jit"
 default_lane = 0
 default_dataspace = "universal"
 
-# Instruction routes and restricted-participant authority routes match the
-# generated Taira profile. The public test lane routes by target data space.
+# The public test lane routes by target data space. Universal operations use
+# the instruction routes below or the default core lane.
 
 [[nexus.routing_policy.rules]]
 lane = 1
@@ -494,30 +395,6 @@ lane = 2
 dataspace = "universal"
 matcher.instruction = "smartcontract::deploy"
 matcher.description = "Route smartcontract::deploy traffic to its canonical lane"
-
-[[nexus.routing_policy.rules]]
-lane = 3
-dataspace = "dpn"
-matcher.account = "*@dpn"
-matcher.description = "Route *@dpn traffic to its canonical lane"
-
-[[nexus.routing_policy.rules]]
-lane = 4
-dataspace = "is2"
-matcher.account = "*@is2"
-matcher.description = "Route *@is2 traffic to its canonical lane"
-
-[[nexus.routing_policy.rules]]
-lane = 6
-dataspace = "cbsi"
-matcher.account = "*@cbsi"
-matcher.description = "Route *@cbsi traffic to its canonical lane"
-
-[[nexus.routing_policy.rules]]
-lane = 7
-dataspace = "is"
-matcher.account = "*@is"
-matcher.description = "Route *@is traffic to its canonical lane"
 
 [nexus.fusion]
 floor_teu = 2500

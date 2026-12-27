@@ -88,10 +88,6 @@ def pii (s : String) : Bool :=
   let chars := if s.startsWith "+" then s.toList.drop 1 else s.toList
   chars.all (fun c => c.isDigit || c == '-' || c == '.') && 8 ≤ digits && digits ≤ 15
 
-def bankHome (s : Bindings) (k : Label) : Option Domain := do
-  let dom ← (Primary.domainOf s k).toOption.join
-  if dom.2 = "sbp" && ["hbl","ubl"].contains dom.1 then some dom else none
-
 def graceEnded (b : ContractBinding) (now : Nat) : Bool :=
   match b.expiry,b.grace with
   | none,none => false
@@ -109,11 +105,6 @@ def repairAccount (w : World State) (r : Resolved) (owner : AccountId) (primary 
   if primary then check (current.all (· == k)) else check (current != some k)
   check ((b.owner k).all (· == owner))
   check ((b.history k).all (fun h => h.active == owner))
-  if let some requested := bankHome b k then
-    let aliases := ((b.byOwner owner) ++ current.toList).eraseDups
-    for other in aliases do
-      let resolved ← RelayHome.activeAlias ⟨w.ledger,w.authz,b⟩ other
-      if other != k && resolved == some owner then check ((bankHome b other).all (· == requested))
   let conflict := w.fam.contractBindings.any fun c =>
     !graceEnded c b.directory.now && c.name == k.name && c.domain == k.domain &&
     b.directory.byId k.space == some c.space

@@ -1154,7 +1154,7 @@ mod tests {
             "stark/fri/p-l-a-c-e-h-o-l-d-e-r",
             "stark/fri/production-ready",
             "stark/fri/release-approved",
-            "stark/fri/boi-audited",
+            "stark/fri/example-audited",
             "stark/fri/external-security-review",
             "stark/fri/s-e-c-u-r-i-t-y-a-u-d-i-t-e-d",
         ] {

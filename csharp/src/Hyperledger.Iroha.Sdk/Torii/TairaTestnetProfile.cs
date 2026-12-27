@@ -12,15 +12,6 @@ public static class TairaTestnetProfile
     /// <summary>Canonical I105 address discriminant for Taira.</summary>
     public const ushort I105Discriminant = 369;
 
-    /// <summary>Public Taira Digital Shekel asset-definition ID.</summary>
-    public const string DigitalShekelAssetDefinitionId = "7ZepsJTHCVLKsrFFNZGSRGZgvBhv";
-
-    /// <summary>Public Taira Digital Shekel alias.</summary>
-    public const string DigitalShekelAssetAlias = "ds#boi.is";
-
-    /// <summary>Public Taira Digital Shekel fixed-point scale.</summary>
-    public const uint DigitalShekelAssetScale = 2;
-
     /// <summary>Public Taira XOR asset-definition ID used for transaction fees.</summary>
     public const string XorAssetDefinitionId = "6TEAJqbb8oEPmLncoNiMRbLEK6tw";
 

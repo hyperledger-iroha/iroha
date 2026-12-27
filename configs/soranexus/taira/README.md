@@ -10,17 +10,13 @@ harness below creates a separate network.
 Use the original signed genesis, matching public manifest, an owner-private
 flat node configuration for that deployment, and a separate Ed25519
 distribution key. Pass every founder's publicly reachable P2P endpoint and
-one `--lane-manifest` per governed lane. Use Unix seconds for expiry.
+one `--lane-manifest` per governed lane if the signed network requires them. Use Unix seconds for expiry.
 
 ```sh
 iroha taira sign-bootstrap --genesis "$ORIGIN/genesis.signed.nrt" \
   --genesis-manifest "$ORIGIN/genesis.json" --network-id "$NETWORK_ID" \
   --source-config "$NODE_CONFIG" --signing-key-file "$PUBLISHER_KEY_FILE" \
   --seed "$FOUNDER_1" --seed "$FOUNDER_2" --seed "$FOUNDER_3" --seed "$FOUNDER_4" \
-  --lane-manifest "$MANIFESTS/dpn.manifest.json" \
-  --lane-manifest "$MANIFESTS/is2.manifest.json" \
-  --lane-manifest "$MANIFESTS/cbsi.manifest.json" \
-  --lane-manifest "$MANIFESTS/is.manifest.json" \
   --expires-at "$EXPIRY" --output "$BUNDLE"
 ```
 
@@ -61,6 +57,9 @@ The controller generates a signed `full_inrou` genesis only for four verified
 vacant seats. A new genesis for an occupied network requires separate
 authorization and proof of full State preservation. The command installs
 one only for [the network the owner approved](../../../docs/source/taira_release.md#replace-the-one-approved-network).
+Fresh installation and replacement both require dedicated validator seats.
+Unrecognized Taira validator units block these operations, including units
+that are still loaded after their service file was removed.
 
 Use the [lower-level updater](../../../docs/source/taira_release.md#lower-level-updater-and-recovery)
 with the same `--expected-signer` used for preparation. It stops before
@@ -81,6 +80,10 @@ workloads. Supply the host runtime, guest image and signed inputs described
 below. Both scopes install the complete release. The narrower `core_testnet`
 scope explicitly omits the guest workload.
 
+- The public profile includes the `universal` and `public` data spaces.
+  The core, governance and zero-knowledge lanes use `universal`. The public
+  test lane uses `public`. The canary onboarding credential is scoped to
+  `universal` and SoraCloud submissions pay fees from their authority.
 - Fresh global genesis enables private data space registration with SNS
   ownership checks and limits of 64 total and eight per owner. Existing
   networks keep their committed admission policy.
@@ -1109,15 +1112,13 @@ The doctor also requires the exact two-field operator-signature `401` from
 topology and four-replica Inrou convergence belong to the signed Inrou canary,
 not the public route-posture probe.
 
-The Taira rollout asset is Digital Shekel `7ZepsJTHCVLKsrFFNZGSRGZgvBhv`
-(`ds#boi.is`, scale 2); XOR `6TEAJqbb8oEPmLncoNiMRbLEK6tw` (scale 9) remains
-the transaction-fee asset.
+Taira uses XOR `6TEAJqbb8oEPmLncoNiMRbLEK6tw` (scale 9) for transaction fees.
 
 KUSD `4wunkFvKZdcBcHKFCQ9QHfAMy3p4` (`kusd#universal`, scale 9) is a test asset
 native to Taira. Genesis defines it and mints its whole supply of 1 000 000 000.
 A generated deployment gives it to the account of `client.toml`, which also
 funds the faucet; the template gives it to the account that holds the genesis
-XOR and Digital Shekel. SCCP carries it to TON testnet on the `ton-testnet-kusd`
+XOR. SCCP carries it to TON testnet on the `ton-testnet-kusd`
 route (`specs/sccp.md` §2.3), whose Taira escrow accepts exactly this definition.
 
 The offline `taira inrou-stage` command assigns the canary an immutable

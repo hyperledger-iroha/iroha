@@ -1629,6 +1629,84 @@ const ROOTS: &[Root] = &[
         ],
     },
     Root {
+        id: "taira_multisig_reservation_inventory",
+        class: RootClass::LocalBindingDigest,
+        carrier: "local comparison with the independent replay constant INVENTORY",
+        keyed: false,
+        scope: "the 87 pairs of original and mapped occurrence reservations under multisig/reservation in world.smart_contract_state",
+        construction: "check both canonical rows of each pair for identical bytes and require 174 rows. SHA-256 covers the domain then each original, mapped and instruction hash triple once in original StatePath order",
+        witnesses: "none",
+        owner: "Taira multisig checkpoint and recovery",
+        disposition: "kept to reject drift in checkpoint candidates and restored reservation images. It checks only local artifacts, never State reads or transaction validity. The World commitment binds the installed rows and admission checks the reservation key directly",
+        defect: None,
+        domains: &[r"iroha:taira:multisig-reservations:v1\0"],
+        evidence: &[
+            (
+                "crates/iroha_core/src/smartcontracts/isi/multisig/reservations.rs",
+                "const PAIRS: usize = 87;",
+            ),
+            (
+                "crates/iroha_core/src/smartcontracts/isi/multisig/reservations.rs",
+                "digest.update(row.instructions.as_ref());",
+            ),
+            (
+                "crates/iroha_core/src/smartcontracts/isi/multisig/reservations.rs",
+                "if count != 2 * PAIRS || hex::encode(digest.finalize()) != INVENTORY {",
+            ),
+            (
+                "crates/iroha_core/src/smartcontracts/isi/multisig/reservations.rs",
+                "verify_inventory(rows, |k| current.get(k))?;",
+            ),
+            (
+                "crates/iroha_core/src/state/deserialize_world.rs",
+                "crate::smartcontracts::isi::multisig::validate_reservation_history(&mut world)",
+            ),
+            (
+                "crates/iroha_core/src/smartcontracts/isi/multisig/reservations.rs",
+                "if world.smart_contract_state().get(&key(id)).is_some() {",
+            ),
+        ],
+    },
+    Root {
+        id: "taira_outbound_owner_binding",
+        class: RootClass::LocalBindingDigest,
+        carrier: "local comparison with the archived outbound commitment OWNER",
+        keyed: false,
+        scope: "the immutable owner and transfer fields of the historical world.sccp_outbound_messages row selected by world.sccp_outbound_by_nonce for TON testnet revision 1 nonce 0",
+        construction: "SHA-256 over the domain, network, anchor, big-endian height and commitment index, message id, leaf, SHA-256 of the payload and SHA-256 of the sender id bytes",
+        witnesses: "none",
+        owner: "Taira SCCP snapshot recovery",
+        disposition: "kept to reject a substituted historical sender or transfer during snapshot recovery. It checks only the local recovery image, never State reads or transaction validity. The prefix and migration publications require independent authentication and status transitions remain checked separately",
+        defect: None,
+        domains: &[r"iroha:taira:outbound-owner:v1\0"],
+        evidence: &[
+            (
+                "crates/iroha_core/src/state/sccp_snapshot_state/transfers.rs",
+                "let outbound = world.sccp_outbound_messages.history();",
+            ),
+            (
+                "crates/iroha_core/src/state/sccp_snapshot_state/transfers.rs",
+                ".map(|anchor| taira::Owner::verify(network_id, anchor, &outbound, &nonces))",
+            ),
+            (
+                "crates/iroha_core/src/state/sccp_snapshot_state/transfers/taira.rs",
+                "let record = outbox.current().get(id).ok_or_else(mismatch)?;",
+            ),
+            (
+                "crates/iroha_core/src/state/sccp_snapshot_state/transfers/taira.rs",
+                ".chain_update(Sha256::digest(row.sender.id_bytes().as_ref()))",
+            ),
+            (
+                "crates/iroha_core/src/state/sccp_snapshot_state/transfers/taira.rs",
+                "|| commitment(network.as_bytes(), anchor, id, record) != OWNER",
+            ),
+            (
+                "crates/iroha_core/src/state/sccp_snapshot_state/transfers.rs",
+                "Some(owner) if record.height <= taira::ANCHOR => owner.matches(id),",
+            ),
+        ],
+    },
+    Root {
         id: "private_settlement_test_network_evidence",
         class: RootClass::LocalBindingDigest,
         carrier: "PrivateSettlementLedgerEvidenceV1.commitment and PrivateSettlementReplicatedStagedLockEvidenceV1.commitment, returned to a test-network observer",
@@ -10118,6 +10196,79 @@ fn state_inventory_native_abc_result_tag_is_a_schema_name() {
     assert!(!scan.unlisted_domains.contains(&format!("{tag} in {path}")));
 }
 
+/// Bind each migration use to its source and distinguish recovery digests from signing.
+#[test]
+fn taira_inventory_pins_recovery_bindings_and_catalog_domains() {
+    let owners = domain_owners();
+    for (literal, path, owner) in [
+        (
+            r"iroha.sccp.light_client.ton-testnet.v2",
+            "crates/iroha_core/src/runtime/catalog/global_foundation.rs",
+            DomainOwner::Other(Use::Name),
+        ),
+        (
+            r"iroha:taira:runtime-migration-authorization:v1\0",
+            "crates/iroha_core/src/runtime/taira_migration.rs",
+            DomainOwner::Other(Use::Record),
+        ),
+        (
+            r"iroha:taira:multisig-reservations:v1\0",
+            "crates/iroha_core/src/smartcontracts/isi/multisig/reservations.rs",
+            DomainOwner::Root("taira_multisig_reservation_inventory"),
+        ),
+        (
+            r"iroha:taira:outbound-owner:v1\0",
+            "crates/iroha_core/src/state/sccp_snapshot_state/transfers/taira.rs",
+            DomainOwner::Root("taira_outbound_owner_binding"),
+        ),
+    ] {
+        let text = source(path);
+        let scan = scan_sources([(path, text.as_str())]);
+        assert_eq!(owners.get(literal), Some(&owner), "{literal}");
+        assert_eq!(
+            scan.literal_uses.get(literal),
+            Some(&BTreeMap::from([(path.to_owned(), 1_usize)])),
+            "{literal}"
+        );
+        if let DomainOwner::Root(id) = owner {
+            let root = ROOTS
+                .iter()
+                .find(|root| root.id == id)
+                .expect("listed binding");
+            assert_eq!(root.class, RootClass::LocalBindingDigest);
+            assert_eq!(root.domains, &[literal]);
+            assert_eq!(root_anchors(root), ["domain_literal"]);
+        }
+    }
+}
+
+/// Each governed layout has a distinct wire name. The installed names keep their owners.
+#[test]
+fn governed_layout_successors_have_exact_instruction_name_owners() {
+    use iroha_data_model::isi::layout_successors::LAYOUTS;
+
+    let path = "crates/iroha_data_model/src/isi/layout_successors.rs";
+    let text = source(path);
+    let scan = scan_sources([(path, text.as_str())]);
+    let owners = domain_owners();
+    assert_eq!(LAYOUTS.len(), 19);
+    for pair in LAYOUTS {
+        assert_ne!(pair.installed, pair.successor);
+        assert_eq!(
+            owners.get(pair.successor),
+            Some(&DomainOwner::Other(Use::Name)),
+            "{}",
+            pair.successor
+        );
+        assert_eq!(
+            scan.literal_uses.get(pair.successor),
+            Some(&BTreeMap::from([(path.to_owned(), 1_usize)])),
+            "{}",
+            pair.successor
+        );
+    }
+}
+
 /// Privacy wire names and proof-free action input digests retain their distinct roles.
 #[test]
 fn privacy_request_inventory_pins_exact_domains_and_source_uses() {
@@ -11073,7 +11224,16 @@ fn runtime_checkpoint_and_retirement_domains_keep_exact_owners() {
                 r"iroha/game-reserved-transfer/v1",
                 r"iroha:runtime:native-game-capture:v1:source-intent-destination-reservation-export-import-ack-preexport-certified-cancel",
                 r"iroha:runtime:retirement:v1:published-history-code-needed-highwater-permanent-exclusion-effective-floor-empty-live-closure-retained-readers",
+                r"iroha:taira:runtime-migration-authorization:v1\0",
             ],
+        ),
+        (
+            DomainOwner::Root("taira_outbound_owner_binding"),
+            &[r"iroha:taira:outbound-owner:v1\0"],
+        ),
+        (
+            DomainOwner::Root("taira_multisig_reservation_inventory"),
+            &[r"iroha:taira:multisig-reservations:v1\0"],
         ),
         (
             DomainOwner::Root("runtime_checkpoint_transfer_inventory"),
@@ -11910,6 +12070,14 @@ fn every_listed_commitment_has_one_owner_and_disposition() {
     for (id, owner) in [
         ("tiered_backend_row_hashes", "Tiered State backend"),
         ("query_projection_payload_hash", "Query projection store"),
+        (
+            "taira_multisig_reservation_inventory",
+            "Taira multisig checkpoint and recovery",
+        ),
+        (
+            "taira_outbound_owner_binding",
+            "Taira SCCP snapshot recovery",
+        ),
         (
             "private_settlement_test_network_evidence",
             "private-settlement test-network evidence (non-shipping feature)",

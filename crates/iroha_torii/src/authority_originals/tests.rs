@@ -10,7 +10,7 @@ fn request(challenge: u8) -> NativeAuthorityOriginalsRequestV1 {
         ))),
         challenge: [challenge; 32],
         selector: NativeAuthorityOriginalsSelectorV1::AccountAlias(
-            "retail@leumi.is2".parse::<AccountAliasName>().unwrap(),
+            "retail@bankc.testnet".parse::<AccountAliasName>().unwrap(),
         ),
     }
 }
@@ -67,7 +67,7 @@ fn challenge_correlates_full_original_body_selector_network_and_singleton_header
     assert!(request_original(&changed, &original.network_id, &headers).is_err());
     let mut other = original.clone();
     other.selector =
-        NativeAuthorityOriginalsSelectorV1::AccountAlias("other@leumi.is2".parse().unwrap());
+        NativeAuthorityOriginalsSelectorV1::AccountAlias("other@bankc.testnet".parse().unwrap());
     assert!(
         request_original(
             &other.canonical_wire().unwrap(),

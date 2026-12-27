@@ -80,7 +80,7 @@ class IrohaPeerNfcCardEndpointV1Test {
             assertNull(IrohaPeerNfcInstructionV1.fromCode(instruction))
             val apdu = byteArrayOf(0x80.toByte(), instruction.toByte(), 0, 0, 0x38)
             val error = assertFailsWith<IrohaPeerNfcExceptionV1>("$instruction") {
-                IrohaPeerNfcAPDUCodecV1.decode(apdu, fixtures.BPNG_AID)
+                IrohaPeerNfcAPDUCodecV1.decode(apdu, fixtures.SAMPLE_AID)
             }
             assertEquals(IrohaPeerNfcErrorV1.UNSUPPORTED_INSTRUCTION, error.error)
             assertEquals(instruction, error.detail)
@@ -103,7 +103,7 @@ class IrohaPeerNfcCardEndpointV1Test {
         )
         // The open Request a receiver issues is hosted exactly as any Request carrier.
         val open = IrohaPeerNfcCardEndpointV1.direct(
-            fixtures.BPNG_AID,
+            fixtures.SAMPLE_AID,
             IrohaPeerNfcReceiverSessionV1(session, fixtures.openRequest.encode()),
         )
         assertContentEquals(fixtures.openRequest.canonicalHash, IrohaPeerNfcInfoV1.decode(open.send(IrohaPeerNfcCommandV1.GetInfo).data())

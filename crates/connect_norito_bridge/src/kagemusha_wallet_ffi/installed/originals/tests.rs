@@ -134,7 +134,7 @@ fn retired_project_transport_schema_is_rejected_even_with_exact_rows() {
     let raw = transport(rows());
     let old = std::str::from_utf8(&raw).unwrap().replace(
         "iroha.kagemusha.wallet-artifact-original-transport.v1",
-        "bpng.current-wallet-artifact-original-transport.v1",
+        "foreign.wallet-artifact-original-transport.v1",
     );
     assert!(require_transport(&fixture(), old.as_bytes()).is_err());
 }

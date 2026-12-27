@@ -495,6 +495,9 @@ class BeaconGateTests(unittest.TestCase):
                 gate.require_tests(listing, stages)
             gate.validate_selected_source_test_inventory(SCRIPT.resolve().parents[1], focused)
 
+    def test_current_amx_owner_requires_funded_native_leg_preserves_the_exact_assessment_in_the_effects_commitment(self):
+        self.assert_current_amx_owner_control_required('data-model', 'sumeragi_amx::native::leg_decode::tests::funded_native_leg_preserves_the_exact_assessment_in_the_effects_commitment')
+
     def test_current_amx_owner_requires_funded_native_leg_preserves_exact_original_capacity_release_generation_and_final_refund(self):
         self.assert_current_amx_owner_control_required('data-model', 'sumeragi_amx::native::leg_decode::tests::funded_native_leg_preserves_exact_original_capacity_release_generation_and_final_refund')
 
@@ -603,7 +606,7 @@ class BeaconGateTests(unittest.TestCase):
         self.assertRegex(mask(parent.read_text()), r'#\[cfg\(test\)\]\s+mod tests;')
         declared = re.findall(r'#\[test\]\s*fn\s+(\w+)\s*\(', mask(source.read_text()))
         prefix = 'sumeragi_amx::native::leg_decode::tests::'
-        self.assertEqual(len(declared), 10)
+        self.assertEqual(len(declared), 11)
         for scope in gate.QUALIFICATION_SCOPES:
             selected = [name for _, names in gate.qualification_stages(scope)['data-model']
                         for name in names if name.startswith(prefix)]
@@ -3292,7 +3295,7 @@ class BasicReleaseQualificationTests(unittest.TestCase):
 
 class MutableSourceObservationTests(unittest.TestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory(dir=SCRIPT.resolve().parents[1] / "target")
+        self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name).resolve()
         self.env = dict(os.environ)

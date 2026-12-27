@@ -68,16 +68,16 @@ mod tests {
             default_dataspace: DataSpaceId::UNIVERSAL,
             rules: vec![iroha_config::parameters::actual::LaneRoutingRule {
                 lane: LaneId::new(3),
-                dataspace: Some(DataSpaceId::new(6_647_857_470_246_403_404)),
+                dataspace: Some(DataSpaceId::new(4_611_686_018_427_387_905)),
                 matcher: iroha_config::parameters::actual::LaneRoutingMatcher {
                     account: None,
                     instruction: Some("smartcontract::deploy".into()),
-                    description: Some("Route contract deployments to private is".into()),
+                    description: Some("Route deployments to the example data space".into()),
                 },
             }],
         };
         let mut nexus = iroha_config::parameters::actual::Nexus::default();
-        let private_id = DataSpaceId::new(6_647_857_470_246_403_404);
+        let private_id = DataSpaceId::new(4_611_686_018_427_387_905);
         nexus.dataspace_catalog = iroha_data_model::nexus::DataSpaceCatalog::new(vec![
             iroha_data_model::nexus::DataSpaceMetadata::default(),
             iroha_data_model::nexus::DataSpaceMetadata {
@@ -148,7 +148,7 @@ mod tests {
             rules[0]
                 .get("dataspace_id")
                 .and_then(norito::json::Value::as_u64),
-            Some(6_647_857_470_246_403_404)
+            Some(4_611_686_018_427_387_905)
         );
         assert_eq!(
             rules[0]

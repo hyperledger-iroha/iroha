@@ -370,7 +370,7 @@ mod service_depth_tests {
     #[test]
     fn original_resource_key_sequence_keeps_actual_state_paths_and_refusal_depth() {
         let keys = [
-            "sns/records/4099/is2".parse::<StatePath>().unwrap(),
+            "sns/records/4099/testnet".parse::<StatePath>().unwrap(),
             "private/customer-name".parse().unwrap(),
         ];
         let refs = [&keys[0], &keys[1]];

@@ -12394,7 +12394,6 @@ function runtimeReleaseFixture(overrides = {}) {
     build: {
       version: "3.0.0",
       git_commit_sha: "0123456789abcdef0123456789abcdef01234567",
-      dpn_validator_release_commit: "unknown",
       cargo_features: "default",
       target_triple: "aarch64-apple-darwin",
       wire_schema_hash: "11".repeat(32),
@@ -12466,6 +12465,9 @@ test("getRuntimeRelease names each selection the release cannot execute", async 
     ["neither resolved nor explained", runtimeReleaseFixture({
       scheduled: [{ id_hex: "44".repeat(32), effective_height: 150, successor: null, unresolved: null }],
     }), /must name either a resolved successor or why it is unresolved/u],
+    ["deployment-specific build field", runtimeReleaseFixture({
+      build: { ...runtimeReleaseFixture().build, deployment_commit: "77".repeat(20) },
+    }), /build contains unsupported fields: deployment_commit/u],
     ["unknown field", { ...runtimeReleaseFixture(), extra: 1 }, /contains unsupported fields: extra/u],
   ]) {
     const rejecting = new ToriiClient(BASE_URL, {
@@ -18608,13 +18610,13 @@ test("contract-call propose client rejects an unapprovable target", async () => 
 test("multisig contract call request builders reject retired sponsor aliases", () => {
   assert.throws(
     () => buildMultisigContractCallProposeRequest({
-      multisigAccountAlias: "cbdc@hbl.sbp",
+      multisigAccountAlias: "cbdc@banka.retailnet",
       signerAccountId: FIXTURE_ALICE_ID,
       contractAddress: "irohac1qyqqqqqqqqqqqq95fes93ygegsv5enq9mqsz6x4lv4vp9gg4yxgjw",
       entrypoint: "execute",
       trigger: "probe",
       payload: { amount: "10" },
-      feeSponsor: "sponsor@sbp",
+      feeSponsor: "sponsor@retailnet",
       feePayment: authorityFeePayment(5),
     }),
     /feeSponsor is retired/,
@@ -18648,7 +18650,7 @@ test("approveMultisigContractCall posts concrete selector and normalizes respons
     proposalId: "b".repeat(64),
     instructionsHash: "d".repeat(64),
     signatureB64: "AQ==",
-    contract_alias: "apps_mint_request::sbp",
+    contract_alias: "apps_mint_request::retailnet",
     entrypoint: "create_mint_request",
     payload: { amount: 111 },
     feePayment: authorityFeePayment(),
@@ -18661,7 +18663,7 @@ test("approveMultisigContractCall posts concrete selector and normalizes respons
     proposal_id: "b".repeat(64),
     instructions_hash: "d".repeat(64),
     signature_b64: "AQ==",
-    contract_alias: "apps_mint_request::sbp",
+    contract_alias: "apps_mint_request::retailnet",
     entrypoint: "create_mint_request",
     payload: { amount: 111 },
     fee_payment: authorityFeePayment(),
@@ -18701,7 +18703,7 @@ test("approveMultisigContractCall rejects unmarked transaction hashes", async ()
         proposalId: "b".repeat(64),
     instructionsHash: "d".repeat(64),
         signatureB64: "AQ==",
-        contract_alias: "apps_mint_request::sbp",
+        contract_alias: "apps_mint_request::retailnet",
         entrypoint: "create_mint_request",
         payload: { amount: 111 },
         feePayment: authorityFeePayment(),

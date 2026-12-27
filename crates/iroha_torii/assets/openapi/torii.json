@@ -6582,9 +6582,6 @@
           "cargo_features": {
             "type": "string"
           },
-          "dpn_validator_release_commit": {
-            "type": "string"
-          },
           "git_commit_sha": {
             "type": "string"
           },
@@ -6601,7 +6598,6 @@
         "required": [
           "version",
           "git_commit_sha",
-          "dpn_validator_release_commit",
           "cargo_features",
           "target_triple",
           "wire_schema_hash"
@@ -16755,8 +16751,8 @@
             "$ref": "#/components/schemas/Quantity"
           },
           "minimum_duration_blocks": {
-            "description": "Shortest lock that the next block accepts. It can fall from block to block, and nothing is accepted before the opening. In a CITIZEN referendum the longest lock is the largest of conviction_step_blocks, (max_conviction - 1) * conviction_step_blocks, end_height - start_height and, for an update, the duration of the replaced ballot. It is the same in every block.",
-            "$ref": "#/components/schemas/ValidationFeeDecimalU64StringV1"
+            "$ref": "#/components/schemas/ValidationFeeDecimalU64StringV1",
+            "description": "Shortest lock that the next block accepts. It can fall from block to block, and nothing is accepted before the opening. In a CITIZEN referendum the longest lock is the largest of conviction_step_blocks, (max_conviction - 1) * conviction_step_blocks, end_height - start_height and, for an update, the duration of the replaced ballot. It is the same in every block."
           },
           "refusal": {
             "anyOf": [
@@ -43137,7 +43133,7 @@
             "type": "string"
           },
           "alias_fqn": {
-            "description": "Canonical bank alias FQN, for example `payee@hbl.sbp`.",
+            "description": "Canonical bank alias FQN, for example `payee@banka.retailnet`.",
             "type": "string"
           }
         },
@@ -43159,11 +43155,7 @@
             "type": "string"
           },
           "fi_id": {
-            "description": "Canonical FI identifier.",
-            "enum": [
-              "hbl.sbp",
-              "ubl.sbp"
-            ],
+            "description": "Canonical `domain.dataspace` scope of the alias authorized by the configured FX policy.",
             "type": "string"
           },
           "full_name": {
@@ -43208,10 +43200,7 @@
             "type": "string"
           },
           "fi_id": {
-            "enum": [
-              "hbl.sbp",
-              "ubl.sbp"
-            ],
+            "description": "Canonical `domain.dataspace` scope of the alias authorized by the configured FX policy.",
             "type": "string"
           }
         },
@@ -110808,7 +110797,7 @@
     },
     "/v1/retail/recipients/lookup": {
       "post": {
-        "description": "Requires canonical request signing, an existing signer, an enabled configured transaction-authority FX policy, and a positive signer source-currency balance. Verifies the supplied alias against that policy before calling the configured bank Core API route for HBL or UBL.",
+        "description": "Requires canonical request signing, an existing signer, an enabled configured transaction-authority FX policy, and a positive signer source-currency balance. Verifies the exact active account and alias binding in an allowed destination domain before calling the bank Core API route configured for that domain.",
         "operationId": "retailRecipientLookup",
         "parameters": [
           {

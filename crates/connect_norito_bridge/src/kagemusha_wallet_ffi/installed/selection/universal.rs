@@ -4,6 +4,7 @@ use super::*;
 use iroha_core_zk::kagemusha_wallet_registration_v1::{
     RegistrationErrorV1, RegistrationSourceV1, verify_registration_source_v1,
 };
+use std::str::FromStr as _;
 
 pub(super) fn application(document: &Value) -> Result<&Map> {
     let app = exact(
@@ -88,13 +89,6 @@ pub(super) fn finality(
         .collect();
     SumeragiFinalityVerifier::new(&genesis, text(app, "chainId")?, roster).map_err(|_| invalid())
 }
-pub(super) fn load(document: &Value, input: &RuntimeOriginals<'_>) -> Result<Selection> {
-    load_with_registration(document, input, |base, original| {
-        let source = RegistrationSourceV1::decode_canonical(original).map_err(|_| invalid())?;
-        verify_registration_source_v1(&source, &base.genesis, &base.scheme, || false)
-            .map_err(registration_error)
-    })
-}
 fn registration_error(error: RegistrationErrorV1) -> Failure {
     Failure::code(match error {
         RegistrationErrorV1::Absent | RegistrationErrorV1::Unavailable(_) => ARTIFACTS_UNAVAILABLE,
@@ -103,18 +97,7 @@ fn registration_error(error: RegistrationErrorV1) -> Failure {
         _ => INVALID,
     })
 }
-// The authenticator is private trusted native code, never caller DATA or a public trait.
-// Shared source qualification can consume base before asset-dependent templates are derived.
-fn load_with_registration(
-    document: &Value,
-    input: &RuntimeOriginals<'_>,
-    authenticate: impl FnOnce(
-        &Arc<AuthenticatedBase>,
-        &[u8],
-    ) -> Result<
-        iroha_core_zk::kagemusha_wallet_registration_v1::FinalizedKagemushaWalletRegistrationV1,
-    >,
-) -> Result<Selection> {
+pub(super) fn load(document: &Value, input: &RuntimeOriginals<'_>) -> Result<Selection> {
     let app = application(document)?;
     if BlobV1::of(input.wallet_runtime).sha256 != sha(text(app, "runtimeSha256")?)? {
         return Err(invalid());
@@ -218,7 +201,11 @@ fn load_with_registration(
         },
         genesis: Arc::new(genesis),
     });
-    let registration = authenticate(&base, input.registration_source)?;
+    let source =
+        RegistrationSourceV1::decode_canonical(input.registration_source).map_err(|_| invalid())?;
+    let registration =
+        verify_registration_source_v1(&source, &base.genesis, &base.scheme, || false)
+            .map_err(registration_error)?;
     let asset = registration.asset().clone();
     let asset_original = registration.asset_original().to_vec();
     let platform = |name| -> Result<(
@@ -272,10 +259,8 @@ fn load_with_registration(
         base,
         // The generic application release names no Spartan profile.
         spartan: None,
-        application: ApplicationBinding::ApplicationReleaseV1 {
-            _registration: Box::new(registration),
-            _source: input.registration_source.into(),
-        },
+        _registration: Box::new(registration),
+        _source: input.registration_source.into(),
         enrollment_certificate,
         asset,
         asset_original,
@@ -284,6 +269,5 @@ fn load_with_registration(
         android_enrollment: android,
         apple_enrollment: apple,
         fi_sessions: sessions,
-        boi_sessions: Vec::new(),
     })
 }

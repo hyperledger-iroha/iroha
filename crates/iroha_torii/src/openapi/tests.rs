@@ -27,7 +27,6 @@ fn runtime_release_schema_matches_native_build_selection_and_scheduled_support()
         build: iroha_torii_shared::status::BuildStatus {
             version: "3.0.0".into(),
             git_commit_sha: "a".repeat(40),
-            dpn_validator_release_commit: "b".repeat(40),
             cargo_features: "daemon,default".into(),
             target_triple: "x86_64-unknown-linux-gnu".into(),
             wire_schema_hash: "c".repeat(64),

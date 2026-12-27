@@ -1025,7 +1025,7 @@ fn deployment_route_override_is_only_admitted_for_read_only_status() {
             "iroha",
             "dataspace",
             action,
-            "dpn.toml",
+            "definition.toml",
             "--trust",
             "trust.json",
         ];

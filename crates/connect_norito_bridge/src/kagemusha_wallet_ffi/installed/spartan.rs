@@ -1,6 +1,7 @@
 //! Signed five-entry Spartan carrier intake for the existing move-only runtime owner.
 //!
-//! The signed application release names this profile explicitly and pins the four carrier
+//! The generic application release selects no Spartan profile. A separate authenticated
+//! selection must explicitly name this profile and pin the four carrier
 //! metadata identities, the registered asset and the manifest. The scheme root that certified
 //! the manifest's Artifact signer and this build's own compiled program digests are
 //! independent of that release and of the carrier. Programs are read only from the installed
@@ -123,8 +124,8 @@ impl Installation {
         opening: &mut OpeningMetricsV1,
     ) -> Result<Self> {
         let profile = selected.spartan.ok_or(Failure::code(INVALID))?;
-        // One signed release names exactly one financial profile.
-        if selected.financial.is_some() {
+        // Any selected carrier must bind the registered asset and exclude a second profile.
+        if selected.financial.is_some() || profile.asset != selected.asset.asset_digest() {
             return Err(Failure::code(INVALID));
         }
         require_offer(input, &profile.release)?;

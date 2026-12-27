@@ -215,14 +215,14 @@ fn committed_dataspace_examples_parse() {
 }
 
 #[test]
-fn committed_dpn_definition_contains_only_dataspace_decisions() {
-    let file = repo_root().join("dataspaces/dpn.toml");
+fn network_committee_example_contains_only_dataspace_decisions() {
+    let file = repo_root().join("dataspaces/acme-on-taira.toml");
     let text = std::fs::read_to_string(&file).unwrap();
     let table: toml::Table = toml::from_str(&text).unwrap();
     assert_eq!(
         table.len(),
         1,
-        "DPN must not contain node or network settings"
+        "the example must contain only data space settings"
     );
     let section = table["dataspace"].as_table().unwrap();
     let mut keys: Vec<_> = section.keys().map(String::as_str).collect();
@@ -233,7 +233,7 @@ fn committed_dpn_definition_contains_only_dataspace_decisions() {
     );
 
     let definition = DataspaceDefinition::load(&file).unwrap();
-    assert_eq!(definition.dataspace.name.as_str(), "dpn");
+    assert_eq!(definition.dataspace.name.as_str(), "acme");
     assert_eq!(definition.dataspace.visibility, Visibility::Restricted);
     assert_eq!(definition.committee.source, CommitteeSource::Network);
     assert!(definition.committee.nodes.is_empty());
