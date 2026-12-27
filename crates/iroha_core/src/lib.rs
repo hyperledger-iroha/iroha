@@ -837,7 +837,7 @@ mod tests {
     use iroha_model_base::peer::PeerId;
     use iroha_model_base::{topology::DataSpaceId, topology::LaneId};
     use iroha_p2p::{
-        ClassifyTopic,
+        ClassifyAdmission, ClassifyTopic,
         network::message::{SubscriberRoute, Topic as NetworkTopic},
     };
     use iroha_test_samples::gen_account_in;

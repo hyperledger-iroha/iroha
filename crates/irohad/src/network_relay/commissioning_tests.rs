@@ -12,7 +12,7 @@ use iroha_p2p::{
     TransportAdmissionClass,
     network::{
         SubscriberFilter,
-        message::{ClassifyTopic, SubscriberRoute, Topic},
+        message::{ClassifyAdmission, ClassifyTopic, SubscriberRoute, Topic},
     },
 };
 use iroha_torii_shared::connect::{ConnectP2pMessageV1, ConnectSessionTerminatedV1};

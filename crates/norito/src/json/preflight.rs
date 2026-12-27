@@ -438,11 +438,45 @@ pub(super) fn skip_json_whitespace(bytes: &[u8], mut offset: usize) -> usize {
     offset
 }
 
-/// Count the initial bytes that JSON string decoding copies verbatim.
+/// Count bytes copied verbatim when reading or writing a JSON string.
 pub(super) fn plain_string_prefix(bytes: &[u8]) -> usize {
+    // Skip only complete, plain blocks. Find the first special byte and
+    // handle short tails with the same portable scan on every platform.
+    let mut rest = bytes;
+    #[cfg(all(
+        feature = "simd-accel",
+        target_arch = "aarch64",
+        target_feature = "neon"
+    ))]
+    {
+        use core::arch::aarch64::*;
+        while let Some((block, tail)) = rest.split_first_chunk::<16>() {
+            // SAFETY: NEON is enabled and the load stays within the 16-byte block.
+            let special = unsafe {
+                let word = vld1q_u8(block.as_ptr());
+                let folded = veorq_u8(word, vdupq_n_u8(2));
+                vmaxvq_u8(vorrq_u8(
+                    vcleq_u8(folded, vdupq_n_u8(32)),
+                    vceqq_u8(word, vdupq_n_u8(b'\\')),
+                ))
+            };
+            if special != 0 {
+                break;
+            }
+            rest = tail;
+        }
+    }
+    #[cfg(all(
+        target_arch = "x86_64",
+        any(feature = "simd-accel", target_feature = "avx2")
+    ))]
+    if rest.len() >= 32 && std::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 was detected or enabled at compile time.
+        rest = unsafe { skip_plain_avx2(rest) };
+    }
+
     const ONES: u64 = u64::from_le_bytes([1; 8]);
     const HIGH_BITS: u64 = u64::from_le_bytes([0x80; 8]);
-    let mut rest = bytes;
     while let Some((chunk, tail)) = rest.split_first_chunk::<8>() {
         let word = u64::from_le_bytes(*chunk);
         // XOR with 2 permutes the controls within 0..32 and maps a quote to
@@ -463,6 +497,28 @@ pub(super) fn plain_string_prefix(bytes: &[u8]) -> usize {
             .iter()
             .position(|&byte| matches!(byte, b'"' | b'\\' | 0..=0x1f))
             .unwrap_or(rest.len())
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    any(feature = "simd-accel", target_feature = "avx2")
+))]
+#[target_feature(enable = "avx2")]
+unsafe fn skip_plain_avx2(mut rest: &[u8]) -> &[u8] {
+    use core::arch::x86_64::*;
+    let threshold = _mm256_set1_epi8(32);
+    while let Some((block, tail)) = rest.split_first_chunk::<32>() {
+        // SAFETY: the unaligned load stays within the 32-byte block.
+        let word = unsafe { _mm256_loadu_si256(block.as_ptr().cast()) };
+        let folded = _mm256_xor_si256(word, _mm256_set1_epi8(2));
+        let low = _mm256_cmpeq_epi8(_mm256_max_epu8(folded, threshold), threshold);
+        let slash = _mm256_cmpeq_epi8(word, _mm256_set1_epi8(b'\\' as i8));
+        if _mm256_movemask_epi8(_mm256_or_si256(low, slash)) != 0 {
+            break;
+        }
+        rest = tail;
+    }
+    rest
 }
 
 struct Scanner<'a> {
@@ -1001,6 +1057,38 @@ mod tests {
                     .position(|&byte| matches!(byte, 0..=31 | b'"' | b'\\'));
                 assert_eq!(plain_string_prefix(&word), expected.unwrap_or(word.len()));
             }
+        }
+    }
+    #[test]
+    fn string_offsets_at_block_boundaries() {
+        for padding in [15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129] {
+            let plain = "x".repeat(padding);
+            let mut limits = generous();
+            limits.max_decoded_string_bytes = padding;
+            let quoted = format!(r#""{plain}""#);
+            let profile = preflight_slice(quoted.as_bytes(), limits).unwrap();
+            assert_eq!(profile.decoded_string_bytes(), padding);
+
+            // The backslash begins exactly where the closing quote was.
+            // Consume the full escape before charging its decoded byte.
+            let escaped = format!(r#""{plain}\n""#);
+            assert_eq!(
+                preflight_slice(escaped.as_bytes(), limits),
+                Err(JsonPreflightError::resource(
+                    JsonPreflightResource::DecodedStringBytes,
+                    padding + 1,
+                    padding,
+                    padding + 3,
+                ))
+            );
+            let control = format!("\"{plain}\n\"");
+            assert_eq!(
+                preflight_slice(control.as_bytes(), limits),
+                Err(JsonPreflightError::syntax(
+                    padding + 2,
+                    JsonPreflightSyntax::InvalidString,
+                ))
+            );
         }
     }
     #[test]

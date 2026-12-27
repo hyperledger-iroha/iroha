@@ -335,11 +335,62 @@ fn payload_stream_reads_zstd_payload() {
     let compressed = zstd::encode_all(Cursor::new(payload.clone()), 0).expect("compress payload");
     let cursor = Cursor::new(compressed);
     let mut stream =
-        stream::PayloadStream::new(cursor, Compression::Zstd, 0, None).expect("create zstd stream");
+        stream::PayloadStream::new(cursor, Compression::Zstd, 0).expect("create zstd stream");
     let mut decoded = Vec::new();
     Read::read_to_end(&mut stream, &mut decoded).expect("read zstd payload");
     assert_eq!(decoded, payload);
 }
+
+#[test]
+fn complete_payload_handles_short_reads_across_chunk_boundaries() {
+    struct Fragmented<'a>(&'a [u8]);
+    impl std::io::Read for Fragmented<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let count = buf.len().min(97);
+            self.0.read(&mut buf[..count])
+        }
+    }
+
+    let data: Vec<_> = (0_u32..32769).flat_map(u32::to_le_bytes).collect();
+    let header = Header::new([0; 16], data.len() as u64, crc64(&data));
+    assert_eq!(
+        stream::read_payload(Fragmented(&data), &header, 0).unwrap(),
+        data
+    );
+    assert!(matches!(
+        stream::read_payload(Fragmented(&data[..data.len() - 1]), &header, 0),
+        Err(Error::LengthMismatch)
+    ));
+}
+
+#[cfg(feature = "compression")]
+#[test]
+fn compressed_slice_checks_multiple_chunks_before_refusing_the_archive_limit() {
+    let data: Vec<_> = (0_u32..32769).flat_map(u32::to_le_bytes).collect();
+    let len = data.len() as u64;
+    let mut header = Header::new([0; 16], len, crc64(&data));
+    header.compression = Compression::Zstd;
+    for body in [
+        zstd::bulk::compress(&data, 1).unwrap(),
+        zstd::encode_all(&data[..], 1).unwrap(),
+    ] {
+        assert_eq!(
+            stream::expand_slice(&body, &header, None, len).unwrap(),
+            data
+        );
+        assert!(matches!(
+            stream::expand_slice(&body, &header, None, len - 1),
+            Err(Error::ConfiguredArchiveLimit(_))
+        ));
+        let mut corrupt = header;
+        corrupt.checksum ^= 1;
+        assert!(matches!(
+            stream::expand_slice(&body, &corrupt, None, len - 1),
+            Err(Error::ChecksumMismatch)
+        ));
+    }
+}
+
 #[test]
 fn stream_scratch_initializes_new_storage_and_charges_only_replacements() {
     struct InspectReader;

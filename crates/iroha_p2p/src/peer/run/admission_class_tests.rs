@@ -3,7 +3,7 @@
 use super::Message;
 use crate::network::{
     admission_class_tests::AdmissionFixture,
-    message::{ClassifyTopic, TransportAdmissionClass as A},
+    message::{ClassifyAdmission, ClassifyTopic, TransportAdmissionClass as A},
 };
 use norito::core as ncore;
 

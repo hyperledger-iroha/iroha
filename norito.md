@@ -668,11 +668,15 @@ Slice decoders validate the envelope before refusing the configured ceiling.
 They check the schema and layout available to the reader, the payload's exact
 extent, allowed alignment padding and checksum. Compressed slices charge their
 expansion against the frame-derived allowance or the caller's explicit decode
-budget first. A zstd frame must expand to exactly the declared size, consume
-the entire compressed body and match the checksum. Above the configured
-ceiling the decoder hashes chunks in a fixed buffer without retaining the
-expanded payload. A missing payload, damaged frame or excessive expansion
-therefore has the same error at different configured ceilings.
+budget first. Before allocating the output, the slice decoder checks that a
+single zstd frame spans the body and that any embedded content size agrees
+with the Norito header. A failed extent or size check returns `LengthMismatch`.
+The decoder borrows the compressed input and reads directly into the output
+in chunks of up to 64 KiB. Above the configured ceiling it hashes chunks in
+a fixed buffer without retaining the expanded payload. Both paths require
+the exact declared expansion, complete input consumption and a matching
+checksum. A missing payload, damaged frame or excessive expansion therefore
+has the same error at different configured ceilings.
 
 `core::from_bytes` borrows the validated payload without an allocation charge.
 For uncompressed input, `core::from_compressed_bytes` charges the payload length
@@ -2276,15 +2280,16 @@ exceeding 65,535 fields or total name bytes use direct string comparisons.
 Indexed records use one bit per distinct wire name to reject a second
 occurrence before reading its value.
 
-Lexical preflight and unescaped key reads scan ordinary string content eight
-bytes at a time. Preflight limits each scan to the first byte that could exceed
-the decoded string budget, preserving the exact refusal offset and byte count.
+Lexical preflight, string readers and writers share a scan for quotes,
+backslashes and ASCII control bytes. The portable scan checks eight bytes
+at a time. NEON and AVX2 can skip plain blocks of 16 and 32 bytes respectively.
+Preflight limits each scan to the first byte that could exceed the decoded
+string budget, preserving the exact refusal offset and byte count.
 The parser measures a quoted string once before choosing its destination.
 Plain keys borrow the original UTF-8. Escaped keys and owned values use
 the measured decoded length to reserve their destination before writing.
 The ordinary string writer and both passes of the bounded writer process UTF-8
-runs up to the next ASCII escape, including in object keys. The portable scanner
-checks eight bytes at a time. NEON and AVX2 builds can skip larger blocks.
+runs up to the next ASCII escape, including in object keys.
 Controls without a short escape use a fixed six-byte lowercase Unicode escape.
 On a byte-limit refusal, the bounded writer preserves the same partial escape
 or UTF-8 prefix as scalar writes. `bounded_json_value_len_at_depth` uses this
