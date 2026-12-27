@@ -415,15 +415,19 @@ async fn hosted_preflights_and_trailing_slashes_belong_to_the_application() {
         config.torii.cors.allowed_origins = vec!["https://operator.example".to_owned()];
         config.torii.cors.allowed_methods = vec!["GET".to_owned()];
     });
-    let preflight = |uri: &str, origin: &str| {
+    let preflight = |uri: &str, origin: &str, method: &str| {
         hosted_client_request("OPTIONS", uri)
             .header("origin", origin)
-            .header("access-control-request-method", "PATCH")
+            .header("access-control-request-method", method)
             .body(Body::empty())
             .expect("preflight")
     };
     let response = gateway
-        .send(preflight("/api/v1/items/", "https://guest.example"))
+        .send(preflight(
+            "/api/v1/items/",
+            "https://guest.example",
+            "PATCH",
+        ))
         .await;
     assert_served_by_slot(&response, "1");
     assert_eq!(response.status(), StatusCode::NO_CONTENT);
@@ -444,10 +448,27 @@ async fn hosted_preflights_and_trailing_slashes_belong_to_the_application() {
         "{}",
         requests[0]
     );
-    // The operator's policy still answers for Torii's own routes.
+    // The operator's policy answers only for routes that opt into preflight.
     let response = gateway
-        .send(preflight("/health", "https://operator.example"))
+        .send(preflight("/health", "https://operator.example", "GET"))
         .await;
+    assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(
+        torii_response_header(&response, "access-control-allow-origin"),
+        None
+    );
+    let response = gateway
+        .send(preflight(
+            route_catalog::core::API_VERSION.path(),
+            "https://operator.example",
+            "GET",
+        ))
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        torii_response_header(&response, "access-control-allow-methods"),
+        Some("GET")
+    );
     assert_eq!(
         torii_response_header(&response, "access-control-allow-origin"),
         Some("https://operator.example")
@@ -565,7 +586,12 @@ async fn an_inactive_service_keeps_its_route_and_answers_503() {
         deployment.service_lease.as_mut().expect("lease").status =
             iroha_data_model::soracloud::SoraServiceLeaseStatusV1::Exhausted;
     });
-    let gateway = hosted.router();
+    // One gateway owns the sidecar store for this Kura directory.
+    let gateway = hosted.router_with(|config| {
+        config.torii.cors.enabled = true;
+        config.torii.cors.allowed_origins = vec!["https://operator.example".to_owned()];
+        config.torii.cors.allowed_methods = vec!["GET".to_owned()];
+    });
     let send = async |host: &'static str| {
         let mut request = hosted_client_request("GET", "/api/v1/health")
             .body(Body::empty())
@@ -584,11 +610,6 @@ async fn an_inactive_service_keeps_its_route_and_answers_503() {
     assert_eq!(send("other.sora").await.status(), StatusCode::NOT_FOUND);
     // Torii approves no preflight for it. The browser would keep the approval after an upgrade
     // has restored the application, which may refuse what Torii allowed.
-    let gateway = hosted.router_with(|config| {
-        config.torii.cors.enabled = true;
-        config.torii.cors.allowed_origins = vec!["https://operator.example".to_owned()];
-        config.torii.cors.allowed_methods = vec!["GET".to_owned()];
-    });
     let preflight = gateway
         .send(
             hosted_client_request("OPTIONS", "/api/v1/health")
@@ -1160,8 +1181,10 @@ async fn a_client_that_leaves_keeps_its_place_at_the_hosting_node() {
     assert!(client.await.expect_err("the client left").is_cancelled());
     // The application still runs the first write, so the same client cannot start another.
     assert_eq!(app.soracloud_forward_lane.available_permits(), 1);
+    let response = write_to_remote_replica(&app).await.expect("second write");
+    let response = hosted_http_public_refusal(response).await;
     assert_hosted_http_failure(
-        &write_to_remote_replica(&app).await.expect("second write"),
+        &response,
         StatusCode::SERVICE_UNAVAILABLE,
         "hosted_http_not_dispatched",
     );
@@ -1246,8 +1269,10 @@ async fn a_node_that_the_ledger_does_not_list_uses_only_its_own_replica() {
     };
     assert_eq!(target(&HttpMethod::GET).replica_slot, 1);
     assert_eq!(target(&HttpMethod::POST).assigned_peer_id, remote);
+    let response = write_to_remote_replica(&app).await.expect("client task");
+    let response = hosted_http_public_refusal(response).await;
     assert_hosted_http_failure(
-        &write_to_remote_replica(&app).await.expect("client task"),
+        &response,
         StatusCode::SERVICE_UNAVAILABLE,
         "hosted_http_not_dispatched",
     );
