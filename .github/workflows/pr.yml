@@ -106,7 +106,7 @@ jobs:
           ./gradlew :core:test --tests org.hyperledger.iroha.android.tx.TransactionFixtureManifestTests
 
   clippy:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     env: &hosted_build
       CARGO_BUILD_JOBS: "2"
       CARGO_INCREMENTAL: "0"
@@ -115,12 +115,16 @@ jobs:
     steps:
       - *rust_checkout
       - *bindings_jdk
-      - &linux_audio
-        name: Install ALSA headers for the IVM audio feature
+      - &linux_build_deps
+        name: Install ALSA headers and the CUDA host compiler
         run: |
           sudo apt-get update -qq
-          sudo apt-get install --no-install-recommends -y libasound2-dev pkg-config
+          sudo apt-get install --no-install-recommends -y libasound2-dev pkg-config g++-13
           pkg-config --exists alsa
+          # CUDA 12.6 supports GCC through 13. CXX prevents the IVM build
+          # script from auto-selecting a second host compiler for nvcc.
+          echo "CXX=/usr/bin/g++-13" >> "$GITHUB_ENV"
+          echo "IVM_CUDA_NVCC_EXTRA=-ccbin=/usr/bin/g++-13" >> "$GITHUB_ENV"
       - &cuda_compiler
         name: Install the CUDA compiler for IVM kernels
         run: bash ci/install_cuda_compiler.sh
@@ -140,12 +144,12 @@ jobs:
           path: clippy.json
 
   doc:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     env: *hosted_build
     steps:
       - *rust_checkout
       - *bindings_jdk
-      - *linux_audio
+      - *linux_build_deps
       - *cuda_compiler
       - uses: Swatinem/rust-cache@v2
         with:

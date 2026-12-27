@@ -34,3 +34,34 @@ def test_corrupt_cuda_download_stops_before_extraction_or_export(tmp_path):
     assert "FAILED" in result.stdout
     for name in ("env", "path", "extracted"):
         assert not (tmp_path / name).exists()
+
+
+def test_all_feature_jobs_use_supported_cuda_host_compiler(tmp_path):
+    """Both CUDA jobs must use a supported host even when a newer GCC is installed."""
+    from textwrap import dedent
+
+    workflow = (ROOT / ".github/workflows/pr.yml").read_text()
+    clippy = workflow.split("\n  clippy:\n", 1)[1].split("\n  doc:\n", 1)[0]
+    doc = workflow.split("\n  doc:\n", 1)[1].split("\n  test:\n", 1)[0]
+    for job in (clippy, doc):
+        assert "runs-on: ubuntu-24.04" in job
+        assert job.index("linux_build_deps") < job.index("cuda_compiler")
+        assert "allow-unsupported-compiler" not in job
+
+    setup = clippy.split("- &linux_build_deps", 1)[1].split("- &cuda_compiler", 1)[0]
+    commands = dedent(setup.split("run: |\n", 1)[1]).strip()
+    env_file = tmp_path / "env"
+    result = subprocess.run(
+        ["bash", "-eu", "-c", 'sudo() { echo "$@"; }\npkg-config() { echo "$@"; }\n' + commands],
+        env={**os.environ, "GITHUB_ENV": str(env_file)},
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    install = next(line for line in result.stdout.splitlines() if "apt-get install" in line)
+    assert {"g++-13", "libasound2-dev", "pkg-config"} <= set(install.split())
+    assert "--exists alsa" in result.stdout
+    assert env_file.read_text().splitlines() == [
+        "CXX=/usr/bin/g++-13",
+        "IVM_CUDA_NVCC_EXTRA=-ccbin=/usr/bin/g++-13",
+    ]
