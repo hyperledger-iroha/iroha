@@ -15680,7 +15680,12 @@
     {"path": "crates/iroha_core/src/smartcontracts/isi/mod.rs", "patterns": ["fhe", "ram_lfe"]},
     {"path": "crates/iroha_core/src/smartcontracts/isi/ram_lfe.rs", "patterns": ["bfv", "hkdf", "hkdf_ram_lfe", "ram_lfe"]},
     {"path": "crates/iroha_core/src/smartcontracts/isi/ram_lfe/preflight.rs", "patterns": ["ram_lfe"]},
-    {"path": "crates/iroha_core/src/smartcontracts/isi/ram_lfe/preflight/tests.rs", "patterns": ["bgv", "fhe", "ram_lfe"], "cfg": ["test"], "test_only": true},
+    {
+     "path": "crates/iroha_core/src/smartcontracts/isi/ram_lfe/preflight/tests.rs",
+     "patterns": ["bgv", "fhe", "ram_lfe"],
+     "cfg": ["test"],
+     "test_only": true
+    },
     {"path": "crates/iroha_core/src/state.rs", "patterns": ["ram_lfe"]},
     {"path": "crates/iroha_core/src/state/authority_registry/complete/table_capture.rs", "patterns": ["ram_lfe"]},
     {"path": "crates/iroha_core/src/state/authority_registry/complete/table_capture/native_world.rs", "patterns": ["fhe"]},
@@ -16291,10 +16296,7 @@
     {"path": "specs/state_table_inventory.json", "patterns": ["bfv", "fhe", "hkdf", "hkdf_ram_lfe", "ram_lfe", "rns"]},
     {"path": "specs/zk_economic_invariants.json", "patterns": ["fhe", "ram_lfe"]},
     {"path": "specs/zk_operation_inventory.json", "patterns": ["bfv", "bgv", "fhe", "hkdf", "hkdf_ram_lfe", "mkhe", "ram_lfe", "rns"]},
-    {
-     "path": "specs/zk_primitive_workloads.json",
-     "patterns": ["bfv", "bgv", "fhe", "hkdf", "hkdf_ram_lfe", "mkhe", "ram_lfe", "rns"]
-    },
+    {"path": "specs/zk_primitive_workloads.json", "patterns": ["bfv", "bgv", "fhe", "hkdf", "hkdf_ram_lfe", "mkhe", "ram_lfe", "rns"]},
     {"path": "specs/zk_resource_contract.json", "patterns": ["bfv", "bgv", "fhe", "hkdf", "ram_lfe", "rns"]},
     {"path": "specs/zk_runtime_validity_census.json", "patterns": ["bfv", "bgv", "fhe", "mkhe", "ntt", "ram_lfe", "rns"]}
    ]

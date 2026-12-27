@@ -15,7 +15,7 @@ import {
   UTF8_ENCODING,
 } from "./commonLiterals.js";
 import { blake3 } from "@noble/hashes/blake3.js";
-import { AccountAddress } from "./address.js";
+import { AccountIdBytes } from "./accountIdCommitment.js";
 import { requireToriiNativeIdentity } from "./nativeAccountInspection.js";
 import {
   AccountIdLayoutError,
@@ -556,17 +556,22 @@ function accountInfo(value, context, expectedDiscriminant, inspection) {
   }
   let parsed;
   try {
-    parsed = AccountAddress.parseEncoded(literal, expectedDiscriminant);
+    parsed = expectedDiscriminant == null
+      ? AccountIdBytes.fromI105(literal)
+      : {
+        discriminant: expectedDiscriminant,
+        id: AccountIdBytes.fromI105ForDiscriminant(literal, expectedDiscriminant),
+      };
   } catch (error) {
     fail(INVALID_ACCOUNT, `${context} is not a${TEXT_CANONICAL}I105 account: ${error.message}`);
   }
-  const discriminant = parsed.chainDiscriminant;
+  const { discriminant } = parsed;
   if (!Number.isInteger(discriminant)) {
     fail(INVALID_ACCOUNT, `${context} does not advertise a chain discriminant`);
   }
   let canonical;
   try {
-    canonical = parsed.address.toI105(discriminant);
+    canonical = parsed.id.toI105(discriminant);
   } catch (error) {
     fail(INVALID_ACCOUNT, `${context} could not be rendered canonically: ${error.message}`);
   }
@@ -575,7 +580,7 @@ function accountInfo(value, context, expectedDiscriminant, inspection) {
   }
   // The ID carries the curve, not the key (specs/account_id_commitment.md
   // section 2): a signing key binds it by recomputation.
-  const id = Buffer.from(parsed.address.canonicalBytes());
+  const id = Buffer.from(parsed.id.bytes);
   const curve = isSingleKeyAccountId(id) ? singleKeyAccountCurve(id) : undefined;
   const algorithm = curve === undefined ? undefined : getCurveEntryById(curve)?.algorithm;
   if (!algorithm) {

@@ -1,4 +1,5 @@
 // Exact per-entry batch admission responses, with injected canonical codec/HTTP owners.
+import { signedTransactionSchemaHashHex } from "./fixtures/signedTransactionSchema.js";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { once } from "node:events";
@@ -10,7 +11,7 @@ import { ToriiHttpError } from "../src/toriiErrors.js";
 // Capability authentication is covered by its own suite. This response-parser
 // fixture supplies that prior observation while exercising the actual batch POST.
 class ToriiClient extends SourceToriiClient {
-  async getNodeCapabilities() { return { dataModelVersion: 5 }; }
+  async getNodeCapabilities() { return { dataModelVersion: 5, signedTransactionSchemaHashHex }; }
 }
 const BASE_URL = "http://127.0.0.1:8080";
 function canonicalTransactionCodecNative(overrides = {}) {

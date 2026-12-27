@@ -145,20 +145,44 @@ seed
 - Developer telemetry output resolves its parent once, requires the directory to be owned by the process user and not group/other-writable, refuses symlink final components, requires an owner-held mode-0600 single-link regular file, and holds an exclusive file lock for the worker lifetime. This prevents two nodes from interleaving or crash-tail recovery from truncating an unrelated file.
 - The bounded logger channel reserves capacity before formatting, normalizing, or redacting an event. When the channel is full the event is intentionally dropped without paying those allocations; downstream broadcast lag remains explicit in exporter diagnostics.
 
-Build-time instrumentation
-- `iroha_telemetry/event-exporter` compiles the WebSocket event sink and its durable integrity journal. The daemon's `telemetry` feature enables it; metrics/privacy-only consumers do not compile the exporter stack. `iroha_telemetry/dev-telemetry` is independent and compiles only the developer file sink plus the shared integrity primitives, without WebSocket or TLS dependencies.
-- `iroha_core/expensive-telemetry` (enables `iroha_telemetry/metric-instrumentation`) compiles the `#[metrics]` attribute into Prometheus counters and timing histograms.
-- Without it, `#[metrics(+"...")]` still parses but timing histograms are a no-op; runtime `telemetry_profile` still controls exposure.
+## Build features and runtime profiles
 
-Profile capability matrix
+The [daemon binary](../crates/irohad/bins/Cargo.toml) requires `daemon`, which
+includes `telemetry` and `expensive-telemetry`. Use the runtime profile to turn
+collection off on a stock node. A Torii build without its `telemetry` feature
+does not mount the status or metrics routes. In both builds the public version
+route is [`GET /v1/api/version`](torii/api_contract.md), independent of the
+profile. There is no `/version` alias.
 
-| Profile    | `/status` | `/metrics` | Developer routes (`/v1/sumeragi/*`, SSE) | Intended use |
-|------------|-----------|------------|------------------------------------------|--------------|
-| `disabled` | no        | no         | no                                       | Telemetry fully off |
-| `operator` | yes       | no         | no                                       | Production nodes that only need JSON status |
-| `extended` | yes       | yes        | no                                       | Operators scraping Prometheus |
-| `developer`| yes       | no         | yes                                      | Local debugging and dashboards |
-| `full`     | yes       | yes        | yes                                      | Combine operator + developer tooling |
+The table describes eligibility on a normally started daemon. Listener,
+authentication and rate limits still apply. The emergency fast path selects
+`disabled`. Keep `/status` unavailable when collection is disabled because its
+reply depends on a live telemetry snapshot. Use `/health` for liveness.
+
+| `telemetry_profile` | Collect metrics | `/status` | `/metrics` and costly probes | WebSocket export if configured | Developer outputs if built and configured |
+| --- | --- | --- | --- | --- | --- |
+| `disabled` | no | no | no | no | no |
+| `operator` (default) | yes | yes | no | yes | no |
+| `extended` | yes | yes | yes | yes | no |
+| `developer` | yes | yes | no | yes | yes |
+| `full` | yes | yes | yes | yes | yes |
+
+- [Torii](../crates/iroha_torii/src/lib.rs) checks each route separately.
+  For example, operator-authenticated `/v1/sumeragi/status` requires metrics
+  collection. It does not require developer outputs.
+- The [daemon](../crates/irohad/src/main.rs) starts the outbound WebSocket
+  exporter only with a configured `[telemetry]` collector. Its `telemetry`
+  feature includes `iroha_telemetry/event-exporter`. A metrics scrape never
+  starts an exporter. The developer file sink requires `dev-telemetry` and
+  `dev_telemetry.out_file`. Telegram alerts require `telegram-alerts` and
+  the credential pair. Startup rejects a configured sink that the build or
+  configured profile cannot run.
+- [Core's `expensive-telemetry`](../crates/iroha_core/Cargo.toml) enables
+  `iroha_telemetry/metric-instrumentation`. This compiles [`#[metrics]`](../crates/iroha_telemetry_derive/src/lib.rs)
+  calls for attempt and success counters and, for `+` entries, timing
+  histograms. Without instrumentation the attribute still parses and emits
+  the original body without those calls. Compiling the calls does not grant
+  access to `/metrics` or enable a sink.
 
 ## Platform-Specific Telemetry Profiles
 

@@ -2905,10 +2905,24 @@ native SDK test is skipped.
 
 ## Integration tests
 
-The SDK ships an opt-in integration harness that exercises runtime and metadata
-endpoints against a live Torii node. The Python helper spins up the single-node
-docker-compose topology, waits for the API to become available, and runs
-`pytest` with the `integration` marker:
+[Python SDK CI](../../.github/workflows/python-checks.yml) builds the native
+extension, daemon, CLI and Kagami from one checkout. Both clients check
+liveness and read the block wire version after genesis. To run both complete
+suites from the repository root with the same binaries, native extension and
+Python dependencies as CI, use a disposable four-validator network.
+
+```bash
+(
+  set -e
+  ./scripts/test_env.py setup
+  trap './scripts/test_env.py cleanup' EXIT
+  IROHA_TORII_URL=http://127.0.0.1:8080 PYTHONPATH="$PWD/python/iroha_native/src" \
+    SKIP_LINT=1 SKIP_FIXTURES=1 bash python/iroha_python/scripts/run_checks.sh
+)
+```
+
+The optional Docker Compose helper starts four validators, waits for the API to
+become available and runs `pytest` with the `integration` marker.
 
 ```bash
 export IROHA_GENESIS_SIGNED_FILE="$PWD/target/python-integration-genesis/genesis.signed.nrt"

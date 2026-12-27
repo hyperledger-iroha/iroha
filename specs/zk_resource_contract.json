@@ -35477,6 +35477,28 @@
               }
             }
           ]
+        },
+        {
+          "reason": "Private sponsorship cleanup inspects up to three existing ordered counters for one program and asset. The iterator bounds the cleanup scan to the capacity of its local array and does not reject a transaction.",
+          "files": [
+            {
+              "path": "crates/iroha_core/src/executor.rs",
+              "sites": {
+                ".take(3)": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "Retiring a drained table requires evidence of at least one copy stage and one drain stage across the cutover. This minimum checks migration progress on a restored root. It does not cap the resources consumed by a stage.",
+          "files": [
+            {
+              "path": "crates/iroha_core/src/runtime/layout_upgrade/definitions.rs",
+              "sites": {
+                "record.stages >= 2": 1
+              }
+            }
+          ]
         }
       ]
     }

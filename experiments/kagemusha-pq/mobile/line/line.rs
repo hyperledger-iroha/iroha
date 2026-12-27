@@ -9,6 +9,7 @@ use endpoint::Terminal;
 use linear::{Arithmetic, Coins};
 use table::Lane;
 mod anchor;
+mod fold;
 
 const BITS_ROW: usize = 15;
 const WIDTH: usize = BITS_ROW + 8;
@@ -236,13 +237,14 @@ pub(super) fn audit(
 ) -> Result<()> {
     let start = Instant::now();
     let high = message(polys, t, k)?;
-    let q = reduce(&mut c.clone(), k, t, &high)?;
+    let mut branch = c.clone();
+    let q = reduce(&mut branch, k, t, &high)?;
     let phases = direct(polys, &q)?;
     eprintln!(
         "line_reduction=ok slots=207 coefficients=6782976 axes=23 raw_bytes=240 authentication_pending=true elapsed_us={}",
         start.elapsed().as_micros()
     );
-    anchor::check(private, roots, &q, phases)
+    anchor::check(&branch, private, roots, &q, polys, phases)
 }
 #[cfg(test)]
 mod tests;

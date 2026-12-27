@@ -228,6 +228,21 @@ def test_native_file_modes_and_drive_relative_paths(tmp_path: Path, monkeypatch)
         assert not (tmp_path / name).exists()
 
 
+@pytest.mark.parametrize("name,mode", [("receipt", 0o600), ("document", 0o644), ("tool.exe", 0o755)])
+def test_output_execute_access_matches_mode(tmp_path: Path, name: str, mode: int):
+    path = tmp_path / name
+    contract.exclusive_write_bytes(path, PAYLOAD, mode=mode)
+    info, contents = contract.stable_read_path(path, max_size=len(PAYLOAD))
+    assert contents == PAYLOAD and info.mode == mode
+    if mode == 0o755:
+        with contract.windows._metadata(path, contract.windows._FILE_EXECUTE):
+            pass
+    else:
+        with pytest.raises(PermissionError):
+            with contract.windows._metadata(path, contract.windows._FILE_EXECUTE):
+                pytest.fail(f"{name} allowed execution")
+
+
 def test_native_descriptor_exhaustion_leaves_no_empty_output(tmp_path: Path, monkeypatch):
     def no_descriptors(*_):
         raise OSError("no descriptors available")

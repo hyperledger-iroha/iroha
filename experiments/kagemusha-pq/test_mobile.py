@@ -261,7 +261,9 @@ class MobileTests(unittest.TestCase):
         sealed.mkdir()
         line = self.exp / "mobile/line"
         line.mkdir()
-        (line / "anchor.rs").write_text("// Coset check\n")
+        (line / "anchor.rs").write_text("// Full oracle\n")
+        (line / "fold.rs").write_text("// Masked fold\n")
+        (line / "anchor_tests.rs").write_text("// Full tests\n")
         (line / "line.rs").write_text("// Line reducer\n")
         (line / "tests.rs").write_text("// Line checks\n")
         rank = self.exp / "mobile/rank-two"
@@ -517,7 +519,9 @@ class MobileTests(unittest.TestCase):
         moved.rename(line)
         staged = mobile.stage(fresh, line_study=True)
         sub = staged / "src/recursive/packed"
-        self.assertEqual((sub / "line/anchor.rs").read_text(), "// Coset check\n")
+        self.assertEqual((sub / "line/anchor.rs").read_text(), "// Full oracle\n")
+        self.assertEqual((sub / "line/fold.rs").read_text(), "// Masked fold\n")
+        self.assertEqual((sub / "line/anchor/tests.rs").read_text(), "// Full tests\n")
         self.assertEqual((sub / "line.rs").read_text(), "// Line reducer\n")
         self.assertEqual((sub / "line/tests.rs").read_text(), "// Line checks\n")
         self.assertTrue((staged / "src/power_line.rs").exists())

@@ -104,4 +104,17 @@ theorem ensure_account_alias_succeeds :
 
 witness "iroha.alias.ensure" / "AccountAlias" := ensure_account_alias_succeeds
 
+/-- On an existing account with no primary, an additional alias keeps the universal
+scope. Setting the same alias as primary removes that fallback in the live directory. -/
+theorem repaired_alias_scope :
+    let ledger := accountAliasWorld.ledger
+    let w := {accountAliasWorld with
+      ledger := {ledger with account := Alias.put ledger.account carol true}}
+    let spaces := fun primary =>
+      match repairAccount w carolAlias carol primary with
+      | .ok s => (s.bindings.scopeDirectory carol).map ScopeEntry.spaces
+      | .error _ => none
+    spaces false = some [⟨88⟩, ⟨0⟩] ∧ spaces true = some [⟨88⟩] := by
+  decide +kernel
+
 end Iroha.Isi.Witness.Account

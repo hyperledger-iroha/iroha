@@ -435,6 +435,7 @@ def native_checks():
     for label, module, method in [
         ("parliament", "catalog::parliament_runtime_enactment", "check_transition"),
         ("consent", "deferred_consent", "check_transition"),
+        ("privateSponsorship", "catalog::private_sponsorship", "check_transition"),
         ("padding", "catalog::private_settlement_padding", "check_transition"),
     ]:
         check(label, f"let Err(reason) = super::{module}::{method}(&*wtx, &current, &applied.selection $(,)?)", f"n .{label}")

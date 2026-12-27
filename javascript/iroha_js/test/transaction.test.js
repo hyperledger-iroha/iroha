@@ -1,3 +1,4 @@
+import { signedTransactionSchemaHashHex } from "./fixtures/signedTransactionSchema.js";
 import { test as baseTest } from "node:test";
 import assert from "node:assert/strict";
 import { ed25519 } from "@noble/curves/ed25519.js";
@@ -82,6 +83,7 @@ function acceptedSubmission(hash) {
 const NODE_CAPABILITIES = {
   abi_version: 1,
   data_model_version: 5,
+  signed_transaction_schema_hash_hex: signedTransactionSchemaHashHex,
   crypto: {
     sm: {
       enabled: false,

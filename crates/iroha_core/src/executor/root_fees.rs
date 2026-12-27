@@ -716,7 +716,7 @@ mod tests {
         restricted: bool,
         sponsored: bool,
     ) -> (State, DataSpaceId, AssetDefinitionId) {
-        use iroha_test_samples::{BOB_ID, CARPENTER_ID};
+        use iroha_test_samples::{BOB_ID, CARPENTER_ID, SAMPLE_GENESIS_ACCOUNT_ID};
         let ds = DataSpaceId::new(u64::MAX - 19);
         let domain = DomainId::parse_fully_qualified("app.privatefees").unwrap();
         let asset =
@@ -735,7 +735,7 @@ mod tests {
         definition.total_quantity = Quantity::from(1000_u32);
         let mut accounts = vec![Account::new(ALICE_ID.clone()).build(&ALICE_ID)];
         if sponsored {
-            for id in [&*BOB_ID, &*CARPENTER_ID] {
+            for id in [&*BOB_ID, &*CARPENTER_ID, &*SAMPLE_GENESIS_ACCOUNT_ID] {
                 accounts.push(Account::new(id.clone()).build(&ALICE_ID));
             }
         }
@@ -776,6 +776,14 @@ mod tests {
                 Parameter::Custom(
                     RootFeePolicy {
                         fee_asset_id: asset.clone(),
+                        // The sponsor may rekey after closure. The fee sink
+                        // must retain its identity independently of programs.
+                        fee_sink_account_id: if sponsored {
+                            SAMPLE_GENESIS_ACCOUNT_ID.clone()
+                        } else {
+                            iroha_config::parameters::defaults::nexus::fees::genesis_policy()
+                                .fee_sink_account_id
+                        },
                         sponsor_vault_custody_account_id: if sponsored {
                             CARPENTER_ID.clone()
                         } else {

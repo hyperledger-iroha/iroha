@@ -4,6 +4,8 @@ All notable changes to `@iroha/iroha-js` are documented in this file.
 
 ## [Unreleased]
 
+- Browser contract deployment validates the lowercase, marked block hash returned by Torii deployment state.
+
 - `getBlock` returns `createdAt: null` for a block whose time Torii does not know (an empty
   `created_at`) instead of failing, and refuses any other text that is not an RFC 3339 UTC time.
 

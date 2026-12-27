@@ -103,6 +103,19 @@ def test_changed_declaration_cannot_authorize_an_unreviewed_seed(tmp_path):
         seal._read_public_source_bytes(tmp_path.resolve(), FIRST["path"])
 
 
+def test_declaration_is_parsed_once_but_authenticated_on_every_seed_read(tmp_path):
+    for entry in BY_ROLE:
+        install(tmp_path, entry)
+    with mock.patch.object(seal.json, "loads", side_effect=json.loads) as loads:
+        for entry in BY_ROLE:
+            seal._read_public_source_bytes(tmp_path.resolve(), entry["path"])
+    assert loads.call_count <= 1
+    # A remembered parse must never stand in for authenticating the current bytes.
+    (tmp_path / seal._NORITO_PUBLIC_CORPUS_MANIFEST).write_bytes(CATALOG.read_bytes() + b" ")
+    with pytest.raises(RuntimeError, match="differs from its reviewed original"):
+        seal._read_public_source_bytes(tmp_path.resolve(), FIRST["path"])
+
+
 @pytest.mark.parametrize("mutation", ["duplicate_key", "duplicate_path", "unknown_field", "wrong_role", "material", "unordered", "bool_size"])
 def test_declaration_schema_refuses_malformed_even_if_a_test_changes_the_review_pin(tmp_path, mutation):
     install(tmp_path)

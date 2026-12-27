@@ -66,10 +66,13 @@ It cannot attest arbitrary durable state, predict inclusion or establish finalit
 
 [Core tests](../crates/iroha_core/src/state/output_kotodama_settlement_tests.rs) compile
 a contract, seed the existing deployment and funds, sign the invocation and seal actual
-Network output. They compare a per-gas charge to the single-input block's own gas
-counter on success, a second transfer failing after the first, and exhaustion of
-a one-unit VM limit. They cover a receiver paying fees, a sponsored success and
-rejection, a stale revision and mismatched evidence.
+Network output. For positive VM work they compare the charge to the single-input
+block's gas counter on success and on failure of the second transfer. A one-unit
+limit prevents the first VM operation from starting. The current rejection path
+adds no gas to the block counter in that case. The receipt still prices the
+retained first-use controller record outside the VM limit. The tests check its
+exact cost and the unused unit for both the signer and the sponsor. They also
+cover a stale revision and mismatched evidence.
 Run `cargo test -p iroha_core --lib -- kotodama_settlement` with the repository toolchain.
 
 The [four-validator fixture](../integration_tests/tests/threshold_escrow/settlement.rs)

@@ -1,3 +1,4 @@
+import { signedTransactionSchemaHashHex } from "./fixtures/signedTransactionSchema.js";
 import { accountQrResponse } from "./fixtures/explorerAccountQr.js";
 import { computeDaIngestSigningDigest } from "../src/dataAvailability.js";
 import { ISO_SUBMISSION_FIELDS } from "./fixtures/isoNativePayment.js";
@@ -8133,6 +8134,7 @@ test("submitTransaction posts norito payload and decodes receipt response", asyn
         jsonData: {
           abi_version: 1,
           data_model_version: 5,
+          signed_transaction_schema_hash_hex: signedTransactionSchemaHashHex,
           crypto: {
             sm: {
               enabled: false,
@@ -8253,6 +8255,7 @@ test("submitTransactionBatch posts a Norito transaction payload vector", async (
         jsonData: {
           abi_version: 1,
           data_model_version: 5,
+          signed_transaction_schema_hash_hex: signedTransactionSchemaHashHex,
           crypto: {
             sm: {
               enabled: false,
@@ -8347,6 +8350,7 @@ test("submitTransactionBatch uses native framed Norito batch encoder when availa
         jsonData: {
           abi_version: 1,
           data_model_version: 5,
+          signed_transaction_schema_hash_hex: signedTransactionSchemaHashHex,
           crypto: {
             sm: {
               enabled: false,
@@ -8470,6 +8474,7 @@ test("submitTransactionBatch rejects native batch encoder failures without posti
         jsonData: {
           abi_version: 1,
           data_model_version: 5,
+          signed_transaction_schema_hash_hex: signedTransactionSchemaHashHex,
           crypto: {
             sm: {
               enabled: false,
@@ -8520,6 +8525,7 @@ test("submitTransactionBatch rejects malformed accepted-count admission headers"
         jsonData: {
           abi_version: 1,
           data_model_version: 5,
+          signed_transaction_schema_hash_hex: signedTransactionSchemaHashHex,
           crypto: {
             sm: {
               enabled: false,
@@ -8863,6 +8869,7 @@ test("submitTransaction rejects unavailable pipeline submit", async () => {
         jsonData: {
           abi_version: 1,
           data_model_version: 5,
+          signed_transaction_schema_hash_hex: signedTransactionSchemaHashHex,
           crypto: {
             sm: {
               enabled: false,
@@ -8922,6 +8929,7 @@ test("submitTransaction posts unchanged canonical VersionedSignedTransaction V1 
         jsonData: {
           abi_version: 1,
           data_model_version: 5,
+          signed_transaction_schema_hash_hex: signedTransactionSchemaHashHex,
           crypto: {
             sm: {
               enabled: false,
@@ -9026,6 +9034,7 @@ test("submitTransaction validates canonical versioned transaction payload exactl
         jsonData: {
           abi_version: 1,
           data_model_version: 5,
+          signed_transaction_schema_hash_hex: signedTransactionSchemaHashHex,
           crypto: {
             sm: {
               enabled: false,
@@ -9108,6 +9117,7 @@ test("submitTransaction does not fall back to removed public submit route", asyn
         jsonData: {
           abi_version: 1,
           data_model_version: 5,
+          signed_transaction_schema_hash_hex: signedTransactionSchemaHashHex,
           crypto: {
             sm: {
               enabled: false,
@@ -11701,6 +11711,7 @@ test("getNodeCapabilities normalizes runtime advert", async () => {
       jsonData: {
         abi_version: 1,
         data_model_version: 5,
+        signed_transaction_schema_hash_hex: signedTransactionSchemaHashHex,
         crypto: {
           sm: {
             enabled: true,
@@ -11729,6 +11740,7 @@ test("getNodeCapabilities normalizes runtime advert", async () => {
   assert.deepEqual(result, {
     abiVersion: 1,
     dataModelVersion: 5,
+    signedTransactionSchemaHashHex,
     crypto: {
       sm: {
         enabled: true,
@@ -11759,6 +11771,7 @@ test("getNodeCapabilities rejects non-integer ABI version", async () => {
       jsonData: {
         abi_version: 1.5,
         data_model_version: 5,
+        signed_transaction_schema_hash_hex: signedTransactionSchemaHashHex,
         crypto: {
           sm: {
             enabled: true,
@@ -21506,6 +21519,7 @@ test("http errors surface reject header codes", async () => {
         jsonData: {
           abi_version: 1,
           data_model_version: 5,
+          signed_transaction_schema_hash_hex: signedTransactionSchemaHashHex,
           crypto: {
             sm: {
               enabled: false,
@@ -21582,6 +21596,7 @@ function validNodeCapabilitiesPayload() {
   return {
     abi_version: 1,
     data_model_version: 5,
+    signed_transaction_schema_hash_hex: signedTransactionSchemaHashHex,
     crypto: {
       sm: {
         enabled: false,

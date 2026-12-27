@@ -84,8 +84,12 @@ Before distributing artefacts outside engineering:
    and support window; refresh the README and coordinate public quickstart
    changes in `iroha-docs`.
 
-CI (`.github/workflows/python-checks.yml`) blocks merges when any of these gates
-fail. Do not re-run until the root cause is addressed.
+[Python SDK CI](../../../.github/workflows/python-checks.yml) runs both in-tree
+pytest suites on relevant pull requests, pushes to `main` and manual runs.
+It builds the native extension, daemon, CLI and Kagami from the checked-out
+revision, starts four validators and checks that both clients can read the
+block wire version after genesis. The remaining release checks above still
+apply before distribution.
 
 ## 5. Incident Workflow
 
@@ -111,7 +115,7 @@ fail. Do not re-run until the root cause is addressed.
 
 ## 7. References
 
-- `.github/workflows/python-checks.yml` — CI gate for lint/type/test + smoke.
+- `.github/workflows/python-checks.yml` — SDK and Torii client suites with a live localnet.
 - `python/iroha_python/scripts/run_checks.sh` — local helper invoked by
   `make python-checks`.
 - `python/iroha_python/scripts/release_smoke.sh` — reproducible release harness.
