@@ -39,6 +39,11 @@ enum Failure {
     StateBusy,
     HistoryDeferred,
     HistoryRejected,
+    Query,
+    Transaction,
+    Fee,
+    FeeConfig,
+    Unclassified,
 }
 
 fn failure_response(failure: Failure) -> Response {
@@ -55,6 +60,55 @@ fn failure_response(failure: Failure) -> Response {
             )
         }
         Failure::HistoryRejected => StatusSnapshotError::HistoryRead(PRIVATE_STORAGE.to_owned()),
+        Failure::Query => {
+            return Error::Query(iroha_data_model::ValidationFail::QueryFailed(
+                iroha_data_model::query::error::QueryExecutionFail::Conversion(
+                    PRIVATE_STORAGE.to_owned(),
+                ),
+            ))
+            .into_response();
+        }
+        Failure::Transaction => {
+            return Error::AcceptTransaction(
+                iroha_core::tx::AcceptTransactionFail::TransactionLimit(
+                    iroha_data_model::transaction::error::TransactionLimitError {
+                        reason: PRIVATE_STORAGE.to_owned(),
+                    },
+                ),
+            )
+            .into_response();
+        }
+        Failure::Fee | Failure::FeeConfig => {
+            let source = if matches!(failure, Failure::Fee) {
+                queue::Error::NexusFeeAdmissionRejected {
+                    code: FeeRejectionCode::BeneficiaryNotEligible,
+                    reason: PRIVATE_STORAGE.to_owned(),
+                }
+            } else {
+                queue::Error::NexusFeeAdmissionConfigInvalid {
+                    code: FeeRejectionCode::InvalidProgramConfiguration,
+                    reason: PRIVATE_STORAGE.to_owned(),
+                }
+            };
+            return Error::PushIntoQueue {
+                source: Box::new(source),
+                backpressure: queue::BackpressureState::default(),
+            }
+            .into_response();
+        }
+        Failure::Unclassified => {
+            // A syntactically valid remote code is not a local rejection reason.
+            let mut response = utils::respond_with_status_and_format(
+                StatusCode::BAD_REQUEST,
+                &ErrorEnvelope::new("private_code_canary", PRIVATE_STORAGE),
+                utils::current_response_format(),
+            );
+            response.headers_mut().insert(
+                "x-iroha-reject-code",
+                HeaderValue::from_static("private_code_canary"),
+            );
+            return response;
+        }
     };
     routing::status_snapshot_failure_response(&error)
 }
@@ -107,13 +161,21 @@ impl io::Write for CaptureWriter {
 }
 
 async fn observe(router: Router, request: Request<Body>) -> (Response, Vec<norito::json::Value>) {
+    observe_at(router, request, tracing::Level::ERROR).await
+}
+
+async fn observe_at(
+    router: Router,
+    request: Request<Body>,
+    level: tracing::Level,
+) -> (Response, Vec<norito::json::Value>) {
     let bytes = Arc::new(Mutex::new(Vec::new()));
     let writer = bytes.clone();
     // Reuse the logger's existing tracing-subscriber formatter pattern, scoped to
     // this future. Never change the process-global test logger or filter.
     let subscriber = tracing_subscriber::fmt()
         .json()
-        .with_max_level(tracing::Level::ERROR)
+        .with_max_level(level)
         .with_ansi(false)
         .without_time()
         .with_target(false)
@@ -122,8 +184,10 @@ async fn observe(router: Router, request: Request<Body>) -> (Response, Vec<norit
         .with_writer(move || CaptureWriter(writer.clone()))
         .finish();
     let response = async {
-        assert!(!tracing::enabled!(tracing::Level::DEBUG));
-        assert!(iroha_logger::debug_span!("http_request").is_disabled());
+        if level == tracing::Level::ERROR {
+            assert!(!tracing::enabled!(tracing::Level::DEBUG));
+            assert!(iroha_logger::debug_span!("http_request").is_disabled());
+        }
         router.oneshot(request).await.expect("HTTP response")
     }
     .with_subscriber(subscriber)
@@ -135,10 +199,11 @@ async fn observe(router: Router, request: Request<Body>) -> (Response, Vec<norit
         PRIVATE_HEADER,
         PRIVATE_BODY,
         PRIVATE_STORAGE,
+        "private_code_canary",
     ] {
         assert!(
             !text.contains(private),
-            "private request/response material leaked into ERROR logs"
+            "private request/response material leaked into logs"
         );
     }
     let events = text
@@ -146,7 +211,12 @@ async fn observe(router: Router, request: Request<Body>) -> (Response, Vec<norit
         .map(|line| {
             norito::json::from_str::<norito::json::Value>(line).expect("structured log event")
         })
-        .filter(|event| event["fields"]["event"].as_str() == Some("torii.http.response_failure"))
+        .filter(|event| {
+            matches!(
+                event["fields"]["event"].as_str(),
+                Some("torii.http.response_failure" | "torii.http.response_rejection")
+            )
+        })
         .collect();
     (response, events)
 }
@@ -292,5 +362,86 @@ async fn storage_error_body_is_not_logged_and_success_emits_no_failure_event() {
     )
     .await;
     assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    assert!(events.is_empty());
+}
+
+#[tokio::test]
+async fn query_and_transaction_rejections_log_only_local_reasons_at_debug() {
+    let app = tests_runtime_handlers::mk_app_state_for_tests();
+    for (failure, expected_status, reason) in [
+        (Failure::Query, StatusCode::BAD_REQUEST, "query_conversion"),
+        (
+            Failure::Transaction,
+            StatusCode::BAD_REQUEST,
+            "transaction_limit",
+        ),
+        (
+            Failure::Fee,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "beneficiary_not_eligible",
+        ),
+    ] {
+        for accept in ["application/json", utils::NORITO_MIME_TYPE] {
+            let (response, events) = observe_at(
+                router(app.clone(), failure),
+                request(accept),
+                tracing::Level::DEBUG,
+            )
+            .await;
+            assert_eq!(response.status(), expected_status);
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0]["level"].as_str(), Some("DEBUG"));
+            let fields = &events[0]["fields"];
+            assert_eq!(
+                fields["event"].as_str(),
+                Some("torii.http.response_rejection")
+            );
+            assert_eq!(fields["reason"].as_str(), Some(reason));
+            assert_eq!(
+                fields["status"].as_u64(),
+                Some(u64::from(expected_status.as_u16()))
+            );
+            assert_eq!(fields["route_id"].as_str(), Some(ITEM.stable_route_id()));
+            assert_eq!(fields["route_template"].as_str(), Some(ITEM.path()));
+            assert_eq!(
+                fields["request_id"].as_str(),
+                response.headers()[REQUEST_ID_HEADER].to_str().ok()
+            );
+            let body = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            let envelope: ErrorEnvelope = if accept == "application/json" {
+                norito::json::from_slice(&body).unwrap()
+            } else {
+                norito::decode_from_bytes(&body).unwrap()
+            };
+            assert_eq!(
+                envelope.message().contains(PRIVATE_STORAGE),
+                !matches!(failure, Failure::Fee)
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn rejection_logging_ignores_unclassified_codes_and_server_failures() {
+    let app = tests_runtime_handlers::mk_app_state_for_tests();
+    let (response, events) = observe_at(
+        router(app.clone(), Failure::Unclassified),
+        request("application/json"),
+        tracing::Level::DEBUG,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert!(events.is_empty());
+    let (response, events) = observe_at(
+        router(app.clone(), Failure::FeeConfig),
+        request("application/json"),
+        tracing::Level::DEBUG,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_event(&response, &events, "queue_nexus_fee_config_invalid", "none");
+    let (_, events) = observe(router(app, Failure::Query), request("application/json")).await;
     assert!(events.is_empty());
 }

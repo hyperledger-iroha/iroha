@@ -6980,6 +6980,62 @@ fn http_content_type_label(raw: &str) -> &'static str {
     }
     "other"
 }
+// Local provenance only. Headers and decoded envelopes can contain caller-selected
+// codes, even when they pass the public code grammar.
+#[derive(Clone, Copy)]
+struct HttpRejectionReason(&'static str);
+impl HttpRejectionReason {
+    fn query(error: &iroha_data_model::ValidationFail) -> Self {
+        use iroha_data_model::{
+            ValidationFail::*, isi::error::InstructionExecutionError,
+            query::error::QueryExecutionFail::*,
+        };
+        Self(match error {
+            NotPermitted(_) => "query_not_permitted",
+            IvmAdmission(_) => "query_ivm_admission",
+            IvmFault(_) => "query_ivm_fault",
+            AxtReject(_) => "query_axt_rejected",
+            ContractRejected(_) => "query_contract_rejected",
+            TooComplex => "query_too_complex",
+            SettlementReplay(_) => "query_settlement_replay",
+            QueryFailed(error) | InstructionFailed(InstructionExecutionError::Query(error)) => {
+                match error {
+                    Conversion(_) => "query_conversion",
+                    CursorMismatch => "query_cursor_mismatch",
+                    CursorDone => "query_cursor_done",
+                    FetchSizeTooBig => "query_fetch_size_too_big",
+                    InvalidSingularParameters => "query_invalid_singular_parameters",
+                    Find(_) | NotFound => "query_not_found",
+                    Expired => "query_expired",
+                    AuthorityQuotaExceeded => "query_authority_quota_exceeded",
+                    CapacityLimit => "query_capacity_limit",
+                    GasBudgetExceeded => "query_gas_budget_exceeded",
+                    CanonicalHistory(_) => "query_history_unavailable",
+                }
+            }
+            InstructionFailed(_) | InternalError(_) => "query_internal_error",
+        })
+    }
+
+    fn transaction(error: &iroha_core::tx::AcceptTransactionFail) -> Self {
+        use iroha_core::tx::AcceptTransactionFail::*;
+        Self(match error {
+            TransactionLimit(_) => "transaction_limit",
+            SignedAttachments(_) => "transaction_signed_attachments",
+            SignatureVerification(failure) => failure.code().as_str(),
+            TransactionExpired { .. } => "transaction_expired",
+            NetworkTimeUnhealthy { .. } => "transaction_network_time_unhealthy",
+            UnexpectedGenesisAccountSignature => "transaction_unexpected_genesis_signature",
+            TransactionDomainMismatch(_) => "transaction_domain_mismatch",
+            TransactionInTheFuture { .. } => "transaction_in_the_future",
+            MetadataDecode(_)
+            | CryptoImplementationUnavailable(_)
+            | LengthUnmeasured(_)
+            | MessageUnencoded(_) => "transaction_admission_deferred",
+        })
+    }
+}
+
 async fn record_http_metrics(
     State(app): State<SharedAppState>,
     req: axum::http::Request<Body>,
@@ -7074,6 +7130,21 @@ async fn record_http_metrics(
             status = status.as_u16(),
             duration_ms = duration.as_secs_f64() * 1000.0,
             "Torii HTTP response failed"
+        );
+    } else if status.is_client_error()
+        && let Some(reason) = response.extensions().get::<HttpRejectionReason>()
+    {
+        iroha_logger::debug!(
+            event = "torii.http.response_rejection",
+            request_id = request_id
+                .as_ref()
+                .and_then(|id| id.to_str().ok())
+                .unwrap_or("missing"),
+            route_id = route_metadata.stable_route_id(),
+            route_template = route_metadata.path_template(),
+            status = status.as_u16(),
+            reason = reason.0,
+            "Torii HTTP request rejected"
         );
     }
     let gateway_response = gateway_request.map(|request| {
@@ -45575,6 +45646,9 @@ impl IntoResponse for Error {
                     envelope = envelope.with_details(details);
                 }
                 let mut response = utils::respond_with_status_and_format(status, &envelope, format);
+                response
+                    .extensions_mut()
+                    .insert(HttpRejectionReason::query(&err));
                 let headers = response.headers_mut();
                 if let Some(ctx) = axt {
                     headers.insert(
@@ -45634,6 +45708,9 @@ impl IntoResponse for Error {
                     HeaderValue::from_static(err.code),
                 );
                 response
+                    .extensions_mut()
+                    .insert(HttpRejectionReason("invalid_collection_query"));
+                response
             }
             Self::AppQueryValidation { code, message } => {
                 let payload = ErrorEnvelope::new(code, message);
@@ -45649,6 +45726,9 @@ impl IntoResponse for Error {
                         .headers_mut()
                         .insert(HeaderName::from_static("x-iroha-reject-code"), header);
                 }
+                response
+                    .extensions_mut()
+                    .insert(HttpRejectionReason("invalid_app_query"));
                 response
             }
             #[cfg(feature = "app_api")]
@@ -45772,8 +45852,17 @@ impl IntoResponse for Error {
                 let status = Self::status_code_for_queue_error(source.as_ref());
                 let envelope = Self::queue_error_envelope(source.as_ref(), Some(backpressure));
                 let mut response = utils::respond_with_status_and_format(status, &envelope, format);
-                let headers = response.headers_mut();
                 let (reject_code, _detail) = queue_rejection_metadata(source.as_ref());
+                if status.is_client_error() && queue_error_has_rejection_code(source.as_ref()) {
+                    let reason = match source.as_ref() {
+                        queue::Error::NexusFeeAdmissionRejected { code, .. } => code.as_str(),
+                        _ => reject_code,
+                    };
+                    response
+                        .extensions_mut()
+                        .insert(HttpRejectionReason(reason));
+                }
+                let headers = response.headers_mut();
                 if queue_error_has_rejection_code(source.as_ref())
                     && let Ok(header) = HeaderValue::from_str(reject_code)
                 {
@@ -45816,6 +45905,9 @@ impl IntoResponse for Error {
                     &(ErrorEnvelope::new(code, detail).with_details(details)),
                     format,
                 );
+                response
+                    .extensions_mut()
+                    .insert(HttpRejectionReason::transaction(&err));
                 if let Ok(header) = HeaderValue::from_str(code) {
                     response
                         .headers_mut()
