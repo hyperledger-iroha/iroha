@@ -132,8 +132,8 @@ SOURCES = (
             AssetSpec('013.ko', '21effc3032c7813343e1ab1e6779ed4cfb265b8b463e9ecb0bb1a0e5369a989a', 521, True),
             AssetSpec('014.ko', 'fdbc1096f3a580e3917cf99bd9fb20797c700c7ce42dce9f525a0be758fc5563', 216, True),
             AssetSpec('015.ko', '72cd1abf1a2f9ab88c861be74708ace89e46a68acba8b651a8a75d2e53d230e4', 213, True),
-            AssetSpec('016.ko', '4aedf710ffa4ed5f9fbb0e09c56c3d0697fef554cd5242d4d19b2054987fd4b9', 765, True),
-            AssetSpec('017.ko', 'b0ecd4166c45ec25f3ba4bae0b1bdc53adae306018361501c0ad7d6d8970bbec', 1500, True),
+            AssetSpec('016.ko', 'ebd1bda5326ff744477c11014fed7c4f44b5876184eb52cfeb8de05d1b89e340', 771, True),
+            AssetSpec('017.ko', 'e55cf5fed07cd0cea0ca07a9b63904be1f8b5cbd0b8c5f83f19eb86bd46dbf0a', 1506, True),
             AssetSpec('018.ko', 'dafd1f36fe1c88817a07972f980e8793d1cfca971fe3ad75ab924412d2475ed1', 616, True),
             AssetSpec('019.ko', 'fdbc1096f3a580e3917cf99bd9fb20797c700c7ce42dce9f525a0be758fc5563', 216, True),
             AssetSpec('020.ko', 'acacec7f2efb4782667a5ff03fde8d86d0e4b48fa65f80b5ea9fc0628105c1d8', 355, True),
@@ -188,7 +188,7 @@ SOURCES = (
     ),
     SourceSpec(
         'crates/kotodama_toolchain/src/koto_test_driver_tests.rs',
-        '574ec709a9c2bb8f14733da3358ecaeb8494b284177b375fcc58376a76991ee5',
+        'a5437239f7da655eb87bcf0718ec89351e75e8a2dd32a12282502b417dc1e641',
         (
             AssetSpec('001.ko', 'e005c7a50dbd95fc718ff68174019a8313a923d497efe1eab9dbfb3f161e9d52', 892, True),
             AssetSpec('002.ko', '63961644f937f1cc2e56f76506f3578fc93067ce0da0da17203855519f13394d', 217, True),
@@ -233,7 +233,7 @@ SOURCES = (
         'crates/ivm/tests/kotodama_state_aggregate_literal_runtime.rs',
         '334e7d864824c4e4c71c23eb1555b347f16fb668c2e65109353930c0e248db2c',
         (
-            AssetSpec('001.ko', '82e551d02e72a8b125a55bef9d68b4fff436fa4c46f2504d07e3be52c89cd0a4', 3003, True),
+            AssetSpec('001.ko', '2611259bc729cd6f32091829d57016240c66bf8b916943465d95330f04d3b462', 3025, True),
             AssetSpec('002.ko', '7df136db4866d8ecd84dcba6e90dfae6d1c225c71fa3d0acb7b71ce38ea872e1', 1475, True),
         ),
     ),
@@ -342,6 +342,11 @@ SOURCE_REQUIRED_FRAGMENTS = {
     ),
     'crates/kotodama_toolchain/src/koto_test_driver_tests.rs': (
         b'vm.load_koto_test_harness(',
+        # The fixture registers and resolves the same domain-qualified alias.
+        b'Expr::String("merchant@banka.retailnet".to_owned())',
+        b'.alloc_input_tlv(&make_tlv(PointerType::Blob, b"merchant@banka.retailnet"))',
+        b'DomainId::try_new("currency", "retailnet").expect("asset domain")',
+        b'&& account_domain.as_ref() == "banka"',
         b'fn typed_argument_records_are_checked_against_the_target_schema_at_compile_time()',
         b'"{ until: 12, extra: false }",',
         b'assert_eq!(diagnostic.code, "E_TEST_ARGUMENT_RECORD", "{diagnostic:?}");',
@@ -443,9 +448,15 @@ SOURCE_FORBIDDEN_FRAGMENTS = {
     ),
 }
 
-# The two extracted fixtures changed for the same canonical object-key order as
-# their Rust source. Keep their readable contract coupled to the byte seals.
+# Require the same public aliases and data space names on both sides of state reads.
+# The JSON fixtures also pin the canonical object-key order used by their Rust source.
 ASSET_REQUIRED_FRAGMENTS = {
+    ('crates/ivm/tests/kotodama_state_name_map_runtime.rs', '016.ko'):
+        b'let List<string, 4> aliases = ["merchant@retailnet"];',
+    ('crates/ivm/tests/kotodama_state_name_map_runtime.rs', '017.ko'):
+        b'current.merchant_aliases.contains("merchant@retailnet")',
+    ('crates/ivm/tests/kotodama_state_aggregate_literal_runtime.rs', '001.ko'):
+        b'request.requesting_fi_scope == Name::parse("banka.retailnet")',
     ('crates/ivm/tests/kotodama.rs', '007.ko'):
         b'Json::parse("{\\"cursor\\":1,\\"query\\":\\"sc_dummy\\"}")',
     ('crates/ivm/tests/kotodama.rs', '032.ko'):
@@ -559,7 +570,7 @@ def _validate_checkout() -> None:
             key = (source.path, asset.name)
             required = ASSET_REQUIRED_FRAGMENTS.get(key)
             if required is not None and required not in stored:
-                raise GuardFailure(f"{repo_path}: required canonical JSON spelling missing")
+                raise GuardFailure(f"{repo_path}: required fixture fragment missing")
             forbidden = ASSET_FORBIDDEN_FRAGMENTS.get(key)
             if forbidden is not None and forbidden in stored:
                 raise GuardFailure(f"{repo_path}: stale noncanonical JSON spelling returned")
