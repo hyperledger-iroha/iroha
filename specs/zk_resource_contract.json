@@ -14036,10 +14036,12 @@
           "contains": ".nth(crate::runtime::catalog::private_sponsorship::MAX_REVISION_SELECTORS)"
         }
       ],
-      "test_gap": {
-        "owner": "F.2",
-        "summary": "Exercise a private revision with exactly 256 selectors across its rules and reject the 257th selector."
-      }
+      "tests": [
+        {
+          "path": "crates/iroha_core/src/smartcontracts/isi/world_private_sponsor_tests.rs",
+          "name": "private_fee_sponsor_staging_counts_selectors_across_rules"
+        }
+      ]
     }
   ],
   "relations": [
