@@ -24,7 +24,8 @@ directly.
 - Android SDK Platform 37.
 - JDK 21+ on your PATH or via `JAVA_HOME`.
 - For app assembly, configure the [Kotlin SDK native build](../../kotlin/README.md#step-2-build-native-libraries-for-client-android),
-  including the external artifact directory and both public wallet runtime inputs.
+  including the pinned NDK and an external artifact directory. The build requires
+  no wallet issuer configuration.
 
 ## Building
 

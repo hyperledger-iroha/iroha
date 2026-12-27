@@ -51,7 +51,9 @@ open that private key. `--finish-application`, schema
 `iroha.kagemusha.wallet-application-signature-assembly.v1`, selects the manifest,
 64-byte signature and independent public key, validates their structure and
 signature, and emits the native signature envelope bounded to 2,048 bytes.
-The compiled mobile trust root must independently match that public key.
+The trusted Rust host must independently bind the same issuer public key at
+startup with `kagemusha_wallet_ffi::bind_native_wallet_issuer`. Signature assembly
+does not configure the mobile bridge.
 
 `--issue-session` uses schema `iroha.kagemusha.wallet-session-issuance.v1`;
 [session.rs](session.rs) defines its closed request. It selects the exact runtime,
