@@ -84,7 +84,7 @@ def prepare_compiler_cache(root: Path, config: dict[str, str], environment: dict
              log=run / "compiler-cache.log")
 
 
-def run_suite(root: Path, target: Path, config: dict[str, str]) -> Path:
+def run_suite(root: Path, target: Path, config: dict[str, str], *, slow_verify: bool = False) -> Path:
     """Produce, verify, test all unit cases and reverify the original custody pin."""
     unit.custody.original_directory(root)
     unit.require(target.is_absolute() and str(target) == os.path.abspath(target)
@@ -118,10 +118,14 @@ def run_suite(root: Path, target: Path, config: dict[str, str]) -> Path:
               "--producer-sha256", unit.digest(artifact / "producer-record.json")]
     run_step(verify, root=root, environment=environment, log=run / "verify-before.log")
     sdk = root / "javascript/iroha_js"
+    test_environment = dict(environment, IROHA_JS_NATIVE_DIR=str(artifact))
+    if slow_verify:
+        # Only the debug loader in the unit process may use the longer budget.
+        test_environment.update(NODE_ENV="test", IROHA_JS_LOCAL_UNIT_SLOW_VERIFY="1")
     test_failure = None
     try:
         run_step([config["node"], str(sdk / "scripts/run-test-profile.mjs"), "unit"],
-                 root=sdk, environment=dict(environment, IROHA_JS_NATIVE_DIR=str(artifact)),
+                 root=sdk, environment=test_environment,
                  log=run / "javascript-test.log")
     except (subprocess.CalledProcessError, OSError) as error:
         test_failure = error
@@ -145,10 +149,12 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--target-dir", type=Path, required=True,
                         help="existing canonical Cargo lane under target/cargo-fast or target/qualification")
+    parser.add_argument("--slow-verify", action="store_true",
+                        help="allow 900 seconds for local debug binding verification in each test process")
     args = parser.parse_args(argv)
     try:
         config = selected_tools(root, os.environ.copy())
-        run_suite(root, args.target_dir, config)
+        run_suite(root, args.target_dir, config, slow_verify=args.slow_verify)
         return 0
     except (RuntimeError, OSError, ValueError, subprocess.CalledProcessError) as error:
         print(f"Local JavaScript run failed: {error}. Retained logs are listed above.", file=sys.stderr)

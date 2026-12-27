@@ -20593,6 +20593,10 @@ where
 pub(crate) fn fee_sponsor_activation_index_storage(
     programs: &Storage<FeeSponsorProgramId, FeeSponsorProgram>,
 ) -> Storage<(u64, FeeSponsorProgramId), ()> {
+    #[expect(
+        clippy::zero_sized_map_values,
+        reason = "Rebuilding both generations of the Storage<K, ()> activation index requires maps with the same value type"
+    )]
     fn schedules(
         programs: &impl StorageReadOnly<FeeSponsorProgramId, FeeSponsorProgram>,
     ) -> BTreeMap<(u64, FeeSponsorProgramId), ()> {

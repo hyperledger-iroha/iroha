@@ -743,6 +743,7 @@ fn formula_tag(formula: crate::host::HostSyscallGasFormula) -> u8 {
         Formula::LedgerQueryV1 => 15,
         Formula::VrfVerifyV1 => 16,
         Formula::StateScan => 17,
+        Formula::NativeInstruction => 18,
     }
 }
 fn parameters_tag(parameters: crate::host::HostSyscallGasParameters) -> u8 {
@@ -786,16 +787,19 @@ fn canonical_gas_schedule_descriptor() -> GasScheduleDescriptor {
 fn canonical_syscall_metering() -> Vec<SyscallMeteringRecord> {
     crate::host::abi_v1_host_syscall_metering_registry()
         .iter()
-        .map(|spec| SyscallMeteringRecord {
-            number: spec.number,
-            metering: metering_tag(spec.metering),
-            gas_class: gas_class_tag(spec.gas_class),
-            quote_strategy: quote_strategy_tag(spec.quote_strategy),
-            formula: formula_tag(spec.formula),
-            parameters: parameters_tag(spec.parameters),
-            minimum_gas: spec.minimum_gas,
-        })
+        .map(metering_record)
         .collect()
+}
+fn metering_record(spec: &crate::host::HostSyscallMeteringSpec) -> SyscallMeteringRecord {
+    SyscallMeteringRecord {
+        number: spec.number,
+        metering: metering_tag(spec.metering),
+        gas_class: gas_class_tag(spec.gas_class),
+        quote_strategy: quote_strategy_tag(spec.quote_strategy),
+        formula: formula_tag(spec.formula),
+        parameters: parameters_tag(spec.parameters),
+        minimum_gas: spec.minimum_gas,
+    }
 }
 /// Staged syscall metering phases in the canonical schedule.
 fn canonical_staged_phases() -> Vec<SyscallMeteringPhaseRecord> {
@@ -842,7 +846,7 @@ fn encode_gas_schedule_descriptor(descriptor: &GasScheduleDescriptor) -> Vec<u8>
     }
     buffer
 }
-/// Deterministic digest of the canonical gas schedule shared by every host profile.
+/// Deterministic digest for the three original host profiles.
 ///
 /// The descriptor binds the opcode-cost table, every named formula parameter, every staged-metering
 /// phase name/tag, and the exhaustive ABI-v1 syscall metering registry so validators can assert the
@@ -852,6 +856,32 @@ pub fn schedule_hash() -> Hash {
     Hash::new(encode_gas_schedule_descriptor(
         &canonical_gas_schedule_descriptor(),
     ))
+}
+/// Resolve metering independently of admission. The candidate is never a
+/// fallback for a missing or unknown policy. Its registry is built from the
+/// very same records used to quote calls in the VM.
+#[must_use]
+pub fn schedule_hash_for_policy(policy: crate::SyscallPolicy) -> Option<Hash> {
+    match policy {
+        crate::SyscallPolicy::AbiV1
+        | crate::SyscallPolicy::AbiV1GenericCarrier
+        | crate::SyscallPolicy::AbiV1RuntimeLifecycle => Some(schedule_hash()),
+        crate::SyscallPolicy::AbiV1Oracle => {
+            let calls = crate::syscalls::syscalls_for_policy(policy);
+            if calls.is_empty() {
+                return None;
+            }
+            let mut descriptor = canonical_gas_schedule_descriptor();
+            descriptor.syscalls = calls
+                .iter()
+                .map(|&number| {
+                    let spec = crate::host::host_syscall_metering_spec(policy, number)?;
+                    Some(metering_record(&spec))
+                })
+                .collect::<Option<Vec<_>>>()?;
+            Some(Hash::new(encode_gas_schedule_descriptor(&descriptor)))
+        }
+    }
 }
 #[cfg(test)]
 mod tests {

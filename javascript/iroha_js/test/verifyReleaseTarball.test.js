@@ -6,6 +6,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 
 import { verifyReleaseTarball } from "../scripts/verify-release-tarball.mjs";
 
@@ -21,6 +22,53 @@ async function fileExists(filePath) {
     return false;
   }
 }
+
+test("verifyReleaseTarball parses npm pack metadata with the SDK prepack guard enabled", async (t) => {
+  const repoRoot = await createTempDir();
+  t.after(() => fs.rm(repoRoot, { recursive: true, force: true }));
+  const pkg = JSON.parse(await fs.readFile(new URL("../package.json", import.meta.url), "utf8"));
+  const result = await verifyReleaseTarball({
+    repoRoot,
+    version: pkg.version,
+    quiet: true,
+    remotePackRunner: async () => {
+      const tarballPath = path.join(repoRoot, "remote.tgz");
+      await fs.writeFile(tarballPath, "different archive");
+      return { tarballPath, cleanup: async () => {} };
+    },
+  });
+  const summary = JSON.parse(await fs.readFile(result.summaryPath, "utf8"));
+  assert.equal(summary.local.source, "npm-pack");
+  assert.equal(summary.local.filename, `local-iroha-iroha-js-${pkg.version}.tgz`);
+  assert.equal(result.matched, false);
+});
+
+test("release verification runs the local engine guard even when npm ignores scripts", async (t) => {
+  const root = await createTempDir();
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const sdk = path.join(root, "sdk");
+  await fs.mkdir(path.join(sdk, "src"), { recursive: true });
+  await fs.cp(new URL("../scripts/", import.meta.url), path.join(sdk, "scripts"), { recursive: true });
+  for (const name of ["native.js", "nativeArtifactHash.js"]) {
+    await fs.copyFile(new URL(`../src/${name}`, import.meta.url), path.join(sdk, "src", name));
+  }
+  const { scripts } = JSON.parse(await fs.readFile(new URL("../package.json", import.meta.url), "utf8"));
+  const pkg = {
+    name: "guard-fixture", version: "1.0.0", type: "module", engines: { node: ">=99.0.0" }, scripts,
+  };
+  await fs.writeFile(path.join(sdk, "package.json"), JSON.stringify(pkg));
+  await fs.writeFile(path.join(sdk, "package-lock.json"), JSON.stringify({
+    lockfileVersion: 3, packages: { "": pkg },
+  }));
+  await fs.writeFile(path.join(sdk, ".npmrc"), "ignore-scripts=true\noffline=true\n");
+  const verifier = await import(pathToFileURL(path.join(sdk, "scripts", "verify-release-tarball.mjs")));
+  await assert.rejects(verifier.verifyReleaseTarball({
+    repoRoot: root,
+    version: pkg.version,
+    quiet: true,
+    remotePackRunner: async () => assert.fail("a rejected local package must not reach the registry"),
+  }), /below SDK >=99\.0\.0/u);
+});
 
 test("verifyReleaseTarball records matching tarballs", async () => {
   const repoRoot = await createTempDir();

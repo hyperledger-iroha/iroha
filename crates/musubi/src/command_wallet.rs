@@ -43,7 +43,7 @@ enum WalletCommand {
     /// Read the selected account's authoritative XOR balance.
     Balance,
     /// Register/fund a testnet account using its public faucet; the faucet pays transaction fees.
-    Fund(OperationArgs),
+    Fund(FundArgs),
     /// Send XOR using the wallet's signing key and an exact quoted fee-paying transaction.
     Send(SendArgs),
     /// Acquire a domain you own for contract deployment, paying its quoted lease and transaction fees.
@@ -92,6 +92,28 @@ struct OperationArgs {
     /// Recover the exact retained transaction without submitting or reconstructing it.
     #[arg(long, value_name = "JOURNAL")]
     resume: Option<PathBuf>,
+}
+
+#[derive(Args, Debug)]
+struct FundArgs {
+    #[command(flatten)]
+    operation: OperationArgs,
+    /// Seconds for a new faucet claim, including proof of work (1–300, default 90).
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..=300), conflicts_with_all = ["submit", "resume"])]
+    timeout_secs: Option<u64>,
+}
+
+impl FundArgs {
+    fn preparation(&self) -> PreparationOptions {
+        let defaults = PreparationOptions::default();
+        let timeout_secs = self.timeout_secs.unwrap_or(90);
+        // The binding starts before proof of work. Leave time for the normal submission.
+        PreparationOptions {
+            timeout_secs,
+            expires_in_secs: defaults.expires_in_secs.max(timeout_secs + 30),
+            ..defaults
+        }
+    }
 }
 
 #[derive(Args, Debug)]
@@ -347,9 +369,10 @@ fn wallet_info_output(info: &WalletInfo, action: &str, wallet_dir: &Path) -> Com
 fn run_fund(
     store: &WalletStore,
     name: &str,
-    args: &OperationArgs,
+    fund: &FundArgs,
     progress: &mut dyn FnMut(&str),
 ) -> CommandResult {
+    let args = &fund.operation;
     let config = store.load_config(name).map_err(wallet_error)?;
     if config.account_chain_discriminant != 369 || config.chain.to_string() != TAIRA_CHAIN_ID {
         return Err(Diagnostic::new(
@@ -423,7 +446,7 @@ fn run_fund(
         fee_payment: FeePaymentIntent::authority(Vec::new(), None),
     };
     let prepared = service
-        .prepare_faucet(&request, &PreparationOptions::default(), &journal)
+        .prepare_faucet(&request, &fund.preparation(), &journal)
         .map_err(wallet_error)?;
     progress(&render_operation(&prepared, &journal));
     if args.prepare {

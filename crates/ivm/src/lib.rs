@@ -94,6 +94,7 @@ pub mod mock_wsv;
 pub mod numeric_gas;
 pub mod numeric_tlv;
 pub mod numeric_v1;
+pub mod oracle;
 mod pedersen;
 pub mod pointer_abi;
 mod poseidon;

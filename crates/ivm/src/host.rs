@@ -1041,6 +1041,8 @@ pub enum HostSyscallGasFormula {
     LedgerQueryV1,
     /// Conservative pointer-input and complete-output-region envelope.
     ConservativeEnvelope,
+    /// Charge for queued native instructions and an optional attached document.
+    NativeInstruction,
 }
 /// Canonical gas-parameter family consumed by a syscall formula.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1335,6 +1337,76 @@ pub const fn registered_host_syscall_gas_formula(number: u32) -> Option<HostSysc
     }
     None
 }
+// Preserve ordinary pricing, including the existing conservative envelopes.
+// Callers must check the policy allowlist before using a formula.
+fn oracle_gas_formula(number: u32) -> Option<HostSyscallGasFormula> {
+    if number == syscalls::SYSCALL_ORACLE_LATEST_READING {
+        return Some(HostSyscallGasFormula::LedgerQueryV1);
+    }
+    if matches!(
+        number,
+        syscalls::SYSCALL_TRANSFER_V1_BATCH_APPLY | syscalls::SYSCALL_ASSET_LOCK_OPEN
+    ) {
+        return Some(HostSyscallGasFormula::ReserveAvailable);
+    }
+    if matches!(
+        number,
+        syscalls::SYSCALL_REGISTER_DOMAIN
+            | syscalls::SYSCALL_UNREGISTER_DOMAIN
+            | syscalls::SYSCALL_TRANSFER_DOMAIN
+            | syscalls::SYSCALL_REGISTER_PEER
+            | syscalls::SYSCALL_UNREGISTER_PEER
+            | syscalls::SYSCALL_REGISTER_ACCOUNT
+            | syscalls::SYSCALL_UNREGISTER_ACCOUNT
+            | syscalls::SYSCALL_ADD_SIGNATORY
+            | syscalls::SYSCALL_REMOVE_SIGNATORY
+            | syscalls::SYSCALL_SET_ACCOUNT_QUORUM
+            | syscalls::SYSCALL_SET_ACCOUNT_DETAIL
+            | syscalls::SYSCALL_REGISTER_ASSET
+            | syscalls::SYSCALL_UNREGISTER_ASSET
+            | syscalls::SYSCALL_MINT_ASSET
+            | syscalls::SYSCALL_BURN_ASSET
+            | syscalls::SYSCALL_TRANSFER_V1
+            | syscalls::SYSCALL_TRANSFER_ASSET_SCOPED
+            | syscalls::SYSCALL_NFT_MINT_ASSET
+            | syscalls::SYSCALL_NFT_TRANSFER_ASSET
+            | syscalls::SYSCALL_NFT_SET_METADATA
+            | syscalls::SYSCALL_NFT_BURN_ASSET
+            | syscalls::SYSCALL_CREATE_ROLE
+            | syscalls::SYSCALL_DELETE_ROLE
+            | syscalls::SYSCALL_GRANT_ROLE
+            | syscalls::SYSCALL_REVOKE_ROLE
+            | syscalls::SYSCALL_GRANT_PERMISSION
+            | syscalls::SYSCALL_REVOKE_PERMISSION
+            | syscalls::SYSCALL_GRANT_CONTRACT_PERMISSION
+            | syscalls::SYSCALL_REVOKE_CONTRACT_PERMISSION
+            | syscalls::SYSCALL_CREATE_TRIGGER
+            | syscalls::SYSCALL_REMOVE_TRIGGER
+            | syscalls::SYSCALL_SET_TRIGGER_ENABLED
+            | syscalls::SYSCALL_REGISTER_SMART_CONTRACT_CODE
+            | syscalls::SYSCALL_REGISTER_SMART_CONTRACT_BYTES
+            | syscalls::SYSCALL_ACTIVATE_CONTRACT_INSTANCE
+            | syscalls::SYSCALL_DEACTIVATE_CONTRACT_INSTANCE
+            | syscalls::SYSCALL_REMOVE_SMART_CONTRACT_BYTES
+            | syscalls::SYSCALL_ESCROW_OPEN_OFFER
+            | syscalls::SYSCALL_ESCROW_ACCEPT
+            | syscalls::SYSCALL_ESCROW_MARK_PAYMENT_SENT
+            | syscalls::SYSCALL_ESCROW_RELEASE
+            | syscalls::SYSCALL_ESCROW_CANCEL
+            | syscalls::SYSCALL_ESCROW_OPEN_DISPUTE
+            | syscalls::SYSCALL_ESCROW_RESOLVE_DISPUTE
+            | syscalls::SYSCALL_ASSET_LOCK_DRAWDOWN
+            | syscalls::SYSCALL_ASSET_LOCK_CANCEL
+            | syscalls::SYSCALL_ASSET_LOCK_EXPIRE
+            | syscalls::SYSCALL_TRANSFER_TO_LINKED_FI
+            | syscalls::SYSCALL_ASSET_LOCK_DRAWDOWN_WATERFALL
+            | syscalls::SYSCALL_ASSET_LOCK_CANCEL_WATERFALL
+            | syscalls::SYSCALL_ASSET_LOCK_EXPIRE_WATERFALL
+    ) {
+        return Some(HostSyscallGasFormula::NativeInstruction);
+    }
+    registered_host_syscall_gas_formula(number)
+}
 /// Return the registered metering metadata for an allowed syscall.
 ///
 /// The access registry has no fallback. Consequently, adding a number to the
@@ -1349,7 +1421,11 @@ pub fn host_syscall_metering_spec(
         return None;
     }
     let access = syscalls::registered_syscall_access(number)?;
-    let formula = registered_host_syscall_gas_formula(number)?;
+    let formula = if policy == SyscallPolicy::AbiV1Oracle {
+        oracle_gas_formula(number)?
+    } else {
+        registered_host_syscall_gas_formula(number)?
+    };
     let metering = if matches!(formula, HostSyscallGasFormula::NumericStaged) {
         SyscallMetering::Staged
     } else {
@@ -1371,9 +1447,9 @@ pub fn host_syscall_metering_spec(
         | HostSyscallGasFormula::StateCount => HostSyscallGasParameters::DurableState,
         HostSyscallGasFormula::LedgerQueryV1 => HostSyscallGasParameters::LedgerQueryV1,
         HostSyscallGasFormula::ConservativeEnvelope => HostSyscallGasParameters::Conservative,
-        HostSyscallGasFormula::ByteLinear | HostSyscallGasFormula::ReserveAvailable => {
-            HostSyscallGasParameters::HostByte
-        }
+        HostSyscallGasFormula::ByteLinear
+        | HostSyscallGasFormula::ReserveAvailable
+        | HostSyscallGasFormula::NativeInstruction => HostSyscallGasParameters::HostByte,
     };
     let quote_strategy = match formula {
         HostSyscallGasFormula::AllocationExtent | HostSyscallGasFormula::GrowHeapPages => {
@@ -1399,7 +1475,9 @@ pub fn host_syscall_metering_spec(
         HostSyscallGasParameters::LedgerQueryV1 => gas::LEDGER_QUERY_GAS_BASE_SINGULAR,
         HostSyscallGasParameters::Conservative => gas::CONSERVATIVE_SYSCALL_GAS_BASE,
         HostSyscallGasParameters::HostByte => match formula {
-            HostSyscallGasFormula::ReserveAvailable => gas::HOST_BYTE_GAS_BASE,
+            HostSyscallGasFormula::ReserveAvailable | HostSyscallGasFormula::NativeInstruction => {
+                gas::HOST_BYTE_GAS_BASE
+            }
             _ => 0,
         },
     };
