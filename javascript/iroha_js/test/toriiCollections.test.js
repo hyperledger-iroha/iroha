@@ -78,6 +78,21 @@ const HISTORY_COLLECTIONS = [
 ];
 
 for (const [name, makeClient] of CLIENTS) {
+  test(`${name}: fixed collections are read-only getters bound to each client`, () => {
+    const first = makeClient();
+    const second = makeClient();
+    const prototype = Object.getPrototypeOf(first);
+    for (const [key] of [...FIXED_COLLECTIONS, ...HISTORY_COLLECTIONS]) {
+      const descriptor = Object.getOwnPropertyDescriptor(prototype, key);
+      assert.equal(descriptor.get.name, `get ${key}`);
+      assert.equal(descriptor.set, undefined);
+      assert.equal(descriptor.enumerable, false);
+      assert.equal(descriptor.configurable, true);
+      assert.equal(descriptor.get.call(first), first[key]);
+      assert.notEqual(first[key], second[key]);
+    }
+  });
+
   test(`${name}: every collection posts the canonical body to <path>/query`, async () => {
     const { calls, fetchImpl } = recordingFetch(() =>
       jsonResponse({ items: [{ id: "a" }], next_cursor: null }),

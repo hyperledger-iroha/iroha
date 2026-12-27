@@ -11,7 +11,8 @@ use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
 use super::{
     contract::{
         MAX_DISPATCHES_PER_IDENTITY_V1, MAX_WORKFLOW_TRANSACTION_BYTES_V1, RoundStateV1,
-        StepKindV1, TransactionStateV1, WorkflowErrorCode, WorkflowStage, WorkflowStatusV1,
+        StepKindV1, TransactionStateV1, WorkflowErrorCode, WorkflowKindV1, WorkflowStage,
+        WorkflowStatusV1,
     },
     error::{WorkflowBounds, WorkflowError},
     journal::{
@@ -491,27 +492,66 @@ fn storage_error(error: &super::storage::WorkflowStorageError) -> WorkflowError 
     WorkflowError::new(code, WorkflowStage::Store, error.detail.clone())
 }
 
-// Check restored sequences before starting work. A dispatch or round effect
-// needs room for both its durable intent and its subsequent observation.
-fn sequence_after(journal: &WorkflowJournalV1, writes: u64) -> Result<u64, WorkflowError> {
-    journal.sequence.checked_add(writes).ok_or_else(|| {
-        let mut error = WorkflowError::new(
-            WorkflowErrorCode::ResourceLimitExceeded,
-            WorkflowStage::Store,
-            "insufficient remaining journal sequence numbers",
-        )
-        .with_progress(journal.progress());
-        error.bounds = Some(WorkflowBounds {
-            actual: writes,
-            maximum: u64::MAX - journal.sequence,
-        });
-        if let Some(index) = journal.current_step() {
-            error = error
-                .with_step(index)
-                .with_transaction(current_identity(journal, index));
-        }
-        error
-    })
+// A round can record intent, waiting, one concurrent cancellation and completion.
+// Recheck before each restart or continuation, including a changed waiting report.
+const ROUND_EFFECT_WRITES: u64 = 4;
+
+// Reserve space for facts still owed after this update. In particular, a cancellation
+// or repeated round progress must never consume the last terminal write. Native
+// settlement is independent of the carrier outcome, including a duplicate rejection.
+fn recovery_writes(journal: &WorkflowJournalV1) -> u64 {
+    if journal.native_payment_completion.is_some() {
+        return 0;
+    }
+    let receipt = journal.identity.kind == WorkflowKindV1::NativePayment
+        && journal
+            .steps
+            .iter()
+            .filter_map(|step| step.transaction.as_ref())
+            .flat_map(|operation| &operation.attempts)
+            .any(|attempt| attempt.dispatch_ordinal != 0);
+    let mut writes = u64::from(receipt);
+    if let Some(index) = journal.current_step()
+        && journal.steps[index].is_unresolved()
+    {
+        let step = &journal.steps[index];
+        writes += 1;
+        // An interrupted dispatch must become outcome unknown before finality.
+        let submitting = step
+            .transaction
+            .as_ref()
+            .is_some_and(|op| op.state == TransactionStateV1::Submitting);
+        writes += u64::from(submitting);
+        // Repeated changes of participants must leave cancellation possible.
+        writes += u64::from(step.round.is_some() && !journal.cancel_requested);
+    }
+    writes
+}
+
+// Check the entire reservation, but advance only one sequence at a time.
+fn next_sequence(journal: &WorkflowJournalV1, writes: u64) -> Result<u64, WorkflowError> {
+    journal
+        .sequence
+        .checked_add(1)
+        .filter(|_| journal.sequence.checked_add(writes).is_some())
+        .ok_or_else(|| {
+            let mut error = WorkflowError::new(
+                WorkflowErrorCode::ResourceLimitExceeded,
+                WorkflowStage::Store,
+                "insufficient remaining journal sequence numbers",
+            )
+            .with_progress(journal.progress());
+            error.bounds = Some(WorkflowBounds {
+                actual: writes,
+                maximum: u64::MAX - journal.sequence,
+            });
+            if let Some(index) = journal.current_step() {
+                error = error
+                    .with_step(index)
+                    .with_transaction(current_identity(journal, index));
+            }
+            error
+        })
 }
 
 impl Session<'_> {
@@ -548,7 +588,7 @@ impl Session<'_> {
     ) -> Result<Stored, WorkflowError> {
         let mut next = self.journal.clone();
         change(&mut next)?;
-        next.sequence = sequence_after(&self.journal, 1)?;
+        next.sequence = next_sequence(&self.journal, 1 + recovery_writes(&next))?;
         next.updated_at_ms = self.engine.clock.now_unix_ms();
         let record = next.encode_record()?;
         match self
@@ -892,7 +932,7 @@ impl WorkflowEngine {
             if !next.request_cancel() {
                 return Ok(journal.progress());
             }
-            next.sequence = sequence_after(&journal, 1)?;
+            next.sequence = next_sequence(&journal, 1 + recovery_writes(&next))?;
             next.updated_at_ms = self.clock.now_unix_ms();
             let record = next.encode_record()?;
             match self.storage.compare_and_store(&id, Some(&stored), &record) {
@@ -1047,11 +1087,11 @@ impl WorkflowEngine {
                 })?;
             }
             S::Proving => {
-                sequence_after(&session.journal, 1)?;
+                next_sequence(&session.journal, 1 + recovery_writes(&session.journal))?;
                 self.build(session, index, driver).await?;
             }
             S::ReadyToSign => {
-                sequence_after(&session.journal, 1)?;
+                next_sequence(&session.journal, 1 + recovery_writes(&session.journal))?;
                 self.sign(session, index).await?;
                 effects.newly_signed_step = Some(index);
             }
@@ -1178,7 +1218,10 @@ impl WorkflowEngine {
         index: usize,
         retransmission: bool,
     ) -> Result<(), WorkflowError> {
-        sequence_after(&session.journal, 2)?;
+        // Intent, response or interruption, possible pipeline observation, finality
+        // and one concurrent cancellation. Native payments also persist a receipt.
+        let payment = session.journal.identity.kind == WorkflowKindV1::NativePayment;
+        next_sequence(&session.journal, 5 + u64::from(payment))?;
         let retained = session.journal.steps[index]
             .transaction
             .as_ref()
@@ -1373,7 +1416,7 @@ impl WorkflowEngine {
                     return Ok(false);
                 }
                 // The round identity is durable before the driver starts the round.
-                sequence_after(&session.journal, 2)?;
+                next_sequence(&session.journal, ROUND_EFFECT_WRITES)?;
                 let stored = session.commit(|journal| {
                     journal
                         .apply_round(index, RoundInputV1::Intent { round_id })
@@ -1418,7 +1461,7 @@ impl WorkflowEngine {
                     // replaced while the recovery was in flight, and a runner that loses
                     // this compare-and-swap starts nothing.
                     RoundRecovery::NotStarted => {
-                        sequence_after(&session.journal, 2)?;
+                        next_sequence(&session.journal, ROUND_EFFECT_WRITES)?;
                         let stored = session.commit(|journal| {
                             journal
                                 .apply_round(index, RoundInputV1::RestartIntent)
@@ -1460,7 +1503,7 @@ impl WorkflowEngine {
             if let RoundReport::Waiting(status) = report {
                 bound(&status).map_err(|detail| round_binding_error(index, detail))?;
                 let participants = status.participants.clone();
-                sequence_after(&session.journal, 2)?;
+                next_sequence(&session.journal, ROUND_EFFECT_WRITES)?;
                 let stored = session.commit(|journal| {
                     journal
                         .apply_round(

@@ -711,14 +711,12 @@ def cargo_visible_features(document: dict[str, Any]) -> dict[str, tuple[str, ...
         for member in members
         if member.startswith("dep:")
     }
-    optional_dependencies: set[str] = set()
-    for _section, dependencies in _dependency_tables(document):
-        optional_dependencies.update(
-            dependency
-            for dependency, specification in dependencies.items()
-            if isinstance(specification, dict)
-            and specification.get("optional") is True
-        )
+    optional_dependencies = {
+        name
+        for _, dependencies in _dependency_tables(document)
+        for name, spec in dependencies.items()
+        if isinstance(spec, dict) and spec.get("optional") is True
+    }
     for dependency in sorted(optional_dependencies - explicit_dependency_references):
         features.setdefault(dependency, (f"dep:{dependency}",))
 
@@ -965,37 +963,6 @@ MANDATORY_MODEL_JSON_DEPENDENCIES: dict[str, tuple[str, ...]] = {
 }
 
 
-def _check_mandatory_model_json_dependencies(
-    document: dict[str, Any], manifest_path: Path
-) -> list[str]:
-    """Require aggregate protocol JSON without an optional feature switch."""
-
-    dependencies = document.get("dependencies", {})
-    errors: list[str] = []
-    for name, required_features in MANDATORY_MODEL_JSON_DEPENDENCIES.items():
-        specification = dependencies.get(name) if isinstance(dependencies, dict) else None
-        if (
-            not isinstance(specification, dict)
-            or specification.get("optional", False) is not False
-        ):
-            errors.append(
-                f"{manifest_path}: mandatory model JSON dependency `{name}` must be "
-                "a non-optional normal dependency"
-            )
-            continue
-        selected = specification.get("features", [])
-        if (
-            not isinstance(selected, list)
-            or not all(isinstance(feature, str) for feature in selected)
-            or not set(required_features).issubset(selected)
-        ):
-            errors.append(
-                f"{manifest_path}: mandatory model JSON dependency `{name}` must "
-                f"select {list(required_features)!r} unconditionally"
-            )
-    return errors
-
-
 # The CLI implementation always owns its complete runtime; only the thin
 # executable's target selection is controlled by its `cli` feature.
 MANDATORY_CLI_RUNTIME_DEPENDENCIES: dict[str, tuple[str, ...]] = {
@@ -1005,28 +972,28 @@ MANDATORY_CLI_RUNTIME_DEPENDENCIES: dict[str, tuple[str, ...]] = {
 }
 
 
-def _check_mandatory_cli_runtime_dependencies(
-    document: dict[str, Any], manifest_path: Path
+def _check_mandatory_dependencies(
+    document: dict[str, Any],
+    manifest_path: Path,
+    label: str,
+    requirements: dict[str, tuple[str, ...]],
 ) -> list[str]:
-    """Reject partial or optionally activated CLI runtime implementations."""
+    """Require normal dependencies to select all listed features unconditionally."""
     dependencies = document.get("dependencies", {})
     errors: list[str] = []
-    for name, required in MANDATORY_CLI_RUNTIME_DEPENDENCIES.items():
+    for name, required in requirements.items():
+        prefix = f"{manifest_path}: mandatory {label} dependency `{name}` must"
         specification = dependencies.get(name) if isinstance(dependencies, dict) else None
         if not isinstance(specification, dict) or specification.get("optional", False) is not False:
-            errors.append(
-                f"{manifest_path}: mandatory CLI runtime dependency `{name}` must be "
-                "a non-optional normal dependency"
-            )
+            errors.append(f"{prefix} be a non-optional normal dependency")
             continue
         selected = specification.get("features", [])
-        if (not isinstance(selected, list)
-                or not all(isinstance(feature, str) for feature in selected)
-                or not set(required).issubset(selected)):
-            errors.append(
-                f"{manifest_path}: mandatory CLI runtime dependency `{name}` must "
-                f"select {list(required)!r} unconditionally"
-            )
+        if (
+            not isinstance(selected, list)
+            or not all(isinstance(feature, str) for feature in selected)
+            or not set(required).issubset(selected)
+        ):
+            errors.append(f"{prefix} select {list(required)!r} unconditionally")
     return errors
 
 
@@ -1111,9 +1078,17 @@ def _check_expected_features(
     if package_name == "irohad_lib":
         errors.extend(_check_mandatory_daemon_cuda(document, manifest_path))
     if package_name == "iroha_data_model":
-        errors.extend(_check_mandatory_model_json_dependencies(document, manifest_path))
+        errors.extend(
+            _check_mandatory_dependencies(
+                document, manifest_path, "model JSON", MANDATORY_MODEL_JSON_DEPENDENCIES
+            )
+        )
     if package_name == "iroha_cli_lib":
-        errors.extend(_check_mandatory_cli_runtime_dependencies(document, manifest_path))
+        errors.extend(
+            _check_mandatory_dependencies(
+                document, manifest_path, "CLI runtime", MANDATORY_CLI_RUNTIME_DEPENDENCIES
+            )
+        )
     if package_name == "iroha_core_zk":
         errors.extend(_check_mandatory_stark_field_dependency(document, manifest_path))
     try:
@@ -1127,16 +1102,14 @@ def _check_expected_features(
         return [f"{manifest_path}: missing contextual shipping feature inventory"]
     if opt_in_members is None:
         return [f"{manifest_path}: missing explicit opt-in feature inventory"]
-    if tuple(sorted(set(contextual_members))) != contextual_members:
-        errors.append(
-            f"{manifest_path}: contextual shipping feature inventory must be "
-            "sorted and contain no duplicates"
-        )
-    if tuple(sorted(set(opt_in_members))) != opt_in_members:
-        errors.append(
-            f"{manifest_path}: explicit opt-in feature inventory must be sorted "
-            "and contain no duplicates"
-        )
+    for label, members in (
+        ("contextual shipping", contextual_members),
+        ("explicit opt-in", opt_in_members),
+    ):
+        if tuple(sorted(set(members))) != members:
+            errors.append(
+                f"{manifest_path}: {label} feature inventory must be sorted and contain no duplicates"
+            )
     contextual = frozenset(contextual_members)
     opt_in = frozenset(opt_in_members)
     reachable = local_default_feature_closure(actual_features)
@@ -1144,52 +1117,23 @@ def _check_expected_features(
     expected_names = frozenset(expected)
     expected_portable = expected_names - contextual - opt_in
 
-    for feature in sorted(actual_names - reachable - contextual - opt_in):
-        errors.append(
-            f"{manifest_path}: Cargo feature `{feature}` is unclassified; "
-            "add it to the portable default closure, contextual shipping "
-            "inventory, or explicit opt-in inventory"
-        )
-    for feature in sorted(contextual - actual_names):
-        errors.append(
-            f"{manifest_path}: stale contextual shipping feature `{feature}` is "
-            "not declared by Cargo"
-        )
-    for feature in sorted(opt_in - actual_names):
-        errors.append(
-            f"{manifest_path}: stale explicit opt-in feature `{feature}` is not "
-            "declared by Cargo"
-        )
-    for feature in sorted(contextual & opt_in):
-        errors.append(
-            f"{manifest_path}: feature `{feature}` is classified as both "
-            "contextual shipping and explicit opt-in"
-        )
-    for feature in sorted(contextual & reachable):
-        errors.append(
-            f"{manifest_path}: contextual shipping feature `{feature}` is "
-            "reachable from local `default`"
-        )
-    for feature in sorted(opt_in & reachable):
-        errors.append(
-            f"{manifest_path}: explicit opt-in feature `{feature}` is reachable "
-            "from `default`"
-        )
-    for feature in sorted(contextual - expected_names):
-        errors.append(
-            f"{manifest_path}: contextual shipping feature `{feature}` lacks an "
-            "exact feature pin"
-        )
-    for feature in sorted(reachable - expected_portable):
-        errors.append(
-            f"{manifest_path}: default-reachable feature `{feature}` lacks an "
-            "exact portable feature pin"
-        )
-    for feature in sorted(expected_portable - reachable):
-        errors.append(
-            f"{manifest_path}: portable feature `{feature}` is not reachable "
-            "from `default`"
-        )
+    violations = (
+        (
+            actual_names - reachable - contextual - opt_in,
+            "Cargo feature `{}` is unclassified; add it to the portable default closure, "
+            "contextual shipping inventory, or explicit opt-in inventory",
+        ),
+        (contextual - actual_names, "stale contextual shipping feature `{}` is not declared by Cargo"),
+        (opt_in - actual_names, "stale explicit opt-in feature `{}` is not declared by Cargo"),
+        (contextual & opt_in, "feature `{}` is classified as both contextual shipping and explicit opt-in"),
+        (contextual & reachable, "contextual shipping feature `{}` is reachable from local `default`"),
+        (opt_in & reachable, "explicit opt-in feature `{}` is reachable from `default`"),
+        (contextual - expected_names, "contextual shipping feature `{}` lacks an exact feature pin"),
+        (reachable - expected_portable, "default-reachable feature `{}` lacks an exact portable feature pin"),
+        (expected_portable - reachable, "portable feature `{}` is not reachable from `default`"),
+    )
+    for names, message in violations:
+        errors.extend(f"{manifest_path}: {message.format(feature)}" for feature in sorted(names))
 
     for feature, expected_members in expected.items():
         actual_members = actual_features.get(feature)

@@ -316,9 +316,34 @@ seiyaku Hidden {}
         (self.root / "docs/current.md").symlink_to(historical)
         (self.root / "archived-source-root").symlink_to(historical.parent, target_is_directory=True)
         with self.assertRaisesRegex(DOCS.DocumentationCheckError, "historical evidence"):
-            DOCS._relative_document(self.root, "docs/current.md", "normative_grammar")
+            DOCS._inventory_path(self.root, "docs/current.md", "normative_grammar")
         with self.assertRaisesRegex(DOCS.DocumentationCheckError, "historical evidence"):
-            DOCS._relative_source_root(self.root, "archived-source-root", "source_roots[0]")
+            DOCS._inventory_path(self.root, "archived-source-root", "source_roots[0]", directory=True)
+
+    def test_change_detection_accepts_deletion_but_rejects_a_dangling_link(self) -> None:
+        document = Path("docs/removed.mdx")
+        source = "```ko\nseiyaku Removed {}\n```\n"
+        grammar = self.write_document("docs/grammar.md", source)
+        manifest = self.write_manifest(json.dumps({
+            "schema": 2, "normative_grammar": "docs/grammar.md",
+            "source_documents": ["docs/grammar.md"], "source_roots": ["docs"],
+        }))
+        changes = [document, Path("docs/history/old.md"), Path("other/unrelated.md")]
+        with (
+            mock.patch.object(DOCS, "_git_output", return_value=b"1" * 40),
+            mock.patch.object(DOCS, "_git_document_text", return_value=source) as old,
+        ):
+            changed = DOCS.changed_executable_documents(changes, self.root, manifest)
+            self.assertEqual(changed, (document,))
+            old.assert_called_once_with(self.root, "1" * 40, document)
+            (self.root / document).symlink_to(grammar.parent / "absent.md")
+            with self.assertRaisesRegex(DOCS.DocumentationCheckError, "cannot read current"):
+                DOCS.changed_executable_documents(changes, self.root, manifest)
+
+    def test_full_scan_requires_the_current_document(self) -> None:
+        required = Path("docs/grammar.md")
+        with self.assertRaisesRegex(DOCS.DocumentationCheckError, "failed to read"):
+            DOCS.collect_source_fences(DOCS.DocumentSet(required, (required,)), self.root)
 
     def test_manifest_requires_every_document_below_a_scanned_root(self) -> None:
         source = "```ko\nseiyaku A {}\n```\n"

@@ -87,6 +87,36 @@ fn round_plan() -> WorkflowPlanV1 {
 }
 
 #[test]
+fn waiting_round_keeps_room_for_cancellation_and_terminal_evidence() {
+    let world = world();
+    let storage = Arc::new(MemoryWorkflowStorage::new());
+    let handle = engine(&world, storage.clone())
+        .workflow(round_plan())
+        .unwrap();
+    let mut journal = WorkflowJournalV1::new(&round_plan(), &binding(), 7).unwrap();
+    journal.sequence = u64::MAX - 4;
+    storage
+        .compare_and_store(&handle.id(), None, &journal.encode_record().unwrap())
+        .unwrap();
+    let driver = driver(true);
+    let pending = run_until_interrupted(&world, handle.run(&driver, &options()))
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(pending.code, WorkflowErrorCode::RoundPending);
+    let waiting = handle.journal_snapshot().unwrap().unwrap();
+    assert_eq!(waiting.sequence, u64::MAX - 2);
+    let refused = run_until_interrupted(&world, handle.run(&driver, &options()))
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(refused.code, WorkflowErrorCode::ResourceLimitExceeded);
+    assert_eq!(driver.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(handle.journal_snapshot().unwrap(), Some(waiting));
+    let cancellation = handle.cancel().unwrap();
+    assert_eq!(cancellation.status, WorkflowStatusV1::Cancelling);
+    assert_eq!(cancellation.sequence, u64::MAX - 1);
+}
+
+#[test]
 fn waiting_round_continues_only_after_bound_recovery_during_explicit_run() {
     let world = world();
     let storage = Arc::new(MemoryWorkflowStorage::new());

@@ -1100,7 +1100,7 @@ test("buildCamt052Message validates credit/debit indicators", () => {
 });
 
 test("buildCamt056Message renders cancellation requests", () => {
-  const xml = buildCamt056Message({
+  const options = {
     assignmentId: "cancel-001",
     creationDateTime: "2026-02-01T10:00:00Z",
     cancellationId: "cancel-001-tx",
@@ -1123,12 +1123,27 @@ test("buildCamt056Message renders cancellation requests", () => {
     serviceLevelCode: "STANDARD",
     caseId: "case-001",
     caseCreatorName: "ALPHBANK",
-  });
+  };
+  const xml = buildCamt056Message(options);
   assert.match(xml, /<Document xmlns="urn:iso:std:iso:20022:tech:xsd:camt\.056\.001\.08">/);
   assert.match(xml, /<Assgnmt>[\s\S]*<Id>cancel-001<\/Id>[\s\S]*<\/Assgnmt>/);
   assert.match(xml, /<OrgnlMsgId>pacs008-001<\/OrgnlMsgId>/);
   assert.match(xml, /<OrgnlTxRef>[\s\S]*<IntrBkSttlmAmt Ccy="USD">25\.00<\/IntrBkSttlmAmt>/);
   assert.match(xml, /<Case>[\s\S]*<Id>case-001<\/Id>[\s\S]*ALPHBANK[\s\S]*<\/Case>/);
+  assert.deepEqual(xml.match(/<(?:Dbtr|Cdtr)(?:Agt|Acct)?>/g), [
+    "<DbtrAgt>", "<Dbtr>", "<DbtrAcct>", "<CdtrAgt>", "<Cdtr>", "<CdtrAcct>",
+  ]);
+  assert.ok(xml.includes(`<OrgnlUETR>${options.originalUetr}</OrgnlUETR>`));
+  for (const path of ["originalInstructionId", "originalEndToEndId", "originalTransactionId"]) {
+    assert.throws(() => buildCamt056Message({ ...options, [path]: "x".repeat(36) }), {
+      code: ValidationErrorCode.VALUE_OUT_OF_RANGE,
+      path,
+    });
+  }
+  const creditorAccount = { otherId: "external", proxy: { id: "alias" } };
+  assert.throws(() => buildCamt056Message({ ...options, creditorAccount }), {
+    path: "creditorAccount.proxy",
+  });
 });
 
 test("sample camt builders emit demo payloads", () => {

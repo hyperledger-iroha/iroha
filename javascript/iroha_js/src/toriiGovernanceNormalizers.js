@@ -213,54 +213,147 @@ export function createToriiGovernanceNormalizers({
     "attachment",
   ]);
 
-  function requireMinistryAgendaArray(value, context, { nonEmpty = false } = {}) {
+  function rejectAgendaField(path, reason, code = ValidationErrorCode.INVALID_STRING) {
+    throw createValidationError(code, `${path} ${reason}`, path);
+  }
+
+  function requireAgendaRecord(value, context, fields) {
+    const record = ensureRecord(value, context);
+    assertSupportedOptionKeys(record, fields, context);
+    return record;
+  }
+
+  function requireAgendaChoice(value, context, choices) {
+    const choice = requireExactNonEmptyString(value, context);
+    if (!choices.has(choice)) rejectAgendaField(context, "is unsupported");
+    return choice;
+  }
+
+  function mapAgendaArray(value, context, normalize, { nonEmpty = false } = {}) {
     if (!Array.isArray(value) || (nonEmpty && value.length === 0)) {
-      throw createValidationError(
-        ValidationErrorCode.INVALID_OBJECT,
-        `${context} must be ${nonEmpty ? "a non-empty array" : "an array"}`,
+      rejectAgendaField(
         context,
+        `must be ${nonEmpty ? "a non-empty array" : "an array"}`,
+        ValidationErrorCode.INVALID_OBJECT,
       );
     }
-    return value;
+    return value.map((entry, index) => normalize(entry, `${context}[${index}]`));
   }
 
   function normalizeMinistryAgendaOptionalText(value, context) {
-    if (value === undefined) return undefined;
-    if (value === null) return null;
+    if (value === undefined || value === null) return value;
     if (typeof value !== "string") {
-      throw createValidationError(
-        ValidationErrorCode.INVALID_STRING,
-        `${context} must be a string or null`,
-        context,
-      );
+      rejectAgendaField(context, "must be a string or null");
     }
     return value;
   }
 
   function requireMinistryAgendaText(value, context) {
     if (typeof value !== "string" || value.trim().length === 0) {
-      throw createValidationError(
-        ValidationErrorCode.INVALID_STRING,
-        `${context} must contain non-whitespace text`,
-        context,
-      );
+      rejectAgendaField(context, "must contain non-whitespace text");
     }
     return value;
   }
 
+  function normalizeAgendaTextRecord(value, context, fields, optional = []) {
+    const record = requireAgendaRecord(value, context, fields);
+    const result = {};
+    for (const key of fields) {
+      const path = `${context}.${key}`;
+      if (!optional.includes(key)) {
+        result[key] = requireMinistryAgendaText(record[key], path);
+      } else if (record[key] !== undefined) {
+        result[key] = normalizeMinistryAgendaOptionalText(record[key], path);
+      }
+    }
+    return result;
+  }
+
+  function normalizeAgendaTarget(entry, context, fingerprints) {
+    const target = requireAgendaRecord(entry, context, MINISTRY_AGENDA_TARGET_KEYS);
+    const hashFamily = requireExactNonEmptyString(
+      target.hash_family,
+      `${context}.hash_family`,
+    );
+    if (
+      hashFamily.length > 48 ||
+      !/^[A-Za-z0-9._-]+$/u.test(hashFamily)
+    ) {
+      rejectAgendaField(`${context}.hash_family`, "is invalid");
+    }
+    const hashHex = requireExactNonEmptyString(
+      target.hash_hex,
+      `${context}.hash_hex`,
+    );
+    if (hashHex.length < 32 || !/^[0-9a-fA-F]+$/.test(hashHex)) {
+      rejectAgendaField(`${context}.hash_hex`, "must contain at least 16 bytes of hexadecimal");
+    }
+    const fingerprint = `${hashFamily.toLowerCase()}:${hashHex.toLowerCase()}`;
+    if (fingerprints.has(fingerprint)) {
+      rejectAgendaField(
+        context,
+        "duplicates an earlier target",
+        ValidationErrorCode.INVALID_OBJECT,
+      );
+    }
+    fingerprints.add(fingerprint);
+    return {
+      label: requireMinistryAgendaText(target.label, `${context}.label`),
+      hash_family: hashFamily,
+      hash_hex: hashHex,
+      reason: requireMinistryAgendaText(target.reason, `${context}.reason`),
+    };
+  }
+
+  function normalizeAgendaEvidence(entry, context) {
+    const attachment = requireAgendaRecord(entry, context, MINISTRY_AGENDA_EVIDENCE_KEYS);
+    const kind = requireAgendaChoice(
+      attachment.kind,
+      `${context}.kind`,
+      MINISTRY_AGENDA_EVIDENCE_KINDS,
+    );
+    const normalized = {
+      kind,
+      uri: requireMinistryAgendaText(attachment.uri, `${context}.uri`),
+    };
+    if (attachment.digest_blake3_hex !== undefined && attachment.digest_blake3_hex !== null) {
+      const digest = requireExactNonEmptyString(
+        attachment.digest_blake3_hex,
+        `${context}.digest_blake3_hex`,
+      );
+      if (!/^[0-9a-fA-F]{64}$/u.test(digest)) {
+        rejectAgendaField(
+          `${context}.digest_blake3_hex`,
+          "must be exactly 32 bytes of hexadecimal",
+        );
+      }
+      normalized.digest_blake3_hex = digest;
+    } else if (kind === "sorafs-cid" || kind === "attachment") {
+      rejectAgendaField(`${context}.digest_blake3_hex`, `is required for ${kind}`);
+    } else if (attachment.digest_blake3_hex === null) {
+      normalized.digest_blake3_hex = null;
+    }
+    if (attachment.description !== undefined) {
+      normalized.description = normalizeMinistryAgendaOptionalText(
+        attachment.description,
+        `${context}.description`,
+      );
+    }
+    return normalized;
+  }
+
   function normalizeMinistryAgendaProposal(input, context) {
-    const proposal = ensureRecord(input, context);
-    assertSupportedOptionKeys(proposal, MINISTRY_AGENDA_PROPOSAL_KEYS, context);
+    const proposal = requireAgendaRecord(input, context, MINISTRY_AGENDA_PROPOSAL_KEYS);
 
     const version = normalizeGovernanceUint64Integer(
       proposal.version,
       `${context}.version`,
     );
     if (version !== 1) {
-      throw createValidationError(
-        ValidationErrorCode.VALUE_OUT_OF_RANGE,
-        `${context}.version must be exactly 1`,
+      rejectAgendaField(
         `${context}.version`,
+        "must be exactly 1",
+        ValidationErrorCode.VALUE_OUT_OF_RANGE,
       );
     }
 
@@ -269,11 +362,7 @@ export function createToriiGovernanceNormalizers({
       `${context}.proposal_id`,
     );
     if (!/^AC-[0-9]{4}-[0-9]{3}$/u.test(proposalId)) {
-      throw createValidationError(
-        ValidationErrorCode.INVALID_STRING,
-        `${context}.proposal_id must follow AC-YYYY-###`,
-        `${context}.proposal_id`,
-      );
+      rejectAgendaField(`${context}.proposal_id`, "must follow AC-YYYY-###");
     }
 
     const submittedAt = normalizeGovernanceUint64Integer(
@@ -281,10 +370,10 @@ export function createToriiGovernanceNormalizers({
       `${context}.submitted_at_unix_ms`,
     );
     if (submittedAt === 0) {
-      throw createValidationError(
-        ValidationErrorCode.INVALID_NUMERIC,
-        `${context}.submitted_at_unix_ms must be positive`,
+      rejectAgendaField(
         `${context}.submitted_at_unix_ms`,
+        "must be positive",
+        ValidationErrorCode.INVALID_NUMERIC,
       );
     }
 
@@ -297,189 +386,51 @@ export function createToriiGovernanceNormalizers({
       language.length > 32 ||
       !/^[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*$/u.test(language)
     ) {
-      throw createValidationError(
-        ValidationErrorCode.INVALID_STRING,
-        `${context}.language must be an exact BCP-47 language tag`,
-        `${context}.language`,
-      );
+      rejectAgendaField(`${context}.language`, "must be an exact BCP-47 language tag");
     }
 
-    const action = requireExactNonEmptyString(proposal.action, `${context}.action`);
-    if (!MINISTRY_AGENDA_ACTIONS.has(action)) {
-      throw createValidationError(
-        ValidationErrorCode.INVALID_STRING,
-        `${context}.action is unsupported`,
-        `${context}.action`,
-      );
-    }
+    const action = requireAgendaChoice(
+      proposal.action,
+      `${context}.action`,
+      MINISTRY_AGENDA_ACTIONS,
+    );
 
-    const summaryContext = `${context}.summary`;
-    const summary = ensureRecord(proposal.summary, summaryContext);
-    assertSupportedOptionKeys(summary, MINISTRY_AGENDA_SUMMARY_KEYS, summaryContext);
-    const normalizedSummary = {
-      title: requireMinistryAgendaText(summary.title, `${summaryContext}.title`),
-      motivation: requireMinistryAgendaText(
-        summary.motivation,
-        `${summaryContext}.motivation`,
-      ),
-      expected_impact: requireMinistryAgendaText(
-        summary.expected_impact,
-        `${summaryContext}.expected_impact`,
-      ),
-    };
-
-    const tags = requireMinistryAgendaArray(
-      proposal.tags ?? [],
-      `${context}.tags`,
-    ).map((tag, index) => {
-      const normalized = requireExactNonEmptyString(tag, `${context}.tags[${index}]`);
-      if (!MINISTRY_AGENDA_TAGS.has(normalized)) {
-        throw createValidationError(
-          ValidationErrorCode.INVALID_STRING,
-          `${context}.tags[${index}] is unsupported`,
-          `${context}.tags[${index}]`,
-        );
-      }
-      return normalized;
-    });
+    const summary = normalizeAgendaTextRecord(
+      proposal.summary,
+      `${context}.summary`,
+      MINISTRY_AGENDA_SUMMARY_KEYS,
+    );
+    const tags = mapAgendaArray(proposal.tags ?? [], `${context}.tags`, (tag, path) =>
+      requireAgendaChoice(tag, path, MINISTRY_AGENDA_TAGS),
+    );
 
     const fingerprints = new Set();
-    const targets = requireMinistryAgendaArray(
+    const targets = mapAgendaArray(
       proposal.targets,
       `${context}.targets`,
+      (entry, path) => normalizeAgendaTarget(entry, path, fingerprints),
       { nonEmpty: true },
-    ).map((entry, index) => {
-      const targetContext = `${context}.targets[${index}]`;
-      const target = ensureRecord(entry, targetContext);
-      assertSupportedOptionKeys(target, MINISTRY_AGENDA_TARGET_KEYS, targetContext);
-      const hashFamily = requireExactNonEmptyString(
-        target.hash_family,
-        `${targetContext}.hash_family`,
-      );
-      if (
-        hashFamily.length > 48 ||
-        !/^[A-Za-z0-9._-]+$/u.test(hashFamily)
-      ) {
-        throw createValidationError(
-          ValidationErrorCode.INVALID_STRING,
-          `${targetContext}.hash_family is invalid`,
-          `${targetContext}.hash_family`,
-        );
-      }
-      const hashHex = requireExactNonEmptyString(
-        target.hash_hex,
-        `${targetContext}.hash_hex`,
-      );
-      if (hashHex.length < 32 || !/^[0-9a-fA-F]+$/.test(hashHex)) {
-        throw createValidationError(
-          ValidationErrorCode.INVALID_STRING,
-          `${targetContext}.hash_hex must contain at least 16 bytes of hexadecimal`,
-          `${targetContext}.hash_hex`,
-        );
-      }
-      const fingerprint = `${hashFamily.toLowerCase()}:${hashHex.toLowerCase()}`;
-      if (fingerprints.has(fingerprint)) {
-        throw createValidationError(
-          ValidationErrorCode.INVALID_OBJECT,
-          `${targetContext} duplicates an earlier target`,
-          targetContext,
-        );
-      }
-      fingerprints.add(fingerprint);
-      return {
-        label: requireMinistryAgendaText(target.label, `${targetContext}.label`),
-        hash_family: hashFamily,
-        hash_hex: hashHex,
-        reason: requireMinistryAgendaText(target.reason, `${targetContext}.reason`),
-      };
-    });
-
-    const evidence = requireMinistryAgendaArray(
+    );
+    const evidence = mapAgendaArray(
       proposal.evidence,
       `${context}.evidence`,
+      normalizeAgendaEvidence,
       { nonEmpty: true },
-    ).map((entry, index) => {
-      const evidenceContext = `${context}.evidence[${index}]`;
-      const attachment = ensureRecord(entry, evidenceContext);
-      assertSupportedOptionKeys(attachment, MINISTRY_AGENDA_EVIDENCE_KEYS, evidenceContext);
-      const kind = requireExactNonEmptyString(
-        attachment.kind,
-        `${evidenceContext}.kind`,
-      );
-      if (!MINISTRY_AGENDA_EVIDENCE_KINDS.has(kind)) {
-        throw createValidationError(
-          ValidationErrorCode.INVALID_STRING,
-          `${evidenceContext}.kind is unsupported`,
-          `${evidenceContext}.kind`,
-        );
-      }
-      const normalized = {
-        kind,
-        uri: requireMinistryAgendaText(attachment.uri, `${evidenceContext}.uri`),
-      };
-      if (attachment.digest_blake3_hex !== undefined && attachment.digest_blake3_hex !== null) {
-        const digest = requireExactNonEmptyString(
-          attachment.digest_blake3_hex,
-          `${evidenceContext}.digest_blake3_hex`,
-        );
-        if (!/^[0-9a-fA-F]{64}$/u.test(digest)) {
-          throw createValidationError(
-            ValidationErrorCode.INVALID_STRING,
-            `${evidenceContext}.digest_blake3_hex must be exactly 32 bytes of hexadecimal`,
-            `${evidenceContext}.digest_blake3_hex`,
-          );
-        }
-        normalized.digest_blake3_hex = digest;
-      } else if (kind === "sorafs-cid" || kind === "attachment") {
-        throw createValidationError(
-          ValidationErrorCode.INVALID_STRING,
-          `${evidenceContext}.digest_blake3_hex is required for ${kind}`,
-          `${evidenceContext}.digest_blake3_hex`,
-        );
-      } else if (attachment.digest_blake3_hex === null) {
-        normalized.digest_blake3_hex = null;
-      }
-      if (attachment.description !== undefined) {
-        normalized.description = normalizeMinistryAgendaOptionalText(
-          attachment.description,
-          `${evidenceContext}.description`,
-        );
-      }
-      return normalized;
-    });
-
-    const submitterContext = `${context}.submitter`;
-    const submitter = ensureRecord(proposal.submitter, submitterContext);
-    assertSupportedOptionKeys(submitter, MINISTRY_AGENDA_SUBMITTER_KEYS, submitterContext);
-    const normalizedSubmitter = {
-      name: requireMinistryAgendaText(submitter.name, `${submitterContext}.name`),
-      contact: requireMinistryAgendaText(
-        submitter.contact,
-        `${submitterContext}.contact`,
-      ),
-    };
-    for (const field of ["organization", "pgp_fingerprint"]) {
-      if (submitter[field] !== undefined) {
-        normalizedSubmitter[field] = normalizeMinistryAgendaOptionalText(
-          submitter[field],
-          `${submitterContext}.${field}`,
-        );
-      }
-    }
-
-    const duplicates = requireMinistryAgendaArray(
+    );
+    const submitter = normalizeAgendaTextRecord(
+      proposal.submitter,
+      `${context}.submitter`,
+      MINISTRY_AGENDA_SUBMITTER_KEYS,
+      ["organization", "pgp_fingerprint"],
+    );
+    const duplicates = mapAgendaArray(
       proposal.duplicates ?? [],
       `${context}.duplicates`,
-    ).map((duplicate, index) => {
-      if (typeof duplicate !== "string") {
-        throw createValidationError(
-          ValidationErrorCode.INVALID_STRING,
-          `${context}.duplicates[${index}] must be a string`,
-          `${context}.duplicates[${index}]`,
-        );
-      }
-      return duplicate;
-    });
+      (duplicate, path) => {
+        if (typeof duplicate !== "string") rejectAgendaField(path, "must be a string");
+        return duplicate;
+      },
+    );
 
     return {
       version,
@@ -487,11 +438,11 @@ export function createToriiGovernanceNormalizers({
       submitted_at_unix_ms: submittedAt,
       language,
       action,
-      summary: normalizedSummary,
+      summary,
       tags,
       targets,
       evidence,
-      submitter: normalizedSubmitter,
+      submitter,
       duplicates,
     };
   }

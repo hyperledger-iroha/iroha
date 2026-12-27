@@ -35,7 +35,7 @@ fn affine_opening_proves_derivation_and_rejects_substitutions() {
 }
 
 #[test]
-#[ignore = "786,498 proofs totalling more than 10 TB, streamed without persistent storage"]
+#[ignore = "370 proofs totalling 4.60 GB, streamed without persistent storage"]
 fn complete_affine_claim_stream() {
     exercise_claim(true);
 }
@@ -196,20 +196,47 @@ fn exercise_claim(complete: bool) {
             })
         });
         let mut counts = [0u64; 4];
-        let [columns, blocks, rows, headers] = &mut counts;
+        let [columns, blocks, transitions, headers] = &mut counts;
+        let mut bytes = [0u64; 4];
+        let [
+            projection_bytes,
+            product_bytes,
+            decryption_bytes,
+            derivation_bytes,
+        ] = &mut bytes;
         let verified = context().verify_execution_and_opening(
             execution_material,
             execution_rx.into_iter().inspect(|part| match part {
-                execution::ExecutionPart::Projection(_) => *columns += 1,
-                execution::ExecutionPart::Product { .. } => *blocks += 1,
+                execution::ExecutionPart::Projection(p) => {
+                    *columns += 1;
+                    if complete && (*columns).is_multiple_of(16) {
+                        eprintln!("Received {columns} columns");
+                    }
+                    *projection_bytes += p.proof.len() as u64
+                }
+                execution::ExecutionPart::Product { proof, .. } => {
+                    *blocks += 1;
+                    if complete && (*blocks).is_multiple_of(16) {
+                        eprintln!("Received {blocks} blocks");
+                    }
+                    *product_bytes += proof.len() as u64
+                }
             }),
             opening_rx.into_iter().inspect(|part| match part {
-                decryption::OpeningPart::Derivation(sent) => {
+                decryption::OpeningPart::Derivation(sent, commitments) => {
+                    assert_eq!(commitments.len(), decryption::BLOCKS);
+                    *derivation_bytes += sent.proof.len() as u64;
                     assert_eq!(sent.identifier, expected.identifier);
                     first_packed = Some(sent.packed_plaintext);
                     *headers += 1;
                 }
-                decryption::OpeningPart::Row(_) => *rows += 1,
+                decryption::OpeningPart::Block(p) => {
+                    *transitions += 1;
+                    if complete && (*transitions).is_multiple_of(32) {
+                        eprintln!("Received {transitions} transitions");
+                    }
+                    *decryption_bytes += p.proof.len() as u64
+                }
             }),
         );
         let execution_result = evaluator.join().unwrap();
@@ -218,7 +245,14 @@ fn exercise_claim(complete: bool) {
             execution_result.unwrap();
             opening_result.unwrap();
             assert_eq!(verified.unwrap(), expected.identifier);
-            assert_eq!(counts, proof_workload().unwrap().map(|row| row.repetitions));
+            let schedule = proof_workload().unwrap();
+            assert_eq!(counts, schedule.map(|row| row.repetitions));
+            assert_eq!(
+                bytes,
+                schedule.map(|row| row.repetitions * row.proof_bytes as u64)
+            );
+            assert_eq!(bytes.iter().sum::<u64>(), 4_598_369_648);
+            eprintln!("Verified {counts:?} proofs and {bytes:?} proof bytes by relation");
         } else {
             assert!(matches!(execution_result, Err(Error::Incomplete)));
             assert!(matches!(opening_result, Err(Error::Incomplete)));
@@ -234,7 +268,10 @@ fn exercise_claim(complete: bool) {
         decryption::tests::check_real_opening(&context(), &key, &prover, material, &result);
     assert_ne!(first_packed.unwrap(), proof.packed_plaintext);
     let header = |evidence: &DerivationProof| {
-        decryption::OpeningPart::Derivation(Box::new(evidence.clone()))
+        decryption::OpeningPart::Derivation(
+            Box::new(evidence.clone()),
+            vec![[0; 48]; decryption::BLOCKS],
+        )
     };
     assert!(matches!(
         context().verify_execution_and_opening(execution_material, [], [header(&proof)]),

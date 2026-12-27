@@ -21,6 +21,7 @@ use zeroize::Zeroizing;
 #[cfg(test)]
 mod affine_test;
 mod backend;
+mod batch;
 pub use backend::{ProofWorkload, proof_workload};
 mod circuit;
 pub mod decryption;
@@ -37,7 +38,7 @@ const KEY_DOMAIN: &[u8] = b"iroha.ram_lfe.v1.identifier_key";
 /// Propagates canonical descriptor encoding failures.
 pub fn relation_id() -> Result<RamLfeRelationIdV1, RamLfeError> {
     RamLfeRelationIdV1::from_descriptor(
-        b"iroha.ram_lfe.v1.experimental.affine_execution_decryption_and_identifier/f257/n32768-q6-level1/256-rows/65-columns/64-broadcasts/4-blocks/6-key-2-phase/64-le16/128-packed-le16/sha3-384/hmac-sha3-384/vole-faest-256f-extended",
+        b"iroha.ram_lfe.v1.experimental.affine_execution_decryption_and_identifier/f257/n32768-q6-level1/256-rows/65-columns/64-broadcasts/shake256-6-rounds/4-products/256-blocks-of-128/6-key-2-phase/64-le16/128-packed-le16/sha3-384/hmac-sha3-384/vole-faest-256f-extended",
     )
 }
 
@@ -164,7 +165,7 @@ impl OpeningContext<'_> {
 
     /// Verify both streams against the same policy, request, public key,
     /// ring and exact output frame. Verify the opening header first, then
-    /// consume the execution stream and the remaining decryption rows.
+    /// consume the execution stream and the remaining decryption blocks.
     /// Phone ownership, replay consumption and client provenance are separate.
     ///
     /// # Errors

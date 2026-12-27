@@ -192,6 +192,22 @@ export class ToriiCollection {
   }
 }
 
+/** Expose exactly the fixed collection paths as read-only getters on both clients. */
+export function defineCollectionGetters(prototype, collectionsOf) {
+  for (const name of Object.keys(TORII_COLLECTION_PATHS)) {
+    // A computed accessor keeps the native getter name. Class getters are non-enumerable.
+    const accessor = {
+      get [name]() {
+        return collectionsOf(this)[name];
+      },
+    };
+    Object.defineProperty(prototype, name, {
+      ...Object.getOwnPropertyDescriptor(accessor, name),
+      enumerable: false,
+    });
+  }
+}
+
 /**
  * Build the collection accessors for a client.
  *

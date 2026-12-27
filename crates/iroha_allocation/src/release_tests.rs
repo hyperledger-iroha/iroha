@@ -377,6 +377,30 @@ fn release_racing_first_poll_cannot_be_lost() {
 }
 
 #[test]
+fn acquisition_signals_only_if_the_callback_unwinds() {
+    let source = ReleaseNotification::try_new_charged(()).unwrap();
+    let lock = Mutex::new(());
+    let before = source.observe();
+    let acquired = source.with_acquisition_unwind_notification(|| lock.lock().unwrap());
+    assert_eq!(source.observe(), before);
+    drop(source.poisoning_guard(acquired));
+    let released = source.observe();
+    assert_ne!(released, before);
+    assert!(!released.is_poisoned());
+
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        source.with_acquisition_unwind_notification(|| {
+            let _guard = lock.lock().unwrap();
+            panic!("interrupted during acquisition");
+        });
+    }));
+    assert!(result.is_err());
+    assert!(lock.is_poisoned());
+    assert_ne!(source.observe(), released);
+    assert!(released.is_poisoned());
+}
+
+#[test]
 fn ownership_phase_transfer_defers_original_release_until_final_owner_drops() {
     let registration_budget =
         AllocationBudget::new(ReleaseRegistration::allocation_layout().size());
@@ -980,6 +1004,24 @@ fn release_batch_coalesces_reacquisitions_without_allocating_or_early_wakes() {
             .poll(&mut Context::from_waker(Waker::noop()))
             .is_ready()
     );
+}
+
+#[test]
+fn batched_guard_samples_its_original_poison_flag_at_release() {
+    let source = ReleaseNotification::default();
+    let before = source.observe();
+    let mut batch = source.deferred_batch();
+    let poisoned = AtomicBool::new(false);
+    let guard = source.observed_guard((), &poisoned);
+    guard
+        .try_release_into(&mut batch, |()| poisoned.store(true, Ordering::Release))
+        .unwrap_or_else(|_| panic!("original release source"));
+    poisoned.store(false, Ordering::Release);
+    assert_eq!(source.observe(), before);
+    assert!(!before.is_poisoned());
+    drop(batch);
+    assert_ne!(source.observe(), before);
+    assert!(before.is_poisoned());
 }
 
 #[test]

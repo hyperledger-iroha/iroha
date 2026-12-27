@@ -438,30 +438,22 @@ impl ScanSession {
         }
         let budget = self.cadence.observe(now_ms, followed);
         let turns_before = self.stats.turn_tries;
-        let result = tracked
-            .ok_or(())
-            .or_else(|()| decode(image, &self.limits.decode));
-        let (error, lanes, merged, turned, kana) = match &result {
+        let result = tracked.map_or_else(|| decode(image, &self.limits.decode), Ok);
+        let (error, lanes, (merged, turned, kana)) = match result {
             Ok(frame) => {
                 if frame.inferred_corner.is_some() {
                     self.stats.inferred += 1;
                 }
-                self.last_pose = Some((frame.clone(), now_ms));
-                let (lanes, accepted) = self.absorb(frame);
-                let (merged, turned, kana) = if accepted {
-                    self.read_supplemental(image, frame, followed, started, budget)
+                let (lanes, accepted) = self.absorb(&frame);
+                let supplemental = if accepted {
+                    self.read_supplemental(image, &frame, followed, started, budget)
                 } else {
                     Default::default()
                 };
-                (None, lanes, merged, turned, kana)
+                self.last_pose = Some((frame, now_ms));
+                (None, lanes, supplemental)
             }
-            Err(error) => (
-                Some(*error),
-                String::new(),
-                String::new(),
-                String::new(),
-                String::new(),
-            ),
+            Err(error) => (Some(error), String::new(), Default::default()),
         };
         self.cadence.tried_turns = self.stats.turn_tries > turns_before;
         let located = !matches!(
@@ -529,20 +521,17 @@ impl ScanSession {
             spent += self.cost(Work::Bands(bands), started);
         }
         let estimate = self.turn_cost_ms.unwrap_or(2.0 * spent);
-        let turned = if self.assembler.progress().complete {
-            String::new()
-        } else if kana.is_empty() {
-            self.turn(image, frame)
-        } else if self.cadence.allows_turns(budget, spent, estimate) {
-            let tries = self.stats.turn_tries;
-            let turned = self.turn(image, frame);
-            if self.stats.turn_tries > tries {
-                self.stats.spare_turns += 1;
-            }
-            turned
-        } else {
-            String::new()
-        };
+        let spare = !kana.is_empty();
+        if self.assembler.progress().complete
+            || (spare && !self.cadence.allows_turns(budget, spent, estimate))
+        {
+            return (merged, String::new(), kana);
+        }
+        let tries = self.stats.turn_tries;
+        let turned = self.turn(image, frame);
+        if spare && self.stats.turn_tries > tries {
+            self.stats.spare_turns += 1;
+        }
         (merged, turned, kana)
     }
 

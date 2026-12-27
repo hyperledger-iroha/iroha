@@ -636,6 +636,113 @@ fn outermost_panic_and_error_restore_inactive_destination_without_erasing_overru
 }
 
 #[test]
+fn preallocated_prefixes_preserve_bytes_and_capacity_across_width_changes() {
+    let bytes = (0..=255).cycle().take(1 << 21).collect::<Vec<u8>>();
+    for layout in [WireLayout::Fixed, WireLayout::Compact, WireLayout::Dense] {
+        let flags = layout.code();
+        let _layout = DecodeFlagsGuard::enter(flags);
+        for len in [
+            0,
+            1,
+            127,
+            128,
+            16_381,
+            16_382,
+            16_383,
+            16_384,
+            65_536,
+            262_144,
+            (1 << 21) - 1,
+            1 << 21,
+        ] {
+            let mut expected = Vec::new();
+            write_len_to_vec_with_flags(&mut expected, len as u64, flags);
+            expected.extend_from_slice(&bytes[..len]);
+            for extra in [0, 16_387] {
+                let mut sink = ByteSink::with_headroom(expected.len() + extra, Header::SIZE);
+                let allocation = (sink.buf.as_ptr(), sink.buf.capacity());
+                write_len_prefixed(
+                    &mut Encoder::for_byte_sink(&mut sink),
+                    &Bytes(&bytes[..len]),
+                )
+                .unwrap();
+                assert_eq!((sink.buf.as_ptr(), sink.buf.capacity()), allocation);
+                assert_eq!(sink.payload(), expected, "{layout:?}, {len}, {extra}");
+            }
+        }
+    }
+}
+
+#[test]
+fn shrinking_nested_prefixes_use_the_final_child_size() {
+    struct Nested(Bytes<'static>);
+    impl SerializePayload for Nested {
+        fn serialize(&self, writer: &mut Encoder<'_>) -> Result<(), Error> {
+            write_len_prefixed(writer, &self.0)
+        }
+    }
+    let _layout = DecodeFlagsGuard::enter(WireLayout::Compact.code());
+    let nested = Nested(Bytes(&[0x71; 16_381]));
+    // Both prefixes initially reserve three bytes. The inner prefix shrinks,
+    // leaving a 16,383-byte body that also needs only two prefix bytes.
+    assert_eq!(encoded_payload_len(&nested).unwrap(), 16_383);
+    let mut sink = ByteSink::with_headroom(16_390, Header::SIZE);
+    let mut encoder = Encoder::for_byte_sink(&mut sink);
+    write_len_prefixed(&mut encoder, &nested).unwrap();
+    write_len_prefixed(&mut encoder, &Bytes(&[42])).unwrap();
+    let payload = sink.payload();
+    assert_eq!(&payload[..4], &[0xff, 0x7f, 0xfd, 0x7f]);
+    assert_eq!(&payload[4..16_385], nested.0.0);
+    assert_eq!(&payload[16_385..], &[1, 42]);
+}
+
+#[test]
+fn compact_preallocation_is_bounded_and_visits_each_child_once() {
+    struct Probe(Cell<usize>);
+    impl SerializePayload for Probe {
+        fn serialize(&self, writer: &mut Encoder<'_>) -> Result<(), Error> {
+            let index = self.0.get();
+            self.0.set(index + 1);
+            let reserved = if index < 16 { 3 } else { 1 };
+            let pos = writer.in_place_frame_bytes().unwrap().len();
+            assert_eq!(pos, Header::SIZE + 2 * index + reserved);
+            writer.write_all(&[42])?;
+            Ok(())
+        }
+    }
+    let _layout = DecodeFlagsGuard::enter(WireLayout::Compact.code());
+    let mut sink = ByteSink::with_headroom(65_536, Header::SIZE);
+    let probe = Probe(Cell::new(0));
+    let mut encoder = Encoder::for_byte_sink(&mut sink);
+    for _ in 0..32 {
+        write_len_prefixed(&mut encoder, &probe).unwrap();
+    }
+    assert_eq!(probe.0.get(), 32);
+    assert_eq!(sink.payload(), [1, 42].repeat(32));
+}
+
+#[test]
+fn preallocated_nested_frames_roundtrip_with_outer_prefix_and_reused_storage() {
+    let mut value = vec![vec![11_u8; 65_536], vec![], vec![22; 127]];
+    value.extend(vec![vec![33; 16]; 20]);
+    value.push(vec![44; 262_144]);
+    let prefix = [0xa5; 128];
+    for layout in [WireLayout::Fixed, WireLayout::Compact, WireLayout::Dense] {
+        let _layout = DecodeFlagsGuard::enter(layout.code());
+        let expected = to_bytes(&value).unwrap();
+        let mut out = vec![0xff; prefix.len() + expected.len()];
+        let allocation = (out.as_ptr(), out.capacity());
+        to_bytes_in_with_prefix(&value, &mut out, &prefix).unwrap();
+        assert_eq!((out.as_ptr(), out.capacity()), allocation);
+        let (outer, frame) = out.split_at(prefix.len());
+        assert_eq!(outer, prefix);
+        assert_eq!(frame, expected);
+        let view = from_bytes_view(frame).unwrap();
+        assert_eq!(view.decode_exact::<Vec<Vec<u8>>>().unwrap(), value);
+    }
+}
+
+#[test]
 fn actual_nested_codec_preserves_layout_checksum_streaming_and_roundtrip() {
     let value = vec![vec![0x1234_u16, 0xabcd], Vec::new(), vec![0x9876]];
     for flags in [0, header_flags::COMPACT_LEN] {
