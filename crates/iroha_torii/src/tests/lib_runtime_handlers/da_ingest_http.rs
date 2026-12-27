@@ -27,14 +27,23 @@ async fn mounted_da_ingest_auth_and_size_errors_are_private_and_negotiated() {
     let router = fixture.router.router();
     let oversized = Bytes::from(vec![b' '; body_limit + 1]);
     for path in ["/v1/da/ingest", "/v1/da/ingest/parts"] {
-        for (body, status, code) in [
+        for (body, sign, status, code) in [
             (
                 Bytes::from_static(b"{}"),
+                false,
+                StatusCode::UNAUTHORIZED,
+                "canonical_authentication_required",
+            ),
+            // An unsigned request is rejected before Torii reads its body.
+            (
+                oversized.clone(),
+                false,
                 StatusCode::UNAUTHORIZED,
                 "canonical_authentication_required",
             ),
             (
                 oversized.clone(),
+                true,
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "request_payload_too_large",
             ),
@@ -46,11 +55,21 @@ async fn mounted_da_ingest_auth_and_size_errors_are_private_and_negotiated() {
                     crate::utils::NORITO_MIME_TYPE,
                 ),
             ] {
-                let request = Request::post(path)
+                let mut request = Request::post(path)
                     .header(header::CONTENT_TYPE, "application/json")
                     .header(header::ACCEPT, accept)
                     .body(Body::from(body.clone()))
-                    .expect("unsigned DA request");
+                    .expect("DA request");
+                if sign {
+                    let headers = signed_app_headers(
+                        &ALICE_ID,
+                        &ALICE_KEYPAIR,
+                        request.method(),
+                        request.uri(),
+                        &body,
+                    );
+                    request.headers_mut().extend(headers);
+                }
                 let response = router.clone().oneshot(request).await.expect("DA response");
                 assert_eq!(response.status(), status, "{path} {accept}");
                 assert_eq!(

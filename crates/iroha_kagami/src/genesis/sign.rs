@@ -5278,17 +5278,17 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
             expected_public_key: None,
             creation_time_ms: None,
             amx: amx::Args::default(),
-            config: Some(config_path),
+            config: Some(config_path.clone()),
         };
         let mut writer = BufWriter::new(Vec::new());
         let err = args
             .run(&mut writer)
             .expect_err("node config cannot override the original stake asset");
-        // The signing loader refuses the parsed runtime config as a whole; the unmodified
-        // config above loads, so the override is what it refuses.
+        // The retired key is rejected while reading the peer configuration,
+        // before the signing loader can choose a runtime or unpublished context.
         assert_eq!(
             err.to_string(),
-            "runtime genesis signing config is invalid",
+            format!("peer config {} is invalid", config_path.display()),
             "unexpected error: {err}"
         );
     }
