@@ -1115,13 +1115,14 @@ static ADDITION_HANDLERS: std::sync::LazyLock<
     // handlers, which refuse them: a transfer then requires its certified reservation.
     let native_game_export: InstructionHandler =
         dispatch_instruction::<iroha_data_model::isi::game_partition::ExportGameUnitV1>;
+    let shared_native_handler: InstructionHandler = dispatch_shared_native;
     let shared_native = |addition: crate::runtime::catalog::additions::Addition| {
         (
             addition.module,
             addition
                 .rebinds
                 .iter()
-                .map(|wire| (*wire, dispatch_shared_native as InstructionHandler))
+                .map(|wire| (*wire, shared_native_handler))
                 .collect(),
         )
     };
