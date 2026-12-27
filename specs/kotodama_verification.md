@@ -1340,6 +1340,8 @@ python3 scripts/qualify_kotodama.py ../kotodama-evidence \
 The script builds `iroha3d`, `kagami` and `koto` with ordinary features and
 the native bundle profile (`--locked --profile deploy`). It checks Cargo's
 reported optimization level and debug assertions for each executable.
+It recomputes the proof report's source hash and toolchain fingerprint from
+the exact `drain.ko` and `koto` files used in the run.
 A separate test build enables Core fixtures.
 It checks Lean certificates for the [driver](../integration_tests/tests/threshold_escrow/drain.ko)
 and its [conditional liveness theorem](kotodama_liveness.md), compares the

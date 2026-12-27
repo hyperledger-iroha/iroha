@@ -163,8 +163,18 @@ def driver_proof(document: dict) -> str:
     return subject["image_hash"]
 
 
+def iroha_file_hash(path: Path, prefix: bytes = b"") -> str:
+    """Match iroha_crypto::Hash::new_from_chunks, including the wire marker."""
+    with path.open("rb") as stream:
+        digest = hashlib.file_digest(stream, lambda: hashlib.blake2b(prefix, digest_size=32))
+    marked = bytearray(digest.digest())
+    marked[-1] |= 1
+    return marked.hex()
+
+
 def prove(koto: Path, output: Path, env: dict[str, str]) -> str:
     project = ROOT / "formal/lean"
+    source = ROOT / "integration_tests/tests/threshold_escrow/drain.ko"
     report = output / "driver.proof.json"
     with (output / "proof.log").open("x") as stream:
         for command in [["lake", "build", "Kotodama"], ["lake", "env", "leanchecker", "Kotodama"]]:
@@ -172,11 +182,19 @@ def prove(koto: Path, output: Path, env: dict[str, str]) -> str:
                            stdout=stream, stderr=subprocess.STDOUT)
         subprocess.run(
             [koto, "verify", "--bytecode", "--require-coverage", "--max-ivm-return-gas",
-             str(GAS_LIMIT), "--lean", project, "--report", report, "drain.ko"],
-            cwd=ROOT / "integration_tests/tests/threshold_escrow", env=env, check=True,
+             str(GAS_LIMIT), "--lean", project, "--report", report, source.name],
+            cwd=source.parent, env=env, check=True,
             stdout=stream, stderr=subprocess.STDOUT,
         )
-    return driver_proof(json.loads(report.read_text()))
+    document = json.loads(report.read_text())
+    subject = document["subject"]
+    # BuildDriver::for_current_executable fingerprints the entire compiler.
+    # Different compilers and different specifications can produce the same image.
+    if (subject.get("source") != source.name
+            or subject.get("source_hash") != iroha_file_hash(source)
+            or subject.get("compiler") != iroha_file_hash(koto, b"kotodama-toolchain-v1\0")):
+        raise ValueError("Drain proof inputs differ from the selected source or compiler")
+    return driver_proof(document)
 
 
 def validate(name: str, planned: set[str], log: str, driver: str | None = None) -> None:

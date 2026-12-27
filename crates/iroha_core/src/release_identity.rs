@@ -805,6 +805,29 @@ mod tests {
         }
     }
 
+    /// A signed block carries the source evidence bytes with the issuer authorization.
+    #[test]
+    fn wire_schema_hash_covers_anchored_spend_source_evidence() {
+        use iroha_data_model::nexus::AxtAnchoredSpendV1;
+        use iroha_schema::Metadata;
+
+        let [mut block, consensus, execution] = covered_wire_roots();
+        let Some(Metadata::Struct(mut spend)) = block.get::<AxtAnchoredSpendV1>().cloned() else {
+            panic!("the signed block must cover anchored spends");
+        };
+        let evidence = spend.declarations.pop().expect("source evidence field");
+        assert_eq!(evidence.name, "source_evidence");
+        assert_eq!(evidence.ty, core::any::TypeId::of::<Vec<u8>>());
+        block.insert::<AxtAnchoredSpendV1>(Metadata::Struct(spend));
+        assert!(wire_root_defects(&block).is_empty());
+        let abi = ivm::syscalls::compute_abi_hash(ivm::SyscallPolicy::AbiV1);
+        assert_ne!(
+            hash_with_certified_result_framing(&[&block, &consensus, &execution], abi),
+            wire_schema_hash(),
+            "removing the evidence must change the signed block schema"
+        );
+    }
+
     /// The canonical result payload remains covered inside opaque consensus witnesses.
     #[test]
     fn wire_schema_hash_covers_canonical_execution_result_fields() {
