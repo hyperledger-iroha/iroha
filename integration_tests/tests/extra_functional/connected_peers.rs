@@ -17,21 +17,20 @@ use iroha_model_base::peer::PeerId;
 use iroha_test_network::*;
 use std::{collections::BTreeSet, time::Duration};
 use tokio::time::{Instant, sleep};
-#[tokio::test]
-async fn connected_peers_with_seven_voters_and_observer() -> Result<()> {
-    Box::pin(connected_peers_with_f(
-        stringify!(connected_peers_with_seven_voters_and_observer),
-        2,
-    ))
-    .await
+#[test]
+fn connected_peers_with_seven_voters_and_observer() -> Result<()> {
+    integration_tests::sync::run_current_thread_network_test(|| {
+        connected_peers_with_f(
+            stringify!(connected_peers_with_seven_voters_and_observer),
+            2,
+        )
+    })
 }
-#[tokio::test]
-async fn connected_peers_with_four_voters_and_observer() -> Result<()> {
-    Box::pin(connected_peers_with_f(
-        stringify!(connected_peers_with_four_voters_and_observer),
-        1,
-    ))
-    .await
+#[test]
+fn connected_peers_with_four_voters_and_observer() -> Result<()> {
+    integration_tests::sync::run_current_thread_network_test(|| {
+        connected_peers_with_f(stringify!(connected_peers_with_four_voters_and_observer), 1)
+    })
 }
 #[tokio::test]
 async fn register_new_peer() -> Result<()> {

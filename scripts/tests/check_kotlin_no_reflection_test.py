@@ -39,7 +39,7 @@ def test_scanner_failure_cannot_report_clean_sources(tmp_path: Path) -> None:
     source.write_text("fun value() = 1\n", encoding="utf-8")
     commands = tmp_path / "commands"
     commands.mkdir()
-    scanner = commands / "rg"
+    scanner = commands / "grep"
     scanner.write_text("#!/bin/sh\nexit 2\n", encoding="utf-8")
     scanner.chmod(0o755)
     environment = dict(os.environ, PATH=str(commands) + os.pathsep + os.environ["PATH"])
@@ -49,3 +49,29 @@ def test_scanner_failure_cannot_report_clean_sources(tmp_path: Path) -> None:
     assert result.returncode == 2
     assert "reflection scan failed" in result.stderr
     assert "reflection-free" not in result.stdout
+
+
+def test_scan_covers_java_and_kotlin_without_ripgrep(tmp_path: Path) -> None:
+    subprocess.run(["git", "init", "--quiet", str(tmp_path)], check=True)
+    root = tmp_path / "kotlin/tools/src/main/java/example"
+    root.mkdir(parents=True)
+    commands = tmp_path / "commands"
+    commands.mkdir()
+    unavailable = commands / "rg"
+    unavailable.write_text("#!/bin/sh\nexit 127\n", encoding="utf-8")
+    unavailable.chmod(0o755)
+    environment = dict(os.environ, PATH=str(commands) + os.pathsep + os.environ["PATH"])
+    (root / "notes.txt").write_text("java.lang.reflect", encoding="utf-8")
+    for suffix in ("kt", "java"):
+        source = root / f"Probe.{suffix}"
+        source.write_text("import java.lang.reflect.Field;\n", encoding="utf-8")
+        match = subprocess.run(
+            ["bash", str(GUARD)], cwd=tmp_path, env=environment, capture_output=True, text=True,
+        )
+        assert match.returncode == 1
+        assert source.name in match.stdout
+        source.write_text("class Probe {}\n", encoding="utf-8")
+    clean = subprocess.run(
+        ["bash", str(GUARD)], cwd=tmp_path, env=environment, capture_output=True, text=True,
+    )
+    assert clean.returncode == 0, clean.stdout + clean.stderr

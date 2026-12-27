@@ -22,9 +22,8 @@ fi
 
 REFLECTION_PATTERN='java[.]lang[.]reflect|kotlin[.]reflect|Class[.]forName[[:space:]]*[(]|ReflectiveOperationException|[.]getDeclared(Method|Constructor|Field)[[:space:]]*[(]|[.]get(Method|Constructor|Field)[[:space:]]*[(]'
 
-if rg -n \
-  --glob '*.kt' \
-  --glob '*.java' \
+# Scan untracked production sources too, using GNU or BSD grep.
+if LC_ALL=C grep -rEn --include='*.kt' --include='*.java' \
   "$REFLECTION_PATTERN" \
   "${EXISTING_ROOTS[@]}"; then
   echo "Reflection is forbidden in Kotlin SDK production sources." >&2

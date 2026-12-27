@@ -2255,8 +2255,12 @@ fn assert_submission_error_contains(error: &eyre::Report, expected: &str, stage:
     );
 }
 
-#[tokio::test]
-async fn contract_owner_lifecycle_cas_and_transfer_converge_on_four_peers() -> Result<()> {
+#[test]
+fn contract_owner_lifecycle_cas_and_transfer_converge_on_four_peers() -> Result<()> {
+    integration_tests::sync::run_current_thread_network_test(run_contract_owner_lifecycle)
+}
+
+async fn run_contract_owner_lifecycle() -> Result<()> {
     let register_permission: Permission = CanManageSmartContractCode.into();
     let builder = NetworkBuilder::new()
         .with_peers(4)

@@ -915,8 +915,12 @@ async fn taikai_restart_recovers_a_paid_pin_before_a_competing_checkpoint() -> R
     Ok(())
 }
 
-#[tokio::test]
-async fn taikai_full_spool_retries_the_same_fragment_after_finalized_expiry() -> Result<()> {
+#[test]
+fn taikai_full_spool_retries_the_same_fragment_after_finalized_expiry() -> Result<()> {
+    integration_tests::sync::run_current_thread_network_test(run_taikai_full_spool_retry)
+}
+
+async fn run_taikai_full_spool_retry() -> Result<()> {
     // One short data shard, two parity shards, one staging extent and
     // four blocks for the directory, completion and publication markers.
     const ONE_TICKET: i64 = 48 * 1024;

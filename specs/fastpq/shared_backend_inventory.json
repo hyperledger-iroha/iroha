@@ -172,6 +172,10 @@
           "role": "test"
         },
         {
+          "path": "crates/iroha_core/src/state/axt_source_transfer.rs",
+          "role": "source"
+        },
+        {
           "path": "crates/iroha_core/src/state/fastpq_quantity_capture_tests.rs",
           "role": "test"
         },
