@@ -7,7 +7,7 @@ use std::{env, error::Error, fs, path::Path};
 
 use hex::encode;
 use iroha_data_model::qr_stream::{QrPayloadKind, QrStreamEncoder, QrStreamOptions};
-use norito::json::{self, Value};
+use norito::{derive::JsonSerialize, json};
 
 const BASIC_FIXTURE_PATH: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -18,8 +18,38 @@ const PARITY_FIXTURE_PATH: &str = concat!(
     "/../../fixtures/qr_stream/qr_stream_parity.json"
 );
 
+// Keep the published JSON field order when pretty-printing these SDK fixtures.
+#[derive(JsonSerialize)]
+struct Fixture {
+    fixture_version: u8,
+    payload_hex: String,
+    options: FixtureOptions,
+    envelope_hex: String,
+    frames: Vec<FixtureFrame>,
+}
+
+#[derive(JsonSerialize)]
+struct FixtureOptions {
+    chunk_size: u16,
+    parity_group: u8,
+    payload_kind: &'static str,
+}
+
+#[derive(JsonSerialize)]
+struct FixtureFrame {
+    kind: &'static str,
+    bytes_hex: String,
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     let check_only = env::args().any(|arg| arg == "--check");
+    for (path, fixture) in published_fixtures()? {
+        write_fixture(path, &fixture, check_only)?;
+    }
+    Ok(())
+}
+
+fn published_fixtures() -> Result<[(&'static str, Fixture); 2], Box<dyn Error>> {
     let basic_payload = b"iroha-qr-stream-basic-v1".to_vec();
     let parity_payload = b"Iroha QR stream parity fixture payload v1. ".repeat(6);
 
@@ -36,9 +66,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         QrPayloadKind::OfflinePaymentTokenV2,
     )?;
 
-    write_fixture(BASIC_FIXTURE_PATH, &basic, check_only)?;
-    write_fixture(PARITY_FIXTURE_PATH, &parity, check_only)?;
-    Ok(())
+    Ok([(BASIC_FIXTURE_PATH, basic), (PARITY_FIXTURE_PATH, parity)])
 }
 
 fn build_fixture(
@@ -46,7 +74,7 @@ fn build_fixture(
     chunk_size: u16,
     parity_group: u8,
     payload_kind: QrPayloadKind,
-) -> Result<Value, Box<dyn Error>> {
+) -> Result<Fixture, Box<dyn Error>> {
     let options = QrStreamOptions {
         chunk_size,
         parity_group,
@@ -62,10 +90,10 @@ fn build_fixture(
                 iroha_data_model::qr_stream::QrStreamFrameKind::Data => "data",
                 iroha_data_model::qr_stream::QrStreamFrameKind::Parity => "parity",
             };
-            json::json!({
-                "kind": kind,
-                "bytes_hex": encode(frame.encode()),
-            })
+            FixtureFrame {
+                kind,
+                bytes_hex: encode(frame.encode()),
+            }
         })
         .collect::<Vec<_>>();
 
@@ -76,20 +104,20 @@ fn build_fixture(
         QrPayloadKind::Unspecified => "unspecified",
     };
 
-    Ok(json::json!({
-        "fixture_version": 1,
-        "payload_hex": encode(payload),
-        "options": {
-            "chunk_size": chunk_size as u64,
-            "parity_group": parity_group as u64,
-            "payload_kind": payload_kind_label,
+    Ok(Fixture {
+        fixture_version: 1,
+        payload_hex: encode(payload),
+        options: FixtureOptions {
+            chunk_size,
+            parity_group,
+            payload_kind: payload_kind_label,
         },
-        "envelope_hex": encode(envelope.encode()),
-        "frames": frames_value,
-    }))
+        envelope_hex: encode(envelope.encode()),
+        frames: frames_value,
+    })
 }
 
-fn write_fixture(path: &str, value: &Value, check_only: bool) -> Result<(), Box<dyn Error>> {
+fn write_fixture(path: &str, value: &Fixture, check_only: bool) -> Result<(), Box<dyn Error>> {
     let rendered = json::to_string_pretty(value)?;
     if check_only {
         let existing = fs::read_to_string(path)?;
@@ -107,4 +135,21 @@ fn write_fixture(path: &str, value: &Value, check_only: bool) -> Result<(), Box<
     }
     fs::write(path, format!("{rendered}\n"))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn basic_and_parity_outputs_match_the_published_sdk_fixtures() -> Result<(), Box<dyn Error>> {
+        for (path, fixture) in published_fixtures()? {
+            write_fixture(path, &fixture, true)?;
+            assert_eq!(
+                fs::read_to_string(path)?,
+                format!("{}\n", json::to_string_pretty(&fixture)?)
+            );
+        }
+        Ok(())
+    }
 }

@@ -49,9 +49,9 @@ mod vote_tally_bundle {
         fs::write(&proof_path, &bundle.proof_bytes)
             .with_context(|| format!("failed to write {}", proof_path.display()))?;
 
-        let meta = json::json!({
-            "generated_unix_ms": chrono::Utc::now().timestamp_millis(),
-            "bundle": vote_tally::summary_to_json(&bundle.summary),
+        let meta = norito::json!({
+            "generated_unix_ms": (chrono::Utc::now().timestamp_millis()),
+            "bundle": (vote_tally::summary_to_json(&bundle.summary)),
         });
         let meta_path = out_dir.join("vote_tally_meta.json");
         fs::write(&meta_path, json::to_vec_pretty(&meta)?)
@@ -135,15 +135,15 @@ mod vote_tally_bundle {
         }
 
         pub fn summary_to_json(summary: &BundleSummary) -> Value {
-            json::json!({
-                "backend": summary.backend,
-                "circuit_id": summary.circuit_id,
-                "commit_hex": summary.commit_hex,
-                "root_hex": summary.root_hex,
-                "schema_hash_hex": summary.schema_hash_hex,
-                "vk_commit_hex": summary.vk_commit_hex,
-                "vk_len": summary.vk_len,
-                "proof_len": summary.proof_len,
+            norito::json!({
+                "backend": (summary.backend),
+                "circuit_id": (summary.circuit_id),
+                "commit_hex": (summary.commit_hex),
+                "root_hex": (summary.root_hex),
+                "schema_hash_hex": (summary.schema_hash_hex),
+                "vk_commit_hex": (summary.vk_commit_hex),
+                "vk_len": (summary.vk_len),
+                "proof_len": (summary.proof_len),
             })
         }
 
