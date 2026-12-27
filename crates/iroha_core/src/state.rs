@@ -1602,6 +1602,7 @@ macro_rules! with_world_overlay_fields {
             ram_lfe_program_policies,
             identifier_policies,
             fee_sponsor_programs,
+            fee_sponsor_activation_index,
             fee_sponsor_program_revisions,
             fee_sponsor_enrollments,
             fee_sponsor_vaults,
@@ -4674,6 +4675,9 @@ pub struct WorldData {
     pub(crate) identifier_policies: Storage<IdentifierPolicyId, IdentifierPolicy>,
     /// Sponsor-owned fee programs keyed by their stable on-chain identifier.
     pub(crate) fee_sponsor_programs: Storage<FeeSponsorProgramId, FeeSponsorProgram>,
+    /// Derived schedule membership by due height.
+    #[norito(skip)]
+    pub(crate) fee_sponsor_activation_index: Storage<(u64, FeeSponsorProgramId), ()>,
     /// Immutable sponsor-program revisions keyed by `(program, revision)`.
     pub(crate) fee_sponsor_program_revisions:
         Storage<FeeSponsorProgramRevisionKey, FeeSponsorProgramRevision>,
@@ -5846,6 +5850,9 @@ pub struct WorldBlockFields<'world> {
     pub(crate) identifier_policies: StorageField<'world, IdentifierPolicyId, IdentifierPolicy>,
     /// Sponsor-owned fee program registry.
     pub(crate) fee_sponsor_programs: StorageField<'world, FeeSponsorProgramId, FeeSponsorProgram>,
+    /// Derived schedule membership by due height.
+    #[norito(skip)]
+    pub(crate) fee_sponsor_activation_index: StorageField<'world, (u64, FeeSponsorProgramId), ()>,
     /// Immutable sponsor-program revision registry.
     pub(crate) fee_sponsor_program_revisions:
         StorageField<'world, FeeSponsorProgramRevisionKey, FeeSponsorProgramRevision>,
@@ -7337,6 +7344,7 @@ impl WorldBlock<'_> {
             ram_lfe_program_policies,
             identifier_policies,
             fee_sponsor_programs,
+            fee_sponsor_activation_index,
             fee_sponsor_program_revisions,
             fee_sponsor_enrollments,
             fee_sponsor_vaults,
@@ -7835,6 +7843,9 @@ pub struct WorldTransaction<'block, 'world> {
     /// Sponsor-owned fee program registry.
     pub(crate) fee_sponsor_programs:
         WorldMap<'block, 'world, FeeSponsorProgramId, FeeSponsorProgram>,
+    /// Derived schedule membership by due height.
+    pub(crate) fee_sponsor_activation_index:
+        WorldMap<'block, 'world, (u64, FeeSponsorProgramId), ()>,
     /// Immutable sponsor-program revision registry.
     pub(crate) fee_sponsor_program_revisions:
         WorldMap<'block, 'world, FeeSponsorProgramRevisionKey, FeeSponsorProgramRevision>,
@@ -10348,6 +10359,8 @@ pub struct WorldView<'world> {
     pub(crate) identifier_policies: StorageView<'world, IdentifierPolicyId, IdentifierPolicy>,
     /// Sponsor-owned fee program registry.
     pub(crate) fee_sponsor_programs: StorageView<'world, FeeSponsorProgramId, FeeSponsorProgram>,
+    /// Derived schedule membership by due height.
+    pub(crate) fee_sponsor_activation_index: StorageView<'world, (u64, FeeSponsorProgramId), ()>,
     /// Immutable sponsor-program revision registry.
     pub(crate) fee_sponsor_program_revisions:
         StorageView<'world, FeeSponsorProgramRevisionKey, FeeSponsorProgramRevision>,
@@ -16252,6 +16265,8 @@ pub struct StateTransaction<'block, 'state> {
     pub current_tx_hash: Option<HashOf<SignedTransaction>>,
     /// Sole payer-signed native payment in the original external carrier, never a callback.
     pub(crate) direct_payment_id: Option<SettlementId>,
+    /// Single-use scope for an admitted private sponsored self-registration.
+    pub(crate) private_sponsor_registration: Option<AccountId>,
     /// One-shot binding to the exact standalone ballot in the signed payload.
     governance_ballot_entrypoint_binding: Option<GovernanceBallotEntrypointBindingV1>,
     /// Immutable Load instructions from the exact external signed transaction.
@@ -20573,6 +20588,50 @@ where
     rebuilt
 }
 
+/// Never serialize a second source of activation authority. The predecessor
+/// cut must restore the same schedule as its canonical program records.
+pub(crate) fn fee_sponsor_activation_index_storage(
+    programs: &Storage<FeeSponsorProgramId, FeeSponsorProgram>,
+) -> Storage<(u64, FeeSponsorProgramId), ()> {
+    fn schedules(
+        programs: &impl StorageReadOnly<FeeSponsorProgramId, FeeSponsorProgram>,
+    ) -> BTreeMap<(u64, FeeSponsorProgramId), ()> {
+        programs
+            .iter()
+            .filter_map(|(id, program)| {
+                program
+                    .scheduled_activation
+                    .map(|a| ((a.activate_at_height, id.clone()), ()))
+            })
+            .collect()
+    }
+    rebuild_derived_storage_with_previous(
+        schedules(&programs.view()),
+        schedules(&programs.block_and_revert()),
+    )
+}
+
+impl WorldTransaction<'_, '_> {
+    /// Maintain the secondary index atomically through scheduling, rescheduling,
+    /// cancellation, closure and activation. Only the program is authoritative.
+    pub(crate) fn store_fee_sponsor_program(&mut self, program: FeeSponsorProgram) {
+        let id = &program.id;
+        if let Some(old) = self
+            .fee_sponsor_programs
+            .get(id)
+            .and_then(|p| p.scheduled_activation)
+        {
+            self.fee_sponsor_activation_index
+                .remove((old.activate_at_height, id.clone()));
+        }
+        if let Some(new) = program.scheduled_activation {
+            self.fee_sponsor_activation_index
+                .insert((new.activate_at_height, id.clone()), ());
+        }
+        self.fee_sponsor_programs.insert(id.clone(), program);
+    }
+}
+
 /// Rebuild both generations so replacing the last block restores its lock indexes too.
 pub(crate) fn private_settlement_lock_index_storage(
     locks: &Storage<PrivateSettlementStagedLockKeyV1, PrivateSettlementStagedLockRecordV1>,
@@ -23219,6 +23278,8 @@ macro_rules! world_ro_accessors {
             storage identifier_policies: IdentifierPolicyId => IdentifierPolicy;
             /// Sponsor-owned fee program registry (read-only).
             storage fee_sponsor_programs: FeeSponsorProgramId => FeeSponsorProgram;
+            /// Height-keyed secondary rows for scheduled sponsor revisions.
+            storage fee_sponsor_activation_index: (u64, FeeSponsorProgramId) => ();
             /// Immutable sponsor-program revision registry (read-only).
             storage fee_sponsor_program_revisions:
                 FeeSponsorProgramRevisionKey => FeeSponsorProgramRevision;
@@ -27338,6 +27399,7 @@ impl WorldTransaction<'_, '_> {
             ram_lfe_program_policies: _,
             identifier_policies: _,
             fee_sponsor_programs: _,
+            fee_sponsor_activation_index: _,
             fee_sponsor_program_revisions: _,
             fee_sponsor_enrollments: _,
             fee_sponsor_vaults: _,
@@ -27979,6 +28041,7 @@ impl WorldTransaction<'_, '_> {
         self.identifier_claims.apply_in_place();
         self.identifier_policies.apply_in_place();
         self.fee_sponsor_programs.apply_in_place();
+        self.fee_sponsor_activation_index.apply_in_place();
         self.fee_sponsor_program_revisions.apply_in_place();
         self.fee_sponsor_enrollments.apply_in_place();
         self.fee_sponsor_vaults.apply_in_place();
@@ -30631,6 +30694,8 @@ impl State {
                 "persisted private-settlement funding-lock pins are invalid during startup: {error}"
             ))
         })?;
+        world.fee_sponsor_activation_index =
+            fee_sponsor_activation_index_storage(&world.fee_sponsor_programs);
         (
             world.private_settlement_lock_counts,
             world.private_settlement_lock_expiries,
@@ -32455,21 +32520,35 @@ impl State {
         // Recheck older-revision spend leases at block start so legacy or
         // inconsistent persisted schedules cannot activate over live locks.
         let due_fee_sponsor_programs: Vec<_> = wtx
-            .fee_sponsor_programs
+            .fee_sponsor_activation_index
             .iter()
-            .filter_map(|(id, program)| {
-                program
-                    .scheduled_activation
-                    .filter(|activation| activation.activate_at_height <= now_h)
-                    .map(|activation| (id.clone(), activation))
-            })
+            .take_while(|((height, _), _)| *height <= now_h)
+            .map(|((height, id), ())| (*height, id.clone()))
             .collect();
-        for (program_id, activation) in due_fee_sponsor_programs {
-            let mut program = wtx
-                .fee_sponsor_programs
-                .get(&program_id)
-                .cloned()
-                .expect("scheduled fee sponsor program must remain persisted");
+        for (height, program_id) in due_fee_sponsor_programs {
+            let Some(mut program) = wtx.fee_sponsor_programs.get(&program_id).cloned() else {
+                continue;
+            };
+            let Some(activation) = program
+                .scheduled_activation
+                .filter(|a| a.activate_at_height == height)
+            else {
+                continue;
+            };
+            if crate::executor::private_sponsorship_enabled(&*wtx)
+                && !crate::runtime::catalog::private_sponsorship::activation_ready(
+                    &*wtx,
+                    &program_id,
+                    activation.revision,
+                    now_h,
+                )
+            {
+                // Lapse only the request. The prior lifecycle and immutable
+                // staged revision remain available for an explicit retry.
+                program.scheduled_activation = None;
+                wtx.store_fee_sponsor_program(program);
+                continue;
+            }
             let safe_height = match fee_sponsor_revision_safe_activation_height(
                 &wtx,
                 &program_id,
@@ -32498,7 +32577,7 @@ impl State {
                     continue;
                 };
                 scheduled_activation.activate_at_height = safe_height;
-                wtx.fee_sponsor_programs.insert(program_id, program);
+                wtx.store_fee_sponsor_program(program);
                 continue;
             }
             assert!(
@@ -32516,7 +32595,7 @@ impl State {
             }
             program.scheduled_activation = None;
             program.lifecycle = FeeSponsorProgramLifecycle::Active;
-            wtx.fee_sponsor_programs.insert(program_id, program);
+            wtx.store_fee_sponsor_program(program);
         }
         let _expired_manifests =
             wtx.expire_due_space_directory_manifests(now_h.saturating_sub(1), current_slot);
@@ -42394,6 +42473,7 @@ impl<'state> StateBlock<'state> {
             direct_parliament_runtime: None,
             current_tx_hash: None,
             direct_payment_id: None,
+            private_sponsor_registration: None,
             governance_ballot_entrypoint_binding: None,
             kagemusha_load_entrypoint_binding: None,
             sccp_forgery_entrypoint_binding: None,

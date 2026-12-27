@@ -1027,6 +1027,15 @@ impl LiveFeeHold {
     }
 }
 
+// Keep a failed admission from identifying the scarce window, exposing an
+// amount, or distinguishing a pending local hold from committed expenditure.
+fn private_sponsor_capacity_refusal() -> Error {
+    Error::NexusFeeAdmissionRejected {
+        code: FeeRejectionCode::ProgramTransactionLimitExceeded,
+        reason: "private sponsor cannot cover this draft".to_owned(),
+    }
+}
+
 impl FeeAdmissionReservationStore {
     fn checked_add(
         lhs: &Quantity,
@@ -1062,10 +1071,7 @@ impl FeeAdmissionReservationStore {
                         ..
                     }
                 ) {
-                    return Err(Error::NexusFeeAdmissionRejected {
-                        code: FeeRejectionCode::VaultInsufficient,
-                        reason: "private sponsor capacity is reserved".to_owned(),
-                    });
+                    return Err(private_sponsor_capacity_refusal());
                 }
                 let (code, detail) = match source {
                     FeeReservationAssetSource::SwapOutput(payer) => (
@@ -1138,10 +1144,7 @@ impl FeeAdmissionReservationStore {
                         }
                     )
                 }) {
-                    return Err(Error::NexusFeeAdmissionRejected {
-                        code,
-                        reason: "private sponsor budget is reserved".to_owned(),
-                    });
+                    return Err(private_sponsor_capacity_refusal());
                 }
                 return Err(Error::NexusFeeAdmissionRejected {
                     code,
@@ -3912,7 +3915,24 @@ impl Queue {
                     route_dataspace_id,
                 )
             })
-            .map_err(Self::map_nexus_fee_admission_error)?;
+            .map_err(|attempt| {
+                let error = Self::map_nexus_fee_admission_error(attempt);
+                if matches!(
+                    &error,
+                    Error::NexusFeeAdmissionRejected {
+                        code: FeeRejectionCode::VaultInsufficient
+                            | FeeRejectionCode::ProgramTransactionLimitExceeded
+                            | FeeRejectionCode::ProgramBlockBudgetExhausted
+                            | FeeRejectionCode::ProgramEpochBudgetExhausted
+                            | FeeRejectionCode::BeneficiaryEpochBudgetExhausted,
+                        ..
+                    }
+                ) && crate::executor::private_sponsorship_enabled(world)
+                {
+                    return private_sponsor_capacity_refusal();
+                }
+                error
+            })?;
         quote
             .map(|quote| {
                 Self::fee_admission_reservation_from_quote(

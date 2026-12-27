@@ -54,6 +54,43 @@ pub fn opaque_rejection(instruction: &InstructionBox) -> Option<RuntimeRejection
         })
 }
 
+// A stage envelope containing private-only tags was opaque to the original
+// owner. Keep its malformed-payload verdict until the complete child program
+// family is selected, including in nested execution and queue inspection.
+fn selected_payload_rejection(
+    selection: &RootSelectionV1,
+    instruction: &InstructionBox,
+) -> Option<RuntimeRejectionV1> {
+    use iroha_data_model::{
+        isi::nexus::StageFeeSponsorProgramRevision, nexus::FeeSponsorRuleSelector,
+    };
+    if let Some(reason) = opaque_rejection(instruction) {
+        return Some(reason);
+    }
+    let stage = instruction
+        .as_any()
+        .downcast_ref::<StageFeeSponsorProgramRevision>()?;
+    if stage
+        .revision()
+        .rules
+        .iter()
+        .flat_map(|rule| &rule.selectors)
+        .any(|selector| {
+            matches!(
+                selector,
+                FeeSponsorRuleSelector::BeneficiaryLimit(_)
+                    | FeeSponsorRuleSelector::PrivatePayment(_)
+            )
+        })
+        && !super::catalog::private_sponsorship::selected(selection)
+    {
+        return Some(RuntimeRejectionV1::MalformedPayload {
+            wire_id: instruction_wire_id(instruction)?.to_owned(),
+        });
+    }
+    None
+}
+
 /// Resolve `instruction` where it executes (§5.2, §7.1): against the selection its root executes
 /// at `height`, with its restrictions and the live obligation it acts on (`obligation_step`),
 /// then refuse an envelope this release kept opaque.
@@ -75,7 +112,7 @@ pub fn resolve_envelope(
 ) -> Result<Option<iroha_data_model::runtime::definition::DefinitionId>, InstructionExecutionError>
 {
     let implementation = super::resolve(instruction, selection, height, obligation_step)?;
-    if let Some(rejection) = opaque_rejection(instruction) {
+    if let Some(rejection) = selected_payload_rejection(selection, instruction) {
         return Err(rejection.into());
     }
     Ok(implementation)
@@ -98,7 +135,7 @@ pub fn refuse_unexecutable_envelope(
     if let Some(rejection) = inactive_envelope(selection, envelope) {
         return Err(rejection.into());
     }
-    if let Some(rejection) = opaque_rejection(envelope) {
+    if let Some(rejection) = selected_payload_rejection(selection, envelope) {
         super::resolve(envelope, selection, height, || None)?;
         return Err(rejection.into());
     }
@@ -136,7 +173,8 @@ pub fn first_unadmitted_envelope(
     executable: &Executable,
 ) -> Option<RuntimeRejectionV1> {
     executable.explicit_instructions().find_map(|envelope| {
-        inactive_envelope(selection, envelope).or_else(|| opaque_rejection(envelope))
+        inactive_envelope(selection, envelope)
+            .or_else(|| selected_payload_rejection(selection, envelope))
     })
 }
 

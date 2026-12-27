@@ -77,6 +77,28 @@ This crate hosts cross-component tests for Iroha.
   `cargo test --locked -p integration_tests --test core_api -- contracts::contract_v1_probe_ contracts::contract_v1_four_validator_probe_compiles_final_syntax contracts::ivm_proved::counter_fixture_uses_real_v1_interface_and_zk_mode`
   to check the ordinary and ZK fixtures without starting validators.
   The pull-request test job sets this switch; ordinary developer runs keep the existing sandbox-skip behavior.
+- Run the paid private sponsorship gate with
+  `IROHA_TEST_REQUIRE_NETWORK=1 IROHA_FAIL_ON_SANDBOX_SKIP=1 cargo test --locked -p integration_tests --test core_api child_runtime_admin::private_fee_sponsor::four_validators_qualify_private_fee_sponsorship -- --exact --nocapture --test-threads=1`.
+  Four validators start from a guarded signed child foundation. All four attest
+  before activation. The test covers scoped funding, scheduled onboarding, exact
+  payment restrictions, included rejection burns, beneficiary limits across
+  revocation and rollover, concurrent submissions and cold restart. It checks
+  certified input and output proofs and reconciles the custody balance at
+  the same final tip on each peer. The upgrade draft binds the SHA-256 of
+  the selected validator executable. The test checks it again at the end.
+- Run the parent anchoring gate with two isolated network permits and
+  `IROHA_TEST_NETWORK_PARALLELISM=2 IROHA_TEST_REQUIRE_NETWORK=1 IROHA_FAIL_ON_SANDBOX_SKIP=1 cargo test --locked --release -p integration_tests --test core_api child_runtime_admin::private_fee_sponsor::four_validators_anchor_private_fee_sponsorship -- --exact --include-ignored --nocapture --test-threads=1`.
+  Leave network serialization unset. This case creates a four-validator
+  Global parent and a signed private child with four distinct validators.
+  After the paid child journey and restart, the owner pays for its alias,
+  registers the signed genesis and relays each compact anchor in order.
+  The test compares every parent record proof with the certified child
+  decisions on all four parent peers, including after parent restart.
+  The child stays idle during relay. To exercise a particular candidate,
+  supply the ordinary validator via `TEST_NETWORK_BIN_IROHAD` and build the
+  disposable test broker separately. An executable digest identifies a
+  run. [Release admission](../docs/source/sumeragi_prebuilt_bundle.md)
+  also requires independent provenance and a supported launch environment.
 - The child runtime administrator gate is
   `IROHA_TEST_REQUIRE_NETWORK=1 cargo test --locked -p integration_tests --test core_api child_runtime_admin::four_validators_authorize_support_activate_and_restart_child_runtime -- --exact --nocapture --test-threads=1`.
   It starts four validators from signed child-foundation genesis, rejects a foreign
@@ -170,8 +192,13 @@ the other service order, proof verification, atomic redemption and replay refusa
 
 The paid `core_api` tests in `native_amx_network` require twelve actual
 validators across one Global root and two independently signed bank roots. They use
-distinct USD/EUR asset definitions, debit keys, and funded relay keys. Setup
-submits explicit owner consent and one final Begin; the supervised daemon owns
+distinct USD/EUR asset definitions, debit keys, and independently funded
+Prepare and recovery keys for each bank. In
+`autonomous_two_bank_paid_pvp_survives_all_root_restart_without_successor_traffic`,
+bank B has exactly 130 fee units for one Prepare. The audit requires a zero
+balance on that account and verifies the separate recovery signer and debit
+for Settle across restart. Setup submits explicit owner consent and one final
+Begin. The supervised daemon owns
 all Prepare, Prepared, Expire and Settle carriers. Exact successful carriers,
 Global decisions, paid fees and bank principal/escrow balances are verified from
 independent signed-genesis pins. The fixture deliberately selects Nexus-only fees:
@@ -190,7 +217,7 @@ source presence and component tests do not establish this result.
 
 The current approval representation discloses the complete World hash inventory.
 Each bank therefore authors a dedicated `CanReadAllLedgerData` service role in
-its own signed genesis, assigned only to its relay, and a separate
+its own signed genesis, assigned only to its Prepare signer, and a separate
 `CanManageRoles` administrative role. This explicitly privileged full-bank mode
 does not qualify operation-scoped disclosure or G3 State-proof readiness. The
 payer's exact direct `CanPrepareAmx` approval remains separate from both roles
@@ -224,7 +251,12 @@ transport failure reports both error categories and stops the read. Only a
 successful response schedules proof reads. Neither a status height nor a
 transport failure establishes delivery or authorizes a transaction retry.
 
-The healthy case restarts all twelve validators and the relay journals at the
+In the healthy case, Bank B preinstalls both signing controllers. The primary
+account starts with exactly one Prepare fee (130 units under the fixture's
+signed schedule), and its recovery account starts with 10,000 units. The audit
+requires the certified absence of Bank B's primary fee balance and an exact
+Settle burn from the separate recovery account. No top-up is submitted.
+The case restarts all twelve validators and the relay journals at the
 final quiescent tips, rechecks the exact settlement carriers and requires no
 successor blocks. The final polling round starts after the entire quiet interval
 so each validator is checked again. Misaligned heights reset the interval.
@@ -287,8 +319,10 @@ Settle bytes while authenticating three sequential boundaries at H64, H128 and
 H192 (four retained seats, then seven, then four). Existing DKG custody owners
 perform the ceremonies, and distinct durable customer payments supply the
 required workload. Global ends at H193; no log padding, empty blocks or unrelated
-successor traffic is submitted. The bank restarts before explicitly funded
-recovery. A separately paid replay must reject; another bank restart must retain
+successor traffic is submitted. The delayed bank restarts with both fee accounts
+empty. Only the recovery account then receives the exact fees for Settle and one
+replay. Both accounts must finish empty. A separately paid replay must reject,
+and another bank restart must retain
 the original successful carrier, execution-output hash, fee receipt and Decision.
 The cold audit also requires exactly one rejection with the replay's original
 signed wire. A service restart has one 120-second deadline covering peer

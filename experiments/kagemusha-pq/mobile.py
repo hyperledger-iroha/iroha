@@ -231,13 +231,14 @@ def stage(output, archive=None, *, opening_study=False, path_study=False,
           direct_study=False, tensor_study=False, hiding_study=False, joint_study=False,
           fold_study=False, mask_study=False, packed_study=False, cycle_study=False,
           padded_study=False, functional_study=False, sealed_study=False, affine_study=False,
-          setup_study=False, rank_two_study=False, line_study=False):
+          setup_study=False, rank_two_study=False, line_study=False, power_study=False):
     if sum((path_study, opening_study, direct_study, tensor_study,
             hiding_study, joint_study, fold_study, mask_study, packed_study, cycle_study,
             padded_study, functional_study, sealed_study, affine_study, setup_study,
-            rank_two_study, line_study)) > 1:
+            rank_two_study, line_study, power_study)) > 1:
         raise ValueError("Select only one isolated study")
     manifest, lock = wallet_cargo()
+    line_study = line_study or power_study
     rank_two_study = rank_two_study or line_study
     setup_study = setup_study or rank_two_study
     affine_study = affine_study or setup_study
@@ -392,6 +393,16 @@ def stage(output, archive=None, *, opening_study=False, path_study=False,
                     (folder / "line/anchor").mkdir()
                     write_new(folder / "line/anchor/tests.rs", source(line / "anchor_tests.rs"))
                     write_new(folder / "line/tests.rs", source(line / "tests.rs"))
+                    if power_study:
+                        power = overlay / "power"
+                        if power.is_symlink() or not power.is_dir():
+                            raise ValueError("Expected a regular power overlay directory")
+                        apply_study_patch(wallet, power / "wallet.patch", env)
+                        anchor = folder / "line/anchor"
+                        write_new(anchor / "power.rs", source(power / "power.rs"))
+                        (anchor / "power").mkdir()
+                        for name in ("tree.rs", "sumcheck.rs", "transcript.rs", "tests.rs"):
+                            write_new(anchor / "power" / name, source(power / name))
             else:
                 write_new(folder / "endpoint.rs", source(setup / "endpoint.rs"))
                 (folder / "endpoint").mkdir()
@@ -444,6 +455,8 @@ def main(argv=None):
                        help="Commit privately to both parents' ten checked targets in each child")
     study.add_argument("--affine-study", action="store_true",
                        help="Verify transposed PLONK and tensor openings in both parent slots")
+    study.add_argument("--power-study", action="store_true",
+                       help="Check a private 33-round trace of all three Send roots alongside FRI")
     study.add_argument("--line-study", action="store_true",
                        help="Check a masked sum over all three full oracles privately, without paths")
     study.add_argument("--rank-two-study", action="store_true",
@@ -462,7 +475,8 @@ def main(argv=None):
                        cycle_study=args.cycle_study, padded_study=args.padded_study,
                        functional_study=args.functional_study, sealed_study=args.sealed_study,
                        affine_study=args.affine_study, setup_study=args.setup_study,
-                       rank_two_study=args.rank_two_study, line_study=args.line_study)
+                       rank_two_study=args.rank_two_study, line_study=args.line_study,
+                       power_study=args.power_study)
     except (OSError, ValueError, subprocess.CalledProcessError, tarfile.TarError) as error:
         parser.error(str(error))
     print(f"Verified {PACKAGE} sha256={SHA256}")

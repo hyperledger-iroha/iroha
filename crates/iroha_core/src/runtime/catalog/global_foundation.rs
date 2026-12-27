@@ -103,8 +103,19 @@ const AXT_SOURCE_RECEIPTS: Recipe = Recipe {
     ],
 };
 
+/// Reserved signed recipe name for the disposable network generator.
+pub const LOCAL_TIME_IRONWOOD_PARAMETER: &str = "runtime_local_time_ironwood_foundation_v1";
+
+/// Disposable global root with the published Ironwood and trigger lifecycle bundle.
+/// Its three Ironwood instructions share one bound implementation.
+const LOCAL_TIME_IRONWOOD: Recipe = Recipe {
+    name: LOCAL_TIME_IRONWOOD_PARAMETER,
+    modules: &["iroha.ironwood.v1", "trigger_lifecycle"],
+    owners: &[iroha_data_model::isi::privacy::BootstrapPrivacyIronwoodPoolV1::WIRE_ID],
+};
+
 /// Every foundation of this release.
-const RECIPES: [Recipe; 8] = [
+const RECIPES: [Recipe; 9] = [
     PRIVATE_SWAP,
     SCCP,
     SORAFS_RELIABILITY,
@@ -113,6 +124,7 @@ const RECIPES: [Recipe; 8] = [
     NPOS_ELECTION,
     STAKING_COMMISSION,
     AXT_SOURCE_RECEIPTS,
+    LOCAL_TIME_IRONWOOD,
 ];
 
 /// Whether `id` has the form reserved for foundation recipes, global or child, also when this
@@ -149,6 +161,13 @@ pub(crate) struct GlobalFoundation {
     pub(crate) parameter: CustomParameter,
     #[cfg(test)]
     pub(crate) modules: &'static [&'static str],
+}
+
+impl GlobalFoundation {
+    /// This recipe is confined to the zero UUID used for disposable networks.
+    pub(crate) fn local_time_ironwood(&self) -> bool {
+        self.parameter.id().name().as_ref() == LOCAL_TIME_IRONWOOD.name
+    }
 }
 
 fn failure(module: &str, reason: &str) -> CatalogError {
@@ -188,6 +207,60 @@ fn validate_foundation_ownership(foundations: &[GlobalFoundation]) -> Result<(),
 }
 
 impl ReleaseCatalog {
+    /// Compose only existing release owners. Start with the complete Ironwood
+    /// publication, then select lifecycle and the two keyed State adoption steps.
+    /// No live rows need migrating on a pristine original genesis.
+    fn build_local_time_ironwood(
+        &mut self,
+    ) -> Result<
+        (
+            RootSelectionV1,
+            BTreeMap<DefinitionId, DefinitionDescriptorV1>,
+        ),
+        CatalogError,
+    > {
+        let ironwood = self.ironwood.as_ref().ok_or_else(|| {
+            failure(
+                LOCAL_TIME_IRONWOOD.name,
+                "missing compiled Ironwood selection",
+            )
+        })?;
+        let current = ironwood.selection.clone();
+        let mut published = self
+            .baseline_definitions
+            .iter()
+            .copied()
+            .collect::<BTreeSet<_>>();
+        published.extend(ironwood.definitions.iter().copied());
+        let mut selection = self.lifecycle_successor(&current)?;
+        selection.kernel =
+            iroha_data_model::runtime::keyed_state::adoption_kernel(&self.keyed_storage).id()?;
+        super::super::keyed_state::select_genesis_owners(
+            &mut selection,
+            self.keyed_genesis_foundation()?
+                .selection
+                .commitment_profile,
+            super::super::state_row_permission::descriptor().id()?,
+            &self.keyed_storage,
+        );
+        published.extend([
+            selection.kernel,
+            selection.services_profile,
+            selection.commitment_profile,
+        ]);
+        published.extend(selection.installed_storage.iter().copied());
+        published.extend(selection.active.iter().copied());
+        let definitions: BTreeMap<_, _> = published
+            .into_iter()
+            .map(|id| (id, self.definitions[&id].clone()))
+            .collect();
+        selection.check_closure(&definitions)?;
+        if let Some(id) = self.unsupported(&selection) {
+            return Err(CatalogError::UnsupportedServices(id));
+        }
+        Ok((selection, definitions))
+    }
+
     /// Compile the recipes whose every addition belongs to this release.
     pub(super) fn compile_global_foundations(&mut self) -> Result<(), CatalogError> {
         for recipe in RECIPES {
@@ -197,10 +270,13 @@ impl ReleaseCatalog {
                     || (module == axt_source_receipts::MODULE
                         && !self.axt_receipt_compositions.is_empty())
             };
-            if !recipe.modules.iter().all(|module| compiled(module)) {
+            let (selection, definitions) = if recipe.name == LOCAL_TIME_IRONWOOD.name {
+                self.build_local_time_ironwood()?
+            } else if recipe.modules.iter().all(|module| compiled(module)) {
+                self.build_foundation(recipe.modules)?
+            } else {
                 continue;
-            }
-            let (selection, definitions) = self.build_foundation(recipe.modules)?;
+            };
             let implementations = recipe
                 .owners
                 .iter()
@@ -281,6 +357,17 @@ impl ReleaseCatalog {
     fn compiled_recipe(&self, recipe: &Recipe) -> Result<&GlobalFoundation, CatalogError> {
         self.global_foundation(&recipe.name.parse().expect("static foundation name"))
     }
+}
+
+/// Exact signed parameter and State schema selection for a disposable local root.
+/// Existing roots must use the governed activation sequence.
+///
+/// # Errors
+/// The release lacks the complete compiled recipe.
+pub fn local_time_ironwood_genesis_v1()
+-> Result<(CustomParameter, &'static RootSelectionV1), CatalogError> {
+    let found = release_catalog()?.compiled_recipe(&LOCAL_TIME_IRONWOOD)?;
+    Ok((found.parameter.clone(), &found.selection))
 }
 
 fn genesis_parameter(recipe: &Recipe) -> Result<CustomParameter, CatalogError> {
@@ -426,7 +513,21 @@ mod tests {
                 "3721db57df98e733b6f93ae470b186cc8af313168152ef92e3edf396a4835065",
             ),
         ];
-        assert_eq!(recipes.len(), RECIPES.len());
+        assert_eq!(recipes.len() + 1, RECIPES.len());
+        let (marker, selection) = local_time_ironwood_genesis_v1().unwrap();
+        let catalog = release_catalog().unwrap();
+        let combined = catalog
+            .clone()
+            .lifecycle_successor(&catalog.ironwood.as_ref().unwrap().selection)
+            .unwrap();
+        assert_eq!(selection.services_profile, combined.services_profile);
+        assert_eq!(selection.bindings, combined.bindings);
+        assert!(catalog.supports_lifecycle_bindings(selection));
+        assert_eq!(marker.id().name().as_ref(), LOCAL_TIME_IRONWOOD_PARAMETER);
+        assert_eq!(
+            marker.payload().get(),
+            &format!("\"{}\"", hex::encode(selection.id().unwrap().0))
+        );
         let signed = recipes.map(|(parameter, _, _)| {
             let parameter = parameter().expect("compiled recipe");
             (

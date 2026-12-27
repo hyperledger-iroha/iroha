@@ -9879,6 +9879,9 @@ fn decode_world_fields_for_chain(
         opaque_uaids: Storage::default(),
         ram_lfe_program_policies,
         identifier_policies,
+        fee_sponsor_activation_index: crate::state::fee_sponsor_activation_index_storage(
+            &fee_sponsor_programs,
+        ),
         fee_sponsor_programs,
         fee_sponsor_program_revisions,
         fee_sponsor_enrollments,

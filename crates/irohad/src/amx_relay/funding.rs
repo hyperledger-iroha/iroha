@@ -13,12 +13,13 @@ use iroha_fs::{PrivateDirectory, PublishMode};
 /// Only immutable fields of the pinned original policy constrain account selection.
 /// Rates and actual funds are checked by the destination at admission and execution.
 pub(super) fn check_private_policy(route: &AmxRelayRoute, policy: &RootFeePolicy) -> Result<()> {
+    let (recovery, _) = route
+        .recovery_account
+        .as_ref()
+        .ok_or_else(|| eyre::eyre!("AMX private recovery signer missing"))?;
     ensure!(
         route.authority != policy.sponsor_vault_custody_account_id
-            && route
-                .recovery_account
-                .as_ref()
-                .is_none_or(|(account, _)| { account != &policy.sponsor_vault_custody_account_id }),
+            && recovery != &policy.sponsor_vault_custody_account_id,
         "AMX relay fees require an independent account outside sponsor vault custody"
     );
     ensure!(
@@ -32,12 +33,15 @@ pub(super) fn check_private_policy(route: &AmxRelayRoute, policy: &RootFeePolicy
 }
 
 /// An account change would select a different workflow ID for the very same
-/// instruction. Pin both roles before the first scan, including the absence of
-/// a separate recovery signer. Fee ceilings and endpoint paths may still change.
+/// instruction. Pin both roles before the first scan. Fee ceilings and endpoint
+/// paths may still change.
 pub(super) fn bind_accounts(journal: &Path, route: &AmxRelayRoute) -> Result<()> {
     if route.scope == SumeragiRootScope::Global {
         return Ok(());
     }
+    route
+        .validate_fee_authorization()
+        .map_err(eyre::Report::msg)?;
     let path = super::finality_directory(journal, route.network_id)?;
     let directory = PrivateDirectory::open_or_create(path.with_file_name("accounts"))?;
     let name = hex::encode(route.network_id.as_bytes());
@@ -144,6 +148,29 @@ mod tests {
     }
 
     #[test]
+    fn directly_supplied_routes_cannot_use_a_recovery_key_for_another_destination() {
+        let (private, _) = route();
+        let mut other = private.clone();
+        other.network_id =
+            NetworkId::from_genesis_hash(HashOf::from_untyped_unchecked(Hash::new(b"other")));
+        other.scope = SumeragiRootScope::Global;
+        let (recovery, file) = other.recovery_account.take().unwrap();
+        other.authority = recovery;
+        other.account_config = "global.toml".into();
+        let check = super::super::validate_route_set;
+        assert!(check(&[private.clone(), other.clone()]).is_err());
+        other.authority = account(7);
+        assert!(check(&[private.clone(), other.clone()]).is_ok());
+        other.account_config = file;
+        assert!(check(&[private.clone(), other]).is_err());
+        let mut duplicate = private.clone();
+        duplicate.network_id =
+            NetworkId::from_genesis_hash(HashOf::from_untyped_unchecked(Hash::new(b"second")));
+        duplicate.recovery_account.as_mut().unwrap().1 = "another.toml".into();
+        assert!(check(&[private, duplicate]).is_err());
+    }
+
+    #[test]
     fn restart_never_reassigns_settlement_to_another_workflow_account() {
         let (mut private, policy) = route();
         let root = tempfile::tempdir().unwrap();
@@ -172,7 +199,15 @@ mod tests {
         let mut shared = private.clone();
         shared.recovery_account = None;
         let other = root.path().join("other");
-        bind_accounts(&other, &shared).unwrap();
-        assert!(bind_accounts(&other, &private).is_err());
+        assert!(bind_accounts(&other, &shared).is_err());
+        assert!(
+            check_private_policy(
+                &shared,
+                &iroha_config::parameters::defaults::nexus::fees::genesis_policy()
+            )
+            .is_err()
+        );
+        assert!(super::super::validate_route_set(&[shared]).is_err());
+        bind_accounts(&other, &private).unwrap();
     }
 }

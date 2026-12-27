@@ -360,14 +360,17 @@ The [child-admin contract](runtime/child_admin_v1.md) defines the source boundar
 rotation, immutable foundation, lineage and remaining qualification. Existing children
 have no inferred administrator or live initialization path.
 
-The independent addition `iroha.dataspace.fee_sponsorship.v1` moves the eleven
-sponsor instruction bindings together to one successor of the original owner,
-retaining their existing interfaces, storage and services. The child foundation
-and original definitions stay unchanged. Drafting and the actual activation
+The additions `iroha.dataspace.fee_custody.v1` and
+`iroha.dataspace.fee_sponsorship.v1` move all eleven sponsor instruction
+bindings together. The guard reserves custody before activation and after
+retirement. New governed deployments sign the guarded selection at H1.
+The sponsorship owner admits the private-only stage selectors. Earlier
+selections retain their malformed-payload verdict for those tags. Drafting and the actual activation
 boundary check the [local custody preconditions](nexus_fee_model.md#independent-private-data-spaces).
-Only the signed child administrator route can select the addition. Split
-bindings or removal are refused. Program pause and closing remain the way
-to drain a vault and withdraw to its registered payout account.
+Only the signed child administrator route can select these additions. Split
+bindings and unguarded removal are refused. Retiring to guarded custody
+requires complete program closure, withdrawal, removal of enrollments and
+discharge of escrow obligations. Normal lineage checks still apply.
 
 ## Envelopes
 

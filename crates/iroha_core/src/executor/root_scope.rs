@@ -8,6 +8,7 @@ use iroha_data_model::{
     permission::Permission,
 };
 use iroha_executor_data_model::isi::multisig::MultisigInstructionBox;
+use mv::storage::StorageReadOnly as _;
 
 use crate::{
     state::{StateReadOnly, StateStorageAdmissionError, StateTransaction},
@@ -363,6 +364,15 @@ fn review_private_instruction(
             | MultisigInstructionBox::Cancel(_)
             | MultisigInstructionBox::InvalidateOutstanding(_) => {}
         }
+        return Ok(());
+    }
+    if depth == 0
+        && state.private_sponsor_registration.as_ref() == Some(authority)
+        && super::bare_private_registration(instruction, authority)
+        && state.world.accounts.get(authority).is_none()
+    {
+        // Both the executor and native dispatcher review this instruction.
+        // The dispatcher consumes the binding only after its own review.
         return Ok(());
     }
     if target.dataspace == Some(dataspace)

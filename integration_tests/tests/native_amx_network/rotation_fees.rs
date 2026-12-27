@@ -402,6 +402,14 @@ pub(super) fn audit(
             let principal = principal.ok_or_else(|| eyre!("missing bank principal definition"))?;
             world.verify_table_value("world.asset_definitions", &amx::currency(bank), &principal)?;
             verify_principal(bank, principal.total_quantity(), &principal_balances)?;
+            if bank == 1 {
+                for signer in [amx::relay(2), amx::recovery(2)] {
+                    let bucket = AssetId::with_scope(amx::fee_asset(), amx::account(&signer),
+                        AssetBalanceScope::Dataspace(amx::DATASPACES[bank]));
+                    ensure!(!fee_balances.contains_key(&bucket),
+                        "delayed bank must exhaust both independently metered balances");
+                }
+            }
             bank_balances.retain(|_, amount| !amount.is_zero());
             ensure!(fee_balances == bank_balances,
                 "every bank fee balance must equal actual genesis funding and successful transfers less every charged carrier");

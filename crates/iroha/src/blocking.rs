@@ -373,7 +373,7 @@ impl Client {
             .block_on(self.account.post_sorafs_pin_register(params))?
     }
 
-    /// Select the observed active revision of an explicit program for a new draft.
+    /// Select the committed active pointer of an explicit program for a new draft.
     ///
     /// The caller still quotes and signs the exact transaction separately.
     ///
@@ -387,6 +387,24 @@ impl Client {
         self.runtime.block_on(
             self.account
                 .active_fee_sponsor_intent(program_id, gas_limit),
+        )?
+    }
+
+    /// Observe a pinned private program for next-block revision confirmation.
+    ///
+    /// Call [`iroha_torii_shared::EffectiveFeeSponsorProgram::confirmed_intent`]
+    /// with the approved revision before requesting a quote.
+    ///
+    /// # Errors
+    /// Returns authorization, binding, transport, response or [`BlockingCallError`] failures.
+    pub fn effective_private_fee_sponsor_program(
+        &self,
+        program_id: &iroha_data_model::nexus::FeeSponsorProgramId,
+        expected_dataspace_id: iroha_model_base::topology::DataSpaceId,
+    ) -> Result<iroha_torii_shared::EffectiveFeeSponsorProgram> {
+        self.runtime.block_on(
+            self.account
+                .effective_private_fee_sponsor_program(program_id, expected_dataspace_id),
         )?
     }
 
