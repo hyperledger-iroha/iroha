@@ -390,16 +390,20 @@ fn assert_taira_nexus_catalog_tables(nexus: &toml::Table) {
         assert_eq!(entry["fault_tolerance"].as_integer(), Some(1));
         assert!(entry["description"].as_str().is_some());
     }
-    let routing = nexus["routing_policy"]
-        .as_table()
-        .expect("Taira routing policy");
+    assert_universal_instruction_routes(nexus);
+}
+
+fn assert_universal_instruction_routes(nexus: &toml::Table) {
+    let routing = nexus["routing_policy"].as_table().expect("routing policy");
+    assert_eq!(routing.len(), 3);
     assert_eq!(routing["default_lane"].as_integer(), Some(0));
     assert_eq!(routing["default_dataspace"].as_str(), Some("universal"));
     let rules = routing["rules"]
         .as_array()
-        .expect("Taira route rules")
+        .expect("route rules")
         .iter()
         .map(|rule| {
+            assert_eq!(rule.as_table().expect("route rule").len(), 3);
             let matcher = rule["matcher"].as_table().expect("route matcher");
             let (kind, value) = matcher
                 .iter()
@@ -431,7 +435,7 @@ fn assert_taira_nexus_catalog_tables(nexus: &toml::Table) {
             route(1, "universal", "instruction", "governance"),
             route(2, "universal", "instruction", "smartcontract::deploy"),
         ],
-        "The public test lane routes by target data space and no nested-scope routes remain"
+        "traffic for other data spaces routes by target without account rules"
     );
 }
 
@@ -439,8 +443,7 @@ fn assert_taira_nexus_catalog_tables(nexus: &toml::Table) {
 fn taira_catalog_binds_sns_dataspaces_lanes_routes_and_public_validator_lanes() {
     let (lane_count, lanes) =
         localnet_lane_catalog(Some(SoraProfile::Nexus), true).expect("Taira lane catalog");
-    let routing =
-        localnet_routing_policy(Some(SoraProfile::Nexus), true).expect("Taira routing policy");
+    let routing = localnet_routing_policy(Some(SoraProfile::Nexus)).expect("Taira routing policy");
     let nexus = toml::Table::from_iter([
         ("lane_count".to_owned(), toml::Value::Integer(lane_count)),
         ("lane_catalog".to_owned(), toml::Value::Array(lanes)),
@@ -474,12 +477,8 @@ fn taira_catalog_binds_sns_dataspaces_lanes_routes_and_public_validator_lanes() 
     );
     assert_eq!(
         localnet_public_validator_lanes(Some(SoraProfile::Nexus), false),
-        vec![
-            LaneId::SINGLE,
-            LaneId::new(LOCALNET_PAYNET_ALIAS_LANE_INDEX),
-            LaneId::new(LOCALNET_NEXUS_SERVICE_ALIAS_LANE_INDEX)
-        ],
-        "the generic Nexus profile keeps its public alias lanes"
+        vec![LaneId::SINGLE, LaneId::new(3)],
+        "only the universal and Nexus service data spaces need public validator pools"
     );
 }
 
@@ -1100,7 +1099,7 @@ fn canonical_taira_generation_binds_four_runtime_signers_to_validator_peers() {
                 ))
                 .collect::<Vec<_>>(),
             expected_dataspaces,
-            "paynet and nexus are absent; participant ids derive from SNS name hashes"
+            "only universal and the SNS-derived public test data space are present"
         );
         assert!(parsed.nexus.dataspace_fee_sponsor_program_ids.is_empty());
         let _manifest_scope = ChainDiscriminantGuard::enter(manifest.chain_discriminant());

@@ -63,9 +63,9 @@ impl<T: Write> RunArgs<T> for ValidateBeaconLaunchArgs {
 
 #[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SoraProfileArg {
-    /// Example data space defaults.
+    /// Generate a restricted example without institution-specific routes.
     Dataspace,
-    /// Public dataspace rules (Nexus); the public Taira chain uses this profile.
+    /// Use public data space rules for Nexus and Taira.
     Nexus,
 }
 impl From<SoraProfileArg> for SoraProfile {
@@ -81,7 +81,7 @@ impl From<SoraProfileArg> for SoraProfile {
 /// Sora networks always run `NPoS`. The public Taira chain identity selects the Taira layout.
 #[derive(ClapArgs)]
 pub struct Args {
-    /// Sora network profile; `nexus` enforces public dataspace rules.
+    /// Select the public network or the restricted example.
     #[arg(long, value_enum, value_name = "PROFILE")]
     profile: SoraProfileArg,
     /// Use Ed25519 for the shared ledger client and faucet signer on a disposable Nexus network.

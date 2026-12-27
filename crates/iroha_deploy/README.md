@@ -112,7 +112,7 @@ What exists so far:
   source, bytecode and local-only packages keep lazy registry resolution.
 - `sora_network` and `genesis`: canonical configuration generation, independent private
   authority seeds, profile policy and genuine core genesis execution for Nexus, the public
-  Taira chain and the private data space presets (`kagami sora-network`), plus owner-private
+  Taira chain and a restricted example (`kagami sora-network`), plus owner-private
   roots. Fresh Taira genesis sets `private_dataspace_admission_v1` to the same limits
   as disposable global roots (64 registrations overall, 8 per owner). Registration
   requires an active SNS lease and its current owner. Private roots cannot admit

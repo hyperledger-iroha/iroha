@@ -117,7 +117,7 @@ pub(crate) use private_root::{
 
 /// User-facing options for generating a bare-metal Sora network bundle.
 pub struct NetworkOptions {
-    /// Sora profile: Nexus (the public data space, also the Taira layout) or a data space preset.
+    /// Choose Nexus (including the public Taira layout) or a synthetic restricted data space.
     pub sora_profile: SoraProfile,
     /// Number of peers to create (deterministic ordering, minimum four).
     pub peers: NonZeroU16,
@@ -147,9 +147,9 @@ impl Drop for NetworkOptions {
 /// SORA network profiles that influence localnet defaults.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SoraProfile {
-    /// Dataspace-oriented defaults.
+    /// A local restricted data space with a generated Parliament manifest.
     Dataspace,
-    /// Public dataspace (Nexus) defaults.
+    /// Public data space (Nexus) defaults.
     Nexus,
 }
 /// Default chain label for independently identified disposable localnets.
@@ -393,50 +393,11 @@ pub(crate) fn localnet_dataspace_fault_tolerance(peers: NonZeroU16) -> u32 {
     let fault_tolerance = peers.saturating_sub(1) / 3;
     fault_tolerance.max(1)
 }
-const LOCALNET_PAYNET_ALIAS_DATASPACE_ID: u64 = 10;
-const LOCALNET_NEXUS_SERVICE_ALIAS_DATASPACE_ID: u64 = 12;
-const LOCALNET_PAYNET_ALIAS_LANE_INDEX: u32 = 3;
-const LOCALNET_NEXUS_SERVICE_ALIAS_LANE_INDEX: u32 = 4;
-const LOCALNET_NEXUS_ALIAS_LANE_COUNT: i64 = 5;
-#[cfg(test)]
-const LOCALNET_PAYNET_ALIAS_LANE_COUNT: i64 = 4;
-#[derive(Debug, Clone, Copy)]
-struct PrivateDataspaceRoute {
-    matcher: &'static str,
-    description: &'static str,
-}
-#[derive(Debug, Clone, Copy)]
-struct PrivateDataspaceSpec {
-    alias: &'static str,
-    id: u64,
-    lane_index: u32,
-    dataspace_description: &'static str,
-    lane_description: &'static str,
-    account_routes: &'static [PrivateDataspaceRoute],
-}
-const PAYNET_ACCOUNT_ROUTES: &[PrivateDataspaceRoute] = &[
-    PrivateDataspaceRoute {
-        matcher: "*@paynet",
-        description: "Route *@paynet account traffic to paynet lane",
-    },
-    PrivateDataspaceRoute {
-        matcher: "*@mibank.paynet",
-        description: "Route *@mibank.paynet account traffic to paynet lane",
-    },
-];
-fn private_dataspace_spec(sora_profile: Option<SoraProfile>) -> Option<PrivateDataspaceSpec> {
-    match sora_profile? {
-        SoraProfile::Dataspace => Some(PrivateDataspaceSpec {
-            alias: "paynet",
-            id: LOCALNET_PAYNET_ALIAS_DATASPACE_ID,
-            lane_index: LOCALNET_PAYNET_ALIAS_LANE_INDEX,
-            dataspace_description: "Example restricted data space",
-            lane_description: "Example restricted data space lane",
-            account_routes: PAYNET_ACCOUNT_ROUTES,
-        }),
-        SoraProfile::Nexus => None,
-    }
-}
+// Each non-Taira profile adds exactly one lane after the three universal lanes.
+const LOCALNET_PROFILE_LANE_INDEX: u32 = 3;
+const LOCALNET_NEXUS_SERVICE_ALIAS_DATASPACE_ID: i64 = 12;
+const LOCALNET_RESTRICTED_DATASPACE_ID: i64 = 10;
+const LOCALNET_RESTRICTED_ALIAS: &str = "restricted";
 fn localnet_uses_alias_multilane_catalog(sora_profile: Option<SoraProfile>) -> bool {
     matches!(
         sora_profile,
@@ -1351,45 +1312,32 @@ fn localnet_dataspace_catalog(
         }));
         return catalog;
     }
-    let mut extra_dataspaces = match sora_profile {
-        Some(SoraProfile::Nexus) => vec![
-            (
-                "paynet",
-                i64::try_from(LOCALNET_PAYNET_ALIAS_DATASPACE_ID)
-                    .expect("PAYNET dataspace id fits i64"),
-                "PayNet private dataspace",
-            ),
-            (
-                "nexus",
-                i64::try_from(LOCALNET_NEXUS_SERVICE_ALIAS_DATASPACE_ID)
-                    .expect("service data space id fits i64"),
-                "Nexus service alias dataspace",
-            ),
-        ],
-        Some(SoraProfile::Dataspace) | None => Vec::new(),
+    let (alias, id, description) = match sora_profile {
+        Some(SoraProfile::Nexus) => (
+            "nexus",
+            LOCALNET_NEXUS_SERVICE_ALIAS_DATASPACE_ID,
+            "Nexus service alias data space",
+        ),
+        Some(SoraProfile::Dataspace) => (
+            LOCALNET_RESTRICTED_ALIAS,
+            LOCALNET_RESTRICTED_DATASPACE_ID,
+            "Example restricted data space",
+        ),
+        None => return catalog,
     };
-    if let Some(spec) = private_dataspace_spec(sora_profile) {
-        extra_dataspaces.push((
-            spec.alias,
-            i64::try_from(spec.id).expect("private dataspace id fits i64"),
-            spec.dataspace_description,
-        ));
-    }
-    for (alias, id, description) in extra_dataspaces {
-        let mut entry = Table::new();
-        entry.insert("alias".into(), Value::String(alias.to_owned()));
-        entry.insert("id".into(), Value::Integer(id));
-        entry.insert(
-            "manifest_hash".into(),
-            Value::String(localnet_dataspace_manifest_hash(id)),
-        );
-        entry.insert("description".into(), Value::String(description.to_owned()));
-        entry.insert("fault_tolerance".into(), Value::Integer(fault_tolerance));
-        catalog.push(Value::Table(entry));
-    }
+    let mut entry = Table::new();
+    entry.insert("alias".into(), Value::String(alias.to_owned()));
+    entry.insert("id".into(), Value::Integer(id));
+    entry.insert(
+        "manifest_hash".into(),
+        Value::String(localnet_dataspace_manifest_hash(id)),
+    );
+    entry.insert("description".into(), Value::String(description.to_owned()));
+    entry.insert("fault_tolerance".into(), Value::Integer(fault_tolerance));
+    catalog.push(Value::Table(entry));
     catalog
 }
-#[derive(Clone, norito::derive::JsonSerialize)]
+#[derive(norito::derive::JsonSerialize)]
 struct LocalnetLaneManifestValidator {
     validator: String,
     peer_id: String,
@@ -1414,10 +1362,9 @@ fn write_localnet_lane_manifests(
         assert_eq!(sora_profile, Some(SoraProfile::Nexus));
         return Ok(None);
     }
-    let Some(spec) = private_dataspace_spec(sora_profile) else {
+    if sora_profile != Some(SoraProfile::Dataspace) {
         return Ok(None);
-    };
-    let aliases = [spec.alias];
+    }
     let manifest_directory = out_dir.join("lane-manifests");
     custody::create_directory(&manifest_directory).wrap_err_with(|| {
         format!(
@@ -1448,26 +1395,23 @@ fn write_localnet_lane_manifests(
             validators.len()
         ));
     }
-    for alias in aliases {
-        let manifest = LocalnetLaneManifest {
-            lane: alias.to_owned(),
-            governance: "parliament".to_owned(),
-            version: 1,
-            validators: validators.clone(),
-            quorum,
-        };
-        let raw = norito::json::to_json_pretty(&manifest).wrap_err_with(|| {
-            format!("serialize localnet {} lane manifest", alias.to_uppercase())
-        })?;
-        let manifest_path = manifest_directory.join(format!("{alias}.manifest.json"));
-        custody::write(&manifest_path, raw).wrap_err_with(|| {
-            format!(
-                "failed to write localnet {} lane manifest {}",
-                alias.to_uppercase(),
-                manifest_path.display()
-            )
-        })?;
-    }
+    let manifest = LocalnetLaneManifest {
+        lane: LOCALNET_RESTRICTED_ALIAS.to_owned(),
+        governance: "parliament".to_owned(),
+        version: 1,
+        validators,
+        quorum,
+    };
+    let raw = norito::json::to_json_pretty(&manifest)
+        .wrap_err("serialize localnet restricted lane manifest")?;
+    let manifest_path =
+        manifest_directory.join(format!("{LOCALNET_RESTRICTED_ALIAS}.manifest.json"));
+    custody::write(&manifest_path, raw).wrap_err_with(|| {
+        format!(
+            "failed to write localnet restricted lane manifest {}",
+            manifest_path.display()
+        )
+    })?;
     Ok(Some(manifest_directory))
 }
 fn localnet_dataspace_manifest_hash(id: i64) -> String {
@@ -1528,39 +1472,25 @@ fn localnet_lane_catalog(
             }));
             TAIRA_LANE_COUNT
         }
-        Some(SoraProfile::Nexus) => {
-            lane_specs.extend([
-                (
-                    i64::from(LOCALNET_PAYNET_ALIAS_LANE_INDEX),
-                    "paynet",
-                    "PayNet private dataspace lane",
-                    "paynet",
-                    "public",
-                    None,
+        Some(profile) => {
+            let (alias, description, visibility, governance) = match profile {
+                SoraProfile::Nexus => ("nexus", "Nexus service alias lane", "public", None),
+                SoraProfile::Dataspace => (
+                    LOCALNET_RESTRICTED_ALIAS,
+                    "Example restricted data space lane",
+                    "restricted",
+                    Some("parliament"),
                 ),
-                (
-                    i64::from(LOCALNET_NEXUS_SERVICE_ALIAS_LANE_INDEX),
-                    "nexus",
-                    "Nexus service alias lane",
-                    "nexus",
-                    "public",
-                    None,
-                ),
-            ]);
-            LOCALNET_NEXUS_ALIAS_LANE_COUNT
-        }
-        Some(SoraProfile::Dataspace) => {
-            let spec = private_dataspace_spec(sora_profile)
-                .expect("private dataspace profile must have a typed specification");
+            };
             lane_specs.push((
-                i64::from(spec.lane_index),
-                spec.alias,
-                spec.lane_description,
-                spec.alias,
-                "restricted",
-                Some("parliament"),
+                i64::from(LOCALNET_PROFILE_LANE_INDEX),
+                alias,
+                description,
+                alias,
+                visibility,
+                governance,
             ));
-            i64::from(spec.lane_index) + 1
+            i64::from(LOCALNET_PROFILE_LANE_INDEX) + 1
         }
         None => return None,
     };
@@ -1583,92 +1513,34 @@ fn localnet_lane_catalog(
     }
     Some((lane_count, catalog))
 }
-#[allow(clippy::items_after_statements)]
-fn localnet_routing_policy(sora_profile: Option<SoraProfile>, taira: bool) -> Option<toml::Table> {
+fn localnet_routing_policy(sora_profile: Option<SoraProfile>) -> Option<toml::Table> {
     use toml::{Table, Value};
-    if !localnet_uses_alias_multilane_catalog(sora_profile) {
-        return None;
-    }
-    fn rule(
-        lane: u32,
-        dataspace: &str,
-        matcher_key: &str,
-        matcher_value: &str,
-        description: Option<&str>,
-    ) -> toml::Value {
+    fn instruction_rule(lane: i64, instruction: &str, description: &str) -> Value {
         let mut matcher = Table::new();
-        matcher.insert(
-            matcher_key.to_owned(),
-            Value::String(matcher_value.to_owned()),
-        );
-        let description = description.map_or_else(
-            || match matcher_key {
-                "instruction" => match matcher_value {
-                    "governance" => {
-                        "Route governance instructions to the governance lane".to_owned()
-                    }
-                    "smartcontract::deploy" => {
-                        "Route contract deployments to the zk lane for proof tracking".to_owned()
-                    }
-                    _ => format!("Route {matcher_value} instructions to the {dataspace} lane"),
-                },
-                "account" => format!("Route {matcher_value} account traffic to {dataspace} lane"),
-                _ => format!("Route {matcher_key}={matcher_value} traffic to {dataspace} lane"),
-            },
-            str::to_owned,
-        );
-        matcher.insert("description".into(), Value::String(description));
+        matcher.insert("instruction".into(), Value::String(instruction.to_owned()));
+        matcher.insert("description".into(), Value::String(description.to_owned()));
         let mut rule = Table::new();
-        rule.insert("lane".into(), Value::Integer(i64::from(lane)));
-        rule.insert("dataspace".into(), Value::String(dataspace.to_owned()));
+        rule.insert("lane".into(), Value::Integer(lane));
+        rule.insert("dataspace".into(), Value::String("universal".to_owned()));
         rule.insert("matcher".into(), Value::Table(matcher));
         Value::Table(rule)
     }
-    let rules = match sora_profile {
-        Some(SoraProfile::Nexus) if taira => {
-            vec![
-                rule(1, "universal", "instruction", "governance", None),
-                rule(2, "universal", "instruction", "smartcontract::deploy", None),
-            ]
-        }
-        Some(SoraProfile::Nexus) => vec![
-            rule(1, "universal", "instruction", "governance", None),
-            rule(2, "universal", "instruction", "smartcontract::deploy", None),
-            rule(
-                LOCALNET_PAYNET_ALIAS_LANE_INDEX,
-                "paynet",
-                "account",
-                "*@paynet",
-                None,
-            ),
-            rule(
-                LOCALNET_PAYNET_ALIAS_LANE_INDEX,
-                "paynet",
-                "account",
-                "*@*.paynet",
-                None,
-            ),
-        ],
-        Some(SoraProfile::Dataspace) => {
-            let spec = private_dataspace_spec(sora_profile)
-                .expect("dataspace profile must have a typed specification");
-            let mut rules = vec![
-                rule(1, "universal", "instruction", "governance", None),
-                rule(2, "universal", "instruction", "smartcontract::deploy", None),
-            ];
-            rules.extend(spec.account_routes.iter().map(|route| {
-                rule(
-                    spec.lane_index,
-                    spec.alias,
-                    "account",
-                    route.matcher,
-                    Some(route.description),
-                )
-            }));
-            rules
-        }
-        None => return None,
-    };
+    if !localnet_uses_alias_multilane_catalog(sora_profile) {
+        return None;
+    }
+    // Non-universal traffic routes by its target data space. Never reserve account aliases.
+    let rules = vec![
+        instruction_rule(
+            1,
+            "governance",
+            "Route governance instructions to the governance lane",
+        ),
+        instruction_rule(
+            2,
+            "smartcontract::deploy",
+            "Route contract deployments to the zk lane for proof tracking",
+        ),
+    ];
     let mut policy = Table::new();
     policy.insert("default_lane".into(), Value::Integer(0));
     policy.insert(
@@ -1692,8 +1564,7 @@ fn localnet_public_validator_lanes(sora_profile: Option<SoraProfile>, taira: boo
             );
         }
         Some(SoraProfile::Nexus) => {
-            lanes.push(LaneId::new(LOCALNET_PAYNET_ALIAS_LANE_INDEX));
-            lanes.push(LaneId::new(LOCALNET_NEXUS_SERVICE_ALIAS_LANE_INDEX));
+            lanes.push(LaneId::new(LOCALNET_PROFILE_LANE_INDEX));
         }
         Some(SoraProfile::Dataspace) | None => {}
     }
@@ -1778,12 +1649,12 @@ pub(crate) fn insert_localnet_signed_nexus_settings(
         let catalog = localnet_dataspace_catalog(sora_profile, fault_tolerance, taira);
         nexus.insert("dataspace_catalog".into(), Value::Array(catalog));
     }
-    if let Some(policy) = localnet_routing_policy(sora_profile, taira) {
+    if let Some(policy) = localnet_routing_policy(sora_profile) {
         nexus.insert("routing_policy".into(), Value::Table(policy));
     }
     if let Some(manifest_directory) = lane_manifest_directory {
         assert!(
-            taira || private_dataspace_spec(sora_profile).is_some(),
+            taira || sora_profile == Some(SoraProfile::Dataspace),
             "lane manifests require a generated restricted dataspace"
         );
         let mut registry = Table::new();
