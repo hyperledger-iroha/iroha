@@ -286,8 +286,8 @@ grant. Neither the read limit nor the grant charge changes.
 When both halves are ready, the stream alternates read and write turns.
 A blocked half lets the other proceed immediately. The writer marks ready
 positions in the weighted schedule from the ends of each FIFO and the
-pending controls. It starts at the current cursor and tries the shared
-grant ledger at most once per turn. Queued eligible posts keep priority
+pending controls. It starts at the current cursor. A blocked grant pass
+never retries a class in the same turn. Queued eligible posts keep priority
 up to the post burst limit. The peer checks nonempty eligible FIFOs in
 weighted order and polls the selected FIFO directly. With none queued,
 it can take a ready I/O step immediately. Before parking it polls all
@@ -303,6 +303,20 @@ cell and never waits for more posts. The writer seals the group directly
 into one allocation. Each Request keeps its own framing,
 sequence, nonce, tag and grant. A partial write resumes at the byte offset
 within the group. Only a subsequent Data flush acknowledges a post.
+
+The first Low request gets a normal grant turn. With a Low backlog and no
+scheduled writer, the reader can authenticate up to four consecutive
+ordinary Low requests for canonical frames of at least 64 KiB in one turn.
+It never waits for another request. A partial record resumes normally.
+For a different record the reader keeps the header and leaves the body and
+any Data reservation for the next read turn.
+
+When only grants are ready and no other class has a pending request, the
+writer can send up to four such Low grants in one fixed control cell.
+Each grant still needs its own successful FIFO reservation, sequence,
+header, nonce and tag. The first ineligible or unfunded request ends the
+group and the writer sends the funded prefix immediately. These requests
+do not authorize any speculative advance.
 
 The reader sends admitted messages directly to the network actor while the
 class queue has space. On the first full queue it starts a FIFO worker for

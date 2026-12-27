@@ -73,7 +73,7 @@ def test_supplementary_exports_cover_audit():
     commands = script.replace("\\\n", " ").splitlines()
     calls = [line.split() for line in commands if line.startswith("replay_roots ")]
     assert calls[0] == ["replay_roots", "Verified", '"${roots[@]}"']
-    assert [call[1] for call in calls[1:-2]] == [
+    assert [call[1] for call in calls[1:-5]] == [
         "Fastpq.Security.TraceAcceptance",
         "Fastpq.Security.RawProjector",
         "Fastpq.Security.CompiledVerifier",
@@ -81,14 +81,21 @@ def test_supplementary_exports_cover_audit():
         "Fastpq.Security.Implementation",
         "Fastpq.Security.NoritoScopeOrder",
         "Fastpq.Security.MirChecked",
+        "Fastpq.Security.ExecutionPath",
+        "Fastpq.Security.AdmittedGame",
+        "Fastpq.Security.Payment",
     ]
-    for module, call in zip(("CompiledBounds", "Linked"), calls[-2:], strict=True):
+    modules = ("CompiledBounds", "Linked", "Machine", "Authorized", "Authenticated")
+    for module, call in zip(modules, calls[-5:], strict=True):
         combined = CHECK.with_name(module + ".lean").read_text(encoding="utf-8")
-        bounds = re.findall(rf"^#print axioms ({module}[.][a-z]+)$", combined, re.M)
-        assert bounds == [f"{module}.{name}" for name in ("classical", "quantum", "coherent")]
+        bounds = re.findall(rf"^#print axioms ({module}[.][a-z_]+)$", combined, re.M)
+        endpoints = ("classical", "quantum") if module in ("Machine", "Authorized") else ("classical", "quantum", "coherent")
+        if module == "Authenticated":
+            endpoints = ("resource_event", "classical", "quantum")
+        assert bounds == [f"{module}.{name}" for name in endpoints]
         assert call == ["replay_roots", module, *["Fastpq.Security." + n for n in bounds]]
     audit = (CHECK.parents[1] / "lean/tools/FastpqSecurityAudit.lean").read_text(encoding="utf-8")
     extra = audit.split("-- Acceptance for all allowed callback orders", 1)[1]
     expected = ["Fastpq.Security." + n for n in re.findall(r"^#print axioms ([\w.]+)$", extra, re.M)]
-    assert len(expected) == len(set(expected)) == 162
-    assert [name for call in calls[1:-2] for name in call[2:]] == expected
+    assert len(expected) == len(set(expected)) == 530
+    assert [name for call in calls[1:-5] for name in call[2:]] == expected

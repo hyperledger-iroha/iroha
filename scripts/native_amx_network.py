@@ -29,6 +29,7 @@ BINARIES = {
 # fixture turn a paid scenario into a zero-test success.
 REQUIRED = {
     "core_api": (
+        "child_runtime_admin::four_validators_activate_amx_and_axt_source_receipts_then_restart",
         "native_amx_network::autonomous_two_bank_paid_pvp_survives_all_root_restart_without_successor_traffic",
         "native_amx_network::autonomous_final_silent_bank_aborts_after_relay_restart_and_releases_original_escrow",
         "native_amx_network::read_roles::native_bank_read_role_revocation_preserves_debit_after_restart",
@@ -70,7 +71,9 @@ def run_networks(executables: dict[str, str], scratch: Path) -> None:
         listing = native.native_test_listing(harness, FIXTURES, env, ())
         names = [line.removesuffix(": test") for line in listing.splitlines() if line.endswith(": test")]
         prefixes = ("native_amx_network::", "amx_rotation::", "amx_harness::", "status_poll::", "rotation_payments::")
-        selected = [name for name in names if name.startswith(prefixes)]
+        # The paid upgrade uses the independent child administrator harness.
+        # Only explicitly named cases outside the AMX modules belong here.
+        selected = [name for name in names if name in required or name.startswith(prefixes)]
         missing = set(required).difference(selected)
         if missing:
             raise native.CheckError(f"{target} missing required AMX cases: {sorted(missing)}")

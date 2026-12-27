@@ -1,4 +1,4 @@
-//! Private partial sums for one encrypted output coefficient. Each block
+//! Private partial sums for a projected ciphertext equation. Each block
 //! opens 16 packed columns and the offset. A fresh hidden salt links one
 //! block's canonical residue to the next. Endpoints are supplied publicly.
 
@@ -19,7 +19,7 @@ const AUX: usize = (COLUMNS + 17 * 288) * 8;
 const BINDINGS: usize = product::BINDINGS + (17 * 4 + 2) * 12 * 1600;
 pub(super) type Carry = Zeroizing<[u8; 40]>;
 pub(super) type Images = [[u8; 48]; 19];
-pub(super) const PROOF_BYTES: usize = 11_691_140;
+pub(super) const PROOF_BYTES: usize = 7_498_094;
 
 pub(super) struct Link {
     pub(super) prime: u64,

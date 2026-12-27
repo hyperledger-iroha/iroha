@@ -495,7 +495,7 @@ impl RamLfeOutputOpening {
 pub enum RamLfeReceiptAttestation {
     /// ML-DSA-87 resolver signature over the domain-separated message.
     Signed(Signature),
-    /// Proof payload over the canonical payload bytes.
+    /// Reserved proof envelope. Core rejects proof-mode policies and receipts.
     Proof(ProofBox),
 }
 impl RamLfeReceiptAttestation {

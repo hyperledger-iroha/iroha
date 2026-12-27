@@ -85,6 +85,25 @@ fn overview_and_sections_use_declared_names_across_deferred_commands() {
 }
 
 #[test]
+fn deferred_reordering_preserves_declared_names_and_argument_order() {
+    let command = Command::new("tool")
+        .subcommand(
+            Command::new("list")
+                .bin_name("show")
+                .arg(Arg::new("mode").long("mode").short('m'))
+                .arg(Arg::new("verbose").short('v').action(ArgAction::Count))
+                .defer(|cmd| cmd.mut_arg("mode", |arg| arg.help("Output format"))),
+        )
+        .subcommand(Command::new("last"))
+        .defer(|cmd| cmd.mut_subcommand("list", |child| child.about("List items")));
+    let text = render_markdown(command);
+    assert!(text.contains("* `show` — List items"));
+    let section = text.split_once("## `tool show`").unwrap().1;
+    let (listing, _) = section.split_once("## `tool last`").unwrap();
+    assert!(listing.contains("* `-m`, `--mode <MODE>` — Output format\n* `-v`\n"));
+}
+
+#[test]
 fn nested_usage_and_multiple_defaults_preserve_markdown_quoting() {
     let rendered = render_markdown(
         Command::new("root").display_name("`Root`").subcommand(
@@ -392,6 +411,7 @@ fn code_quoting_and_multiline_help_cover_empty_and_whitespace() {
         (" ` ", "``  `  ``"),
         ("a``b", "```a``b```"),
         ("a\nb", "`a b`"),
+        ("a\r\nb", "`a  b`"),
     ] {
         let mut out = String::new();
         code(&mut out, input);

@@ -3,7 +3,9 @@
 
 Run from the checkout with cached locked dependencies and Xcode installed.
 WORKERS must be a fresh path outside the repository. Keep that directory
-private. Cargo and the native compiler run serially. No stage overwrites data.
+private. Cargo and the native compiler run serially. Before each command
+the driver waits for known builds and workers to finish. A process snapshot
+cannot reserve the host. No stage overwrites data or retries a launched job.
 
     python3.12 -B scripts/prepare_parliament_ballot_workers.py --workers WORKERS
 
@@ -84,7 +86,7 @@ def idle() -> None:
 
 
 def wait_for_idle() -> None:
-    """Wait between cold launches without consuming an observation or retrying a result."""
+    """Wait for a clear process listing without consuming an observation."""
     while True:
         try:
             idle()
@@ -123,6 +125,15 @@ def run(log: Path, command: list, *, observer: dict | None = None, expected: int
     return out
 
 
+def run_when_idle(log: Path, command: list, **options) -> Path:
+    """Queue a command only on the pre-launch refusal, before any receipt exists."""
+    while True:
+        try:
+            return run(log, command, **options)
+        except BuildBusy:
+            time.sleep(5)
+
+
 def source_manifest(packages: set[Path]) -> bytes:
     """Snapshot every local dependency before compilation, including dirty and new source files."""
     inputs = {ROOT / name for name in ("Cargo.lock", "Cargo.toml", "rust-toolchain.toml", ".cargo/config.toml",
@@ -156,8 +167,8 @@ def artifacts(output: Path, mode: str, packages: set[Path]) -> tuple[list[dict],
 def compiler_identity(root: Path) -> str:
     """Record the installed tools and require the reviewed compiler and target."""
     commands = ledger.build_commands(ledger.MODES[0])
-    compiler = run(root / "rustc", commands["rustc"]).read_text()
-    cargo = run(root / "cargo", commands["cargo"]).read_text()
+    compiler = run_when_idle(root / "rustc", commands["rustc"]).read_text()
+    cargo = run_when_idle(root / "cargo", commands["cargo"]).read_text()
     ledger.checked_compiler(ROOT, compiler, cargo)
     return compiler
 
@@ -167,7 +178,7 @@ def build(root: Path) -> None:
     compiler = compiler_identity(root)
     trees = {}
     for mode in ledger.MODES:
-        tree = run(root / f"tree-{mode}", ledger.build_commands(mode)[f"tree-{mode}"])
+        tree = run_when_idle(root / f"tree-{mode}", ledger.build_commands(mode)[f"tree-{mode}"])
         trees[mode] = ledger.tree_packages(ROOT, tree.read_text())
     packages = set.union(*trees.values())
     before = source_manifest(packages)
@@ -176,7 +187,7 @@ def build(root: Path) -> None:
         folder = root / mode
         folder.mkdir()
         command = compile_command(mode)
-        log = run(root / f"build-{mode}", command)
+        log = run_when_idle(root / f"build-{mode}", command)
         features, binaries = artifacts(log, mode, trees[mode])
         transcript, outputs = ledger.build_transcript(root, ROOT, mode)
         require(outputs["rustc"].decode() == compiler and
@@ -213,7 +224,7 @@ def counter(root: Path) -> None:
     def execute(name: str) -> Path:
         require(unchanged(inputs), "native counter input changed before " + name)
         command, observer, status = commands[name]
-        return run(root / name, command, observer=observer or None, expected=status)
+        return run_when_idle(root / name, command, observer=observer or None, expected=status)
 
     source = ROOT / ledger.WORKER
     library, test = root / COUNTER, root / "site_counter_test"
@@ -310,7 +321,7 @@ def bound_inputs(root: Path) -> dict[Path, str]:
 def fixture_inputs(root: Path, originals: dict[Path, str], *, mine: int | None = None) -> None:
     """The driver and strict ledger use the same receipt parser."""
     mining.fixture_inputs(root, ROOT, originals, ledger.build_environment, mine=mine,
-                          run=run if mine is not None else None)
+                          run=run_when_idle if mine is not None else None)
 
 
 def fixtures(root: Path, threads: int) -> None:
@@ -355,7 +366,7 @@ def collect(root: Path, samples: int | None) -> int:
                     print(f"{name}: {error}", file=sys.stderr)
                     failures += 1
                     continue
-            run(root / name, [*PYTHON, *command])
+            run_when_idle(root / name, [*PYTHON, *command])
         except (OSError, subprocess.CalledProcessError) as error:
             print(f"{name}: {error}", file=sys.stderr)
             failures += 1
@@ -370,16 +381,17 @@ def registration(root: Path) -> int:
     originals[root / COUNTER] = counter_sha
     timing = root / "timing"
     if not timing.exists() and not timing.is_symlink():
-        run(root / "registration-build", [*PYTHON, "scripts/measure_parliament_ballot_cold.py",
-                                          "--workers", root, "--stage", "build"])
+        run_when_idle(root / "registration-build",
+                      [*PYTHON, "scripts/measure_parliament_ballot_cold.py", "--workers", root, "--stage", "build"])
     require(timing.resolve() == timing and timing.is_dir(), "invalid standalone build directory")
     failed = False
     for stage, collector in (("registration", "registration"), ("signed-registration", "signed")):
         for mode in ledger.MODES:
             require(unchanged(originals), "registration worker inputs changed before " + mode)
             try:
-                run(root / f"{stage}-{mode}", [*PYTHON, f"scripts/parliament_ballot_{collector}_sites.py",
-                                               "--workers", root, "--mode", mode])
+                run_when_idle(root / f"{stage}-{mode}",
+                              [*PYTHON, f"scripts/parliament_ballot_{collector}_sites.py",
+                               "--workers", root, "--mode", mode])
             except (OSError, subprocess.CalledProcessError) as error:
                 print(f"{stage}-{mode}: {error}", file=sys.stderr)
                 failed = True
@@ -399,7 +411,7 @@ def check(root: Path) -> int:
         passed = False
     for gate in GATES:
         try:
-            run(root / gate, [*PYTHON, f"scripts/{gate}.py", "--workers", root, "--require-complete"])
+            run_when_idle(root / gate, [*PYTHON, f"scripts/{gate}.py", "--workers", root, "--require-complete"])
         except (OSError, subprocess.CalledProcessError) as error:
             print(f"{gate}: {error}", file=sys.stderr)
             passed = False
@@ -421,7 +433,7 @@ def main(argv: list[str] | None = None) -> int:
         root = ledger.evidence_root(args.workers)
         require(platform.system() == "Darwin" and platform.machine() == "arm64", "requires Apple silicon macOS")
         require(not root.is_relative_to(ROOT), "choose a fresh private directory outside the checkout")
-        idle()
+        wait_for_idle()
         if args.stage in ("all", "build"):
             root.mkdir(mode=0o700)
         require(root.is_dir() and root.stat().st_uid == os.geteuid() and root.stat().st_mode & 0o077 == 0,

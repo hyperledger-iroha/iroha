@@ -1696,6 +1696,187 @@ async fn only_bulk_requests_group_before_a_granted_bulk_head() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn buffered_low_requests_share_grant_writes_only_after_the_first_reply() {
+    let mut link = GossipLink::with_bulk_limit(384 * 1024);
+    let low = Class::Low.index();
+    let slots = control_slots::<ChaCha20Poly1305>(&link.receiver.reading.layout).unwrap();
+    assert_eq!(slots, CONTROL_GROUP);
+    let mut posts: Vec<_> = (0..=slots)
+        .map(|i| {
+            let value = LargeGossip(vec![i as u8; MEDIUM_LOW_MIN]);
+            (link.enqueue(value.clone()), value)
+        })
+        .collect();
+    // Two request writes. The first grant never waits for a partner.
+    for _ in 0..2 {
+        assert_eq!(step(&mut link.sender).await, None);
+    }
+    assert_eq!(step(&mut link.receiver).await, None);
+    assert_eq!(link.receiver.authenticated_records(), 1);
+    assert_eq!(step(&mut link.receiver).await, None);
+    assert_eq!(link.receiver.ledger.granted[low], 1);
+    assert_eq!(step(&mut link.receiver).await, None);
+    assert_eq!(link.receiver.authenticated_records(), posts.len() as u64);
+    link.receiver.schedule(true).unwrap();
+    let write = link.receiver.writing.as_ref().unwrap();
+    let width = 4
+        + link.receiver.reading.layout.frame_len()
+        + record::encrypted_len::<ChaCha20Poly1305>(0).unwrap();
+    assert_eq!(write.record.len(), slots * width);
+    assert!(write.record.capacity() <= ENVELOPE_BYTES);
+    assert!(write.ownership.is_none());
+    assert_eq!(link.receiver.ledger.granted[low], posts.len());
+    assert_eq!(step(&mut link.receiver).await, None);
+    for (ack, _) in &mut posts {
+        assert_eq!(ack.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+    }
+    // The regular sender authenticates each grant separately. Only its
+    // matching Data flush may acknowledge the post.
+    for (ack, value) in posts {
+        assert_eq!(step(&mut link.sender).await, None);
+        link.data(value, ack).await;
+    }
+    assert_eq!(link.receiver.ledger.granted[low], 0);
+    assert_eq!(link.receiver.ledger.unspent_bytes[low], 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn low_grant_group_stops_at_capacity_small_successor_or_competing_work() {
+    let low = Class::Low.index();
+    for (blocked, small, competing, ping) in [
+        (true, false, false, false),
+        (false, true, false, false),
+        (false, false, true, false),
+        (false, false, false, true),
+    ] {
+        let mut link = GossipLink::with_bulk_limit(384 * 1024);
+        let stream = &mut link.receiver;
+        let binding = stream.binding.incoming;
+        let mut held = Vec::new();
+        if blocked {
+            for _ in 1..stream.ledger.source.pool.counts[low] {
+                held.push(stream.ledger.source.reserve(Class::Low, 100).unwrap());
+            }
+        }
+        for seq in 1..=3 {
+            let size = if small && seq == 2 {
+                MEDIUM_LOW_MIN - 1
+            } else {
+                MEDIUM_LOW_MIN
+            };
+            stream
+                .ledger
+                .request(Header::request(binding, Class::Low, seq, size).unwrap())
+                .unwrap();
+        }
+        if competing {
+            stream
+                .ledger
+                .request(Header::request(binding, Class::Lane, 1, 100).unwrap())
+                .unwrap();
+            stream.ledger.cursor = Class::SCHEDULE
+                .iter()
+                .position(|c| *c == Class::Low)
+                .unwrap();
+        }
+        if ping {
+            stream.request_ping().unwrap();
+        }
+        stream.schedule(true).unwrap();
+        assert_eq!(stream.ledger.granted[low], 1);
+        assert_eq!(
+            stream.ledger.unspent_bytes[low],
+            MEDIUM_LOW_MIN + ENVELOPE_BYTES
+        );
+        assert_eq!(stream.ledger.granted[Class::Lane.index()], 0);
+        assert!(stream.ledger.requests[low][1].reservation.is_none());
+        assert_eq!(step(stream).await, None);
+        if blocked {
+            drop(held);
+            assert_eq!(step(stream).await, None);
+            assert_eq!(stream.ledger.granted[low], 3);
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn collecting_low_requests_resumes_split_prefix_header_and_tag() {
+    for split in [2, 12, 4 + Header::layout().unwrap().frame_len() + 1] {
+        let mut link = GossipLink::with_bulk_limit(384 * 1024);
+        let s = &mut link.receiver;
+        let request =
+            |n| Header::request(s.binding.incoming, Class::Low, n, MEDIUM_LOW_MIN).unwrap();
+        s.ledger.request(request(1)).unwrap();
+        s.ledger.next_grant().unwrap().unwrap();
+        let second = record::seal_record(&s.crypto, &request(2), &[]).unwrap();
+        let third = record::seal_record(&s.crypto, &request(3), &[]).unwrap();
+        link.sender.write.write_all(&second).await.unwrap();
+        link.sender.write.write_all(&third[..split]).await.unwrap();
+        assert_eq!(step(s).await, None);
+        assert_eq!(s.authenticated_records(), 1);
+        assert_eq!(step(s).await, None);
+        assert_eq!(s.ledger.granted[Class::Low.index()], 2);
+        link.sender.write.write_all(&third[split..]).await.unwrap();
+        assert_eq!(step(s).await, None);
+        assert_eq!(s.authenticated_records(), 2);
+        assert_eq!(s.ledger.requests[Class::Low.index()].len(), 3);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn collecting_low_requests_defers_data_without_spending_its_grant() {
+    let mut link = GossipLink::with_bulk_limit(384 * 1024);
+    let s = &mut link.receiver;
+    let low = Class::Low.index();
+    let value = large(17);
+    let frame = norito::encode_canonical(&value).unwrap();
+    let first = Header::request(s.binding.incoming, Class::Low, 1, frame.len()).unwrap();
+    s.ledger.request(first).unwrap();
+    s.ledger.next_grant().unwrap().unwrap();
+    let second = Header::request(s.binding.incoming, Class::Low, 2, MEDIUM_LOW_MIN).unwrap();
+    let request = record::seal_record(&s.crypto, &second, &[]).unwrap();
+    let data = record::seal_record(&s.crypto, &first.with_kind(Kind::Data), &frame).unwrap();
+    let end = 4 + s.reading.layout.frame_len();
+    link.sender.write.write_all(&request).await.unwrap();
+    link.sender.write.write_all(&data[..end]).await.unwrap();
+    assert_eq!(step(s).await, None);
+    assert_eq!(s.reading.header_read, end);
+    assert!(s.reading.reservation.is_none());
+    assert!(s.reading.body.is_empty());
+    assert_eq!(s.ledger.granted[low], 1);
+    assert_eq!(step(s).await, None);
+    assert_eq!(s.ledger.granted[low], 2);
+    link.sender.write.write_all(&data[end..]).await.unwrap();
+    assert_eq!(step(s).await, Some(value));
+    assert_eq!(s.ledger.granted[low], 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_bad_tag_in_a_buffered_request_fences_the_stream_before_reply() {
+    let mut link = GossipLink::with_bulk_limit(384 * 1024);
+    let s = &mut link.receiver;
+    let request = |n| Header::request(s.binding.incoming, Class::Low, n, MEDIUM_LOW_MIN).unwrap();
+    s.ledger.request(request(1)).unwrap();
+    s.ledger.next_grant().unwrap().unwrap();
+    let mut wire = record::seal_controls(
+        &s.crypto,
+        &s.reading.layout,
+        &[request(2), request(3)],
+        Vec::new(),
+    )
+    .unwrap();
+    *wire.last_mut().unwrap() ^= 1;
+    link.sender.write.write_all(&wire).await.unwrap();
+    assert!(s.step().await.is_err());
+    assert!(s.failed);
+    assert!(s.writing.is_none());
+    assert_eq!(s.authenticated_records(), 1);
+    assert_eq!(s.ledger.granted[Class::Low.index()], 1);
+    assert_eq!(s.ledger.requests[Class::Low.index()].len(), 2);
+    assert!(s.step().await.is_err());
+}
+
+#[tokio::test(start_paused = true)]
 async fn medium_low_requests_still_group_without_ready_data() {
     let mut link = GossipLink::with_bulk_limit(65 * 1024);
     let _first = link.enqueue(LargeGossip(vec![1; 64 * 1024]));

@@ -25,8 +25,9 @@ pub(super) const PAD_BYTES: usize = LEVEL.bytes();
 
 const DERIVATION_DOMAIN: &[u8] =
     b"iroha.ram_lfe.v1.identifier_derivation.vole.faest_256f.extended\0";
-const DECRYPTION_DOMAIN: &[u8] = b"iroha.ram_lfe.v1.affine_decryption.vole.faest_256f.extended\0";
-const PRODUCT_DOMAIN: &[u8] = b"iroha.ram_lfe.v1.affine_product.vole.faest_256f.extended\0";
+const DECRYPTION_DOMAIN: &[u8] =
+    b"iroha.ram_lfe.v1.affine_decryption_batch.vole.faest_256f.extended\0";
+const PRODUCT_DOMAIN: &[u8] = b"iroha.ram_lfe.v1.affine_product_batch.vole.faest_256f.extended\0";
 const EXECUTION_DOMAIN: &[u8] = b"iroha.ram_lfe.v1.affine_execution.vole.faest_256f.extended\0";
 
 // Thirteen permutations with 12 full 1,600-bit checkpoints each, scalar
@@ -88,19 +89,19 @@ impl Purpose {
             ),
             Self::Product => (
                 "product",
-                2 * 2 * 32_768 * 4,
-                21,
-                2_831_232,
-                2_831_183,
+                2 * super::batch::ROUNDS as u64 * 4,
+                22,
+                1_814_736,
+                1_814_687,
                 execution::PRODUCT_PROOF_BYTES,
             ),
             Self::Decryption => (
                 "decryption",
-                32_768 * (6 + 2),
-                5,
-                3_931_648,
-                3_896_949,
-                super::decryption::ROW_PROOF_BYTES,
+                super::decryption::BLOCKS as u64,
+                6,
+                super::decryption::WITNESS_BITS,
+                super::decryption::EMITTED,
+                super::decryption::BLOCK_PROOF_BYTES,
             ),
             Self::Derivation => (
                 "derivation",
@@ -518,24 +519,61 @@ mod tests {
     }
 
     #[test]
+    fn batch_transcripts_match_independent_shake256_vectors() {
+        // hashlib.shake_256(domain || le64(ell) || le64(C) || le64(len)
+        // || i mod 256 for each statement byte || 08).digest(64)
+        for (purpose, expected) in [
+            (
+                Purpose::Product,
+                concat!(
+                    "39048468ed2d147eea76af093724b2210c5a9ef903e2d3291580a3b057e4a055",
+                    "d9ab001d1c32ea6824096cd53909181cb698953e20f0df650d05fe4d2f7f6680"
+                ),
+            ),
+            (
+                Purpose::Decryption,
+                concat!(
+                    "401574e26d987f8b60e59e6a334ea016ce1c1179991855d2943139e274e5bc1d",
+                    "b77072f2f6790f2f703cdf12ced9ef945b5008b8a7b515560d8b163d4a16fc31"
+                ),
+            ),
+        ] {
+            let row = purpose.workload().unwrap();
+            let bits = row.params.witness_bits();
+            let shape = Bit(bits, row.params.constraints() - bits);
+            let mut statement: Vec<_> = (0..row.statement_bytes).map(|i| i as u8).collect();
+            let instance = prepare(purpose, &shape, &statement).unwrap();
+            assert_eq!(hex::encode(instance.mu), expected);
+            for i in 0..row.statement_bytes {
+                statement[i] ^= 1;
+                assert_ne!(
+                    prepare(purpose, &shape, &statement).unwrap().mu,
+                    instance.mu
+                );
+                statement[i] ^= 1;
+            }
+        }
+    }
+
+    #[test]
     fn every_workload_matches_the_codec_and_reports_its_hash_inputs() {
         let rows = proof_workload().unwrap();
-        assert_eq!(rows.map(|r| r.repetitions), [65, 524_288, 262_144, 1]);
-        assert_eq!(rows.map(|r| r.statement_bytes), [288, 1008, 240, 288]);
+        assert_eq!(rows.map(|r| r.repetitions), [65, 48, 256, 1]);
+        assert_eq!(rows.map(|r| r.statement_bytes), [288, 1056, 288, 288]);
         assert_eq!(
             rows.map(|r| r.params.vole_hash_len()),
-            [3_226_454, 2_831_238, 3_931_654, 357_878]
+            [3_226_454, 1_814_742, 3_189_334, 357_878]
         );
         assert_eq!(
             rows.map(|r| r.params.constraints() + 1),
-            [6_463_653, 5_662_416, 7_828_598, 716_323]
+            [6_463_653, 3_629_424, 6_368_538, 716_323]
         );
         assert!(rows.iter().all(|r| !r.params.within_proven_hash_bounds()));
         assert_eq!(
             rows.iter()
                 .map(|r| r.repetitions * r.proof_bytes as u64)
                 .sum::<u64>(),
-            10_385_082_231_504
+            4_598_369_648
         );
         for (purpose, row) in [
             Purpose::Execution,

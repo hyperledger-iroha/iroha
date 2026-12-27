@@ -159,6 +159,15 @@ For local runs, `python3.12 scripts/native_amx_network.py --local-release --jobs
 also builds the test harnesses in the daemons' profile so they can reuse warm
 dependencies. The job limit applies to Cargo. The scenarios still run one at a time.
 
+The runner also requires
+`child_runtime_admin::four_validators_activate_amx_and_axt_source_receipts_then_restart`.
+Four validators preserve a paid child's certified prefix while its administrators
+approve the keyed kernel, the commitment cutover, AXT receipts and native AMX
+capture in four separate actions. The test verifies each activated selection,
+a paid transfer and its finalized transcript, then rechecks the history and
+approvals after one validator restarts. Core's `axt_governed_` tests exercise
+the other service order, proof verification, atomic redemption and replay refusal.
+
 The paid `core_api` tests in `native_amx_network` require twelve actual
 validators across one Global root and two independently signed bank roots. They use
 distinct USD/EUR asset definitions, debit keys, and funded relay keys. Setup
@@ -205,6 +214,9 @@ The harness requires exit 71, an owner-only workflow ID
 receipt and the expected on-disk journal state. It resumes with the ordinary
 validator, checks the original identity and any retained signed wire against
 the certified Prepare, and reconciles the three roots' fees and balances.
+Probe timeouts report the last observed lifecycle event. The finalized
+journal read and the original checkpoint retirement check must both finish
+before the existing fee-drain deadline.
 Each of the ten cuts uses new roots and ends without successor traffic.
 After a peer restart the diagnostic status GET may lose a pooled connection.
 The fixture allows one fresh GET within the same observation deadline. A second

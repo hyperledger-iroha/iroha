@@ -6,12 +6,13 @@
 use crate::{
     bigint::{BigInt, BigIntError},
     numeric::{
-        MAX_DECIMAL_SCALE, MAX_MANTISSA_BYTES, Numeric, NumericOperationError, NumericWorkStep,
-        ObservedNumericError, Quantity,
+        MAX_MANTISSA_BYTES, Numeric, NumericOperationError, NumericWorkStep, ObservedNumericError,
+        Quantity,
     },
 };
 use norito::{
     Archived, DeserializePayload, Error as NoritoError, NoritoSerialize, SerializePayload,
+    core::DecodeFromSlice,
     json::{self, JsonDeserialize},
 };
 /// Nominal schema name of a V1 integer frame.
@@ -52,7 +53,7 @@ pub const MAX_DECIMAL_ENVELOPE_BYTES_V1: usize =
 pub const MAX_QUANTITY_ENVELOPE_BYTES_V1: usize =
     MAX_QUANTITY_FRAME_BYTES_V1 + NUMERIC_POINTER_ENVELOPE_OVERHEAD_V1;
 /// Failure while validating or decoding a canonical V1 numeric frame.
-#[derive(Debug, Clone, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum NumericAbiError {
     /// Frame is shorter than the fixed Norito header
     #[error("Frame is shorter than the fixed Norito header")]
@@ -94,16 +95,6 @@ pub enum NumericAbiError {
     #[error("Norito frame validation failed: {0}")]
     Norito(String),
 }
-impl PartialEq for NumericAbiError {
-    fn eq(&self, other: &Self) -> bool {
-        core::mem::discriminant(self) == core::mem::discriminant(other)
-            && match (self, other) {
-                (Self::Norito(lhs), Self::Norito(rhs)) => lhs == rhs,
-                _ => true,
-            }
-    }
-}
-impl Eq for NumericAbiError {}
 /// Failure from a staged numeric-frame decode.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ObservedNumericAbiError<E> {
@@ -111,6 +102,14 @@ pub enum ObservedNumericAbiError<E> {
     Abi(NumericAbiError),
     /// The caller rejected the canonical-value phase before it began.
     Observer(E),
+}
+impl ObservedNumericAbiError<core::convert::Infallible> {
+    fn into_abi(self) -> NumericAbiError {
+        match self {
+            Self::Abi(error) => error,
+            Self::Observer(never) => match never {},
+        }
+    }
 }
 /// A canonical-value decode work unit reported immediately before it begins.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -183,39 +182,6 @@ impl IntValueV1 {
     pub fn encode_frame(&self) -> Result<Vec<u8>, NumericAbiError> {
         NumericFrameSourceV1::Int(&self.0).encode_frame()
     }
-    /// Strictly decode a canonical schema-bound integer frame.
-    ///
-    /// # Errors
-    /// Rejects malformed headers, checksum errors, wrong schemas, nonzero
-    /// flags, noncanonical signed bytes, trailing bytes, and oversized values.
-    pub fn decode_frame(frame: &[u8]) -> Result<Self, NumericAbiError> {
-        match Self::decode_frame_observed(frame, |_| Ok::<_, core::convert::Infallible>(())) {
-            Ok(value) => Ok(value),
-            Err(ObservedNumericAbiError::Abi(error)) => Err(error),
-            Err(ObservedNumericAbiError::Observer(never)) => match never {},
-        }
-    }
-    /// Decode in stages, reporting each canonical-value work unit after
-    /// structural Norito validation and before that work begins.
-    ///
-    /// # Errors
-    /// Returns a structural/canonical ABI error or the observer error.
-    pub fn decode_frame_observed<E>(
-        frame: &[u8],
-        mut observer: impl FnMut(NumericAbiWorkStep) -> Result<(), E>,
-    ) -> Result<Self, ObservedNumericAbiError<E>> {
-        decode_frame_observed(
-            frame,
-            INT_SCHEMA_HASH_V1,
-            MAX_INT_FRAME_BYTES_V1,
-            &mut observer,
-            |body, _| {
-                decode_int_body(body)
-                    .map(|(value, used)| (Self(value), used))
-                    .map_err(ObservedNumericAbiError::Abi)
-            },
-        )
-    }
 }
 /// Canonical V1 exact-decimal frame value.
 #[repr(transparent)]
@@ -274,36 +240,6 @@ impl DecimalValueV1 {
     pub fn encode_frame(&self) -> Result<Vec<u8>, NumericAbiError> {
         NumericFrameSourceV1::Decimal(&self.0).encode_frame()
     }
-    /// Strictly decode a canonical schema-bound decimal frame.
-    ///
-    /// # Errors
-    /// Rejects every noncanonical or malformed representation.
-    pub fn decode_frame(frame: &[u8]) -> Result<Self, NumericAbiError> {
-        match Self::decode_frame_observed(frame, |_| Ok::<_, core::convert::Infallible>(())) {
-            Ok(value) => Ok(value),
-            Err(ObservedNumericAbiError::Abi(error)) => Err(error),
-            Err(ObservedNumericAbiError::Observer(never)) => match never {},
-        }
-    }
-    /// Decode in stages, reporting each canonical-value work unit after
-    /// structural Norito validation and before that work begins.
-    ///
-    /// # Errors
-    /// Returns a structural/canonical ABI error or the observer error.
-    pub fn decode_frame_observed<E>(
-        frame: &[u8],
-        mut observer: impl FnMut(NumericAbiWorkStep) -> Result<(), E>,
-    ) -> Result<Self, ObservedNumericAbiError<E>> {
-        decode_frame_observed(
-            frame,
-            DECIMAL_SCHEMA_HASH_V1,
-            MAX_DECIMAL_FRAME_BYTES_V1,
-            &mut observer,
-            |body, observer| {
-                decode_scaled_body_observed(body, observer).map(|(value, used)| (Self(value), used))
-            },
-        )
-    }
 }
 /// Canonical V1 non-negative quantity frame value.
 #[repr(transparent)]
@@ -342,46 +278,6 @@ impl QuantityValueV1 {
     /// Returns a Norito framing error.
     pub fn encode_frame(&self) -> Result<Vec<u8>, NumericAbiError> {
         NumericFrameSourceV1::Quantity(&self.0).encode_frame()
-    }
-    /// Strictly decode a canonical schema-bound quantity frame.
-    ///
-    /// # Errors
-    /// Rejects every malformed, noncanonical, or negative representation.
-    pub fn decode_frame(frame: &[u8]) -> Result<Self, NumericAbiError> {
-        match Self::decode_frame_observed(frame, |_| Ok::<_, core::convert::Infallible>(())) {
-            Ok(value) => Ok(value),
-            Err(ObservedNumericAbiError::Abi(error)) => Err(error),
-            Err(ObservedNumericAbiError::Observer(never)) => match never {},
-        }
-    }
-    /// Decode in stages, reporting each canonical-value work unit after
-    /// structural Norito validation and before that work begins.
-    ///
-    /// # Errors
-    /// Returns a structural/canonical ABI error or the observer error.
-    pub fn decode_frame_observed<E>(
-        frame: &[u8],
-        mut observer: impl FnMut(NumericAbiWorkStep) -> Result<(), E>,
-    ) -> Result<Self, ObservedNumericAbiError<E>> {
-        decode_frame_observed(
-            frame,
-            QUANTITY_SCHEMA_HASH_V1,
-            MAX_QUANTITY_FRAME_BYTES_V1,
-            &mut observer,
-            |body, observer| {
-                let (value, used) = decode_scaled_body_observed(body, observer)?;
-                let quantity = Quantity::from_canonical_numeric(value)
-                    .map_err(|error| match error {
-                        NumericOperationError::NegativeQuantity => {
-                            NumericAbiError::NegativeQuantity
-                        }
-                        NumericOperationError::NonCanonical => NumericAbiError::NonCanonicalDecimal,
-                        _ => NumericAbiError::Norito(error.to_string()),
-                    })
-                    .map_err(ObservedNumericAbiError::Abi)?;
-                Ok((Self(quantity), used))
-            },
-        )
     }
 }
 /// Prepared canonical numeric frame borrowing one immutable original value.
@@ -503,11 +399,11 @@ fn encode_frame<T: NoritoSerialize>(body: &[u8]) -> Result<Vec<u8>, NumericAbiEr
     norito::core::frame_bare_with_header_flags::<T>(body, 0)
         .map_err(|error| NumericAbiError::Norito(error.to_string()))
 }
-fn validate_frame_header(
+fn validated_frame_body(
     frame: &[u8],
     schema: [u8; 16],
     maximum: usize,
-) -> Result<(), NumericAbiError> {
+) -> Result<&[u8], NumericAbiError> {
     if frame.len() < NUMERIC_FRAME_HEADER_BYTES_V1 {
         return Err(NumericAbiError::FrameTooShort);
     }
@@ -534,26 +430,21 @@ fn validate_frame_header(
             .try_into()
             .expect("fixed header length was checked"),
     );
-    let length = usize::try_from(length).map_err(|_| NumericAbiError::LengthMismatch)?;
-    if NUMERIC_FRAME_HEADER_BYTES_V1.checked_add(length) != Some(frame.len()) {
+    let body = &frame[NUMERIC_FRAME_HEADER_BYTES_V1..];
+    if usize::try_from(length) != Ok(body.len()) {
         return Err(NumericAbiError::LengthMismatch);
     }
-    Ok(())
-}
-fn validate_frame(frame: &[u8], schema: [u8; 16], maximum: usize) -> Result<(), NumericAbiError> {
-    validate_frame_header(frame, schema, maximum)?;
     let checksum = u64::from_le_bytes(
         frame[31..39]
             .try_into()
             .expect("fixed header length was checked"),
     );
-    let body = &frame[NUMERIC_FRAME_HEADER_BYTES_V1..];
     if norito::core::hardware_crc64(body) != checksum {
         return Err(NumericAbiError::Norito(
             NoritoError::ChecksumMismatch.to_string(),
         ));
     }
-    Ok(())
+    Ok(body)
 }
 fn decode_frame_observed<T, E, F>(
     frame: &[u8],
@@ -565,8 +456,8 @@ fn decode_frame_observed<T, E, F>(
 where
     F: FnMut(NumericAbiWorkStep) -> Result<(), E>,
 {
-    validate_frame(frame, schema, maximum).map_err(ObservedNumericAbiError::Abi)?;
-    let body = &frame[NUMERIC_FRAME_HEADER_BYTES_V1..];
+    let body =
+        validated_frame_body(frame, schema, maximum).map_err(ObservedNumericAbiError::Abi)?;
     observer(NumericAbiWorkStep::CanonicalBody {
         body_bytes: u16::try_from(body.len())
             .expect("the bounded numeric V1 body length always fits u16"),
@@ -580,70 +471,53 @@ where
     }
     Ok(value)
 }
+fn decode_int_body_observed<E>(
+    bytes: &[u8],
+    _observer: &mut impl FnMut(NumericAbiWorkStep) -> Result<(), E>,
+) -> Result<(BigInt, usize), ObservedNumericAbiError<E>> {
+    decode_int_body(bytes).map_err(ObservedNumericAbiError::Abi)
+}
 fn decode_int_body(bytes: &[u8]) -> Result<(BigInt, usize), NumericAbiError> {
-    if bytes.len() < 4 {
-        return Err(NumericAbiError::LengthMismatch);
-    }
-    let length = usize::try_from(u32::from_le_bytes(
-        bytes[..4].try_into().expect("length prefix was checked"),
-    ))
-    .map_err(|_| NumericAbiError::LengthMismatch)?;
+    let (prefix, rest) = bytes
+        .split_first_chunk::<4>()
+        .ok_or(NumericAbiError::LengthMismatch)?;
+    let length = usize::try_from(u32::from_le_bytes(*prefix))
+        .map_err(|_| NumericAbiError::LengthMismatch)?;
     if length > MAX_MANTISSA_BYTES {
         return Err(NumericAbiError::MantissaOverflow);
     }
-    let end = 4_usize
-        .checked_add(length)
-        .ok_or(NumericAbiError::LengthMismatch)?;
-    if end > bytes.len() {
-        return Err(NumericAbiError::LengthMismatch);
-    }
-    let payload = &bytes[4..end];
+    let payload = rest.get(..length).ok_or(NumericAbiError::LengthMismatch)?;
     let value = BigInt::from_twos_bytes(payload).map_err(|error| match error {
         BigIntError::Overflow => NumericAbiError::MantissaOverflow,
         BigIntError::NonCanonical => NumericAbiError::NonCanonicalMantissa,
         BigIntError::DivisionByZero => unreachable!("decoding does not divide"),
     })?;
-    if value.to_twos_bytes() != payload {
+    // At a fixed width the signed representation is unique. A wider
+    // payload can only add redundant sign bytes (including zero's [0]).
+    if value.twos_byte_len() != length {
         return Err(NumericAbiError::NonCanonicalMantissa);
     }
-    Ok((value, end))
+    Ok((value, prefix.len() + length))
 }
-fn decode_scaled_body(bytes: &[u8]) -> Result<(Numeric, usize), NumericAbiError> {
-    match decode_scaled_body_observed(bytes, &mut |_| Ok::<_, core::convert::Infallible>(())) {
-        Ok(value) => Ok(value),
-        Err(ObservedNumericAbiError::Abi(error)) => Err(error),
-        Err(ObservedNumericAbiError::Observer(never)) => match never {},
-    }
-}
-fn decode_scaled_body_observed<E, F>(
+fn decode_scaled_body_observed<E>(
     bytes: &[u8],
-    observer: &mut F,
-) -> Result<(Numeric, usize), ObservedNumericAbiError<E>>
-where
-    F: FnMut(NumericAbiWorkStep) -> Result<(), E>,
-{
-    let (mantissa, used) = decode_int_body(bytes).map_err(ObservedNumericAbiError::Abi)?;
-    let end = used
-        .checked_add(1)
-        .ok_or_else(|| ObservedNumericAbiError::Abi(NumericAbiError::LengthMismatch))?;
-    if end > bytes.len() {
+    observer: &mut impl FnMut(NumericAbiWorkStep) -> Result<(), E>,
+) -> Result<(Numeric, usize), ObservedNumericAbiError<E>> {
+    let (mantissa, used) = decode_int_body_observed(bytes, observer)?;
+    let Some(&scale) = bytes.get(used) else {
         return Err(ObservedNumericAbiError::Abi(
             NumericAbiError::LengthMismatch,
         ));
-    }
-    let scale = u32::from(bytes[used]);
-    if scale > MAX_DECIMAL_SCALE {
-        return Err(ObservedNumericAbiError::Abi(NumericAbiError::InvalidScale));
-    }
-    let value = Numeric::try_new_raw(mantissa, scale).map_err(|error| {
-        ObservedNumericAbiError::Abi(match error {
+    };
+    let value = Numeric::try_new_raw(mantissa, u32::from(scale))
+        .map_err(|error| match error {
             crate::numeric::NumericError::MantissaTooLarge => NumericAbiError::MantissaOverflow,
             crate::numeric::NumericError::ScaleTooLarge => NumericAbiError::InvalidScale,
             crate::numeric::NumericError::Malformed => {
                 unreachable!("decoded fields are structured")
             }
         })
-    })?;
+        .map_err(ObservedNumericAbiError::Abi)?;
     let validation = value.validate_decimal_observed(&mut |step| {
         let NumericWorkStep::CanonicalityProbe {
             mantissa_limbs,
@@ -657,18 +531,27 @@ where
             scale,
         })
     });
-    match validation {
-        Ok(()) => {}
-        Err(ObservedNumericError::Numeric(_)) => {
-            return Err(ObservedNumericAbiError::Abi(
-                NumericAbiError::NonCanonicalDecimal,
-            ));
+    validation.map_err(|error| match error {
+        ObservedNumericError::Numeric(_) => {
+            ObservedNumericAbiError::Abi(NumericAbiError::NonCanonicalDecimal)
         }
-        Err(ObservedNumericError::Observer(error)) => {
-            return Err(ObservedNumericAbiError::Observer(error));
-        }
-    }
-    Ok((value, end))
+        ObservedNumericError::Observer(error) => ObservedNumericAbiError::Observer(error),
+    })?;
+    Ok((value, used + 1))
+}
+fn decode_quantity_body_observed<E>(
+    bytes: &[u8],
+    observer: &mut impl FnMut(NumericAbiWorkStep) -> Result<(), E>,
+) -> Result<(Quantity, usize), ObservedNumericAbiError<E>> {
+    let (value, used) = decode_scaled_body_observed(bytes, observer)?;
+    let quantity = Quantity::from_canonical_numeric(value)
+        .map_err(|error| match error {
+            NumericOperationError::NegativeQuantity => NumericAbiError::NegativeQuantity,
+            NumericOperationError::NonCanonical => NumericAbiError::NonCanonicalDecimal,
+            _ => NumericAbiError::Norito(error.to_string()),
+        })
+        .map_err(ObservedNumericAbiError::Abi)?;
+    Ok((quantity, used))
 }
 // Nominal Rust identities compose inside generic containers. The root frame
 // projects to the V1 pointer-ABI identity already used by the fixed codec.
@@ -685,8 +568,32 @@ numeric_schema_identity! {
     DecimalValueV1 => ("iroha_primitives::numeric_abi::DecimalValueV1", DECIMAL_SCHEMA_NAME_V1),
     QuantityValueV1 => ("iroha_primitives::numeric_abi::QuantityValueV1", QUANTITY_SCHEMA_NAME_V1),
 }
-macro_rules! impl_payload_codec {
-    ($ty:ty, $serialize:expr, $length:expr, $decode:expr) => {
+// Use the same body decoder for complete frames, archived payloads and
+// prefix reads. Only prefix reads may leave unconsumed bytes.
+macro_rules! impl_numeric_codec {
+    ($ty:ty, $schema:ident, $maximum:ident, $decode:ident, $serialize:expr, $length:expr) => {
+        impl $ty {
+            /// Strictly decode a canonical schema-bound numeric frame.
+            ///
+            /// # Errors
+            /// Rejects malformed headers, checksum errors, wrong schemas, nonzero
+            /// flags, trailing bytes and noncanonical or out-of-domain values.
+            pub fn decode_frame(frame: &[u8]) -> Result<Self, NumericAbiError> {
+                Self::decode_frame_observed(frame, |_| Ok(()))
+                    .map_err(ObservedNumericAbiError::into_abi)
+            }
+            /// Report each canonical-value work unit after structural Norito
+            /// validation and immediately before that work begins.
+            ///
+            /// # Errors
+            /// Returns a structural or canonical ABI error or the observer error.
+            pub fn decode_frame_observed<E>(
+                frame: &[u8],
+                mut observer: impl FnMut(NumericAbiWorkStep) -> Result<(), E>,
+            ) -> Result<Self, ObservedNumericAbiError<E>> {
+                decode_frame_observed(frame, $schema, $maximum, &mut observer, $decode).map(Self)
+            }
+        }
         impl SerializePayload for $ty {
             fn serialize(&self, writer: &mut norito::core::Encoder<'_>) -> Result<(), NoritoError> {
                 $serialize(self, writer)
@@ -701,8 +608,7 @@ macro_rules! impl_payload_codec {
             }
             fn try_deserialize(archived: &'a Archived<Self>) -> Result<Self, NoritoError> {
                 let bytes = norito::core::payload_slice(archived)?;
-                let (value, used) = $decode(bytes)
-                    .map_err(|error: NumericAbiError| NoritoError::Message(error.to_string()))?;
+                let (value, used) = Self::decode_from_slice(bytes)?;
                 if used != bytes.len() {
                     return Err(NoritoError::Message(
                         NumericAbiError::LengthMismatch.to_string(),
@@ -711,51 +617,51 @@ macro_rules! impl_payload_codec {
                 Ok(value)
             }
         }
-        impl<'a> norito::core::DecodeFromSlice<'a> for $ty {
-            fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-                $decode(bytes).map_err(|error: NumericAbiError| {
-                    norito::core::Error::Message(error.to_string())
-                })
+        impl<'a> DecodeFromSlice<'a> for $ty {
+            fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), NoritoError> {
+                let (value, used) = $decode(bytes, &mut |_| Ok(()))
+                    .map_err(ObservedNumericAbiError::into_abi)
+                    .map_err(|error| NoritoError::Message(error.to_string()))?;
+                Ok((Self(value), used))
             }
         }
     };
 }
-impl_payload_codec!(
+impl_numeric_codec!(
     IntValueV1,
+    INT_SCHEMA_HASH_V1,
+    MAX_INT_FRAME_BYTES_V1,
+    decode_int_body_observed,
     |value: &IntValueV1, writer: &mut norito::core::Encoder<'_>| serialize_int_body(
         &value.0, writer
     ),
-    |value: &IntValueV1| value.0.encoded_len_exact(),
-    |bytes: &[u8]| decode_int_body(bytes).map(|(value, used)| (IntValueV1(value), used))
+    |value: &IntValueV1| value.0.encoded_len_exact()
 );
-impl_payload_codec!(
+impl_numeric_codec!(
     DecimalValueV1,
+    DECIMAL_SCHEMA_HASH_V1,
+    MAX_DECIMAL_FRAME_BYTES_V1,
+    decode_scaled_body_observed,
     |value: &DecimalValueV1, writer: &mut norito::core::Encoder<'_>| serialize_scaled_body(
         &value.0, writer
     ),
-    |value: &DecimalValueV1| value.0.mantissa().encoded_len_exact()?.checked_add(1),
-    |bytes: &[u8]| decode_scaled_body(bytes).map(|(value, used)| (DecimalValueV1(value), used))
+    |value: &DecimalValueV1| value.0.mantissa().encoded_len_exact()?.checked_add(1)
 );
-impl_payload_codec!(
+impl_numeric_codec!(
     QuantityValueV1,
+    QUANTITY_SCHEMA_HASH_V1,
+    MAX_QUANTITY_FRAME_BYTES_V1,
+    decode_quantity_body_observed,
     |value: &QuantityValueV1, writer: &mut norito::core::Encoder<'_>| serialize_scaled_body(
         value.0.as_numeric(),
         writer
     ),
-    |value: &QuantityValueV1| value.0.mantissa().encoded_len_exact()?.checked_add(1),
-    |bytes: &[u8]| {
-        let (value, used) = decode_scaled_body(bytes)?;
-        let quantity = Quantity::from_canonical_numeric(value).map_err(|error| match error {
-            NumericOperationError::NegativeQuantity => NumericAbiError::NegativeQuantity,
-            NumericOperationError::NonCanonical => NumericAbiError::NonCanonicalDecimal,
-            _ => NumericAbiError::Norito(error.to_string()),
-        })?;
-        Ok((QuantityValueV1(quantity), used))
-    }
+    |value: &QuantityValueV1| value.0.mantissa().encoded_len_exact()?.checked_add(1)
 );
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::numeric::MAX_DECIMAL_SCALE;
     use core::fmt::Write as _;
     fn fixture_int_body(value: &BigInt) -> Vec<u8> {
         let mut body =
@@ -1207,6 +1113,46 @@ mod tests {
         }
     }
     #[test]
+    fn only_prefix_decoding_allows_trailing_payload_bytes() {
+        let body = [1, 0, 0, 0, 12, 1, 0xff];
+        let (quantity, used) = QuantityValueV1::decode_from_slice(&body).unwrap();
+        assert_eq!(quantity.as_quantity(), &"1.2".parse::<Quantity>().unwrap());
+        assert_eq!(&body[used..], &[0xff]);
+
+        // Keep both the checksum and the declared length valid for the extended body.
+        let frame = encode_frame::<QuantityValueV1>(&body).unwrap();
+        assert_eq!(
+            QuantityValueV1::decode_frame(&frame),
+            Err(NumericAbiError::LengthMismatch)
+        );
+        let archive = norito::core::from_bytes::<QuantityValueV1>(&frame).unwrap();
+        assert!(matches!(
+            archive.try_deserialize(),
+            Err(NoritoError::Message(message)) if message == NumericAbiError::LengthMismatch.to_string()
+        ));
+    }
+    #[test]
+    fn short_mantissas_match_minimal_signed_bytes_exhaustively() {
+        let check = |bytes: &[u8]| {
+            let mut body = u32::try_from(bytes.len()).unwrap().to_le_bytes().to_vec();
+            body.extend_from_slice(bytes);
+            let value = BigInt::from_twos_bytes(bytes).unwrap();
+            let expected = if value.to_twos_bytes() == bytes {
+                Ok((value, body.len()))
+            } else {
+                Err(NumericAbiError::NonCanonicalMantissa)
+            };
+            assert_eq!(decode_int_body(&body), expected, "{bytes:x?}");
+        };
+        check(&[]);
+        for low in 0..=u8::MAX {
+            check(&[low]);
+            for high in 0..=u8::MAX {
+                check(&[low, high]);
+            }
+        }
+    }
+    #[test]
     fn bare_body_rejects_every_redundant_sign_extension_and_scaled_noncanonical_form() {
         for payload in [&[0_u8][..], &[1, 0], &[0xff, 0xff]] {
             let mut body = Vec::new();
@@ -1230,7 +1176,10 @@ mod tests {
         ] {
             let mut body = fixture_int_body(&BigInt::from_i128(mantissa));
             body.push(scale);
-            assert_eq!(decode_scaled_body(&body), Err(expected.clone()));
+            assert!(matches!(
+                DecimalValueV1::decode_from_slice(&body),
+                Err(NoritoError::Message(message)) if message == expected.to_string()
+            ));
             let frame = encode_frame::<DecimalValueV1>(&body)
                 .expect("frame helper recomputes checksum for malformed body");
             assert_eq!(DecimalValueV1::decode_frame(&frame), Err(expected));
@@ -1240,6 +1189,10 @@ mod tests {
     fn quantity_body_rejects_negative_value_even_when_otherwise_canonical() {
         let mut body = fixture_int_body(&BigInt::from_i128(-1));
         body.push(0);
+        assert!(matches!(
+            QuantityValueV1::decode_from_slice(&body),
+            Err(NoritoError::Message(message)) if message == NumericAbiError::NegativeQuantity.to_string()
+        ));
         let frame = encode_frame::<QuantityValueV1>(&body).expect("well-formed frame");
         assert_eq!(
             QuantityValueV1::decode_frame(&frame),

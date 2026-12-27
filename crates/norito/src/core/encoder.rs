@@ -14,6 +14,7 @@ pub struct Encoder<'a> {
     written: usize,
     limit: Option<usize>,
     rejected_write: bool,
+    wide_prefixes_left: u8,
     lengths: Option<&'a mut ChildLengths>,
     field_buffer: Option<&'a mut [u8]>,
 }
@@ -164,12 +165,28 @@ struct Comparison<'a> {
 /// Width of a fixed little-endian `u64` length prefix.
 const FIXED_PREFIX_LEN: usize = 8;
 
+// Large preallocated frames often wrap their payload in several compact fields.
+// Limit speculation to the leading fields so a long sequence of tiny elements
+// does not have to move every element back over an oversized placeholder.
+const WIDE_PREFIX_BUDGET: u8 = 16;
+const WIDE_PREFIX_LEN: usize = 3;
+const WIDE_BODY_MIN: usize = 1 << 14;
+
 #[inline]
-fn reserve_prefix(buffer: &mut Vec<u8>, compact: bool) {
-    if compact {
-        buffer.push(0);
-    } else {
+fn reserve_prefix(buffer: &mut Vec<u8>, compact: bool, wide_left: &mut u8) -> usize {
+    if !compact {
         buffer.extend_from_slice(&[0; FIXED_PREFIX_LEN]);
+        FIXED_PREFIX_LEN
+    } else if *wide_left != 0 && buffer.capacity() - buffer.len() >= WIDE_BODY_MIN + WIDE_PREFIX_LEN
+    {
+        // Any body that ultimately needs a shorter prefix fits even with
+        // this placeholder. Never grow an exact reservation to speculate.
+        *wide_left -= 1;
+        buffer.extend_from_slice(&[0; WIDE_PREFIX_LEN]);
+        WIDE_PREFIX_LEN
+    } else {
+        buffer.push(0);
+        1
     }
 }
 
@@ -206,6 +223,7 @@ impl<'a> Encoder<'a> {
             written: 0,
             limit: None,
             rejected_write: false,
+            wide_prefixes_left: 0,
             lengths: None,
             field_buffer: None,
         }
@@ -226,7 +244,13 @@ impl<'a> Encoder<'a> {
     pub(super) fn for_byte_sink(sink: &'a mut ByteSink) -> Self {
         // Framed writes append after the reserved header. The sink computes
         // its checksum once the payload is complete.
-        Self::for_buffer(&mut sink.buf)
+        let preallocated = sink.headroom >= super::Header::SIZE
+            && sink.buf.capacity() - sink.buf.len() >= WIDE_BODY_MIN + WIDE_PREFIX_LEN;
+        let mut encoder = Self::for_buffer(&mut sink.buf);
+        if preallocated {
+            encoder.wide_prefixes_left = WIDE_PREFIX_BUDGET;
+        }
+        encoder
     }
     pub(super) fn for_counting(counter: &'a mut LengthCountingWriter) -> Self {
         Self::with_sink(EncoderSink::Counting(counter))
@@ -730,10 +754,10 @@ impl<'a> Encoder<'a> {
         }
         // Keep the destination checks local to each arm. Only scratch can
         // have a measured child, and a serializer can replace the encoder.
-        let body_at = match &mut self.sink {
+        let (body_at, reserved) = match &mut self.sink {
             EncoderSink::Buffer(buffer) => {
-                reserve_prefix(buffer, compact);
-                buffer.len()
+                let reserved = reserve_prefix(buffer, compact, &mut self.wide_prefixes_left);
+                (buffer.len(), reserved)
             }
             EncoderSink::Scratch(field) => {
                 let measured = self.lengths.as_deref_mut().and_then(|lengths| {
@@ -758,7 +782,7 @@ impl<'a> Encoder<'a> {
                     return Err(Error::LengthMismatch);
                 }
                 if measured.is_none() {
-                    self.patch_prefix(start, compact)?;
+                    self.patch_prefix(start, if compact { 1 } else { FIXED_PREFIX_LEN })?;
                 }
                 if compact {
                     tls.note_compact_len();
@@ -784,18 +808,17 @@ impl<'a> Encoder<'a> {
         if !matches!(self.sink, EncoderSink::Buffer(_)) {
             return Err(Error::LengthMismatch);
         }
-        self.patch_prefix(body_at, compact)?;
+        self.patch_prefix(body_at, reserved)?;
         if compact {
             tls.note_compact_len();
         }
         Ok(())
     }
 
-    /// An unmeasured child reserved one compact byte or one fixed word
-    /// immediately before its body. Fill in the length it actually wrote.
+    /// Fill the reserved prefix with the length the child actually wrote.
     // Inline after each destination check so small fields need no second dispatch.
     #[inline(always)]
-    fn patch_prefix(&mut self, body_at: usize, compact: bool) -> Result<(), Error> {
+    fn patch_prefix(&mut self, body_at: usize, reserved: usize) -> Result<(), Error> {
         let bytes = match &mut self.sink {
             EncoderSink::Buffer(buffer) => buffer.as_mut_slice(),
             EncoderSink::Scratch(field) => &mut field.bytes[..field.used],
@@ -805,36 +828,50 @@ impl<'a> Encoder<'a> {
             .len()
             .checked_sub(body_at)
             .ok_or(Error::LengthMismatch)?;
-        if !compact {
+        if reserved == FIXED_PREFIX_LEN {
             bytes[body_at - FIXED_PREFIX_LEN..body_at]
                 .copy_from_slice(&(length as u64).to_le_bytes());
-        } else if length < 128 {
+        } else if reserved == 1 && length < 128 {
             bytes[body_at - 1] = length as u8;
         } else {
-            self.widen_prefix(body_at, length)?;
+            self.patch_varint(body_at, length, reserved)?;
         }
         Ok(())
     }
 
-    /// Make room for a wider compact length before moving the body once.
-    fn widen_prefix(&mut self, body_at: usize, length: usize) -> Result<(), Error> {
+    /// Move the body only when the actual compact width differs from the reservation.
+    fn patch_varint(
+        &mut self,
+        body_at: usize,
+        length: usize,
+        reserved: usize,
+    ) -> Result<(), Error> {
         let mut varint = [0; super::MAX_VARINT_BYTES];
         let width = super::encode_varint(length as u64, &mut varint);
-        let extra = width - 1;
+        let start = body_at - reserved;
         let body_end = body_at + length;
+        let new_start = start + width;
+        let new_end = new_start + length;
         let bytes = match &mut self.sink {
             EncoderSink::Buffer(buffer) => {
-                buffer.resize(body_end + extra, 0);
+                if width > reserved {
+                    buffer.resize(new_end, 0);
+                }
+                if width != reserved {
+                    buffer.copy_within(body_at..body_end, new_start);
+                    buffer.truncate(new_end);
+                }
                 buffer.as_mut_slice()
             }
             EncoderSink::Scratch(field) => {
-                field.used = field.end_after(extra)?;
+                // Scratch always reserves the minimum compact width.
+                field.used = field.end_after(width - 1)?;
+                field.bytes.copy_within(body_at..body_end, new_start);
                 &mut field.bytes[..field.used]
             }
             _ => return Err(Error::LengthMismatch),
         };
-        bytes.copy_within(body_at..body_end, body_at + extra);
-        bytes[body_at - 1..body_at + extra].copy_from_slice(&varint[..width]);
+        bytes[start..new_start].copy_from_slice(&varint[..width]);
         Ok(())
     }
 

@@ -52,6 +52,15 @@ use model::{
 };
 use std::{num::NonZeroU64, time::Duration};
 
+// The signed portable checkpoints and KAGEMUSHA Load captures share this
+// fixture genesis context. A new deployment recommendation must not change
+// their network IDs, receipts or quorum signatures. Extension tests supply
+// the context of their own signed genesis explicitly.
+const FIXTURE_NEXUS_AMX_CONTEXT_HASH: [u8; 32] = [
+    0xdb, 0xa9, 0xe1, 0x46, 0xd0, 0x52, 0xc9, 0x0c, 0xa0, 0x6d, 0x00, 0xae, 0xd0, 0x3a, 0x56, 0x33,
+    0x8a, 0x42, 0xbe, 0x80, 0xaf, 0x3c, 0xf9, 0x9e, 0x6b, 0x23, 0x3f, 0x59, 0x4c, 0x39, 0xd1, 0x33,
+];
+
 // Only fixed public fixture keys enter this signer; it is never deployment custody.
 pub(super) struct FixtureSigner<'a> {
     pub(super) public: CoreKey,
@@ -415,10 +424,8 @@ impl NativeFinalityFixture {
             consensus_fingerprint: ConsensusFingerprint::new([0x71; 32]),
             sumeragi_context: model::block::consensus::SumeragiGenesisContextParameters {
                 root_scope,
-                nexus_amx_context_hash: nexus_amx_context_hash.unwrap_or(
-                    model::block::consensus::SumeragiGenesisContextParameters::recommended()
-                        .nexus_amx_context_hash,
-                ),
+                nexus_amx_context_hash: nexus_amx_context_hash
+                    .unwrap_or(FIXTURE_NEXUS_AMX_CONTEXT_HASH),
                 ..model::block::consensus::SumeragiGenesisContextParameters::recommended()
             },
         };

@@ -11,6 +11,46 @@ from sumeragi_transfer_phases import report, scaling_timings
 
 
 class TransferPhaseTests(unittest.TestCase):
+    def test_scaling_uses_first_durable_statement_even_when_repeated_inside_window(self):
+        instance, block, result = "00" * 32, "ab" * 32, "cd" * 32
+
+        def event(ms, message, **fields):
+            return json.dumps({
+                "timestamp": f"1970-01-01T00:00:00.{ms:03d}000Z",
+                "fields": {"message": "sumeragi " + message, "instance": instance, "height": 3, **fields},
+            })
+
+        earlier = f"proposal:1:{block},prepare:1:{block}:{result}"
+        locked = f"{earlier},lock:1:{block}:{result}"
+        cert = dict(view=1, block=block, result=result)
+        observations = [
+            event(1, "record durable", signed=earlier),
+            event(2, "payload custody verified", block=block, origin="author", proposer=0, payload_bytes=128),
+            event(3, "block worker completed", block=block, phase="execute", outcome="ok",
+                  certified=False, elapsed_us=42),
+            event(4, "record durable", signed=locked),
+            event(6, "certified block queued", **cert),
+            event(7, "block applied", **cert),
+        ]
+        with TemporaryDirectory() as tmp:
+            log = Path(tmp) / "boot0.log"
+            log.write_text("\n".join(observations))
+            data = scaling_timings([log], (2, 7), instance, set())["global"]
+            self.assertNotIn("durable_prepare_vote_to_durable_lock_ms", data)
+            self.assertNotIn("durable_proposal_record_to_durable_prepare_vote_ms", data)
+            self.assertNotIn("execution_end_to_durable_proposal_record_ms", data)
+            self.assertNotIn("execution_end_to_durable_prepare_vote_ms", data)
+            self.assertEqual(data["durable_lock_to_commit_queued_ms"]["sum"], 2)
+            self.assertEqual(data["custody_to_apply_ms"]["sum"], 5)
+            full = scaling_timings([log], (1, 7), instance, set())["global"]
+            self.assertEqual(full["durable_prepare_vote_to_durable_lock_ms"]["sum"], 3)
+            # An earlier vote for another view must not hide this view's first statement.
+            observations[0] = event(1, "record durable", signed=earlier.replace(":1:", ":0:"))
+            log.write_text("\n".join(observations))
+            other = scaling_timings([log], (2, 7), instance, set())["global"]
+            self.assertEqual(other["execution_end_to_durable_prepare_vote_ms"]["sum"], 1)
+            self.assertEqual(other["execution_end_to_durable_proposal_record_ms"]["sum"], 1)
+
     def test_scaling_window_separates_attempts_and_joins_only_the_same_acquisition(self):
         primary, lane = "ab" * 32, "cd" * 32
         source = dict(process_id=9, acquisition=7, instance=lane, height=8, block="ef" * 32,

@@ -10,7 +10,7 @@ import {
   toriiHttpErrorFromResponseText,
 } from "./toriiErrors.js";
 import { decodeTypedToriiErrorEnvelope } from "./toriiErrorEnvelope.js";
-import { createToriiCollections } from "./query/collections.js";
+import { createToriiCollections, defineCollectionGetters } from "./query/collections.js";
 import { decodeAssetMovementRow } from "./query/assetMovements.js";
 import { decodePageText, stringifyRequestJson } from "./query/page.js";
 import { filterQueryText } from "./query/listQuery.js";
@@ -1768,90 +1768,16 @@ export class ToriiBrowserClient {
     return this.#networkId;
   }
 
-  /** Domains (`POST /v1/domains/query`). */
-  get domains() {
-    return this.#collections.domains;
+  static {
+    defineCollectionGetters(this.prototype, (client) => client.#collections);
   }
 
-  /** Accounts (`POST /v1/accounts/query`). */
-  get accounts() {
-    return this.#collections.accounts;
-  }
-
-  /** Asset definitions (`POST /v1/assets/definitions/query`). */
-  get assetDefinitions() {
-    return this.#collections.assetDefinitions;
-  }
-
-  /** NFTs (`POST /v1/nfts/query`). */
-  get nfts() {
-    return this.#collections.nfts;
-  }
-
-  /** RWA lots (`POST /v1/rwas/query`). */
-  get rwas() {
-    return this.#collections.rwas;
-  }
-
-  /** Committed contract calls, newest first, with history cursors. */
-  /** Bounded Explorer accounts collection with shared query controls. */
-  get explorerAccounts() { return this.#collections.explorerAccounts; }
-
-  /** Bounded Explorer domains collection with shared query controls. */
-  get explorerDomains() { return this.#collections.explorerDomains; }
-
-  /** Bounded Explorer asset-definitions collection with shared query controls. */
-  get explorerAssetDefinitions() { return this.#collections.explorerAssetDefinitions; }
-
-  /** Bounded Explorer assets collection with shared query controls. */
-  get explorerAssets() { return this.#collections.explorerAssets; }
-
-  /** Bounded Explorer nfts collection with shared query controls. */
-  get explorerNfts() { return this.#collections.explorerNfts; }
-
-  /** Bounded Explorer rwas collection with shared query controls. */
-  get explorerRwas() { return this.#collections.explorerRwas; }
-
-  /** Bounded Explorer blocks collection with shared query controls. */
-  get explorerBlocks() { return this.#collections.explorerBlocks; }
-
-  /** Bounded Explorer transactions collection with shared query controls. */
-  get explorerTransactions() { return this.#collections.explorerTransactions; }
-
-  /** Bounded Explorer transactions/latest collection with shared query controls. */
-  get explorerLatestTransactions() { return this.#collections.explorerLatestTransactions; }
-
-  /** Bounded Explorer instructions collection with shared query controls. */
-  get explorerInstructions() { return this.#collections.explorerInstructions; }
-
-  /** Bounded Explorer instructions/latest collection with shared query controls. */
-  get explorerLatestInstructions() { return this.#collections.explorerLatestInstructions; }
-
-  get contractActivity() {
-    return this.#collections.contractActivity;
-  }
-
-  /** Committed contract events, newest first, with history cursors. */
-  get contractEvents() {
-    return this.#collections.contractEvents;
-  }
-
-  /** Subscription plans (`POST /v1/subscriptions/plans/query`). */
-  get subscriptionPlans() {
-    return this.#collections.subscriptionPlans;
-  }
-
-  /** Subscriptions (`POST /v1/subscriptions/query`). */
-  get subscriptions() {
-    return this.#collections.subscriptions;
-  }
-
-  /** Effective direct and role-inherited permissions for one account. */
   /** Indexed account movements, newest first by block and movement position. */
   accountHistory(accountId) {
     return this.#collections.accountHistory(accountId);
   }
 
+  /** Effective direct and role-inherited permissions for one account. */
   accountPermissions(accountId) {
     return this.#collections.accountPermissions(accountId);
   }
@@ -1859,16 +1785,6 @@ export class ToriiBrowserClient {
   /** Space Directory manifest rows for one UAID. */
   uaidManifests(uaid) {
     return this.#collections.uaidManifests(uaid);
-  }
-
-  /** Repo agreements (`POST /v1/repo/agreements/query`). */
-  get repoAgreements() {
-    return this.#collections.repoAgreements;
-  }
-
-  /** Committed transactions, newest first (`POST /v1/transactions/query`); a history collection. */
-  get transactions() {
-    return this.#collections.transactions;
   }
 
   /** Asset balances of one account (`POST /v1/accounts/{account_id}/assets/query`). */

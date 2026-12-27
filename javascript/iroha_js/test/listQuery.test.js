@@ -280,6 +280,16 @@ test("range comparisons need numbers, decimals or strings", () => {
   assert.equal(field("a").gte("2024-01-01").toString(), 'a >= "2024-01-01"');
 });
 
+test("invalid comparisons keep the same reason across the builder, JSON and text", () => {
+  const reason = "invalid operand for `a`: range comparisons need a number, decimal or string literal";
+  const error = { name: "ListQueryError", code: "invalid_filter", reason };
+  assert.throws(() => field("a").gt(false), error);
+  assert.throws(() => Filter.fromJSON({ op: "gt", args: ["a", false] }), error);
+  assert.throws(() => Filter.parse("b = 1 and\n a > false"), {
+    ...error, name: "FilterSyntaxError", line: 1, column: 1, offset: 0,
+  });
+});
+
 test("field paths are validated", () => {
   for (const path of ["", "a b", "a..b", ".a", "a\u0007", "a\u007f", "a`b"]) {
     assert.throws(() => field(path), (error) => assertListQueryError(error, "invalid_filter"), path);
@@ -512,6 +522,11 @@ test("field paths are quoted where text is parsed and raw where a path is its ow
 });
 
 test("JSON-form errors name the offending node", () => {
+  const nested = { op: "not", args: [{ op: "gt", args: [false, 1] }] };
+  assert.throws(
+    () => Filter.fromJSON({ op: "or", args: [{ op: "exists", args: ["a"] }, nested] }),
+    { name: "ListQueryError", reason: "the first argument must be the field name (at `args[1].args[0].args`)" },
+  );
   assert.throws(
     () => Filter.fromJSON({ op: "and", args: [{ op: "eq", args: ["a", 1] }, { op: "between", args: ["b", 1, 2] }] }),
     (error) => {

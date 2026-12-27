@@ -68,8 +68,12 @@ def candidate_events(
             when = parse_timestamp_ms(timestamp)
             first = None
             if window is not None:
-                # Keep pre-window first rows to reject left-truncated acquisitions.
-                if when > window[1] or (when < window[0] and not admitted):
+                # A durable record repeats earlier statements. Keep the first
+                # observation of each boundary even if it predates the load.
+                if when > window[1] or (when < window[0] and not admitted and name not in (
+                    "sumeragi record durable", "sumeragi certified block queued",
+                    "sumeragi payload custody verified",
+                )):
                     continue
                 observations += 1
                 if observations > 50_000:
@@ -174,13 +178,13 @@ def candidate_events(
     return [candidates[key] for key in sorted(candidates)]
 
 
-def applied_intervals(candidate: dict, applied: dict) -> dict:
+def applied_intervals(candidate: dict, applied: dict, *, since_ms: float | None = None) -> dict:
     """Measure only observed, ordered boundaries for this applied view and result."""
     def same_certificate(event: dict) -> bool:
         return event["view"] == applied["view"] and event["result"] == applied["result"]
 
     def difference(end: float | None, start: float | None) -> float | None:
-        if start is None or end is None or end < start:
+        if start is None or end is None or end < start or (since_ms is not None and start < since_ms):
             return None
         return round(end - start, 3)
 
@@ -246,6 +250,8 @@ def scaling_timings(
             metric = write["phase"] + "_" + write["outcome"] + "_us"
             samples[scope(write["instance"])][metric].append(write["elapsed_us"])
         for row in rows:
+            if not (row["worker"] or row["applied"] or any(c["at_ms"] >= window[0] for c in row["custody"])):
+                continue
             group = samples[scope(row["instance"])]
             for custody in row["custody"]:
                 if "first_row_to_custody_ms" in custody:
@@ -256,7 +262,7 @@ def scaling_timings(
                 suffix = "_ok_us" if worker["outcome"] == "ok" else "_other_us"
                 group[worker["phase"] + suffix].append(worker["elapsed_us"])
             for applied in row["applied"]:
-                for key, value in applied_intervals(row, applied).items():
+                for key, value in applied_intervals(row, applied, since_ms=window[0]).items():
                     if key.endswith("_ms") and value is not None:
                         group[key].append(value)
     result = {}

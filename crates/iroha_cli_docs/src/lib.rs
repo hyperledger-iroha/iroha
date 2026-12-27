@@ -50,13 +50,19 @@ pub fn write_markdown(command: Command, output: &mut impl io::Write) -> io::Resu
 
 struct DeclaredCommand {
     name: String,
-    source_name: String,
+    source_name: Option<String>,
     usage: String,
     arguments: Vec<(Id, bool)>,
     children: Vec<Self>,
 }
 
 impl DeclaredCommand {
+    // Clap looks up a command by its original name even when the documentation
+    // uses a different display or binary name.
+    fn source_name(&self) -> &str {
+        self.source_name.as_deref().unwrap_or(&self.name)
+    }
+
     // Write the overview from the same declarations as the section headings,
     // before Clap adds generated names and inherited arguments.
     fn capture<'a>(
@@ -77,7 +83,7 @@ impl DeclaredCommand {
         path.pop();
         Self {
             name: name.to_owned(),
-            source_name: command.get_name().to_owned(),
+            source_name: (name != command.get_name()).then(|| command.get_name().to_owned()),
             usage: String::new(),
             arguments: command
                 .get_arguments()
@@ -94,13 +100,16 @@ impl DeclaredCommand {
         // Build parents first for inherited visibility. Each command has its own
         // section, so never let Clap flatten children into a parent's usage.
         *command = std::mem::take(command).flatten_help(false);
-        self.usage = command.render_usage().to_string();
-        if command.get_overridden_usage().is_none() && command.get_arguments().any(Arg::is_hide_set)
+        let usage = command.render_usage();
+        self.usage = if command.get_overridden_usage().is_none()
+            && command.get_arguments().any(Arg::is_hide_set)
         {
-            self.usage = visible_usage(command);
-        }
+            visible_usage(command)
+        } else {
+            usage.to_string()
+        };
         for source in &mut self.children {
-            if let Some(child) = command.find_subcommand_mut(&source.source_name) {
+            if let Some(child) = command.find_subcommand_mut(source.source_name()) {
                 source.prepare(child);
             }
         }
@@ -171,12 +180,12 @@ fn sections<'a>(
         .usage
         .strip_prefix("Usage: ")
         .unwrap_or(&declared.usage);
-    let parents = &path[..path.len() - 1];
-    let prefix = parents.join(" ");
-    if prefix.is_empty() {
+    // Reuse one buffer for the parent command path and the argument spellings.
+    let mut spelling = path[..path.len() - 1].join(" ");
+    if spelling.is_empty() {
         code(out, local);
     } else {
-        path_code(out, &[&prefix, local]);
+        path_code(out, &[&spelling, local]);
     }
     out.push_str("\n\n");
     labeled_list(
@@ -197,7 +206,7 @@ fn sections<'a>(
         .iter()
         .filter_map(|child| {
             command
-                .find_subcommand(&child.source_name)
+                .find_subcommand(child.source_name())
                 .filter(|command| !command.is_hide_set())
                 .map(|command| (command, child))
         })
@@ -222,7 +231,7 @@ fn sections<'a>(
         if !entries.is_empty() {
             writeln!(out, "###### **{heading}:**\n").unwrap();
             for (arg, has_default) in entries {
-                argument(out, arg, has_default);
+                argument(out, &mut spelling, arg, has_default);
             }
             out.push('\n');
         }
@@ -282,13 +291,13 @@ fn paragraph(out: &mut String, text: Option<&StyledStr>) {
     }
 }
 
-fn argument(out: &mut String, arg: &Arg, has_declared_default: bool) {
+fn argument(out: &mut String, spelling: &mut String, arg: &Arg, has_declared_default: bool) {
     out.push_str("* ");
-    let mut spelling = String::new();
+    spelling.clear();
     if let Some(short) = arg.get_short() {
         write!(spelling, "-{short}").unwrap();
         if arg.get_long().is_some() {
-            code(out, &spelling);
+            code(out, spelling);
             out.push_str(", ");
             spelling.clear();
         }
@@ -308,7 +317,7 @@ fn argument(out: &mut String, arg: &Arg, has_declared_default: bool) {
             Some(names) => names.iter().for_each(|name| value_name(name)),
         }
     }
-    code(out, &spelling);
+    code(out, spelling);
     if let Some(aliases) = arg.get_visible_aliases() {
         labeled_list(out, aliases.into_iter(), " [alias: ", " [aliases: ", "]");
     }
@@ -415,18 +424,15 @@ fn path_code(out: &mut String, parts: &[&str]) {
     if padding {
         out.push(' ');
     }
-    for (index, part) in parts.iter().enumerate() {
+    for (index, line) in parts
+        .iter()
+        .flat_map(|part| part.split(['\r', '\n']))
+        .enumerate()
+    {
         if index != 0 {
             out.push(' ');
         }
-        if part.contains(['\r', '\n']) {
-            out.extend(
-                part.chars()
-                    .map(|ch| if matches!(ch, '\r' | '\n') { ' ' } else { ch }),
-            );
-        } else {
-            out.push_str(part);
-        }
+        out.push_str(line);
     }
     if padding {
         out.push(' ');

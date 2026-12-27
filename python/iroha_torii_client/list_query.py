@@ -547,7 +547,7 @@ class Filter(ABC):
 
         if isinstance(value, str):
             return parse_filter(value)
-        return _from_json_rec(value, 0, _Budget(), [])
+        return _from_json_rec(value, 0, _Budget(), "")
 
     @staticmethod
     def all(filters: Iterable[FilterLike]) -> Optional["Filter"]:
@@ -1054,6 +1054,18 @@ class _Budget:
             )
 
 
+def _validate_comparison_operand(expr: Comparison) -> None:
+    if expr.op in _RANGE_OPS:
+        if not (_is_numeric_literal(expr.value) or isinstance(expr.value, str)):
+            raise FilterError._invalid_operand(
+                expr.field, "range comparisons need a number, decimal or string literal"
+            )
+    elif isinstance(expr.value, tuple) and not expr.field.startswith("metadata."):
+        raise FilterError._invalid_operand(
+            expr.field, "comparison literals must be strings, numbers, booleans or null"
+        )
+
+
 def _validate_rec(expr: Filter, depth: int, budget: _Budget) -> None:
     budget.enter(depth)
     if isinstance(expr, _Group):
@@ -1065,15 +1077,7 @@ def _validate_rec(expr: Filter, depth: int, budget: _Budget) -> None:
         _validate_rec(expr.operand, depth + 1, budget)
     elif isinstance(expr, Comparison):
         _validate_field_path(expr.field)
-        if expr.op in _RANGE_OPS:
-            if not (_is_numeric_literal(expr.value) or isinstance(expr.value, str)):
-                raise FilterError._invalid_operand(
-                    expr.field, "range comparisons need a number, decimal or string literal"
-                )
-        elif isinstance(expr.value, tuple) and not expr.field.startswith("metadata."):
-            raise FilterError._invalid_operand(
-                expr.field, "comparison literals must be strings, numbers, booleans or null"
-            )
+        _validate_comparison_operand(expr)
     elif isinstance(expr, Membership):
         _validate_field_path(expr.field)
         budget.membership(expr.field, expr.values)
@@ -1083,94 +1087,74 @@ def _validate_rec(expr: Filter, depth: int, budget: _Budget) -> None:
         raise TypeError(f"unsupported filter node {type(expr).__name__}")
 
 
-def _render_location(location: List[Union[str, int]]) -> str:
-    out = ""
-    for segment in location:
-        if isinstance(segment, int):
-            out += f"[{segment}]"
-        else:
-            out += f".{segment}" if out else segment
-    return out
-
-
-def _from_json_rec(value: Any, depth: int, budget: _Budget, location: List[Union[str, int]]) -> Filter:
-    def malformed(reason: str) -> FilterError:
-        return FilterError._malformed(_render_location(location), reason)
-
+def _from_json_rec(value: Any, depth: int, budget: _Budget, location: str) -> Filter:
     budget.enter(depth)
     if not isinstance(value, Mapping):
-        raise malformed(
-            'a filter node must be an object such as {"op": "eq", "args": ["field", value]}'
+        raise FilterError._malformed(
+            location,
+            'a filter node must be an object such as {"op": "eq", "args": ["field", value]}',
         )
     if "op" not in value:
-        raise malformed("a filter node needs an `op` member")
+        raise FilterError._malformed(location, "a filter node needs an `op` member")
     op = value["op"]
     if not isinstance(op, str):
-        raise malformed("`op` must be a string")
+        raise FilterError._malformed(location, "`op` must be a string")
     args = value.get("args")
     for key in value:
         if key not in ("op", "args"):
-            raise malformed(f"unknown member `{key}`; a filter node has only `op` and `args`")
-    location.append("args")
-    parsed: Filter
+            raise FilterError._malformed(
+                location, f"unknown member `{key}`; a filter node has only `op` and `args`"
+            )
+    here = f"{location}.args" if location else "args"
     if op in ("and", "or"):
         if not isinstance(args, list):
-            raise malformed(f"`{op}` takes an array of filter nodes")
+            raise FilterError._malformed(here, f"`{op}` takes an array of filter nodes")
         if not args:
-            raise malformed(f"`{op}` needs at least one operand")
-        if len(args) > max(FILTER_MAX_NODES - budget.nodes, 0):
+            raise FilterError._malformed(here, f"`{op}` needs at least one operand")
+        if len(args) > FILTER_MAX_NODES - budget.nodes:
             raise FilterError._limit("node count", FILTER_MAX_NODES)
-        operands = []
-        for index, nested in enumerate(args):
-            location.append(index)
-            operands.append(_from_json_rec(nested, depth + 1, budget, location))
-            location.pop()
+        operands = [
+            _from_json_rec(nested, depth + 1, budget, f"{here}[{index}]")
+            for index, nested in enumerate(args)
+        ]
         # A one-operand `and`/`or` is its operand: the text form cannot spell
         # it, and both forms must decode to the same tree.
         if len(operands) == 1:
-            parsed = operands[0]
-        else:
-            parsed = And(operands) if op == "and" else Or(operands)
-    elif op == "not":
+            return operands[0]
+        return And(operands) if op == "and" else Or(operands)
+    if op == "not":
         if not isinstance(args, list) or len(args) != 1:
-            raise malformed("`not` takes an array with exactly one filter node")
-        location.append(0)
-        inner = _from_json_rec(args[0], depth + 1, budget, location)
-        location.pop()
-        parsed = Not(inner)
-    elif op in _COMPARISON_SYMBOLS:
-        path, operand = _binary_args(args, op, malformed)
-        _validate_field_path(path)
-        parsed = Comparison(op, path, _literal_from_json(operand, path))
-        _validate_rec(parsed, 0, _Budget())
-    elif op in ("in", "nin"):
-        path, operand = _binary_args(args, op, malformed)
+            raise FilterError._malformed(here, "`not` takes an array with exactly one filter node")
+        return Not(_from_json_rec(args[0], depth + 1, budget, f"{here}[0]"))
+    if op in ("exists", "is_null"):
+        if not isinstance(args, list) or len(args) != 1:
+            raise FilterError._malformed(here, f'`{op}` takes ["field"]')
+        if not isinstance(args[0], str):
+            raise FilterError._malformed(here, "the field must be a string")
+        _validate_field_path(args[0])
+        return Exists(args[0]) if op == "exists" else IsNull(args[0])
+    if op not in _COMPARISON_SYMBOLS and op not in ("in", "nin"):
+        raise FilterError._malformed(
+            location, f"unknown operator `{op}`; expected one of: {_OPERATORS}"
+        )
+
+    if not isinstance(args, list) or len(args) != 2:
+        raise FilterError._malformed(here, f'`{op}` takes ["field", value]')
+    path, operand = args
+    if not isinstance(path, str):
+        raise FilterError._malformed(here, "the first argument must be the field name")
+    if op in ("in", "nin"):
         if not isinstance(operand, list):
-            raise malformed(f'`{op}` takes ["field", [value, ...]]')
+            raise FilterError._malformed(here, f'`{op}` takes ["field", [value, ...]]')
         _validate_field_path(path)
         values = tuple(_literal_from_json(item, path) for item in operand)
         budget.membership(path, values)
-        parsed = Membership(op, path, values)
-    elif op in ("exists", "is_null"):
-        if not isinstance(args, list) or len(args) != 1:
-            raise malformed(f'`{op}` takes ["field"]')
-        if not isinstance(args[0], str):
-            raise malformed("the field must be a string")
-        _validate_field_path(args[0])
-        parsed = Exists(args[0]) if op == "exists" else IsNull(args[0])
-    else:
-        location.pop()
-        raise malformed(f"unknown operator `{op}`; expected one of: {_OPERATORS}")
-    location.pop()
-    return parsed
+        return Membership(op, path, values)
 
-
-def _binary_args(args: Any, op: str, malformed: Callable[[str], FilterError]) -> Tuple[str, Any]:
-    if not isinstance(args, list) or len(args) != 2:
-        raise malformed(f'`{op}` takes ["field", value]')
-    if not isinstance(args[0], str):
-        raise malformed("the first argument must be the field name")
-    return args[0], args[1]
+    _validate_field_path(path)
+    comparison = Comparison(op, path, _literal_from_json(operand, path))
+    _validate_comparison_operand(comparison)
+    return comparison
 
 
 # ---------------------------------------------------------------------------
@@ -1969,10 +1953,7 @@ class ListQuery:
                 )
             metric_fields = [m.field for m in self.aggregate.metrics if m.field is not None]
             for path in (*self.aggregate.group_by, *metric_fields):
-                try:
-                    _validate_field_path(path)
-                except FilterError as error:
-                    raise ListQueryError("aggregate", str(error)) from None
+                _validate_query_path(path, "aggregate")
             if isinstance(self.aggregate.having, Filter):
                 try:
                     self.aggregate.having.validate()
@@ -2045,54 +2026,50 @@ class ListQuery:
             )
         changes: Dict[str, Any] = {}
         for key, member in value.items():
-            if key == "filter":
-                if member is not None:
-                    try:
-                        changes["filter"] = Filter.from_json(member)
-                    except (FilterError, TypeError) as error:
-                        raise ListQueryError("filter", str(error)) from None
-            elif key == "sort":
-                changes["sort"] = _sort_from_json(member)
-            elif key == "select":
-                if member is not None:
-                    if not isinstance(member, list):
-                        raise ListQueryError(
-                            "select",
-                            '`select` must be an array of field names such as ["id", "quantity"]',
-                        )
-                    if not all(isinstance(item, str) for item in member):
-                        raise ListQueryError("select", "`select` must be an array of field names")
-                    changes["select"] = tuple(member)
-            elif key == "aggregate":
-                if member is not None:
-                    try:
-                        changes["aggregate"] = AggregateSpec.from_json(member)
-                    except (FilterError, TypeError, ValueError) as error:
-                        raise ListQueryError("aggregate", str(error)) from None
-            elif key == "limit":
-                if member is not None:
-                    if isinstance(member, bool) or not isinstance(member, int) or member < 0:
-                        raise ListQueryError("limit", "`limit` must be a positive integer")
-                    changes["limit"] = _limit_value(member)
-            elif key == "cursor":
-                if member is not None:
-                    if not isinstance(member, str):
-                        raise ListQueryError(
-                            "cursor", "`cursor` must be the string returned as `next_cursor`"
-                        )
-                    changes["cursor"] = member
-            elif key == "include_total":
-                if member is not None:
-                    if not isinstance(member, bool):
-                        raise ListQueryError(
-                            "include_total", "`include_total` must be true or false"
-                        )
-                    changes["include_total"] = member
-            else:
+            if key not in LIST_QUERY_MEMBERS:
                 raise ListQueryError(
                     "query",
                     f"unknown member `{key}`; expected one of: {', '.join(LIST_QUERY_MEMBERS)}",
                 )
+            if member is None:
+                continue
+            if key == "filter":
+                try:
+                    changes["filter"] = Filter.from_json(member)
+                except (FilterError, TypeError) as error:
+                    raise ListQueryError("filter", str(error)) from None
+            elif key == "sort":
+                changes["sort"] = _sort_from_json(member)
+            elif key == "select":
+                if not isinstance(member, list):
+                    raise ListQueryError(
+                        "select",
+                        '`select` must be an array of field names such as ["id", "quantity"]',
+                    )
+                if not all(isinstance(item, str) for item in member):
+                    raise ListQueryError("select", "`select` must be an array of field names")
+                changes["select"] = tuple(member)
+            elif key == "aggregate":
+                try:
+                    changes["aggregate"] = AggregateSpec.from_json(member)
+                except (TypeError, ValueError) as error:
+                    raise ListQueryError("aggregate", str(error)) from None
+            elif key == "limit":
+                if isinstance(member, bool) or not isinstance(member, int) or member < 0:
+                    raise ListQueryError("limit", "`limit` must be a positive integer")
+                changes["limit"] = _limit_value(member)
+            elif key == "cursor":
+                if not isinstance(member, str):
+                    raise ListQueryError(
+                        "cursor", "`cursor` must be the string returned as `next_cursor`"
+                    )
+                changes["cursor"] = member
+            elif key == "include_total":
+                if not isinstance(member, bool):
+                    raise ListQueryError(
+                        "include_total", "`include_total` must be true or false"
+                    )
+                changes["include_total"] = member
         query = cls(**changes)
         query.validate()
         return query
@@ -2102,7 +2079,6 @@ class ListQuery:
         """Decode already percent-decoded ``GET`` parameters exactly like Torii."""
 
         changes: Dict[str, Any] = {}
-        seen = set()
         for key, value in pairs:
             if key not in LIST_QUERY_PARAMETERS:
                 hint = "; aggregates are only available through POST /query" if key == "aggregate" else ""
@@ -2110,19 +2086,13 @@ class ListQuery:
                     "query",
                     f"unknown parameter `{key}`; expected one of: {', '.join(LIST_QUERY_PARAMETERS)}{hint}",
                 )
-            if key in seen:
+            if key in changes:
                 raise ListQueryError(key, f"`{key}` must appear at most once")
-            seen.add(key)
-            if key == "filter":
+            if key in ("filter", "sort"):
                 try:
-                    changes["filter"] = parse_filter(value)
+                    changes[key] = parse_filter(value) if key == "filter" else parse_sort(value)
                 except FilterError as error:
-                    raise ListQueryError("filter", str(error)) from None
-            elif key == "sort":
-                try:
-                    changes["sort"] = parse_sort(value)
-                except FilterError as error:
-                    raise ListQueryError("sort", str(error)) from None
+                    raise ListQueryError(key, str(error)) from None
             elif key == "select":
                 changes["select"] = tuple(item.strip() for item in value.split(","))
             elif key == "limit":
@@ -2153,8 +2123,6 @@ def _limit_value(limit: int) -> int:
 
 
 def _sort_from_json(value: Any) -> Tuple[SortKey, ...]:
-    if value is None:
-        return ()
     if not isinstance(value, list):
         raise ListQueryError("sort", '`sort` must be an array of keys such as ["-quantity", "id"]')
     keys = []
@@ -2168,14 +2136,18 @@ def _sort_from_json(value: Any) -> Tuple[SortKey, ...]:
     return tuple(keys)
 
 
+def _validate_query_path(path: str, parameter: str) -> None:
+    try:
+        _validate_field_path(path)
+    except FilterError as error:
+        raise ListQueryError(parameter, str(error)) from None
+
+
 def _validate_sort(keys: Sequence[SortKey]) -> None:
     if len(keys) > SORT_MAX_KEYS:
         raise ListQueryError("sort", f"at most {SORT_MAX_KEYS} sort keys are allowed")
     for index, key in enumerate(keys):
-        try:
-            _validate_field_path(key.field)
-        except FilterError as error:
-            raise ListQueryError("sort", str(error)) from None
+        _validate_query_path(key.field, "sort")
         if any(earlier.field == key.field for earlier in keys[:index]):
             raise ListQueryError(
                 "sort", f"sort key `{_render_path(key.field)}` appears more than once"
@@ -2188,10 +2160,7 @@ def _validate_select(fields: Sequence[str]) -> None:
     if len(fields) > SELECT_MAX_FIELDS:
         raise ListQueryError("select", f"at most {SELECT_MAX_FIELDS} fields can be selected")
     for index, path in enumerate(fields):
-        try:
-            _validate_field_path(path)
-        except FilterError as error:
-            raise ListQueryError("select", str(error)) from None
+        _validate_query_path(path, "select")
         if path in fields[:index]:
             raise ListQueryError(
                 "select", f"field `{_render_path(path)}` is selected more than once"
