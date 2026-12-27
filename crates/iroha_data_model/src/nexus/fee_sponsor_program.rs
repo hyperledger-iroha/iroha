@@ -1363,6 +1363,49 @@ mod tests {
         }
     }
     #[test]
+    fn installed_stage_rejects_each_successor_selector() {
+        use crate::isi::{
+            framed_instruction_payload, installed_sponsor,
+            layout_successors::{LAYOUTS, Successor},
+            nexus::StageFeeSponsorProgramRevision,
+        };
+
+        let pair = LAYOUTS
+            .iter()
+            .find(|pair| pair.successor == StageFeeSponsorProgramRevision::SUCCESSOR_ID)
+            .unwrap();
+        let mut stage = StageFeeSponsorProgramRevision {
+            revision: sample_revision(),
+        };
+        let frame = norito::encode_canonical(&stage).unwrap();
+        pair.validate(pair.installed, &frame).unwrap();
+        let installed =
+            norito::decode_canonical::<installed_sponsor::StageFeeSponsorProgramRevision>(&frame)
+                .unwrap();
+        assert_eq!(norito::encode_canonical(&installed).unwrap(), frame);
+
+        let payment = FeeSponsorRuleSelector::PrivatePayment(FeeSponsorPrivatePaymentSelector {
+            wire_id: crate::isi::TransferBox::WIRE_ID.into(),
+            asset_definition_id: stage.revision.asset_budgets[0].asset_definition_id.clone(),
+            recipient: fixture_account(91),
+            max_amount: 7u32.into(),
+        });
+        let limit = FeeSponsorRuleSelector::BeneficiaryLimit(FeeSponsorBeneficiaryLimit {
+            beneficiary: fixture_account(92),
+            per_epoch: 2u32.into(),
+        });
+        let transfer = stage.revision.rules[0].selectors[0].clone();
+        for selectors in [vec![payment], vec![transfer, limit]] {
+            stage.revision.rules[0].selectors = selectors;
+            stage.revision.validate().unwrap();
+            let envelope = stage.successor_envelope().unwrap();
+            let (id, frame) = framed_instruction_payload(&envelope).unwrap();
+            assert_eq!(id, pair.successor);
+            pair.validate(id, &frame).unwrap();
+            assert!(pair.validate(pair.installed, &frame).is_err());
+        }
+    }
+    #[test]
     fn private_payment_and_beneficiary_terms_are_canonical() {
         let mut revision = sample_revision();
         let payment = FeeSponsorRuleSelector::PrivatePayment(FeeSponsorPrivatePaymentSelector {

@@ -200,13 +200,16 @@ C10 identity `f06b6d0e…` with the DA proof scheme's corrected label (tag 0 `So
 formerly `MerkleSha256`) and the exact BLAKE3 commitment `chunk_root`; the stored pin-intent
 types keep the frozen baseline layout. The new closure includes
 the tag-7 C10 result with its original rejection, receipts, emissions and source. The current build computes
-`acd9edb4a5017516544a177ba95515d09ff288e1ef4fc095c01a58838b00c80b`
+`af4e7138ecb2fae3ea25f107a67546dc589db8ef5273a7c3db56f75241c22073`
 with the single IVM ABI, the certified result's projected validator rosters
 and the `PqV1` beacon binding. The signed block covers the pre- and
 post-State roots in `AxtFinalizedSpendAnchorV1`. Both use `KeyedStateRoot`
 to retain all 256 bits. A decoder expecting a marked `Hash` can reject a
-valid 32-byte root with a clear marker bit. Core's release, snapshot and
-trigger tests pin this compiled identity. The result peer projects as `PeerId` in the schema,
+valid 32-byte root with a clear marker bit. The schema also covers
+`AxtAnchoredSpendV1.source_evidence` as a byte vector. Redemption verifies
+the enclosed Norito `AxtSourceEvidenceV1` separately. Core's release,
+snapshot and trigger tests pin this compiled identity. The result peer
+projects as `PeerId` in the schema,
 so decoders must also verify the tagged ML-DSA representation against the
 result codec. Deployment still requires coordinated decoder qualification.
 Recompile and re-sign contracts
