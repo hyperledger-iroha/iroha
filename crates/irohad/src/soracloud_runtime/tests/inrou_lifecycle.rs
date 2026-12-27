@@ -1276,6 +1276,7 @@ fn a_failed_health_probe_does_not_repeat_the_tenant_path() -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
 fn a_process_that_exits_during_a_scan_is_not_an_error() {
     assert!(process_has_exited(&io::Error::from(
@@ -1462,7 +1463,7 @@ fn an_unreadable_egress_record_does_not_stop_the_pass() -> Result<()> {
 fn a_node_that_never_hosts_needs_no_egress_directory() -> Result<()> {
     let temp = canonical_runtime_fixture_tempdir()?;
     let mut config = test_runtime_manager_config(canonical_test_runtime_state_dir(&temp)?);
-    config.inrou.enabled = false;
+    config.inrou = iroha_config::parameters::actual::SoracloudRuntimeInrou::default();
     let directory = config.state_dir.join(SORACLOUD_INROU_EGRESS_CHECKPOINT_DIR);
     let manager = SoracloudRuntimeManager::new(config, test_state());
     manager.reconcile_once()?;

@@ -963,7 +963,9 @@ async fn block_after_genesis_is_synced() -> Result<()> {
     {
         return Ok(());
     }
-    network.ensure_blocks(1).await?;
+    // Startup can observe genesis on disk before Torii accepts requests. Establish
+    // the connected baseline before partitioning the peers and quoting the fee.
+    wait_for_full_peer_connectivity(&network, sync_timeout).await?;
     for peer in network.peers() {
         relay.suspend(&peer.id()).activate();
     }
