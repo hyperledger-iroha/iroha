@@ -186,6 +186,11 @@ The 16-byte schema hash is computed as:
   `f64`. The streaming encoder identifies ANS tables by their precision,
   checksum and maximum width. Derived lookup caches stay local.
 
+The V1 rANS table checksum covers the complete uncompressed frame of
+`norito::streaming::RansTablesBodyV1` using flags `0x00` and the type-name schema
+identity, including when `schema-structural` is enabled. Both the generator and
+verifier use `RansTablesBodyV1::checksum_sha256`.
+
 Typed decoders must reject payloads whose header schema hash does not match the
 expected type. `ArchiveView::decode` enforces this check; `decode_unchecked`
 is reserved for tooling that explicitly opts out of schema validation.

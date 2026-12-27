@@ -5536,10 +5536,21 @@ pub(crate) fn encode_bare_with_flags<T: NoritoSerialize>(
 /// The header is populated after serialization so that the checksum and length
 /// fields reflect the final payload.
 pub fn to_bytes<T: NoritoSerialize>(value: &T) -> Result<Vec<u8>, Error> {
+    to_bytes_with_schema(value, T::schema_hash())
+}
+
+/// Frame a checksum input whose protocol fixes the type-name schema identity.
+pub(crate) fn to_bytes_for_type_name_checksum<T: NoritoSerialize>(
+    value: &T,
+) -> Result<Vec<u8>, Error> {
+    to_bytes_with_schema(value, type_name_schema_hash::<T>())
+}
+
+fn to_bytes_with_schema<T: NoritoSerialize>(value: &T, schema: [u8; 16]) -> Result<Vec<u8>, Error> {
     let (payload, flags) = encode_bare_with_flags(value)?;
     let len = payload.len() as u64;
     let checksum = crc64(&payload);
-    let mut header = Header::new(T::schema_hash(), len, checksum);
+    let mut header = Header::new(schema, len, checksum);
     header.flags |= flags;
     let padding = payload_alignment_padding_for::<T>();
     let mut out = Vec::with_capacity(Header::SIZE + padding + payload.len());

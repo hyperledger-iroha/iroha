@@ -1421,6 +1421,19 @@ pub struct RansTablesBodyV1 {
     pub groups: Vec<RansGroupTableV1>,
 }
 
+impl RansTablesBodyV1 {
+    /// Hash the V1 table body's uncompressed, fixed-width, type-name Norito frame.
+    ///
+    /// # Errors
+    /// Returns an error if serializing the table body fails.
+    pub fn checksum_sha256(&self) -> Result<[u8; 32], CoreError> {
+        use sha2::Digest as _;
+        let _flags = norito_core::DecodeFlagsGuard::enter_with_hint(0, 0);
+        let frame = norito_core::to_bytes_for_type_name_checksum(self)?;
+        Ok(sha2::Sha256::digest(frame).into())
+    }
+}
+
 const fn default_bundle_width() -> u8 {
     0
 }
@@ -1441,7 +1454,7 @@ pub struct RansTablesV1 {
     pub generated_at: Timestamp,
     /// Git commit hash of the generator producing the tables.
     pub generator_commit: String,
-    /// SHA-256 checksum of the [`RansTablesBodyV1`] Norito payload.
+    /// V1 checksum computed by [`RansTablesBodyV1::checksum_sha256`].
     pub checksum_sha256: [u8; 32],
     /// Deterministic table body.
     pub body: RansTablesBodyV1,
@@ -2985,7 +2998,7 @@ pub mod codec {
             ChunkError, CodecError, FrameCountOverflowInfo, FrameLengthMismatch, chunk_commitments,
             derive_nonce_salt, merkle_root,
         },
-        json, norito_core, saturating_usize_to_u32, saturating_usize_to_u64,
+        json, saturating_usize_to_u32, saturating_usize_to_u64,
     };
     use crate as norito;
 
@@ -4064,17 +4077,11 @@ pub mod codec {
     }
 
     fn verify_signed_tables(signed: &SignedRansTablesV1) -> Result<(), BundleTableError> {
-        let bytes = {
-            // Table checksums are part of signed TOML artefacts, so keep their
-            // hash input pinned to the legacy canonical Norito layout rather
-            // than whichever layout is the current encode default.
-            let _guard = norito_core::DecodeFlagsGuard::enter_with_hint(0, 0);
-            norito_core::to_bytes(&signed.payload.body)
-                .map_err(|_| BundleTableError::InvalidStructure("failed to encode table body"))?
-        };
-        let digest = Sha256::digest(bytes);
-        let mut checksum = [0u8; 32];
-        checksum.copy_from_slice(digest.as_ref());
+        let checksum = signed
+            .payload
+            .body
+            .checksum_sha256()
+            .map_err(|_| BundleTableError::InvalidStructure("failed to encode table body"))?;
         if checksum != signed.payload.checksum_sha256 {
             return Err(BundleTableError::ChecksumMismatch);
         }
@@ -9834,8 +9841,6 @@ pub use codec::{
 
 #[cfg(test)]
 mod tests {
-    use sha2::{Digest, Sha256};
-
     use super::*;
     use crate::{
         deserialize_from, json,
@@ -10400,14 +10405,7 @@ mod tests {
                 },
             ],
         };
-        let checksum = {
-            let _guard = norito_core::DecodeFlagsGuard::enter_with_hint(0, 0);
-            let bytes = to_bytes(&body).expect("encode tables");
-            let digest = Sha256::digest(bytes);
-            let mut out = [0u8; 32];
-            out.copy_from_slice(&digest);
-            out
-        };
+        let checksum = body.checksum_sha256().expect("checksum tables");
         let payload = RansTablesV1 {
             version: 1,
             generated_at: 0,
@@ -10419,6 +10417,12 @@ mod tests {
             payload,
             signature: None,
         };
+        let mut changed = signed.clone();
+        changed.payload.body.seed += 1;
+        assert!(matches!(
+            BundleAnsTables::from_signed_for_tests(&changed),
+            Err(codec::BundleTableError::ChecksumMismatch)
+        ));
         let tables = BundleAnsTables::from_signed_for_tests(&signed).expect("load tables");
         assert_eq!(tables.max_width(), 3);
         assert_eq!(
@@ -10474,6 +10478,8 @@ mod tests {
 
     #[test]
     fn load_bundle_tables_accepts_repo_fixture() {
+        // The checksum must not depend on the caller's active codec layout.
+        let _flags = norito_core::DecodeFlagsGuard::enter(norito_core::header_flags::COMPACT_LEN);
         let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../codec/rans/tables/rans_seed0.toml");
         let tables = load_bundle_tables_from_toml(&path)
