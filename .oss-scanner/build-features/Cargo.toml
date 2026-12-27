@@ -1,5 +1,8 @@
 [package]
 name = "oss-scanner-build-features"
+description = "Feature selection for the Iroha OSS scanner build"
+license.workspace = true
+repository.workspace = true
 version = "0.0.0"
 edition = "2024"
 publish = false
@@ -21,27 +24,40 @@ workspace = true
 # Keep normal default/workspace builds and tests unaffected.
 default = []
 scanner = [
-    "dep:iroha_data_model",
-    "dep:norito",
-    "dep:criterion",
-    "dep:derive_more",
-    "dep:rustix",
-    "dep:sha3",
-    "dep:iroha_crypto",
-    "dep:iroha_cli_lib",
-    "dep:iroha_torii",
-    "dep:musubi",
+  "dep:iroha_data_model",
+  "dep:norito",
+  "dep:criterion",
+  "dep:derive_more",
+  "dep:rustix",
+  "dep:sha3",
+  "dep:iroha_crypto",
+  "dep:iroha_cli_lib",
+  "dep:iroha_torii",
+  "dep:musubi",
 ]
 
 [dependencies]
 # Align the production/model dependency graph without selecting owner dev-dependencies.
-iroha_data_model = { optional = true, workspace = true, default-features = false, features = ["privacy-exact12-conformance"] }
-norito = { optional = true, workspace = true, default-features = false, features = ["default"] }
+iroha_data_model = { optional = true, workspace = true, default-features = false, features = [
+  "privacy-exact12-conformance",
+] }
+norito = { optional = true, workspace = true, default-features = false, features = [
+  "default",
+] }
 criterion = { optional = true, workspace = true }
-derive_more = { optional = true, workspace = true, features = ["default", "is_variant"] }
-rustix = { optional = true, version = "1.1.4", features = ["pipe", "stdio", "termios"] }
+derive_more = { optional = true, workspace = true, features = [
+  "default",
+  "is_variant",
+] }
+rustix = { optional = true, version = "1.1.4", features = [
+  "pipe",
+  "stdio",
+  "termios",
+] }
 sha3 = { optional = true, version = "0.12.0", features = ["alloc"] }
-iroha_crypto = { optional = true, workspace = true, default-features = false, features = ["default"] }
+iroha_crypto = { optional = true, workspace = true, default-features = false, features = [
+  "default",
+] }
 iroha_cli_lib = { optional = true, path = "../../crates/iroha_cli", default-features = false }
 iroha_torii = { optional = true, workspace = true, default-features = false }
 musubi = { optional = true, path = "../../crates/musubi" }

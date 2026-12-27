@@ -1,5 +1,7 @@
 [package]
 name = "iroha_data_model"
+description = "Iroha ledger transactions, instructions, events and queries"
+repository.workspace = true
 autotests = false
 autobins = false
 
@@ -32,7 +34,10 @@ sm = ["iroha_crypto/sm"]
 # Enable API for HTTP requests. Should be activated for HTTP clients
 http = []
 # Expose API for mutating structures (Internal use only)
-transparent_api = ["iroha_data_model_derive/transparent_api", "iroha_model_base/transparent_api"]
+transparent_api = [
+  "iroha_data_model_derive/transparent_api",
+  "iroha_model_base/transparent_api",
+]
 # Enable fault injection to simulate malicious data tampering during testing.
 fault_injection = []
 # Expose `transaction::signed::identity_probe`, the test probe that counts the identity
@@ -52,7 +57,11 @@ iroha_model_base = { workspace = true }
 
 iroha_primitives = { workspace = true, features = ["json"] }
 # Committee settlement signatures need ML-DSA-65 (`pqc`) in every build.
-iroha_crypto = { workspace = true, default-features = false, features = ["consensus", "json", "pqc"] }
+iroha_crypto = { workspace = true, default-features = false, features = [
+  "consensus",
+  "json",
+  "pqc",
+] }
 iroha_macro = { workspace = true }
 iroha_version = { workspace = true }
 iroha_schema = { workspace = true }
@@ -67,10 +76,25 @@ sha2 = { version = "0.11.1", default-features = false, features = ["alloc"] }
 # (`governance::anonymous_ballot::framing`), the hash of the proof profile's `Frame`.
 sha3 = { version = "0.12.0", default-features = false, features = ["alloc"] }
 
-derive_more = { workspace = true, features = ["as_ref", "display", "debug", "constructor", "from_str", "from", "into", "try_into", "deref"] }
-norito = { workspace = true, default-features = false, features = ["base-codec"] }
+derive_more = { workspace = true, features = [
+  "as_ref",
+  "display",
+  "debug",
+  "constructor",
+  "from_str",
+  "from",
+  "into",
+  "try_into",
+  "deref",
+] }
+norito = { workspace = true, default-features = false, features = [
+  "base-codec",
+] }
 norito_derive = { workspace = true }
-p256 = { version = "0.14.0", default-features = false, features = ["std", "ecdsa"] }
+p256 = { version = "0.14.0", default-features = false, features = [
+  "std",
+  "ecdsa",
+] }
 sorafs_manifest = { path = "../sorafs_manifest", default-features = false }
 thiserror = { workspace = true }
 regex = "1.11.0"
@@ -94,7 +118,12 @@ rustix = { version = "1.1.4", features = ["fs", "process"], optional = true }
 # Exercise real runtime storage JSON only in model tests.
 mv = { workspace = true }
 criterion = { workspace = true }
-iroha_crypto = { workspace = true, default-features = false, features = ["consensus", "gost", "sm", "bfv-test-fixtures"] }
+iroha_crypto = { workspace = true, default-features = false, features = [
+  "consensus",
+  "gost",
+  "sm",
+  "bfv-test-fixtures",
+] }
 hex-literal = { workspace = true }
 # Cross-checks the anonymous-ballot `Frame`/SHA3-512 helpers and the candidate profile
 # identifier against the standalone proof crate (no dependency cycle: it depends only on

@@ -66,33 +66,36 @@ do_check() {
 check_schema() {
     local schema="specs/references/schema.json"
     local genesis="specs/references/genesis_schema.json"
-    local staged_schema staged_genesis
+    local permissions="specs/references/permission_token_schema.json"
+    local staged_schema staged_genesis staged_permissions
     staged_schema="$(mktemp "specs/references/.schema.json.XXXXXX")"
     staged_genesis="$(mktemp "specs/references/.genesis_schema.json.XXXXXX")"
+    staged_permissions="$(mktemp "specs/references/.permission_token_schema.json.XXXXXX")"
 
-    # One canonical invocation emits both descriptor maps. Validate both
-    # outputs before replacing either checked-in artifact.
-    if ! eval "$cmd_schema --genesis-out \"$staged_genesis\"" > "$staged_schema"; then
+    # Verify all three outputs from one generation before updating any reference.
+    if ! eval "$cmd_schema --genesis-out \"$staged_genesis\" --permissions-out \"$staged_permissions\"" > "$staged_schema"; then
         echo "[FAIL] schema generator command failed"
-        rm -f -- "$staged_schema" "$staged_genesis"
+        rm -f -- "$staged_schema" "$staged_genesis" "$staged_permissions"
         exit_code=1
         return
     fi
-    if [[ ! -s "$staged_schema" || ! -s "$staged_genesis" ]]; then
+    if [[ ! -s "$staged_schema" || ! -s "$staged_genesis" || ! -s "$staged_permissions" ]]; then
         echo "[FAIL] schema generator produced an empty output"
-        rm -f -- "$staged_schema" "$staged_genesis"
+        rm -f -- "$staged_schema" "$staged_genesis" "$staged_permissions"
         exit_code=1
         return
     fi
 
     if [[ "$update" -eq 1 ]]; then
-        chmod 0644 "$staged_schema" "$staged_genesis"
+        chmod 0644 "$staged_schema" "$staged_genesis" "$staged_permissions"
         mv -f -- "$staged_schema" "$schema"
         mv -f -- "$staged_genesis" "$genesis"
+        mv -f -- "$staged_permissions" "$permissions"
         echo "[UPDATED] $schema"
         echo "[UPDATED] $genesis"
+        echo "[UPDATED] $permissions"
     else
-        for pair in "$staged_schema:$schema" "$staged_genesis:$genesis"; do
+        for pair in "$staged_schema:$schema" "$staged_genesis:$genesis" "$staged_permissions:$permissions"; do
             local staged="${pair%%:*}" target="${pair#*:}"
             if diff "$staged" "$target" > /dev/null; then
                 echo "[OK] $target is up to date"
@@ -101,7 +104,7 @@ check_schema() {
                 exit_code=1
             fi
         done
-        rm -f -- "$staged_schema" "$staged_genesis"
+        rm -f -- "$staged_schema" "$staged_genesis" "$staged_permissions"
     fi
 }
 

@@ -1,5 +1,7 @@
 [package]
 name = "iroha_executor_data_model"
+description = "Executor permissions and model types for Iroha"
+repository.workspace = true
 
 edition.workspace = true
 version.workspace = true
@@ -14,8 +16,14 @@ workspace = true
 iroha_model_base = { workspace = true }
 iroha_executor_data_model_derive = { path = "../iroha_executor_data_model_derive" }
 
-iroha_data_model = { workspace = true, default-features = false, features = ["application-model"] }
+iroha_data_model = { workspace = true, default-features = false, features = [
+  "application-model",
+] }
 iroha_schema.workspace = true
-iroha_crypto = { workspace = true, default-features = false, features = ["consensus"] }
+iroha_crypto = { workspace = true, default-features = false, features = [
+  "consensus",
+] }
 
-norito = { workspace = true, default-features = false, features = ["base-codec"] }
+norito = { workspace = true, default-features = false, features = [
+  "base-codec",
+] }

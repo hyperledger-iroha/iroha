@@ -1,5 +1,7 @@
 [package]
 name = "executor_custom_data_model"
+description = "Example custom executor data model for Iroha"
+repository.workspace = true
 
 edition.workspace = true
 version.workspace = true
@@ -9,12 +11,20 @@ license.workspace = true
 
 [dependencies]
 iroha_executor_data_model.workspace = true
-iroha_data_model = { workspace = true, features = ["application-model"], default-features = false }
+iroha_data_model = { workspace = true, features = [
+  "application-model",
+], default-features = false }
 iroha_schema.workspace = true
 
-norito = { workspace = true, default-features = false, features = ["base-codec"] }
+norito = { workspace = true, default-features = false, features = [
+  "base-codec",
+] }
 
 [dev-dependencies]
 base64 = { workspace = true }
-iroha_data_model = { workspace = true, features = ["fault_injection"], default-features = false }
-iroha_crypto = { workspace = true, features = ["consensus"], default-features = false }
+iroha_data_model = { workspace = true, features = [
+  "fault_injection",
+], default-features = false }
+iroha_crypto = { workspace = true, features = [
+  "consensus",
+], default-features = false }
