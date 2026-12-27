@@ -2271,7 +2271,7 @@ export class ToriiClient {
    * Resolve the deterministic eligible FI route for an I105 recipient.
    * @param {string} accountId
    * @param {{signal?: AbortSignal, canonicalAuth?: CanonicalRequestAuth}} [options]
-   * @returns {Promise<{account_id: string, alias_fqn: string, fi_id: "hbl.sbp" | "ubl.sbp"}>}
+   * @returns {Promise<{account_id: string, alias_fqn: string, fi_id: string}>}
    */
   async routeRetailRecipient(accountId, options = {}) {
     const normalizedAccountId = ToriiClient._requireAccountId(
@@ -2661,7 +2661,7 @@ export class ToriiClient {
    * Lookup a retail recipient name through Torii (`POST /v1/retail/recipients/lookup`).
    * @param {{accountId?: string, account_id?: string, aliasFqn?: string, alias_fqn?: string}} request
    * @param {{signal?: AbortSignal, canonicalAuth?: CanonicalRequestAuth}} [options]
-   * @returns {Promise<{resolved: boolean, account_id: string, alias_fqn: string, fi_id: "hbl.sbp" | "ubl.sbp", full_name?: string}>}
+   * @returns {Promise<{resolved: boolean, account_id: string, alias_fqn: string, fi_id: string, full_name?: string}>}
    */
   async lookupRetailRecipient(request, options = {}) {
     const requestRecord = ensureRecord(request, "lookupRetailRecipient request");
@@ -2688,17 +2688,10 @@ export class ToriiClient {
       requestRecord.accountId ?? requestRecord.account_id,
       "lookupRetailRecipient.accountId",
     );
-    const requestedAliasFqn = requireNonEmptyString(
+    const aliasFqn = requireRetailRecipientAlias(
       requestRecord.aliasFqn ?? requestRecord.alias_fqn,
       "lookupRetailRecipient.aliasFqn",
     );
-    const aliasFqn = normalizeAccountAliasFqn(
-      requestedAliasFqn,
-      "lookupRetailRecipient.aliasFqn",
-    );
-    if (aliasFqn !== requestedAliasFqn) {
-      rejectType("lookupRetailRecipient.aliasFqn must be canonical");
-    }
     const { signal, rest } = ToriiClient._normalizeOptionsWithSignal(
       options,
       "lookupRetailRecipient",
@@ -15298,7 +15291,6 @@ function normalizeRuntimeReleaseSupport(payload) {
     [
       "version",
       "git_commit_sha",
-      "dpn_validator_release_commit",
       "cargo_features",
       "target_triple",
       "wire_schema_hash",
@@ -15336,10 +15328,6 @@ function normalizeRuntimeReleaseSupport(payload) {
     build: {
       version: requireExactString(build.version, `${buildContext}.version`),
       gitCommitSha: requireExactString(build.git_commit_sha, `${buildContext}.git_commit_sha`),
-      dpnValidatorReleaseCommit: requireExactString(
-        build.dpn_validator_release_commit,
-        `${buildContext}.dpn_validator_release_commit`,
-      ),
       cargoFeatures: requireExactString(build.cargo_features, `${buildContext}.cargo_features`),
       targetTriple: requireExactString(build.target_triple, `${buildContext}.target_triple`),
       wireSchemaHash: requireExactString(
@@ -20509,6 +20497,24 @@ function normalizeAliasLookupByAccountResponse(
   };
 }
 
+function requireRetailRecipientAlias(value, context) {
+  const aliasFqn = normalizeAccountAliasFqn(value, context);
+  const scope = aliasFqn.slice(aliasFqn.indexOf("@") + 1);
+  if (aliasFqn !== value || !scope.includes(".")) {
+    rejectType(`${context} must be a canonical domain-qualified alias`);
+  }
+  return aliasFqn;
+}
+
+function requireRetailRecipientScope(record, context) {
+  const aliasFqn = requireRetailRecipientAlias(record.alias_fqn, `${context}.alias_fqn`);
+  const fiId = requireExactNonEmptyString(record.fi_id, `${context}.fi_id`);
+  if (aliasFqn.slice(aliasFqn.indexOf("@") + 1) !== fiId) {
+    rejectType(`${context}.alias_fqn must use the returned FI domain`);
+  }
+  return { aliasFqn, fiId };
+}
+
 function normalizeRetailRecipientLookupResponse(
   payload,
   context = "retail recipient lookup response",
@@ -20522,17 +20528,7 @@ function normalizeRetailRecipientLookupResponse(
     record.account_id,
     `${context}.account_id`,
   );
-  const aliasFqn = normalizeAccountAliasFqn(record.alias_fqn, `${context}.alias_fqn`);
-  if (aliasFqn !== record.alias_fqn) {
-    rejectType(`${context}.alias_fqn must be canonical`);
-  }
-  const fiId = requireNonEmptyString(record.fi_id, `${context}.fi_id`);
-  if (fiId !== "hbl.sbp" && fiId !== "ubl.sbp") {
-    rejectType(`${context}.fi_id must be hbl.sbp or ubl.sbp`);
-  }
-  if (aliasFqn.slice(aliasFqn.indexOf("@") + 1) !== fiId) {
-    rejectType(`${context}.alias_fqn must use the returned FI domain`);
-  }
+  const { aliasFqn, fiId } = requireRetailRecipientScope(record, context);
   const result = {
     resolved: record.resolved,
     account_id: accountId,
@@ -20558,17 +20554,7 @@ function normalizeRetailRecipientRouteResponse(
     record.account_id,
     `${context}.account_id`,
   );
-  const aliasFqn = normalizeAccountAliasFqn(record.alias_fqn, `${context}.alias_fqn`);
-  if (aliasFqn !== record.alias_fqn) {
-    rejectType(`${context}.alias_fqn must be canonical`);
-  }
-  const fiId = requireNonEmptyString(record.fi_id, `${context}.fi_id`);
-  if (fiId !== "hbl.sbp" && fiId !== "ubl.sbp") {
-    rejectType(`${context}.fi_id must be hbl.sbp or ubl.sbp`);
-  }
-  if (aliasFqn.slice(aliasFqn.indexOf("@") + 1) !== fiId) {
-    rejectType(`${context}.alias_fqn must use the returned FI domain`);
-  }
+  const { aliasFqn, fiId } = requireRetailRecipientScope(record, context);
   return {
     account_id: accountId,
     alias_fqn: aliasFqn,

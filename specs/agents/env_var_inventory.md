@@ -2,7 +2,7 @@
 
 _Last refreshed via `python3 scripts/inventory_env_toggles.py --json specs/agents/env_var_inventory.json --md specs/agents/env_var_inventory.md`_
 
-Total references: **1458** · Unique variables: **409**
+Total references: **1452** · Unique variables: **405**
 
 ## ACCOUNT_QR_PROOF_CLASSES (test: 1)
 
@@ -41,18 +41,6 @@ Total references: **1458** · Unique variables: **409**
 
 - test: integration_tests/tests/nexus/atomic_private_settlement_localnet.rs — `let pair = component_pair_v1(std::env::var("APS_COMPONENT_PAIR").ok().as_deref())?;`
 - test: integration_tests/tests/nexus/atomic_private_settlement_localnet.rs — `let pair = component_pair_v1(std::env::var("APS_COMPONENT_PAIR").ok().as_deref())?;`
-
-## BOI_OFFLINE_AUTHORITY (test: 1)
-
-- test: crates/connect_norito_bridge/src/kagemusha_wallet_ffi/installed/selection/tests/boi_tests.rs — `std::env::var("BOI_OFFLINE_AUTHORITY").as_deref().ok(),`
-
-## BOI_OFFLINE_CANDIDATE (test: 1)
-
-- test: crates/connect_norito_bridge/src/kagemusha_wallet_ffi/installed/selection/tests/boi_tests.rs — `std::path::PathBuf::from(std::env::var("BOI_OFFLINE_CANDIDATE").expect("candidate dir"));`
-
-## BOI_OFFLINE_TRUST_HEX (test: 1)
-
-- test: crates/connect_norito_bridge/src/kagemusha_wallet_ffi/installed/selection/tests/boi_tests.rs — `let key = hex::decode(std::env::var("BOI_OFFLINE_TRUST_HEX").expect("trust hex")).unwrap();`
 
 ## CARGO (test: 6)
 
@@ -1273,10 +1261,6 @@ Total references: **1458** · Unique variables: **409**
 - test: xtask/src/mochi/developer_smoke/cold_start_smoke.rs — `let directory = std::env::var_os("IROHA_DEVEX_BUNDLE_BIN")`
 - test: xtask/src/mochi/developer_smoke/publication_smoke/tests.rs — `let directory = std::env::var_os("IROHA_DEVEX_BUNDLE_BIN")`
 
-## IROHA_DPN_VALIDATOR_RELEASE_COMMIT (prod: 1)
-
-- prod: crates/iroha_core/src/release_identity.rs — `option_env!("IROHA_DPN_VALIDATOR_RELEASE_COMMIT"),`
-
 ## IROHA_DUMP_MANIFEST_JSON (test: 1)
 
 - test: crates/iroha_data_model/src/nexus/manifest.rs — `if std::env::var_os("IROHA_DUMP_MANIFEST_JSON").is_some() {`
@@ -2218,10 +2202,8 @@ Total references: **1458** · Unique variables: **409**
 
 - prod: crates/irohad/src/runtime_provider_broker/launcher.rs — `let notify_socket = std::env::var_os("NOTIFY_SOCKET")`
 
-## OUT_DIR (build: 6, prod: 7, test: 6)
+## OUT_DIR (build: 5, prod: 6, test: 6)
 
-- build: crates/connect_norito_bridge/build.rs — `let path = std::path::PathBuf::from(std::env::var_os("OUT_DIR").expect("Cargo OUT_DIR"))`
-- prod: crates/connect_norito_bridge/src/kagemusha_wallet_ffi/installed/selection/runtime_trust.rs — `env!("OUT_DIR"),`
 - build: crates/iroha_test_samples/build.rs — `let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo must provide OUT_DIR"));`
 - test: crates/iroha_test_samples/src/lib.rs — `PathBuf::from(env!("OUT_DIR"))`
 - test: crates/iroha_test_samples/src/lib.rs — `PathBuf::from(env!("OUT_DIR")).join("ivm/build_config.toml")`

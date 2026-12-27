@@ -1,4 +1,4 @@
-//! Authenticated original-wire inspection for the BOI Ironwood registry batch.
+//! Authenticated original-wire inspection for the Ironwood registry batch.
 //!
 //! This is signature, intent, grammar and compiled-profile inspection. It does
 //! not claim inclusion, pool-state admission, recipient decryption or finality.

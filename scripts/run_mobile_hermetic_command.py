@@ -50,28 +50,6 @@ ANDROID_CARGO_ENVIRONMENT = SERIALIZED_CARGO_ENVIRONMENT | {
     "ANDROID_NDK_HOME",
     "ANDROID_NDK_ROOT",
 }
-WALLET_RUNTIME_TRUST_INPUT = "MOBILE_SDK_WALLET_RUNTIME_TRUST_ED25519_HEX"
-WALLET_RUNTIME_AUTHORITY_INPUT = "MOBILE_SDK_WALLET_RUNTIME_AUTHORITY"
-WALLET_RUNTIME_AUTHORITIES = frozenset({"boi-taira-v1", "cbsi-release-v1", "application-release-v1"})
-
-
-def wallet_runtime_authority(value: str, *, profile: str | None = None) -> str:
-    """Validate the immutable application parser selected by the genuine build owner."""
-    allowed = WALLET_RUNTIME_AUTHORITIES
-    if profile in {"android-cargo", "android-armv7-diagnostic-cargo"}:
-        allowed = allowed | {"boi-taira-v2"}
-    if value not in allowed:
-        raise RuntimeError(f"native wallet runtime authority must be one of {sorted(allowed)}")
-    return value
-
-
-def wallet_runtime_trust(value: str) -> str:
-    """Validate public build DATA; it grants no runtime or monetary authority."""
-    if re.fullmatch(r"[0-9a-f]{64}", value) is None or value == "0" * 64:
-        raise RuntimeError("native wallet runtime trust must be nonzero lowercase 32-byte hex")
-    return value
-
-
 GRADLE_JVM_ENVIRONMENT = frozenset(
     {
         "ANDROID_HOME",
@@ -130,12 +108,8 @@ PROFILES = {
 }
 
 
-for _profile in AUTHENTICATED_CARGO_PROFILES:
-    PROFILES[_profile] = PROFILES[_profile] | {WALLET_RUNTIME_TRUST_INPUT, WALLET_RUNTIME_AUTHORITY_INPUT}
-
-
 def validate_profile_environment(profile: str, environment: dict[str, str]) -> None:
-    """Enforce an exact profile and mandatory immutable public Native signer root."""
+    """Require every declared input and reject any other environment variable."""
     expected = PROFILES[profile]
     actual = set(environment)
     if actual != expected:
@@ -143,9 +117,6 @@ def validate_profile_environment(profile: str, environment: dict[str, str]) -> N
             f"{profile} environment inventory is not exact "
             f"(missing={sorted(expected - actual)}, unexpected={sorted(actual - expected)})"
         )
-    if profile in AUTHENTICATED_CARGO_PROFILES:
-        wallet_runtime_trust(environment[WALLET_RUNTIME_TRUST_INPUT])
-        wallet_runtime_authority(environment[WALLET_RUNTIME_AUTHORITY_INPUT], profile=profile)
 
 
 def parse_assignment(raw: str) -> tuple[str, str]:

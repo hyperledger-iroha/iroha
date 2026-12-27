@@ -116,18 +116,15 @@ Taira has no account able to propose, so its one owner-authorized route is the
    After governed activation of the keyed State profile, obtain the pool state,
    root head, provenance, payer balance and reserve balance through signed
    `POST /v1/ledger/state-proof/{height}` reads. Verify the five rows at one
-   certified Global height as described in `ironwood_boi_integration.md`.
+   certified Global height.
    Give the operator proof reader direct `CanReadStateRow` grants for its keys
    or use its existing `CanReadAllLedgerData` grant. The merchant uses anonymous
    public finality frames and an incoming-viewing credential.
-8. Deploy and authenticate the actual BOI registry's contract address, code hash,
-   manifest and invocation permissions; initialize its namespace, participant roles
-   and scenario counters. Fund the separate payer for both the selected payment asset
-   and transaction fees. With an independently controlled merchant, execute the
-   BOI two-transaction flow described in `ironwood_boi_integration.md`. Confirm exact
-   public debit, reserve increase, merchant receipt, required registry events and
-   counters. Retain canonical block proofs and reject counterfeit receipts. No
-   production activation is qualified until the four-peer scenario campaign passes.
+8. Authenticate the application contract address, code hash, manifest and permissions.
+   Fund the separate payer for the selected payment asset and transaction fees.
+   With an independently controlled merchant, confirm the public debit, reserve
+   increase and merchant receipt. Retain canonical block proofs and reject
+   counterfeit receipts. Qualify the workflow on four peers before activation.
 
 These transaction types are implemented in `runtime/change_set.rs`,
 `smartcontracts/isi/privacy.rs` and

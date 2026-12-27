@@ -5282,7 +5282,6 @@ def _runtime_release_payload(**overrides: Any) -> Dict[str, Any]:
         "build": {
             "version": "3.0.0",
             "git_commit_sha": "0123456789abcdef0123456789abcdef01234567",
-            "dpn_validator_release_commit": "unknown",
             "cargo_features": "default",
             "target_triple": "aarch64-apple-darwin",
             "wire_schema_hash": "11" * 32,
@@ -5358,6 +5357,10 @@ def test_get_runtime_release_names_each_selection_the_release_cannot_execute() -
                 ]
             },
             "either a resolved successor or why",
+        ),
+        (
+            {"build": {**_runtime_release_payload()["build"], "deployment_commit": "77" * 20}},
+            "build contains unsupported fields: deployment_commit",
         ),
         ({"extra": 1}, "unsupported fields: extra"),
     ],

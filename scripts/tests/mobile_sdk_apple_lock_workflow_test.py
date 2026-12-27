@@ -140,30 +140,10 @@ class AppleWorkflowLockTests(unittest.TestCase):
         self.assertIn("explicit canonical external Cargo.lock", result.stderr)
         self.assertEqual(self.github_env.read_bytes(), b"")
 
-    def test_only_pull_requests_select_the_testnet_wallet_pair(self) -> None:
-        # Select the variable name before looking up the value. An empty testnet
-        # variable must still fail the build, even when release inputs exist.
-        owners = [(path, job) for path, job, _ in APPLE_WORKFLOWS]
-        owners.extend([
-            (WORKFLOW, "android-mobile-sdk"),
-            (WORKFLOW.with_name("pr_privacy_sdk_guard.yml"), "privacy_swift_sdk_parse"),
-        ])
-        for path, job in owners:
-            body = path.read_text().split(f"  {job}:\n", 1)[1]
-            body = re.split(r"(?m)^  [\w-]+:", body, maxsplit=1)[0]
-            for field in ("AUTHORITY", "TRUST_ED25519_HEX"):
-                name = "MOBILE_SDK_WALLET_RUNTIME_" + field
-                expected = (
-                    name + ": ${{ vars[github.event_name == 'pull_request' && "
-                    "'MOBILE_SDK_TESTNET_WALLET_RUNTIME_" + field + "' || '" + name + "'] }}"
-                )
-                with self.subTest(job=job, field=field):
-                    bindings = [line.strip() for line in body.splitlines() if line.strip().startswith(name + ": ")]
-                    self.assertEqual(bindings, [expected])
-
     def test_numeric_swift_provisions_and_checks_its_own_external_bridge(self) -> None:
         workflow = ROOT / ".github/workflows/numeric_v1_sdk.yml"
         job = workflow.read_text().split("  swift:\n", 1)[1].split("\n  python:", 1)[0]
+        self.assertNotIn("MOBILE_SDK_WALLET_", job)
         self.assertIn('MOBILE_SDK_REQUIRE_EXTERNAL_APPLE_ARTIFACT: "1"', job)
         self.assertLess(job.index("chmod -R a-w"), job.index(STEP_NAME))
         self.assertLess(job.index("scripts/build_norito_xcframework.sh"), job.index("--apple-only"))
@@ -196,10 +176,6 @@ class AppleWorkflowLockTests(unittest.TestCase):
                 cwd=self.root, env={**env, **overrides}, text=True, capture_output=True,
             )
 
-        self.assertNotEqual(run().returncode, 0)
-        env["MOBILE_SDK_WALLET_RUNTIME_AUTHORITY"] = "test-only"
-        self.assertNotEqual(run().returncode, 0)
-        env["MOBILE_SDK_WALLET_RUNTIME_TRUST_ED25519_HEX"] = "test-only"
         self.assertNotEqual(run(RUNNER_TEMP=str(self.root)).returncode, 0)
         self.assertEqual(self.github_env.read_bytes(), b"")
         result = run()

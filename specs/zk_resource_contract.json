@@ -31574,12 +31574,6 @@
               }
             },
             {
-              "path": "crates/iroha_torii/src/routing.rs",
-              "sites": {
-                "ttl_ms > 86_400_000": 1
-              }
-            },
-            {
               "path": "crates/iroha_torii/src/sorafs/gateway/compliance.rs",
               "sites": {
                 "self.max_catalog_validity_secs > 30 * 24 * 60 * 60": 1,

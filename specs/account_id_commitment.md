@@ -3076,8 +3076,7 @@ obligations and service indexes. Reject omissions, additions, changes in
 access or execution, and time, height or identity dependencies without a
 proved migration. A balance reconciliation alone cannot qualify a cutover.
 
-Retain the original genesis, signed blocks across all data spaces (including
-BPNG), transaction membership, undo history and checkpoint evidence under
+Retain the original genesis, signed blocks across all data spaces, transaction membership, undo history and checkpoint evidence under
 their original identity. Keep rollback custody. Only the new chain's own
 history starts at height one. Never reissue payments or reinterpret old
 signatures. Require separate owner authorization and all four incumbent
@@ -3095,8 +3094,7 @@ bridge route, and an operator can only be set at genesis
 exception:
 
 - names that network alone, in `REPLACEABLE_TAIRA`, and ends with it;
-- keeps the original Taira network (`4978D0BD…`) with BOI and BPNG running,
-  verified before and after the replacement;
+- refuses replacement on hosts with unrecognized validator units,
 - archives the four complete state directories and checks every retained block,
   and restores the predecessor if the new network does not start;
 - needs the owner's separate go-ahead for the cutover itself.
@@ -3182,7 +3180,7 @@ records the impact of a new genesis on consumers and fixtures.
 | Continuity fixtures `iroha_core/tests/fixtures/taira_world_continuity/genesis.block.nrt` and `iroha_data_model/tests/fixtures/taira_20261022_nexus_amx_context_v1.bin` | The signed history contains retired account layouts. | Preserve both files as evidence. Item 34(c) resolves the genesis readers. Review the Nexus context readers separately. |
 | [IVM host profile](runtime/ivm_host_profiles.md) | The account recovery signature contributes to the ABI V1 hash. | Check the initial host against the sole ABI V1 hash `53704f53…` and gas schedule `46aa31d8…`. Governed wire services activate separately. |
 | `scripts/taira_constants.py`, `configs/soranexus/taira/explorer.runtime-config.json` and `taira-canary-client.example.toml` (checked by `scripts/tests/taira_public_identity_defaults_test.py`) | they already name an older genesis, `0466da18…`, not today's `4978d0bd…` | update to the new genesis |
-| Pins that hold only the chain id `fc56984b-2be7-431d-840e-21514d1883f0` (`sorafs_repair.rs` `TAIRA_CHAIN`, the BOI tenant registry) | survive only if the fresh genesis keeps the chain id | whether the chain id is kept (open item 25) |
+| Pins that hold only the chain id `fc56984b-2be7-431d-840e-21514d1883f0` (`sorafs_repair.rs` `TAIRA_CHAIN`) | survive only if the fresh genesis keeps the chain id | whether the chain id is kept (open item 25) |
 | Node-local durable stores that a genesis does not clear: Musubi release journals (`PublicationReleaseSubmissionIntentV1.envelope`, `musubi/src/publish.rs`, whose compact release envelope gains `authority_witness` at series step 3) and Musubi software custody directories (their persisted `SignerPurposeBindingV1::MusubiProviderAttestation` binding gains two controller fields at series step 3) | written before the change, they no longer decode: a release intent in flight is lost, and a custody directory fails to reopen | none (first-release rule: no decoder for the old forms is kept); operators discard in-flight release intents and re-provision Musubi software custody before running the cutover build |
 | Deployment pins derived from changed bindings: every Musubi adapter's configured `expected_policy_digest` (it hashes the encoded bindings) and the native `approval_signer_policy_digest_hex` (section 6.2, native provider-attestation adapter) | they change value | none; `iroha_deploy` regenerates its configurations, and hand-written node configurations need the new values |
 
@@ -3925,7 +3923,7 @@ root and credential authorization. Their original signatures remain historical
 evidence.
 
 The deployment decisions cover the preservation of Taira's ledger and of its
-original signed history, including BPNG transactions (section 9.2), and Minamoto's
+original signed history (section 9.2), and Minamoto's
 XOR holdings and claimability (section 9.3, 2026-12-13). Everything in
 the "Decided during implementation" lists below was ruled by the coordinator, a
 lane or this record's spec lane, is applied provisionally, and awaits the
@@ -5253,7 +5251,7 @@ Decisions and open items in detail
     authorization, so the staged record alone cannot authorize adoption.
 25. The 499-case capture at anchor `77600a4840` remains historical evidence
     in version control. It does not define the current IVM release. The Taira
-    chain ID and BOI lab network remain separate operator decisions.
+    chain ID remains an operator decision.
 26. Retiring the code, tests and fixtures that exist only for the current Taira
     chain (section 9.2 inventory): retire them with the fresh genesis, or keep
     them as history that no test executes. The disposition of the remaining
@@ -5625,8 +5623,7 @@ Decisions and open items in detail
 49. The owner approved the Android downloads. Both `:client-android` and
     `:kagemusha-wallet-android` passed `testDebugUnitTest` and
     `testDebugHostNative`. The host has the pinned .NET SDK 10.0.403.
-    The external BOI activation corpus belongs to BOI and is outside the
-    Iroha cutover. These checks do not qualify physical devices.
+    External application activation is outside the Iroha cutover. These checks do not qualify physical devices.
 50. The configured archive ceiling in consensus decoding (the B10 review's F1,
     section 11). Before B16, Norito's slice decoders checked the configured
     ceiling before establishing that the declared payload existed. A short

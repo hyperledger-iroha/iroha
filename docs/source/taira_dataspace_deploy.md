@@ -1,18 +1,21 @@
-# Native dataspace deployment contract
+# Native data space deployment contract
 
 The supported first-release command is `iroha dataspace plan|apply|status`.
-It consumes the same [DPN definition](../../dataspaces/dpn.toml) for every step.
-The parent network owns consensus, validator services and fees. The dataspace
-owner chooses a name, parent, owner key, optional account alias and total fee cap.
+Keep the deployment definition outside the repository. Copy the
+[fictional Acme example](../../dataspaces/acme-on-taira.toml) to
+`/PRIVATE/definition.toml`, replace the example values and use that same file
+for every step. The parent network owns consensus, validator services and fees.
+The data space owner chooses a name, parent, owner key, optional account alias
+and total fee cap.
 Restricted visibility, a one-year lease and the parent committee are defaults.
 
 ```sh
 iroha --operator-private-key-file /PRIVATE/operator.key \
-  dataspace plan dataspaces/dpn.toml --trust /PRIVATE/network-profile.json
+  dataspace plan /PRIVATE/definition.toml --trust /PRIVATE/network-profile.json
 iroha --operator-private-key-file /PRIVATE/operator.key \
-  dataspace apply dataspaces/dpn.toml --trust /PRIVATE/network-profile.json
+  dataspace apply /PRIVATE/definition.toml --trust /PRIVATE/network-profile.json
 iroha --operator-private-key-file /PRIVATE/operator.key \
-  dataspace status dataspaces/dpn.toml --trust /PRIVATE/network-profile.json
+  dataspace status /PRIVATE/definition.toml --trust /PRIVATE/network-profile.json
 ```
 
 Set `dataspace.max_fee` to a deliberate positive cap before planning. Its asset

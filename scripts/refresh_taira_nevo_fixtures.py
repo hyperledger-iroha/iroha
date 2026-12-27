@@ -20,9 +20,9 @@ def expected_fixtures(root: Path) -> dict[Path, bytes]:
     base = json.loads(base_bytes)
     overlay = json.loads((root / TAIRA / 'nevo_genesis_overlay.template.json').read_bytes())
     if (set(overlay) != {'instructions', 'ivm_triggers', 'topology'}
-            or type(overlay['instructions']) is not list or len(overlay['instructions']) != 29
+            or type(overlay['instructions']) is not list or len(overlay['instructions']) != 9
             or overlay['ivm_triggers'] != [] or overlay['topology'] != []):
-        raise ValueError('NEVO overlay must be exactly one instruction-only transaction with 29 instructions')
+        raise ValueError('NEVO overlay must be exactly one instruction-only transaction with 9 instructions')
     if base['chain'] != 'fc56984b-2be7-431d-840e-21514d1883f0' or base['chain_discriminant'] != 369:
         raise ValueError('NEVO fixtures require the canonical Taira chain')
     review = json.loads((root / FIXTURES / 'review.json').read_bytes())

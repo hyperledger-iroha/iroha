@@ -20,7 +20,7 @@ async fn fee_enrollment_point_read_observes_native_revocation_and_exact_registra
         .map(|id| Account::new(id.clone()).build(id));
     let app =
         mk_app_state_for_tests_with_world(iroha_core::state::World::with([domain], accounts, []));
-    let program = FeeSponsorProgramId::new(sponsor.clone(), "dpn".parse().unwrap());
+    let program = FeeSponsorProgramId::new(sponsor.clone(), "lab".parse().unwrap());
     let unrelated = FeeSponsorProgramId::new(sponsor.clone(), "other".parse().unwrap());
     register_fee_sponsor_program_for_test(&app, &(program));
     register_fee_sponsor_program_for_test(&app, &(unrelated));
@@ -230,7 +230,7 @@ async fn fee_enrollment_point_read_rejects_expired_replayed_and_substituted_auth
             .clone(),
     );
     let app = mk_app_state_for_tests_with_world(world_with_account(&sponsor));
-    let program = FeeSponsorProgramId::new(sponsor.clone(), "dpn".parse().unwrap());
+    let program = FeeSponsorProgramId::new(sponsor.clone(), "lab".parse().unwrap());
     register_fee_sponsor_program_for_test(&app, &(program));
     let method = axum::http::Method::POST;
     let uri: axum::http::Uri = route_catalog::fees::SPONSOR_ENROLLMENT_BY_ID_PATH

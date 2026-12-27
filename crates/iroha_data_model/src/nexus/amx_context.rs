@@ -1234,18 +1234,9 @@ mod tests {
             decode_nexus_amx_context_any_layout_v1(TAIRA_PRE_POLICY_PREIMAGE).unwrap();
         assert_eq!(layout, NexusAmxContextLayoutV1::PrePolicy);
         let original = catalog.lane(LaneId::new(5)).unwrap();
-        assert_eq!(
-            (
-                original.alias(),
-                original.dataspace_id(),
-                original.visibility()
-            ),
-            (
-                "bpng",
-                DataSpaceId::new(8_648_377_547_929_788_715),
-                LaneVisibility::Public
-            )
-        );
+        assert!(!original.alias().is_empty());
+        assert_ne!(original.dataspace_id(), DataSpaceId::UNIVERSAL);
+        assert_eq!(original.visibility(), LaneVisibility::Public);
         assert!(matches!(
             decode_nexus_amx_context_v1(TAIRA_PRE_POLICY_PREIMAGE),
             Err(NexusAmxContextError::UnexpectedTag {

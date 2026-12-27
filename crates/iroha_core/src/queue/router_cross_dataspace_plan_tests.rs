@@ -1483,7 +1483,7 @@ fn dataspace_scoped_permission_grant_routes_by_permission_dataspace() {
         vec![InstructionBox::from(Grant::account_permission(
             CanPublishSpaceDirectoryManifestForAccountDomain {
                 dataspace,
-                domain: DomainId::try_new("hbl", "manifest").expect("HBL manifest domain"),
+                domain: DomainId::try_new("banka", "manifest").expect("BANKA manifest domain"),
             },
             alice_id.clone(),
         ))],
@@ -1494,14 +1494,14 @@ fn dataspace_scoped_permission_grant_routes_by_permission_dataspace() {
             .expect("account-domain-scoped permission should resolve"),
         RoutingDecision::new(lane, dataspace),
     );
-    let role_id: RoleId = "hbl_manifest_publishers".parse().expect("role id");
+    let role_id: RoleId = "banka_manifest_publishers".parse().expect("role id");
     let role_scoped_tx = sample_transaction(
         &alice_id,
         alice_keypair.private_key(),
         vec![InstructionBox::from(Grant::role_permission(
             CanPublishSpaceDirectoryManifestForAccountDomain {
                 dataspace,
-                domain: DomainId::try_new("hbl", "manifest").expect("HBL manifest domain"),
+                domain: DomainId::try_new("banka", "manifest").expect("BANKA manifest domain"),
             },
             role_id,
         ))],
@@ -1523,7 +1523,7 @@ fn space_directory_manifest_writes_route_by_manifest_dataspace() {
         (LaneId::SINGLE, DataSpaceId::UNIVERSAL),
         (lane, dataspace),
     ]);
-    let dataspace_catalog = dataspace_catalog(&[(dataspace, "sbp")]);
+    let dataspace_catalog = dataspace_catalog(&[(dataspace, "retailnet")]);
     let router = ConfigLaneRouter::new(policy.clone(), dataspace_catalog, lane_catalog.clone());
     let manifest = AssetPermissionManifest {
         version: ManifestVersion::default(),

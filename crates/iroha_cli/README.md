@@ -1560,7 +1560,7 @@ their own routes and normal TLS policy. Omit `parent_tls` to use ordinary SDK
 trust for the parent. Once planning begins, the retained trust digest binds
 the selection and rejects a changed origin or certificate.
 
-`iroha dataspace status dpn.toml --trust trust.json` verifies the original
+`iroha dataspace status /PRIVATE/definition.toml --trust trust.json` verifies the original
 retained operation without submitting transactions. If the retained public peer
 URLs share an ingress, select four distinct direct read routes with four repeated
 `--verification-peer-url http://127.0.0.1:PORT/` arguments, in the trust profile's

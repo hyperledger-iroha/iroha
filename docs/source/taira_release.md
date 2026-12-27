@@ -35,14 +35,13 @@ SSH-signed releases use `~/.ssh/id_ed25519.pub` by default for transfer.
 `python3 scripts/deploy_taira.py --plan-only` prints the local build scope
 without contacting hosts or validating the installation.
 
-The BPNG installation uses `taira-public-catalog8-validator-*` units with
-separate state and storage roots. While any of these units are installed or
-loaded, the controller refuses to initialize or replace a ledger, except in the
-[approved replacement](#replace-the-one-approved-network). All four
-native `current` selectors allow the controller to verify a separately
-commissioned native network on its own ports under the deployment locks.
-First commissioning requires an owner-authorized transition to the native
-reset guards.
+Fresh installation and replacement require dedicated Taira validator seats.
+The host checks both installed and loaded systemd units matching
+`*taira*validator*.service`. Only the four native
+`iroha3d-taira-validator-{1,2,3,4}.service` units are recognized, and all
+four must be absent for a fresh installation. The host checks again after
+genesis preparation. A routine update can still inspect a commissioned
+installation under the deployment locks using its four `current` selectors.
 
 - **Compatible release.** The controller discovers the four running validators,
   builds all nine executables and [checks replay](#updating-an-initialized-testnet)
@@ -50,7 +49,7 @@ reset guards.
   ledger. Repeating an installed release verifies all programs and readiness.
 - **Incompatible ledger.** Even unanimous incompatibility stops deployment
   before any replacement. Keep the original network and the history of
-  every data space, including BPNG. The [full-state genesis policy](../../specs/account_id_commitment.md#92-owner-decision-and-taira)
+  every data space. The [full-state genesis policy](../../specs/account_id_commitment.md#92-owner-decision-and-taira)
   requires a separate signed decision on a verified stopped source and
   destination. This controller cannot perform that handover.
 - **Fresh installation.** Only four verified vacant seats may enter the
@@ -81,19 +80,29 @@ Genesis also signs the [SCCP founding selection](../../specs/live_runtime_upgrad
 Without it the operator could register routes but not activate them.
 Create the key with `kagami keys --algorithm ed25519`, because other algorithms are refused.
 
-Before anything stops, the host proves both live networks from its own records,
-including the four original BPNG validators, which keep running. The signed
-inventory names the state directory of every validator by device and inode. The
-native coordinator then archives the four state directories and starts the new
-network. If a step up to the edge check fails, it rolls back: first the edge, if
-it was touched, then every validator to its old unit, release and state directory,
-and it starts the validator again. It never stops a validator whose original state
-directory it cannot identify. Once the edge check has passed, the new network
-stays: a later failure leaves only bookkeeping unfinished. A rolled back attempt
-can leave its release directories on the host, so the next attempt needs a new
-signed commit. While another attempt still holds the host, preflight refuses the
-next one before it changes anything. The command checks every archived block and
-reports a changed BPNG validator.
+Before stopping services, the host verifies the four installed validators,
+their state directories and the owner-approved network identity. Separately,
+it checks the original public Taira network on all four Torii ports. The host
+records the original network ID, common build revision and individual block
+heights in `owner-decision.json`. It checks these endpoints again immediately
+before replacement and after archive verification. Each endpoint must report
+the same network and build and at least its recorded height.
+
+The host captures the signed genesis identity and ledger prefix of each validator
+in `history-capture.json`. The native coordinator identifies the state directories
+by device and inode, archives all four and starts the new network. On failure
+through the edge check, it restores the edge if needed, restores each previous
+unit, release and state directory, then restarts the validators. It refuses to
+stop any validator whose original state directory it cannot identify. A rolled
+back attempt can leave release directories on the host, so a retry needs a new
+signed commit. Preflight refuses a second attempt while the first still runs.
+
+After the edge check succeeds, the new network stays active. The host verifies
+the retained history, including late appends, and records any block bodies
+already omitted at a checkpoint in `history-archive.json`. If the original
+public network check then fails, the controller keeps its previous network pin.
+Restore the original endpoints and rerun the command to verify the retained
+operation before moving the pin. Do not repeat the reset.
 
 A rollback can also stop half way, for example when a connection drops. Nothing
 resumes it automatically, and until you do, validators can stay stopped and every
@@ -140,15 +149,11 @@ Prepare the host first:
   paths need their own locations there.
 - Remove unit drop-ins from the four `iroha3d-taira-validator-*` units, such as
   a runtime `CPUQuota`. Every deployment refuses them.
-- Keep the unit files of the four BPNG validators installed. The command refuses
-  a host without them.
-- Start `taira.conf` from the published nginx file. Keep every route of the BPNG
-  network, all servers in their order with their listeners and host names, every
-  setting outside the `server` and `upstream` blocks, and every `include`. A
-  server that shares a port with the BPNG network also keeps its settings outside
-  the `location` blocks. The command refuses any other candidate, so publish such
-  a change separately. It does not read other nginx files. If the BPNG network has
-  routes there, check them through the public address after the replacement.
+- Use the published nginx file as the authority copy of `taira.conf`. The host
+  also checks the original public routes, server order, listeners, host names,
+  shared settings and included file names. Publish any changes separately.
+  The host does not inspect the contents of other nginx files. Verify those
+  routes through their public addresses after replacement.
 
 #### Resume a rollback
 
@@ -225,8 +230,9 @@ An existing pin remains authoritative, with one exception. If the connection end
 during the [approved replacement](#replace-the-one-approved-network), the host
 can finish without the controller. Run the same command again, or a routine
 deployment. The controller recorded the operation that it started, and the host
-must prove that exactly this operation completed: the native receipt, the owner's
-decision, the four running validators and the four archived ledgers. Only then
+must prove that exactly this operation completed. It verifies the native receipt,
+the owner's decision, the four running validators, the four archived ledgers
+and the original public Taira endpoints. Only then
 does the controller replace the pin, and it says so. An operation that did not
 complete leaves the pin unchanged. While the first operation still runs on the
 host, the command says so and starts no second one. Another controller, or one
@@ -276,7 +282,7 @@ Run optional native diagnostics:
     python3 scripts/taira_release.py check
 
 For an ordinary Mac client using a reviewed signed `optimizations` revision,
-select exactly one client. A DPN CLI fix builds only `iroha`; select `musubi`
+select exactly one client. An Iroha CLI fix builds only `iroha`; select `musubi`
 for the Musubi client:
 
     python3 scripts/taira_release.py prepare-client \
@@ -532,8 +538,10 @@ Optional `check` diagnostics use their selected toolchain and explicit target
 directory. Both diagnostic scopes also verify that idle governance sweeps create no execution fragment,
 while successful and failed due sweeps retain their effects and audit records.
 
-Both scopes first verify that fresh catalog fixtures authenticate their intended
-geometry during construction and retain their explicit network identity. A later
+The fresh Taira profile contains two data spaces. The `universal` data space
+contains the core, governance and zero-knowledge lanes (0, 1 and 2).
+Lane 3 serves the `public` test data space, selected by its target data space
+ID. Both scopes verify the catalog and the explicit network identity. A later
 runtime update cannot replace the original storage catalog.
 
 Both optional diagnostic scopes include certified catalog and bootstrap parameter
@@ -726,14 +734,15 @@ roster's `edge_torii_upstream`. The local nginx proxy already has loopback
 trust. There is no forwarding service or extra proxy IP to configure.
 The proxy must supply the socket-observed client address in `X-Forwarded-For`.
 P2P listeners and advertised peer addresses remain unchanged. The generated
-onboarding key, faucet key, public rANS
-table and `nexus.registry.manifest_directory` paths remain in the configuration,
-so their original directory must remain available on that host. The manifest
-directory must be exactly `lane-manifests` under the generator directory; a
-registry cache overlay is rejected. Native signing and startup bind its semantic
-policy digest to signed genesis. Retain and revalidate the generated public
-manifest receipt for exact byte custody; the reset inventory does not declare a
-separate manifest artifact.
+onboarding key, faucet key and public rANS table remain in their original
+directory on that host. A fresh public Taira network uses no external lane
+registry. The reset rejects a registry or cache overlay.
+
+Runtime client preparation takes the four validator slots in signed genesis
+lane 0 registration order. Each active account and peer pair must also be
+active on lane 3. The signed validator proofs of possession must cover the
+exact native voting roster. Each generated peer configuration and runtime
+signer key must match its slot before the private clients can be published.
 
 Assembly, authorization and forward preflight require every candidate faucet to
 be enabled, with authority, canonical asset and quantity exactly matching the

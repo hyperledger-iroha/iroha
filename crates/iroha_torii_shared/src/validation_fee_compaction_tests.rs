@@ -54,7 +54,7 @@ pub(super) fn registry(network_id: NetworkId) -> ValidationFeePolicyRegistryV1 {
         contract_address,
         code_hash: [0x34; 32],
         entrypoint: "autonomous_validation_fee_tick".parse().unwrap(),
-        ds_asset_id: asset("cbsi", "ds"),
+        ds_asset_id: asset("demo", "ds"),
         xor_asset_id: asset("xor", "xor"),
         pool_vault_account_id: pool_contract_address.subject_id(),
         pool_contract_address,

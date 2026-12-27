@@ -103,7 +103,7 @@ public struct KagemushaWalletEnrollmentSessionOriginalsV1: Sendable, CustomStrin
   let originals: [Data]
   public init(accessToken: Data, dpopProof: Data, attestationRootDER: Data) throws {
     let values = [accessToken, dpopProof, attestationRootDER]
-    guard !accessToken.isEmpty, !attestationRootDER.isEmpty,
+    guard !accessToken.isEmpty, !dpopProof.isEmpty, !attestationRootDER.isEmpty,
       zip(values, [16_384, 4096, 16_384]).allSatisfy({ $0.0.count <= $0.1 })
     else { throw KagemushaWalletErrorV1.invalidInput }
     originals = values.map { Data([UInt8]($0)) }

@@ -469,7 +469,7 @@ pub mod account {
         fn alias_resolution_delegation_roundtrips_with_an_exact_scope() {
             let permission = CanDelegateAccountAliasResolution {
                 scope: AccountAliasPermissionScope::Domain(
-                    DomainId::try_new("hbl", "sbp").expect("canonical HBL domain"),
+                    DomainId::try_new("banka", "retailnet").expect("canonical BANKA domain"),
                 ),
             };
             let encoded = norito::json::to_json(&permission)
@@ -477,7 +477,7 @@ pub mod account {
             let decoded: CanDelegateAccountAliasResolution = norito::json::from_str(&encoded)
                 .expect("deserialize alias-resolution delegation permission");
             assert_eq!(decoded, permission);
-            assert!(encoded.contains("hbl.sbp"));
+            assert!(encoded.contains("banka.retailnet"));
         }
     }
 }
@@ -1522,11 +1522,11 @@ mod tests {
     #[test]
     fn transfer_control_permissions_use_exact_availability_target_and_scoped_daily_limit() {
         let asset_definition = AssetDefinitionId::derive_from_components(
-            DomainId::try_new("currency", "sbp").expect("asset domain"),
+            DomainId::try_new("currency", "retailnet").expect("asset domain"),
             "pkr".parse().expect("asset name"),
         );
         let account = AccountId::new(KeyPair::random().public_key().clone());
-        let account_domain = AccountAliasDomain::new("hbl".parse().expect("account domain"));
+        let account_domain = AccountAliasDomain::new("banka".parse().expect("account domain"));
         let account_dataspace = DataSpaceId::new(10);
         let availability = CanSetAssetTransferAvailability {
             account: account.clone(),
@@ -1572,11 +1572,14 @@ mod tests {
             .as_object()
             .expect("daily-limit permission object");
         assert_eq!(daily_limit_object.len(), 3);
-        assert_eq!(daily_limit_object["account_domain"], norito::json!(["hbl"]));
+        assert_eq!(
+            daily_limit_object["account_domain"],
+            norito::json!(["banka"])
+        );
         assert_eq!(daily_limit_object["account_dataspace"].as_u64(), Some(10));
         let broad_legacy_scope = norito::json!({
             "asset_definition": (availability.asset_definition.to_string()),
-            "account_domain": "hbl",
+            "account_domain": "banka",
             "account_dataspace": 10,
         });
         assert!(
@@ -1674,7 +1677,7 @@ mod tests {
         );
         assert_eq!(json, "{\"dataspace\":10}");
         assert!(
-            norito::json::from_str::<CanReadRestrictedDataspace>("{\"dataspace\":\"sbp\"}")
+            norito::json::from_str::<CanReadRestrictedDataspace>("{\"dataspace\":\"retailnet\"}")
                 .is_err(),
             "restricted read grants must carry a numeric DataSpaceId"
         );
@@ -1811,10 +1814,10 @@ mod tests {
         use super::nexus::CanPublishSpaceDirectoryManifestForAccountDomain;
         let token = CanPublishSpaceDirectoryManifestForAccountDomain {
             dataspace: DataSpaceId::new(10),
-            domain: DomainId::try_new("hbl", "sbp").expect("HBL domain"),
+            domain: DomainId::try_new("banka", "retailnet").expect("BANKA domain"),
         };
         let payload = norito::json::to_json(&token).expect("serialize publisher permission");
-        assert_eq!(payload, r#"{"dataspace":10,"domain":"hbl.sbp"}"#);
+        assert_eq!(payload, r#"{"dataspace":10,"domain":"banka.retailnet"}"#);
         assert_eq!(
             norito::json::from_str::<CanPublishSpaceDirectoryManifestForAccountDomain>(&payload)
                 .expect("deserialize publisher permission"),

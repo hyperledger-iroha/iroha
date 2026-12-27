@@ -15,15 +15,6 @@ public final class TairaTestnetProfile {
   /** Canonical I105 address discriminant for Taira. */
   public static final int I105_DISCRIMINANT = 369;
 
-  /** Canonical Digital Shekel asset-definition ID on Taira. */
-  public static final String DIGITAL_SHEKEL_ASSET_DEFINITION_ID = "7ZepsJTHCVLKsrFFNZGSRGZgvBhv";
-
-  /** Canonical Digital Shekel alias on Taira. */
-  public static final String DIGITAL_SHEKEL_ASSET_ALIAS = "ds#boi.is";
-
-  /** Canonical Digital Shekel fixed-point scale on Taira. */
-  public static final int DIGITAL_SHEKEL_ASSET_SCALE = 2;
-
   /** Public Taira XOR asset-definition ID used for transaction fees. */
   public static final String XOR_ASSET_DEFINITION_ID = "6TEAJqbb8oEPmLncoNiMRbLEK6tw";
 

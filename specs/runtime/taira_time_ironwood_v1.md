@@ -117,7 +117,7 @@ caller-chosen state path.
   and readers on a binary one check away from the release; the release binary itself is covered by the
   copied-State execution above and by unit tests.
 - The decoder gate in `specs/ironwood_runtime_transition.md`, plus this wire ID: every block and
-  snapshot consumer has the new decoders before activation, including BOI Core and the Kotlin and
+  snapshot consumer has the new decoders before activation, including application services and the Kotlin and
   Swift SDKs. Base-tree observers stop at the effective height with `UnsupportedRuntime`.
 
 Time and Ironwood go ahead of the SoraFS authority work (`specs/sorafs_authority_governance.md`),

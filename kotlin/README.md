@@ -484,24 +484,9 @@ interrupted begin response, and `retryOpenCompletion` recovers the same live
 admitted handle after interrupted finish delivery without reauthorization. Foreign callers provide no trust
 pins, proof verdicts or payment-key replacement.
 
-Native artifact builds select their application release authority with the paired
-public inputs `MOBILE_SDK_WALLET_RUNTIME_AUTHORITY` and
-`MOBILE_SDK_WALLET_RUNTIME_TRUST_ED25519_HEX`. The authority is exactly
-`boi-taira-v1`, `boi-taira-v2`, `cbsi-release-v1` or `application-release-v1`.
-Android encodes the BOI v2 authority with tag 5 and retains the v1 manifest signature domain.
-Only the selected public key is used at installation. The key is the independently selected,
-nonzero lowercase Ed25519 public-key hex. Provenance retains
-`wallet_runtime_authority` and `wallet_runtime_trust_ed25519_hex`, and the embedding
-app verifies its exact product selection. Every task that compiles the Android native
-bridge requires both, for example `:client-android:buildNativeLibs` and
-`:client-android:assembleRelease`. Without them Gradle stops before compiling because
-`walletRuntimeAuthority` and `walletRuntimeTrustPublicKeyHex` have no configured value.
-Supplying one alone, or an empty or unknown value, fails at configuration. Managed unit tests need
-neither input. A host bridge built directly with Cargo may omit both; Native original
-installation is then unavailable in that library.
-This build selection supplies no runtime or monetary authority by itself;
-installation still verifies the product's genuine signed originals and complete
-proof inventory through the same wallet engine.
+The public native bridge ships without an installed wallet issuer. Only trusted
+Rust startup can bind the application issuer. The Android API cannot set it.
+Installation requires signed originals and the complete proof inventory.
 
 Typed setup and lifecycle APIs retain exact native bytes and expose durable status
 separately from fold backlog. Request setup bytes are canonical object
@@ -1783,12 +1768,6 @@ cargo install cargo-ndk --version 4.1.2 --locked
 export ANDROID_NDK_HOME=/absolute/path/to/android-ndk/30.0.16248370
 export MOBILE_SDK_ANDROID_ARTIFACT_DIR=/absolute/non-symlink/path/to/android-artifacts
 mkdir -p "$MOBILE_SDK_ANDROID_ARTIFACT_DIR"
-
-# Select the product's wallet runtime authority and its public signer key. Both are
-# required: boi-taira-v1, boi-taira-v2, cbsi-release-v1 or application-release-v1, and
-# 64 lowercase hex digits of the nonzero Ed25519 public key.
-export MOBILE_SDK_WALLET_RUNTIME_AUTHORITY="<authority>"
-export MOBILE_SDK_WALLET_RUNTIME_TRUST_ED25519_HEX="<public-key-hex>"
 ```
 
 **Build the .so files:**

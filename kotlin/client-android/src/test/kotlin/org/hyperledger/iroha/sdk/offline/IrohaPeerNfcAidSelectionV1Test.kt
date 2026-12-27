@@ -12,15 +12,15 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class IrohaPeerNfcAidSelectionV1Test {
-    private val bpng = IrohaPeerNfcApplicationIdentifierV1.fromHex("F05047444B4E464301")
+    private val sample = IrohaPeerNfcApplicationIdentifierV1.fromHex("F04558414D504C4501")
     private val protocol = IrohaPeerNfcApplicationIdentifierV1.PROTOCOL
 
     @Test
     fun `reader selects the exact registered AID before protocol APDUs`() {
-        val selection = IrohaPeerNfcAidSelectionV1(bpng)
+        val selection = IrohaPeerNfcAidSelectionV1(sample)
         val command = selection.command()
         assertContentEquals(
-            byteArrayOf(0x00, 0xa4.toByte(), 0x04, 0x00, 0x09) + bpng.bytes() + byteArrayOf(0x00),
+            byteArrayOf(0x00, 0xa4.toByte(), 0x04, 0x00, 0x09) + sample.bytes() + byteArrayOf(0x00),
             command,
         )
         assertTrue(IrohaPeerNfcAidSelectionV1.isSelect(command))
@@ -37,14 +37,14 @@ class IrohaPeerNfcAidSelectionV1Test {
 
     @Test
     fun `a card configured with its own AID refuses the protocol AID`() {
-        val selection = IrohaPeerNfcAidSelectionV1(bpng)
+        val selection = IrohaPeerNfcAidSelectionV1(sample)
         assertFalse(selection.accepts(IrohaPeerNfcAidSelectionV1(protocol).command()))
         assertFalse(IrohaPeerNfcAidSelectionV1(protocol).accepts(selection.command()))
     }
 
     @Test
     fun `wrong or malformed AID never selects the receiver`() {
-        val selection = IrohaPeerNfcAidSelectionV1(bpng)
+        val selection = IrohaPeerNfcAidSelectionV1(sample)
         val command = selection.command()
         assertFalse(selection.accepts(command.copyOf(command.size - 1)))
         assertFalse(selection.accepts(command.copyOf(command.size - 2)))
@@ -64,8 +64,8 @@ class IrohaPeerNfcAidSelectionV1Test {
 
     @Test
     fun `reselect and deactivation invalidate an old asynchronous reply`() {
-        val state = IrohaPeerNfcApduSelectionStateV1(bpng)
-        val select = IrohaPeerNfcAidSelectionV1(bpng).command()
+        val state = IrohaPeerNfcApduSelectionStateV1(sample)
+        val select = IrohaPeerNfcAidSelectionV1(sample).command()
         assertNull(state.currentEpoch())
         assertTrue(state.select(select))
         val first = requireNotNull(state.currentEpoch())
@@ -88,7 +88,7 @@ class IrohaPeerNfcAidSelectionV1Test {
         val posted = mutableListOf<Runnable>()
         val sent = mutableListOf<ByteArray>()
         val handler = RecordingHandler()
-        val dispatcher = IrohaPeerNfcHostApduDispatcherV1(bpng, { handler }, { posted += it }, { sent += it })
+        val dispatcher = IrohaPeerNfcHostApduDispatcherV1(sample, { handler }, { posted += it }, { sent += it })
 
         assertEquals("6700", hex(dispatcher.process(null)))
         // Non-SELECT commands before selection are refused.
@@ -96,7 +96,7 @@ class IrohaPeerNfcAidSelectionV1Test {
         assertEquals("6985", hex(dispatcher.process(getInfo)))
         assertEquals("6A82", hex(dispatcher.process(IrohaPeerNfcAidSelectionV1(protocol).command())))
         assertEquals("6985", hex(dispatcher.process(getInfo)))
-        assertEquals("9000", hex(dispatcher.process(IrohaPeerNfcAidSelectionV1(bpng).command())))
+        assertEquals("9000", hex(dispatcher.process(IrohaPeerNfcAidSelectionV1(sample).command())))
         assertTrue(handler.deactivations.isEmpty())
 
         // Decoding is strict and maps to the specified status words.
@@ -125,9 +125,9 @@ class IrohaPeerNfcAidSelectionV1Test {
         posted.removeAt(0).run()
         assertEquals(1, sent.size)
         assertEquals("6985", hex(dispatcher.process(getInfo)))
-        assertEquals("9000", hex(dispatcher.process(IrohaPeerNfcAidSelectionV1(bpng).command())))
+        assertEquals("9000", hex(dispatcher.process(IrohaPeerNfcAidSelectionV1(sample).command())))
         assertNull(dispatcher.process(getInfo))
-        assertEquals("9000", hex(dispatcher.process(IrohaPeerNfcAidSelectionV1(bpng).command())))
+        assertEquals("9000", hex(dispatcher.process(IrohaPeerNfcAidSelectionV1(sample).command())))
         assertEquals(listOf(0, 1), handler.deactivations)
         handler.pending.removeAt(0).respond(IrohaPeerNfcAPDUResponseV1.of(IrohaPeerNfcStatusWordV1.SUCCESS))
         posted.removeAt(0).run()
@@ -143,8 +143,8 @@ class IrohaPeerNfcAidSelectionV1Test {
         val first = RecordingHandler()
         val second = RecordingHandler()
         var armed = first
-        val dispatcher = IrohaPeerNfcHostApduDispatcherV1(bpng, { armed }, { it.run() }, {})
-        val select = IrohaPeerNfcAidSelectionV1(bpng).command()
+        val dispatcher = IrohaPeerNfcHostApduDispatcherV1(sample, { armed }, { it.run() }, {})
+        val select = IrohaPeerNfcAidSelectionV1(sample).command()
         val info = IrohaPeerNfcAPDUCodecV1.encode(IrohaPeerNfcCommandV1.GetInfo)
         assertEquals("9000", hex(dispatcher.process(select)))
         assertEquals(1, first.activations)

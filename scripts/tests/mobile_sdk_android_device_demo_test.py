@@ -57,9 +57,10 @@ class DeviceDemoHeadDriftTests(unittest.TestCase):
                 'schema': 'iroha.norito-bridge-source-seal.v1', 'platform': 'android',
                 'source_commit': ORIGINAL_COMMIT, 'source_fingerprint_sha256': 'c' * 64},
             'build-environment.json': {
+                **dict.fromkeys(MODULE.BUILD_ENVIRONMENT_FIELDS, 'fixture'),
                 'environment_profile': 'android-cargo', 'cargo_build_jobs': 1,
-                'rust_toolchain_channel': '1.99.1', 'wallet_runtime_authority': 'fixture-authority',
-                'wallet_runtime_trust_ed25519_hex': 'd' * 64,
+                'rust_toolchain_channel': '1.99.1',
+                'environment_allowlist': MODULE.ANDROID_CARGO_INPUTS,
                 'android_ndk_source_properties_sha256': MODULE.digest((self.ndk / 'source.properties').read_bytes())},
             'producer-receipt.json': {
                 'status': 'running', 'sourceCommit': ORIGINAL_COMMIT,
@@ -99,9 +100,6 @@ class DeviceDemoHeadDriftTests(unittest.TestCase):
         self.head = ORIGINAL_COMMIT
         self.exports = 'T Java_org_hyperledger_iroha_sdk_crypto_NativeSignerBridge_inspect\nT connect_norito_detached_transaction_scaffold_inspect_v1\n'
         self.addCleanup(mock.patch.stopall)
-        mock.patch.dict(os.environ, {
-            'MOBILE_SDK_WALLET_RUNTIME_AUTHORITY': 'fixture-authority',
-            'MOBILE_SDK_WALLET_RUNTIME_TRUST_ED25519_HEX': 'd' * 64}).start()
         self.check_output = mock.patch.object(MODULE.subprocess, 'check_output', side_effect=self.output).start()
         self.run = mock.patch.object(MODULE.subprocess, 'run', side_effect=self.strip_copy).start()
 
@@ -187,11 +185,17 @@ class DeviceDemoHeadDriftTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'consumer-only'):
             MODULE.capture(types.SimpleNamespace(allow_source_head_drift=True))
 
-    def test_drift_preserves_runtime_trust_check(self):
+    def test_drift_rejects_extra_producer_inputs(self):
         self.head = NEW_HEAD
-        with mock.patch.dict(os.environ, {'MOBILE_SDK_WALLET_RUNTIME_AUTHORITY': 'wrong'}):
-            with self.assertRaisesRegex(ValueError, 'Runtime trust selection differs'):
-                self.validate(True)
+        self.change_evidence('build-environment.json', lambda doc: doc.update(issuer='unexpected'))
+        with self.assertRaisesRegex(ValueError, 'environment inventory'):
+            self.validate(True)
+
+    def test_drift_rejects_unreviewed_environment_allowlist(self):
+        self.head = NEW_HEAD
+        self.change_evidence('build-environment.json', lambda doc: doc['environment_allowlist'].append('ISSUER_KEY'))
+        with self.assertRaisesRegex(ValueError, 'environment inventory'):
+            self.validate(True)
 
     def test_drift_preserves_native_byte_check(self):
         self.head = NEW_HEAD

@@ -442,7 +442,7 @@ mod tests {
             let response = Arc::new(Mutex::new(Some(response)));
             let router = Router::new()
                 .route(
-                    "/v1/sns/names/dataspace/dpn",
+                    "/v1/sns/names/dataspace/lab",
                     get(move || {
                         let response = response.lock().take().expect("one request");
                         async move { response }
@@ -456,7 +456,7 @@ mod tests {
             let response = router
                 .oneshot(
                     Request::builder()
-                        .uri("/v1/sns/names/dataspace/dpn")
+                        .uri("/v1/sns/names/dataspace/lab")
                         .header("Accept", accept)
                         .body(Body::empty())
                         .expect("request"),
@@ -484,7 +484,7 @@ mod tests {
         }
 
         let suffix_id = iroha_data_model::sns::DATASPACE_ALIAS_SUFFIX_ID;
-        let selector = NameSelectorV1::new(suffix_id, "dpn").expect("selector");
+        let selector = NameSelectorV1::new(suffix_id, "lab").expect("selector");
         for accept in ["application/json", crate::utils::NORITO_MIME_TYPE] {
             let error: SnsError = CoreSnsError::RegistrationNotFound {
                 suffix_id,
@@ -506,7 +506,7 @@ mod tests {
 
             // Identical human-readable text cannot manufacture authoritative absence.
             let other: SnsError =
-                CoreSnsError::NotFound("registration `dpn` not found".to_owned()).into();
+                CoreSnsError::NotFound("registration `lab` not found".to_owned()).into();
             let envelope = through_contract(other.into_response(), accept).await;
             assert_ne!(envelope.code(), SNS_REGISTRATION_NOT_FOUND_CODE);
             assert!(envelope.details.is_none());
@@ -547,7 +547,7 @@ mod tests {
 
             // The obsolete standalone body is rejected by the same universal boundary.
             let old = norito::json::from_str::<norito::json::Value>(
-                r#"{"code":"sns.registration_not_found","suffix_id":4099,"label":"dpn"}"#,
+                r#"{"code":"sns.registration_not_found","suffix_id":4099,"label":"lab"}"#,
             )
             .expect("retired body fixture");
             let envelope = through_contract(
@@ -562,17 +562,17 @@ mod tests {
                 (
                     StatusCode::FORBIDDEN,
                     SNS_REGISTRATION_NOT_FOUND_CODE,
-                    SnsRegistrationNotFoundV1::new(suffix_id, "dpn".to_owned()),
+                    SnsRegistrationNotFoundV1::new(suffix_id, "lab".to_owned()),
                 ),
                 (
                     StatusCode::NOT_FOUND,
                     "route_not_found",
-                    SnsRegistrationNotFoundV1::new(suffix_id, "dpn".to_owned()),
+                    SnsRegistrationNotFoundV1::new(suffix_id, "lab".to_owned()),
                 ),
                 (
                     StatusCode::NOT_FOUND,
                     SNS_REGISTRATION_NOT_FOUND_CODE,
-                    SnsRegistrationNotFoundV1::new(0, "dpn".to_owned()),
+                    SnsRegistrationNotFoundV1::new(0, "lab".to_owned()),
                 ),
                 (
                     StatusCode::NOT_FOUND,
@@ -597,8 +597,8 @@ mod tests {
     #[test]
     fn sns_name_cache_returns_found_within_same_block() {
         let cache = SnsNameRecordCache::new();
-        let key = cache_key("clear-orbit-3941@hbl.sbp");
-        let record = cache_record("clear-orbit-3941@hbl.sbp");
+        let key = cache_key("clear-orbit-3941@banka.retailnet");
+        let record = cache_record("clear-orbit-3941@banka.retailnet");
         cache.insert_found(
             key.clone(),
             12,
@@ -616,19 +616,19 @@ mod tests {
     #[test]
     fn sns_name_cache_returns_not_found_within_same_block() {
         let cache = SnsNameRecordCache::new();
-        let key = cache_key("missing-alias@hbl.sbp");
+        let key = cache_key("missing-alias@banka.retailnet");
         cache.insert_not_found(
             key.clone(),
             12,
             Some("block-a".to_owned()),
-            cache_absence("missing-alias@hbl.sbp"),
+            cache_absence("missing-alias@banka.retailnet"),
         );
         match cache
             .get(&key, 12, Some("block-a"), 0)
             .expect("cache entry")
         {
             Err(SnsError::RegistrationNotFound(absence)) => {
-                assert_eq!(absence, cache_absence("missing-alias@hbl.sbp"));
+                assert_eq!(absence, cache_absence("missing-alias@banka.retailnet"));
             }
             other => panic!("expected cached not found, got {other:?}"),
         }
@@ -636,13 +636,13 @@ mod tests {
     #[test]
     fn sns_name_cache_ignores_entries_from_older_block() {
         let cache = SnsNameRecordCache::new();
-        let key = cache_key("late-alias@hbl.sbp");
-        let record = cache_record("late-alias@hbl.sbp");
+        let key = cache_key("late-alias@banka.retailnet");
+        let record = cache_record("late-alias@banka.retailnet");
         cache.insert_not_found(
             key.clone(),
             12,
             Some("block-a".to_owned()),
-            cache_absence("late-alias@hbl.sbp"),
+            cache_absence("late-alias@banka.retailnet"),
         );
         assert!(cache.get(&key, 13, Some("block-b"), 0).is_none());
         cache.insert_found(
@@ -661,13 +661,13 @@ mod tests {
     #[test]
     fn sns_name_cache_ignores_entries_from_different_block_hash_at_same_height() {
         let cache = SnsNameRecordCache::new();
-        let key = cache_key("same-height-alias@hbl.sbp");
-        let record = cache_record("same-height-alias@hbl.sbp");
+        let key = cache_key("same-height-alias@banka.retailnet");
+        let record = cache_record("same-height-alias@banka.retailnet");
         cache.insert_not_found(
             key.clone(),
             12,
             Some("old-tip".to_owned()),
-            cache_absence("same-height-alias@hbl.sbp"),
+            cache_absence("same-height-alias@banka.retailnet"),
         );
         assert!(cache.get(&key, 12, Some("new-tip"), 0).is_none());
         cache.insert_found(
@@ -685,7 +685,7 @@ mod tests {
     }
     #[test]
     fn sns_name_record_cache_deadline_tracks_lifecycle_status() {
-        let mut record = cache_record("deadline-alias@hbl.sbp");
+        let mut record = cache_record("deadline-alias@banka.retailnet");
         record.expires_at_ms = 50;
         record.grace_expires_at_ms = 75;
         record.redemption_expires_at_ms = 100;
@@ -708,8 +708,8 @@ mod tests {
     #[test]
     fn sns_name_cache_ignores_found_entries_at_lifecycle_deadline() {
         let cache = SnsNameRecordCache::new();
-        let key = cache_key("expiring-alias@hbl.sbp");
-        let mut record = cache_record("expiring-alias@hbl.sbp");
+        let key = cache_key("expiring-alias@banka.retailnet");
+        let mut record = cache_record("expiring-alias@banka.retailnet");
         record.expires_at_ms = 50;
         cache.insert_found(
             key.clone(),

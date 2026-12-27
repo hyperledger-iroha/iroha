@@ -1360,9 +1360,9 @@ mod tests {
     fn selector_matches_authority_domain() {
         let alpha = account("alice", "wonderland");
         let retail_domain =
-            iroha_model_base::domain::DomainId::try_new("hbl", "paynet").expect("domain id");
+            iroha_model_base::domain::DomainId::try_new("banka", "paynet").expect("domain id");
         let other_domain =
-            iroha_model_base::domain::DomainId::try_new("ubl", "paynet").expect("domain id");
+            iroha_model_base::domain::DomainId::try_new("bankb", "paynet").expect("domain id");
         let policy = LaneCompliancePolicy {
             allow: vec![LaneComplianceRule {
                 selector: ParticipantSelector {
@@ -1405,11 +1405,11 @@ mod tests {
     fn selector_matches_authority_domain_prefix() {
         let alpha = account("alice", "wonderland");
         let retail_domain =
-            iroha_model_base::domain::DomainId::try_new("hbl", "paynet").expect("domain id");
+            iroha_model_base::domain::DomainId::try_new("banka", "paynet").expect("domain id");
         let policy = LaneCompliancePolicy {
             allow: vec![LaneComplianceRule {
                 selector: ParticipantSelector {
-                    domain_prefix: Some("hbl.".to_string()),
+                    domain_prefix: Some("banka.".to_string()),
                     ..ParticipantSelector::default()
                 },
                 reason_code: Some("fi prefix allowed".to_string()),

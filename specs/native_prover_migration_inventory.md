@@ -251,8 +251,7 @@ component results are recorded above; release-package qualification remains open
   - The checked-in config enables `[confidential]`; native PIPA-R verification uses the committed ZK validity policy. This source change does not describe the deployed binary.
   - The privacy rollout lists Orchard as not executed.
   - The deployed build may still serve the old KAGEMUSHA V1 Torii commands, which
-    the source no longer has; the Taira reset is their cutover. The Digital Shekel
-    asset stays in the genesis template.
+    the source no longer has. The public template supplies no private asset.
   - The genesis templates register no halo2 VKs.
   - Unknown offline: registered VKs by backend label, stored proofs, shielded commitment and nullifier counts, Kaigi sessions, PoP credentials, current wallet artifacts and authenticated validator epochs.
 - **Minamoto:** no checked-in config, and the skill lists no ZK surface. Everything is unknown offline; stay read-only.

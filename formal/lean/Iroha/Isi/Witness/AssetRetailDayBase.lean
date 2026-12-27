@@ -16,7 +16,7 @@ def dPolicy : RetailDay.Policy :=
   ⟨dayDef, space5, 1, 1000 * 10 ^ 28, alice, 0, alice, bob, []⟩
 def dMarker : Marker := ⟨dayDef, space5, 0, 10, 86400000⟩
 def dIdentity (a : AccountId) : Identity :=
-  ⟨"iroha.bpng.retail-identity.v1", dayDef, space5, 1, a, 11, 12, 13⟩
+  ⟨"iroha.retail-identity.v1", dayDef, space5, 1, a, 11, 12, 13⟩
 
 def dRows : Path → Uid.Cell Row := fun p =>
   if p = .policy dayDef space5 then .stored (.policy dPolicy)

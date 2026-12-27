@@ -647,7 +647,7 @@ fn prekey_stable_selection_preserves_originals_and_excludes_only_dispatch_fields
     );
 }
 #[test]
-fn boi_previous_enrollment_release_only_resumes_the_retained_client_and_attempt() {
+fn previous_enrollment_release_only_resumes_the_retained_client_and_attempt() {
     let mut f = fixture();
     f.config.release = vec![0x12; 32];
     let d = DeviceV1::new(KagemushaWalletAnchorPolicyV1::NotRequired, 101);
@@ -712,7 +712,7 @@ fn boi_previous_enrollment_release_only_resumes_the_retained_client_and_attempt(
 }
 
 #[test]
-fn boi_previous_enrollment_release_rejects_other_scopes_and_changed_originals() {
+fn previous_enrollment_release_rejects_other_scopes_and_changed_originals() {
     let mut f = fixture();
     f.config.release = vec![0x12; 32];
     let d = DeviceV1::new(KagemushaWalletAnchorPolicyV1::NotRequired, 105);

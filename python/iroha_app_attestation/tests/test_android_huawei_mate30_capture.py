@@ -158,7 +158,7 @@ class HuaweiMate30CaptureTests(unittest.TestCase):
             "4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5")
         for changes, code in (
             ({"challenge_digest": b"\x55" * 32}, EnrollmentRefusal.EVIDENCE_INVALID),
-            ({"package_name": "pg.bpng.digitalkina"}, EnrollmentRefusal.APP_IDENTITY_MISMATCH),
+            ({"package_name": "org.example.otherwallet"}, EnrollmentRefusal.APP_IDENTITY_MISMATCH),
             ({"signer_set": (b"\x66" * 32,)}, EnrollmentRefusal.APP_IDENTITY_MISMATCH),
             ({"minimum_package_version": 2}, EnrollmentRefusal.APP_VERSION_BELOW_MINIMUM),
             ({"payment_key_sec1": other_point}, EnrollmentRefusal.EVIDENCE_INVALID),

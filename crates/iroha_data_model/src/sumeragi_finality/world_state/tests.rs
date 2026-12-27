@@ -475,7 +475,7 @@ fn typed_asset_absence_requires_complete_certified_snapshot_and_exact_native_key
     let verified = snapshot.authenticate(&tip).unwrap();
     assert!(verified.verify_asset_definition_absent(&asset).is_err());
     let other = crate::asset::AssetDefinitionId::derive_from_components(
-        iroha_model_base::domain::DomainId::parse_fully_qualified("synthetic.is2").unwrap(),
+        iroha_model_base::domain::DomainId::parse_fully_qualified("synthetic.testnet").unwrap(),
         "OTHER".parse().unwrap(),
     );
     assert_ne!(asset, other);

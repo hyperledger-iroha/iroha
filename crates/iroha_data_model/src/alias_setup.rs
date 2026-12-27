@@ -2090,18 +2090,18 @@ mod tests {
     }
     #[test]
     fn account_alias_name_accepts_canonical_dotted_labels() {
-        let bank: AccountAliasName = "Operator1.Treasury@Boi.Is2"
+        let bank: AccountAliasName = "Operator1.Treasury@Example.Testnet"
             .parse()
             .expect("dotted operator label");
-        assert_eq!(bank.to_string(), "operator1.treasury@boi.is2");
+        assert_eq!(bank.to_string(), "operator1.treasury@example.testnet");
         assert_eq!(bank.label.as_ref(), "operator1.treasury");
         assert!(bank.is_canonical());
-        let customer: AccountAliasName = "Noa.Customer@Leumi.Is2"
+        let customer: AccountAliasName = "Noa.Customer@Bankc.Testnet"
             .parse()
             .expect("dotted customer label");
-        assert_eq!(customer.to_string(), "noa.customer@leumi.is2");
+        assert_eq!(customer.to_string(), "noa.customer@bankc.testnet");
         assert!(
-            "operator1.treasury@boi.is2.extra"
+            "operator1.treasury@example.testnet.extra"
                 .parse::<AccountAliasName>()
                 .is_err()
         );

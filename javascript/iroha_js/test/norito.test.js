@@ -1750,7 +1750,7 @@ baseTest("pre-encoded instruction representations are exact and unambiguous", ()
 test("norito encode/decode supports ExecuteTrigger instructions", () => {
   const instruction = {
     ExecuteTrigger: {
-      trigger: "mint_request_hbl",
+      trigger: "mint_request_banka",
       args: {
         action: "create",
         request_id: "mr1",

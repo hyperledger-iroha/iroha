@@ -363,8 +363,8 @@ pub(super) fn preflight_test_journal(
     network: NetworkId,
 ) -> Journal {
     let definition = DataspaceDefinition::parse(
-        include_str!("../../../dataspaces/dpn.toml"),
-        "/definitions/dpn.toml",
+        include_str!("../../../dataspaces/acme-on-taira.toml"),
+        "/definitions/acme-on-taira.toml",
         Some(Path::new("/owner")),
     )
     .unwrap();
@@ -721,8 +721,8 @@ mod tests {
 
     fn definition() -> DataspaceDefinition {
         DataspaceDefinition::parse(
-            include_str!("../../../dataspaces/dpn.toml"),
-            "/definitions/dpn.toml",
+            include_str!("../../../dataspaces/acme-on-taira.toml"),
+            "/definitions/acme-on-taira.toml",
             Some(Path::new("/owner")),
         )
         .unwrap()
@@ -774,16 +774,16 @@ mod tests {
     }
 
     #[test]
-    fn actual_dpn_definition_builds_a_native_restricted_plan_with_one_deliberate_cap() {
+    fn network_committee_example_builds_a_native_restricted_plan_with_one_deliberate_cap() {
         let mut definition = definition();
-        assert_eq!(definition.dataspace.max_fee, Quantity::from(25_000_u32));
+        assert_eq!(definition.dataspace.max_fee, Quantity::from(20_u32));
         let (binding, plan) = native_plan(&definition).unwrap();
-        assert_eq!(binding.name, "dpn");
+        assert_eq!(binding.name, "acme");
         assert!(binding.restricted);
         assert_eq!(plan.manifest.lane.id.as_u32(), plan.baseline.lane_count);
-        assert_eq!(plan.manifest.dataspace.descriptor.alias, "dpn");
+        assert_eq!(plan.manifest.dataspace.descriptor.alias, "acme");
         assert_eq!(plan.manifest.alias_request.intents.len(), 2);
-        assert_eq!(plan.manifest.spending.max_fee, Quantity::from(25_000_u32));
+        assert_eq!(plan.manifest.spending.max_fee, Quantity::from(20_u32));
         assert_eq!(
             plan.initial_alias_plan.body.totals_by_asset[0].amount,
             Quantity::from(1_u32)
@@ -805,9 +805,9 @@ mod tests {
         assert_eq!(report.operation_id, plan.operation_id);
         assert_eq!(report.network_id, plan.manifest.network_id);
         assert_eq!(report.owner, plan.manifest.owner);
-        assert_eq!(report.dataspace, "dpn");
+        assert_eq!(report.dataspace, "acme");
         assert_eq!(report.visibility, "restricted");
-        assert_eq!(report.account_alias.as_deref(), Some("admin@dpn"));
+        assert_eq!(report.account_alias.as_deref(), Some("treasury@acme"));
         assert_eq!(report.exact_alias_rent, Quantity::from(1_u32));
         assert_eq!(report.max_fee, Quantity::from(20_u32));
         assert_eq!(report.state_path, directory);
@@ -1220,7 +1220,7 @@ mod tests {
     fn definition_path_does_not_change_binding_or_default_state_root() {
         let first = definition();
         let mut moved = first.clone();
-        moved.file = PathBuf::from("/elsewhere/dpn.toml");
+        moved.file = PathBuf::from("/elsewhere/acme-on-taira.toml");
         moved.dataspace.owner_key = PathBuf::from("/same-owner-different-key-path");
         assert_eq!(binding(&first), binding(&moved));
         let home = Path::new("/owner");

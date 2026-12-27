@@ -2949,7 +2949,6 @@ mod tests {
             "test-executable",
             Some("3333333333333333333333333333333333333333"),
             None,
-            None,
             Some("test-features"),
             Some("test-target"),
         )
@@ -3444,7 +3443,7 @@ mod tests {
             "sis-hints-anoncred-pq-v0",
             "sis-with-hints",
             "sis-with-hints:s-e-c-u-r-i-t-y-a-u-d-i-t-e-d",
-            "stark/fri/boi-audited",
+            "stark/fri/example-audited",
             "stark/fri/external-security-review",
             "stark/fri/latest",
             "stark/fri/random-profile",

@@ -1251,9 +1251,9 @@ test("buildSetAccountKeyValueInstruction produces canonical Norito payload", () 
   const sourceTxHash = "ab".repeat(32);
   const instruction = buildSetAccountKeyValueInstruction({
     accountId: ACCOUNT_ID,
-    key: `pk_cbuae_settlement_${sourceTxHash}`,
+    key: `pk_settlenet_settlement_${sourceTxHash}`,
     value: {
-      protocol: "pk-cbuae-settlement",
+      protocol: "pk-settlenet-settlement",
       version: 1,
       source_tx_hash: sourceTxHash,
     },
@@ -1262,9 +1262,9 @@ test("buildSetAccountKeyValueInstruction produces canonical Norito payload", () 
     SetKeyValue: {
       Account: {
         object: ACCOUNT_ID_CANONICAL,
-        key: `pk_cbuae_settlement_${sourceTxHash}`,
+        key: `pk_settlenet_settlement_${sourceTxHash}`,
         value: {
-          protocol: "pk-cbuae-settlement",
+          protocol: "pk-settlenet-settlement",
           version: 1,
           source_tx_hash: sourceTxHash,
         },

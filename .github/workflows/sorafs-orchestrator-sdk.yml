@@ -149,10 +149,6 @@ jobs:
     env:
       CARGO_TERM_COLOR: never
       IROHA_JS_NATIVE_BUILD_PROFILE: "release"
-      # Match the public wallet trust selection used by mobile_sdk_artifacts.
-      # The bridge builder rejects either input when absent or malformed.
-      MOBILE_SDK_WALLET_RUNTIME_AUTHORITY: ${{ vars[github.event_name == 'pull_request' && 'MOBILE_SDK_TESTNET_WALLET_RUNTIME_AUTHORITY' || 'MOBILE_SDK_WALLET_RUNTIME_AUTHORITY'] }}
-      MOBILE_SDK_WALLET_RUNTIME_TRUST_ED25519_HEX: ${{ vars[github.event_name == 'pull_request' && 'MOBILE_SDK_TESTNET_WALLET_RUNTIME_TRUST_ED25519_HEX' || 'MOBILE_SDK_WALLET_RUNTIME_TRUST_ED25519_HEX'] }}
       IROHA_REQUIRE_SORAFS_NATIVE_VALIDATION: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

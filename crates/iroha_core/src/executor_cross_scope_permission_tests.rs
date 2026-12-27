@@ -11,8 +11,8 @@ mod cross_scope_permission_tests {
         let holder = checked_account_id();
         let subject = checked_account_id();
         let dataspace = DataSpaceId::new(10);
-        let hbl = DomainId::try_new("hbl", "sbp").expect("HBL domain");
-        let ubl = DomainId::try_new("ubl", "sbp").expect("UBL domain");
+        let banka = DomainId::try_new("banka", "retailnet").expect("BANKA domain");
+        let bankb = DomainId::try_new("bankb", "retailnet").expect("BANKB domain");
         let uaid = |seed: &[u8]| UniversalAccountId::from_hash(Hash::new(seed));
         let program = |sponsor: &AccountId| {
             FeeSponsorProgramId::new(sponsor.clone(), "retail".parse().expect("program name"))
@@ -24,12 +24,12 @@ mod cross_scope_permission_tests {
             .into(),
             executor_permission::nexus::CanPublishSpaceDirectoryManifestForUaid {
                 dataspace,
-                uaid: uaid(b"uaid::hbl-customer"),
+                uaid: uaid(b"uaid::banka-customer"),
             }
             .into(),
             executor_permission::nexus::CanPublishSpaceDirectoryManifestForAccountDomain {
                 dataspace,
-                domain: hbl.clone(),
+                domain: banka.clone(),
             }
             .into(),
             executor_permission::query::CanReadAccountData {
@@ -76,7 +76,7 @@ mod cross_scope_permission_tests {
             &holder,
             executor_permission::nexus::CanPublishSpaceDirectoryManifestForUaid {
                 dataspace,
-                uaid: uaid(b"uaid::ubl-customer"),
+                uaid: uaid(b"uaid::bankb-customer"),
             }
             .into(),
         ));
@@ -84,7 +84,7 @@ mod cross_scope_permission_tests {
             &holder,
             executor_permission::nexus::CanPublishSpaceDirectoryManifestForAccountDomain {
                 dataspace,
-                domain: ubl,
+                domain: bankb,
             }
             .into(),
         ));
@@ -96,7 +96,6 @@ mod cross_scope_permission_tests {
         assert!(!allowed(&holder, read.clone()));
         assert!(allowed(&subject, read));
     }
-
 
     #[test]
     fn cross_dataspace_domain_permission_delegation_stays_exact() {
@@ -178,10 +177,10 @@ mod cross_scope_permission_tests {
     fn alias_selector_and_manifest_delegation_stay_exact() {
         let owner = checked_account_id();
         let holder = checked_account_id();
-        let hbl = DomainId::try_new("hbl", "sbp").expect("HBL domain");
-        let ubl = DomainId::try_new("ubl", "sbp").expect("UBL domain");
+        let banka = DomainId::try_new("banka", "retailnet").expect("BANKA domain");
+        let bankb = DomainId::try_new("bankb", "retailnet").expect("BANKB domain");
         let dataspace = DataSpaceId::new(10);
-        let delegated_scope = AccountAliasPermissionScope::Domain(hbl.clone());
+        let delegated_scope = AccountAliasPermissionScope::Domain(banka.clone());
         let resolve = |scope: AccountAliasPermissionScope| -> Permission {
             executor_permission::account::CanResolveAccountAlias { scope }.into()
         };
@@ -215,8 +214,8 @@ mod cross_scope_permission_tests {
         );
         let mut world = World::with(
             [
-                Domain::new(hbl).build(&owner),
-                Domain::new(ubl.clone()).build(&owner),
+                Domain::new(banka).build(&owner),
+                Domain::new(bankb.clone()).build(&owner),
             ],
             [
                 Account::new(owner.clone()).build(&owner),
@@ -243,7 +242,7 @@ mod cross_scope_permission_tests {
         // and may pass the delegation on, but never a sibling domain or a dataspace scope.
         assert!(allowed(resolve(delegated_scope)).expect("exact resolution delegation"));
         assert!(allowed(delegation).expect("delegation token propagation"));
-        assert!(!allowed(resolve(AccountAliasPermissionScope::Domain(ubl))).expect("sibling"));
+        assert!(!allowed(resolve(AccountAliasPermissionScope::Domain(bankb))).expect("sibling"));
         assert!(
             !allowed(resolve(AccountAliasPermissionScope::Dataspace(dataspace)))
                 .expect("dataspace scope")

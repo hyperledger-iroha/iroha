@@ -431,9 +431,6 @@ jobs:
       - name: Swift privacy native fail-closed contract
         run: python3 -I -B scripts/tests/check_privacy_swift_native_contract_test.py
       - name: Rebuild exact-ABI XCFramework under full Xcode
-        env:
-          MOBILE_SDK_WALLET_RUNTIME_AUTHORITY: ${{ vars[github.event_name == 'pull_request' && 'MOBILE_SDK_TESTNET_WALLET_RUNTIME_AUTHORITY' || 'MOBILE_SDK_WALLET_RUNTIME_AUTHORITY'] }}
-          MOBILE_SDK_WALLET_RUNTIME_TRUST_ED25519_HEX: ${{ vars[github.event_name == 'pull_request' && 'MOBILE_SDK_TESTNET_WALLET_RUNTIME_TRUST_ED25519_HEX' || 'MOBILE_SDK_WALLET_RUNTIME_TRUST_ED25519_HEX'] }}
         run: scripts/build_norito_xcframework.sh --lockfile-path "$IROHA_PRIVACY_RELEASE_CARGO_LOCKFILE_PATH"
       - name: Privacy Swift SDK parse and native ABI tests
         run: ci/check_privacy_swift_sdk.sh

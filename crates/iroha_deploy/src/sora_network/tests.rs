@@ -11,7 +11,6 @@ use iroha_data_model::{
     sumeragi::PROTOCOL_VERSION,
     transaction::Executable,
 };
-use iroha_executor_data_model::permission::account::CanDelegateAccountAliasResolution;
 use norito::{json, literal};
 
 // Retain the generated root's native spelling. Windows canonicalization adds a

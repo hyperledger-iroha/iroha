@@ -789,7 +789,7 @@ mod tests {
     }
 
     #[test]
-    fn generated_taira_four_founders_seven_seat_bootstrap_replays_with_governed_lanes() -> Result<()>
+    fn generated_taira_four_founders_seven_seat_bootstrap_replays_with_public_lanes() -> Result<()>
     {
         use iroha_deploy::sora_network::{
             FaucetSigner, NetworkOptions, SoraProfile, generate_network_with_faucet,
@@ -823,9 +823,14 @@ mod tests {
             .trim()
             .parse()?;
         join.network_id = sign.network_id;
-        sign.lane_manifest = fs::read_dir(dir.join(MANIFESTS))?
-            .map(|entry| entry.map(|e| e.path()))
-            .collect::<std::io::Result<_>>()?;
+        assert!(!dir.join(MANIFESTS).try_exists()?);
+        assert!(sign.lane_manifest.is_empty());
+        crate::taira_public_reset::check_generated_validator_slots(
+            &dir,
+            sign.network_id,
+            opts.base_api_port,
+            opts.base_p2p_port,
+        )?;
         sign.seed = (0..4)
             .map(|i| {
                 let file = iroha_fs::read_private(dir.join(format!("peer{i}.toml")), POLICY_MAX)?;
@@ -919,16 +924,7 @@ mod tests {
         assert!(trusted.others.iter().any(|p| p.id() == endpoint.id()));
         assert_eq!(trusted.pops.len(), 4);
         assert!(!trusted.pops.contains_key(peer.public_key()));
-        for path in sign.lane_manifest {
-            assert_eq!(
-                fs::read(
-                    join.data_dir
-                        .join(MANIFESTS)
-                        .join(path.file_name().unwrap())
-                )?,
-                fs::read(path)?
-            );
-        }
+        assert!(!join.data_dir.join(MANIFESTS).try_exists()?);
         Ok(())
     }
 
@@ -960,7 +956,7 @@ mod tests {
         sign.seed.pop();
         assert!(sign.run(&mut Vec::new()).is_err());
         assert!(manifest_name("../other.manifest.json").is_err());
-        manifest_name("dpn.manifest.json")?;
+        manifest_name("acme.manifest.json")?;
         assert!(validate_address(&"0.0.0.0:1337".parse()?).is_err());
         assert!(!join.data_dir.exists());
         Ok(())

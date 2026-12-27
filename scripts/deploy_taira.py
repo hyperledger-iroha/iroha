@@ -24,7 +24,6 @@ import sys
 import taira_constants as constants
 import taira_deploy_build as build
 import taira_deploy_host as host
-from taira_deploy_history import BPNG
 import taira_release as release
 import taira_retry as retry
 import taira_update as update
@@ -278,15 +277,18 @@ def update_existing(record, candidate, attempt, *, signer):
 def record_archive(attempt, operation, decision, network, archive, source=None):
     """Require a retained state for each seat covering at least its replayed tip."""
     prior = read((source or attempt) / "deployment.json")
-    need(isinstance(archive, dict) and archive.get("status") == "archived"
+    need(isinstance(archive, dict) and set(archive) == {
+             "status", "previous_network_id", "network_id", "previous_commit", "journal",
+             "path", "authorization_nonce", "validators",
+         } and archive.get("status") == "archived"
          and archive.get("previous_network_id") == prior["network_id"] == decision["network_id"] != network
          and archive.get("previous_commit") == prior["current"]["commit"]
          and archive.get("journal") == prior.get("kura_hash_journal", host.JOURNALS[1])
-         and archive.get("network_id") == network and archive.get("dataspace_id") == BPNG
-         and archive.get("path") == str(host.RUNTIME / operation / "bpng-archive.json")
+         and archive.get("network_id") == network
+         and archive.get("path") == str(host.RUNTIME / operation / "history-archive.json")
          and re.fullmatch("[a-z0-9_-]{32}", archive.get("authorization_nonce", ""))
          and isinstance(archive.get("validators"), list) and len(archive["validators"]) == len(host.ROLES),
-         "replacement needs a distinct network and verified BPNG archive")
+         "replacement needs a distinct network and verified Taira history archive")
     for role, original, row in zip(host.ROLES, decision["tips"], archive["validators"], strict=True):
         guard = host.STATE / ".public-reset-control-v1" / role
         state = guard / "rollback" / archive["authorization_nonce"] / "state"
@@ -297,10 +299,10 @@ def record_archive(attempt, operation, decision, network, archive, source=None):
              and re.fullmatch("[0-9a-f]{63}[13579bdf]", tip.get("hash", ""))
              and (tip["height"] > before["height"] or tip["hash"] == before["hash"])
              and type(omitted) is int and 0 <= omitted <= tip["height"],
-             f"incomplete BPNG archive for {role}")
-    path = attempt / "bpng-archive.json"
+             f"incomplete Taira history archive for {role}")
+    path = attempt / "history-archive.json"
     retry.write_public(path, archive)
-    progress(f"Archived the original signed history for BPNG. Receipt in {path}")
+    progress(f"Archived the original signed Taira history. Receipt in {path}")
     if any(row["checkpoint_omissions"] for row in archive["validators"]):
         progress("Some block bodies were already absent at a checkpoint. See the receipt for counts by validator.")
 
@@ -329,13 +331,11 @@ def completed_network(result, commit, *evidence):
 
 def accept_replacement(attempt, operation, replacement, result, source=None):
     """Check the owner decision and archive that the host retained for one operation."""
-    network = completed_network(result, replacement["commit"], "decision", "bpng_archive", "catalog8_undisturbed")
+    network = completed_network(result, replacement["commit"], "decision", "history_archive")
     decision = result["decision"]
     need(isinstance(decision, dict) and all(decision.get(k) == v for k, v in replacement.items()),
          "the host replaced Taira under a different owner decision")
-    record_archive(attempt, operation, decision, network, result["bpng_archive"], source)
-    if result["catalog8_undisturbed"] is not True:
-        progress("The original BPNG network changed during the replacement. Check its four validators now.")
+    record_archive(attempt, operation, decision, network, result["history_archive"], source)
     return network
 
 
@@ -424,9 +424,8 @@ def deploy(args):
     if recovered is not None and replacement == recovered:
         replacement = None
     observed = remote(transport, attempt, "inspection", "inspect_host", network, *inputs, commit)
-    need(observed["action"] != "catalog8-occupied",
-         "The BPNG catalog8 validators occupy Taira. An owner-authorized transition to "
-         "the native reset guards is required before replacing this installation.")
+    need(observed["action"] in ("initialize", "adopt", "resume"),
+         "unrecognized Taira installation; refusing to choose a deployment mode")
     fresh = observed["action"] == "initialize"
     if fresh:
         need(not args.preserve_ledger, "--preserve-ledger requires an existing Taira installation")
@@ -501,11 +500,11 @@ def main():
             print("Stop on vacant seats or incompatible history. Never generate genesis.")
         elif replacement is not None:
             print(f"Replace {args.replace_network} with an empty genesis and archive its four ledgers.")
-            print(f"Bridge operator {args.sccp_operator_public_key}. Keep the original BPNG network running.")
+            print(f"Bridge operator {args.sccp_operator_public_key}. Use dedicated Taira validator seats.")
             return
         else:
             print("Keep compatible history. Initialize vacant seats only. Stop on incompatible history.")
-        print("Preserve the full State and original BPNG history. Never resubmit payments.")
+        print("Preserve the full State and original signed history. Never resubmit payments.")
         return
     os.umask(0o077)
     with controller_lock(args.state_dir):

@@ -1,10 +1,8 @@
 #[test]
 fn private_profile_fee_policy_is_signed_and_absent_from_node_config() {
     let temp = crate::sora_network::localnet_test_helpers::private_tempdir().expect("tmp dir");
-    for (profile, label, base_port) in [
-        (SoraProfile::PrivateSbp, "sbp", 28_080_u16),
-        (SoraProfile::PrivateCbuae, "cbuae", 29_080_u16),
-    ] {
+    {
+        let (profile, label, base_port) = (SoraProfile::Dataspace, "paynet", 28_080_u16);
         let out_dir = temp.path().join(label);
         let opts = NetworkOptions {
             sora_profile: profile,

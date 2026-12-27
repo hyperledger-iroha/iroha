@@ -60,7 +60,7 @@ function binding() {
   return {
     attestation: {
       body: {
-        domain: "iroha.bpng.retail-identity.v1",
+        domain: "iroha.retail-identity.v1",
         asset_definition_id: ASSET_DEFINITION_ID,
         physical_dataspace: DATA_SPACE_ID,
         policy_revision: "1",

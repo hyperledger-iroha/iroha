@@ -26,7 +26,7 @@
                 Requests[proposal_id] = Request {
                     proposal_id,
                     requester,
-                    requesting_fi_scope: Name::parse("hbl.sbp"),
+                    requesting_fi_scope: Name::parse("banka.retailnet"),
                     destination: requester,
                     asset_definition: AssetDefinitionId::parse(
                         "66owaQmAQMuHxPzxUN3bqZ6FJfDa",
@@ -42,7 +42,7 @@
                 let Request request = Requests.get(proposal_id).unwrap_or(Request {
                     proposal_id: Name::parse("fallback"),
                     requester,
-                    requesting_fi_scope: Name::parse("fallback.sbp"),
+                    requesting_fi_scope: Name::parse("fallback.retailnet"),
                     destination: requester,
                     asset_definition: AssetDefinitionId::parse(
                         "66owaQmAQMuHxPzxUN3bqZ6FJfDa",
@@ -56,7 +56,7 @@
                 });
                 return request.proposal_id == proposal_id
                     && request.requester == requester
-                    && request.requesting_fi_scope == Name::parse("hbl.sbp")
+                    && request.requesting_fi_scope == Name::parse("banka.retailnet")
                     && request.destination == requester
                     && request.asset_definition == AssetDefinitionId::parse(
                         "66owaQmAQMuHxPzxUN3bqZ6FJfDa",

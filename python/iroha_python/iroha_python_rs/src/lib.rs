@@ -7876,8 +7876,8 @@ mod tests {
         let schema_hash = [0xAB_u8; 32];
         let contract = TransactionRejectionReason::Validation(ValidationFail::ContractRejected(
             iroha_data_model::executor::ContractRejection {
-                contract: "BoiFiLiquidity".into(),
-                error_type: "example/boifi@1::BoiFiLiquidity::FiLiquidityError".into(),
+                contract: "SampleLiquidity".into(),
+                error_type: "example/liquidity@1::SampleLiquidity::FiLiquidityError".into(),
                 schema_hash,
                 name: "BelowMinimum".into(),
                 code: 18,
@@ -7888,8 +7888,8 @@ mod tests {
         assert_eq!(
             transaction_contract_rejection_json(&contract),
             Some(norito::json!({
-                "contract": "BoiFiLiquidity",
-                "error_type": "example/boifi@1::BoiFiLiquidity::FiLiquidityError",
+                "contract": "SampleLiquidity",
+                "error_type": "example/liquidity@1::SampleLiquidity::FiLiquidityError",
                 "schema_hash": ("AB".repeat(32)),
                 "name": "BelowMinimum",
                 "code": 18,

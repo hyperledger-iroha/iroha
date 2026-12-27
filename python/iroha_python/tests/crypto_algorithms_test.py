@@ -429,19 +429,19 @@ def test_algorithm_labels_reject_punctuation_confusables_and_other_mldsa_suites(
 
 
 def test_asset_definition_id_derivation_is_one_way() -> None:
-    asset = crypto_module.AssetDefinitionId.from_domain_and_name("boi.is", "ds")
+    asset = crypto_module.AssetDefinitionId.from_domain_and_name("example.labnet", "rose")
 
-    assert asset.canonical_address() == "56HTweMpySR2JErjpkisQ2FBTGnN"
-    assert asset.value == "56HTweMpySR2JErjpkisQ2FBTGnN"
+    assert asset.canonical_address() == "4htRmCQLEeVHBCCXMqxuKtNq7LsT"
+    assert asset.value == "4htRmCQLEeVHBCCXMqxuKtNq7LsT"
     assert not hasattr(asset, "domain")
 
 
 @pytest.mark.parametrize(
     ("domain_id", "name", "message"),
     [
-        ("is", "ds", "domain id"),
-        ("boi.is", "", "asset name"),
-        ("boi.is", "not valid", "asset name"),
+        ("labnet", "rose", "domain id"),
+        ("example.labnet", "", "asset name"),
+        ("example.labnet", "not valid", "asset name"),
     ],
 )
 def test_asset_definition_id_rejects_invalid_domain_or_name(

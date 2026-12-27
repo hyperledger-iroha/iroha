@@ -56,7 +56,7 @@ and teardown work.
 Approved decisions (2026-09-26):
 - The overall design is approved: `iroha network` and `iroha dataspace` run on one `crates/iroha_deploy` engine, network constants come from compiled profiles, and the old Taira toolchain is deleted.
 - One release. Every phase lands before anything is released, and Taira gets exactly one ledger replacement: the P9 restore, done with the new engine, whose genesis already carries the dataspace protocol and Inrou.
-- The customer dataspaces that were baked into genesis (is, dpn, paynet, sbp, cbuae, is2, cbsi) are re-registered as runtime dataspaces during that same restore.
+- Keep participant definitions and credentials outside this repository. Register participant data spaces through the governed runtime.
 - Minamoto is out of scope. `--sora`, `IROHA_SORA_PROFILE` and `apply_sora_profile` stay unchanged.
 - Still open, needed before P9: the host provider and architecture for 4 validators plus the edge, custody of the CI release key, and the SSH access mode (root with `restrict`, or sudo).
 
@@ -385,23 +385,24 @@ No node has a host, so the local driver runs it:
 
 `networks/ci.toml` differs only in its name and `profile = "sora-nexus-v1-qual"` (Taira policy; 64-block epochs so `verify --full` crosses a pulse in ~1 min). It is the local Taira-policy rehearsal. `networks/perf-10k.toml` adds `[scaling] lanes = 8`, `accounts = 10000` and sets `profile = "sora-nexus-v1-qual"`.
 
-### 3.6 `dataspaces/dpn.toml` (S2a: committee = Taira validators)
+### 3.6 Data space with the parent committee (S2a)
 
-The checked-in [DPN definition](../dataspaces/dpn.toml) has five inputs:
+The [fictional Acme definition](../dataspaces/acme-on-taira.toml) supplies
+five inputs. Keep real deployment definitions outside this repository.
 
 ```toml
 [dataspace]
-name = "dpn"
+name = "acme"
 network = "https://taira.sora.org"
-owner_key = "~/.iroha/keys/dpn-owner.key"
-account_alias = "admin"
-max_fee = "0"
+owner_key = "~/.iroha/keys/acme-owner.key"
+account_alias = "treasury"
+max_fee = "20"
 ```
 
 Restricted visibility, a one-year lease and the parent network's committee are
-inherited defaults. The zero cap authorizes no spending; set an explicit cap
-for paid registration. Network services, global governance, validator keys,
-consensus tuning and unrelated lanes are not dataspace inputs and are rejected.
+inherited defaults. Set a positive aggregate cap for paid registration.
+The parser rejects network services, global governance, validator keys,
+consensus tuning and unrelated lanes in a data space definition.
 `iroha dataspace plan|apply|status` consumes this definition with an independently
 selected `--trust` profile and a separate operator read credential. It derives
 the native lane and manifests and retains one durable operation. The current
@@ -791,7 +792,7 @@ $ iroha network reset networks/taira.toml [--release 2026.10.1]
 The prompt shows:
 - "generation 1 (NetworkId hash:9F2C…, heights 4127/4127/4127/4126, health: healthy) will be retired to previous/1";
 - the retired ledger to be deleted on seal;
-- "destroys 2 runtime dataspaces (acme, dpn) and 4 external committee peers";
+- "destroys 2 runtime data spaces (acme, example) and 4 external committee peers";
 - then "type `taira` to confirm".
 
 **Steps:**
@@ -1339,7 +1340,7 @@ crossing test before deployment.
 
 **The seven Taira definitions become one profile plus `networks/taira.toml`.**
 - The config and genesis template, the kagami hidden branch, `defaults::taira`, the `iroha3d_taira` guards, the Python copies (`taira_devnet.py:142-169`, `taira_constants.py`), the CLI constants (`taira_public_reset.rs:39-56`, `taira.rs:53-57`, `taira_dataspace_deploy.rs:1166-1173`) and the rewrite stages are all deleted.
-- The drifted dpn, is2 and cbsi catalog is not carried over.
+- Only the public catalog belongs in fresh Taira genesis.
 - Consumers read the verified card: the five SoraFS scripts use `iroha network status https://taira.sora.org --json`. The SDK `TairaTestnetProfile` copies and the chain-id literals are re-pointed in P8.
 
 ---
@@ -1378,7 +1379,7 @@ The `nexus_catalog_transition_v1` `SetParameter` path is deleted (`world.rs:2081
 
 **D-2. Permissions** (consensus-affecting, size M). New tokens in `iroha_executor_data_model/src/permission.rs`:
 - `CanAdministerDataspaceRegistration`: a unit token granted to the admin in genesis. Its holders may grant it on.
-- `CanRegisterDataspace`: a unit token granted and revoked only by holders of the administer token. This follows the existing `DpnAdmin` pattern (`executor_initial_permission_authority.rs:600-622`), and it makes `[[grant]]` exact-set revocation well defined.
+- `CanRegisterDataspace`: a unit token granted and revoked only by holders of the administer token. This keeps `[[grant]]` exact-set revocation well defined.
 - `CanManageDataspace{ds}`: grantable and revocable by its holders. It authorizes grant and revoke of:
   - `CanReadRestrictedDataspace{ds}`, which is genesis-only today (`INITIAL_GENESIS_ONLY_PERMISSION_NAMES` in `executor_initial_permission_authority.rs`);
   - `CanPublishSpaceDirectoryManifest{ds}` and its variants, which have no post-genesis first grant today (`executor_initial_permission_authority.rs:624-627`).
@@ -1488,7 +1489,6 @@ Line counts are planning estimates from the original inventory. Everything below
 | Python tests for all of the above | 28,462 | Rust tests in `iroha_deploy` | P8 |
 | `scripts/deploy_localnet.sh`, `custom_network_test.py` + tests | ~1,300 | `iroha network up` | P8 |
 | `defaults/docker-compose.local.yml`, `docker-compose.single.yml` | 446 | Generated `defaults/docker-compose.yml` (§6.3) | P8 |
-| `kagami sora-network` `--private-dataspace` presets + tests | ~1,000 | Dataspace definitions | P8 |
 | `scripts/nexus/lane_bootstrap.py`, `scripts/nexus_lane_bootstrap.sh` | 667 | `iroha dataspace apply` | P6 |
 | `docs/source/taira_{release,release_check,release_transfer,retained_release,retained_source,retry,disk_capacity,dataspace_deploy}.md`, `PUBLIC_RESET_BEACON.md`, `DISPATCHER_TRANSITION.md` | 2,550 | `crates/iroha_deploy/README.md` and the iroha-docs guide | P8 |
 
@@ -1648,7 +1648,7 @@ Line estimates count new or moved production lines. Tests are extra: about 12k l
 - A staging rehearsal on remote hosts: fresh generation, rolling upgrade, coordinated upgrade, reset, S2a and S2b.
 - `iroha network apply networks/taira.toml --release <release>` creates generation 1 on 4 separate hosts plus the edge, with Inrou on. The existing OVH deployment and its ledger stay outside this exercise.
 - Commit `networks/taira.card.toml`.
-- Re-register the customer dataspaces that used to be baked into genesis (is, dpn, paynet, sbp, cbuae, is2, cbsi) with `iroha dataspace apply dataspaces/<name>.toml`, committee = network. Each owner account gets its `[[grant]]` line first, so no dataspace is ever missing from the released network.
+- Register approved participant data spaces from operator-owned definitions through the governed runtime.
 - Exit: Taira is live and all customer dataspaces are registered. `iroha network verify https://taira.sora.org --full` and `iroha dataspace status` pass for each of them.
 
 **Proposed `AGENTS.md` replacement bullets** (land in P8):

@@ -45,7 +45,7 @@ fn with_fixture(test: impl FnOnce(&mut StateTransaction<'_, '_>, &Fixture)) {
         code_hash: Hash::new(b"exact company contract"),
         entrypoints: vec!["request_issuance".into()],
     };
-    let alias: ContractAlias = "dpn::universal".parse().unwrap();
+    let alias: ContractAlias = "lab::universal".parse().unwrap();
     tx.world
         .contract_aliases
         .insert(alias.clone(), selector.contract_address.clone());
@@ -287,7 +287,7 @@ fn enrolled_multisig_binds_current_code_alias_entrypoint_and_entire_inner_vector
             FeeRejectionCode::OperationNotAllowed
         );
         for (entrypoint, code) in [
-            ("settle_dpn", f.selector.code_hash),
+            ("settle_lab", f.selector.code_hash),
             ("request_issuance", Hash::new(b"wrong code")),
         ] {
             let body = build_multisig_contract_call(

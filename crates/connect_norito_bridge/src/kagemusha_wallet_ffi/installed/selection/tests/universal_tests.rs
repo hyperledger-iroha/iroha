@@ -17,78 +17,14 @@ use iroha_data_model::{
 fn encode<T: norito::core::NoritoSerialize>(value: &T) -> Vec<u8> {
     norito::encode_canonical(value).unwrap()
 }
-fn selection(f: &BaseFixture) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
-    let runtime = object(&f.runtime).unwrap();
-    let mut generic = runtime.clone();
-    for key in [
-        "asset_original_base64",
-        "regulatory_policy_original_base64",
-        "challenge_lifetime_ms",
-    ] {
-        generic.remove(key);
-    }
-    generic.insert(
-        "schema".into(),
-        Value::String("iroha.kagemusha.wallet-runtime.v1".into()),
-    );
-    for platform in ["android", "apple"] {
-        let row = object(field(runtime, platform).unwrap()).unwrap();
-        let policy = KagemushaWalletEnrollmentPolicyV1::decode_canonical(
-            &raw(row, "enrollment_policy_original_base64", 1024).unwrap(),
-            &f.scheme.scheme_id(),
-        )
-        .unwrap();
-        let mut selected = norito::json!({"app_policy_original_base64":(text(row,"app_policy_original_base64").unwrap()),"enrollment_template_original_base64":(STANDARD.encode(policy.template().encode_canonical().unwrap()))});
-        // Only Apple selects a root DER original; Android pins roots by SPKI in its policy.
-        if platform == "apple" {
-            object_mut(&mut selected).insert(
-                "attestation_root_der_base64".into(),
-                Value::String(STANDARD.encode(SESSION_ROOT)),
-            );
-        }
-        generic.insert(platform.into(), selected);
-    }
-    let (_, key) = f.key.public_key().to_bytes();
-    generic.insert("sessions".into(), norito::json!([{"issuer":("community-provider"),"audience":("universal-provider"),"requestOrigin":("https://provider.example"),"verificationKeyEd25519Base64":(STANDARD.encode(key)),"releaseOriginalBase64":(STANDARD.encode(b"independent-provider-release")),"androidClientApp":("org.example.wallet"),"appleClientApp":("TEAM.org.example.wallet"),"enrollmentChallengePath":("/v1/kagemusha/enrollment"),"roles":[("WALLET_USER")],"requiredRole":("WALLET_USER")} ]));
-    let runtime = canonical(&Value::Object(generic));
-    let native = NativeFinalityFixture::start("fc56984b-2be7-431d-840e-21514d1883f0");
-    let public = native
-        .genesis()
-        .external_transactions()
-        .next()
-        .unwrap()
-        .bound_authority_witness()
-        .expect("the genesis transaction's witness binds its authority")
-        .view()
-        .single_public_key()
-        .unwrap()
-        .to_string();
-    let identity = |raw: &[u8]| norito::json!({"bytes":(raw.len()),"sha256":(hex::encode(BlobV1::of(raw).sha256))});
-    let app = canonical(
-        &norito::json!({"schema":("iroha.kagemusha.wallet-application-release.v1"),"nativeBridgeAbiVersion":(crate::CONNECT_NORITO_BRIDGE_ABI_VERSION),"runtimeSha256":(hex::encode(BlobV1::of(&runtime).sha256)),"signedGenesisSha256":(hex::encode(BlobV1::of(&f.genesis).sha256)),"genesisBlockHash":(hex::encode(native.genesis().hash().as_ref())),"genesisPublicKey":(public),"chainId":(native.chain_id()),"networkId":(native.network_id().to_string()),"financialOriginals":{"verifierPack":(identity(TEST_PACK)),"producerInventory":(identity(TEST_CATALOG)),"producerCatalogDigest":("13".repeat(32)),"transport":(identity(b"unadmitted-transport-metadata"))}}),
-    );
-    let envelope = sign_generic(f, &app);
-    (app, envelope, runtime)
-}
-fn sign_generic(f: &BaseFixture, app: &[u8]) -> Vec<u8> {
-    let domain = "iroha.kagemusha.wallet-application-release.v1";
-    let mut msg = domain.as_bytes().to_vec();
-    msg.push(0);
-    msg.extend_from_slice(app);
-    let signature = Signature::try_new(f.key.private_key(), &msg).unwrap();
-    let (_, key) = f.key.public_key().to_bytes();
-    canonical(
-        &norito::json!({"schema":("iroha.kagemusha.wallet-application-release-signature.v1"),"algorithm":("ed25519"),"domain":(domain),"keyId":(format!("sha256:{}",hex::encode(BlobV1::of(key).sha256))),"manifestSha256":(hex::encode(BlobV1::of(app).sha256)),"signatureBase64":(STANDARD.encode(signature.payload()))}),
-    )
-}
-fn registration(
+pub(super) fn registration(
     f: &BaseFixture,
     parent: &iroha_fs::PrivateDirectory,
     name: &str,
     seed: u8,
     scale: u32,
 ) -> (Vec<u8>, KagemushaWalletAssetScopeV1) {
-    let mut native = NativeFinalityFixture::start("fc56984b-2be7-431d-840e-21514d1883f0");
+    let mut native = NativeFinalityFixture::start_with_mode(TEST_CHAIN, f.mode);
     let genesis = native.verifier();
     let asset = KagemushaWalletAssetScopeV1::new(
         AssetDefinitionId::from_uuid_bytes([
@@ -157,16 +93,13 @@ fn registration(
     .unwrap();
     (source.encode_canonical().unwrap(), asset)
 }
-fn load(
+pub(super) fn load(
     f: &BaseFixture,
     originals: &(Vec<u8>, Vec<u8>, Vec<u8>),
     source: &[u8],
 ) -> Result<Selection> {
     Selection::load(
-        &RuntimeTrust {
-            authority: RuntimeAuthority::ApplicationReleaseV1,
-            key: f.key.public_key().clone(),
-        },
+        &issuer(&f.key),
         &RuntimeOriginals {
             app_manifest: &originals.0,
             envelope: &originals.1,
@@ -182,7 +115,7 @@ fn load(
 #[test]
 fn one_authenticated_release_derives_exact_policies_for_distinct_registered_tokens() {
     let f = BaseFixture::new();
-    let original = selection(&f);
+    let original = f.originals();
     let (_temp, parent) = private_registration_root();
     for (name, seed, scale) in [("first", 2, 0), ("second", 4, 28)] {
         let (source, asset) = registration(&f, &parent, name, seed, scale);
@@ -198,20 +131,17 @@ fn one_authenticated_release_derives_exact_policies_for_distinct_registered_toke
             asset.asset_digest()
         );
         assert_eq!(selected._originals._app_manifest.as_ref(), original.0);
-        assert!(matches!(
-            selected.application,
-            ApplicationBinding::ApplicationReleaseV1 { .. }
-        ));
+        assert_eq!(selected._registration.asset(), &asset);
+        assert_eq!(selected._source.as_ref(), source.as_slice());
     }
 }
 #[test]
 fn generic_release_refuses_missing_registration_wrong_key_or_reintroduced_asset_allowlist() {
     let f = BaseFixture::new();
-    let original = selection(&f);
+    let original = f.originals();
     assert!(load(&f, &original, &[]).is_err());
-    let wrong = RuntimeTrust {
-        authority: RuntimeAuthority::ApplicationReleaseV1,
-        key: KeyPair::from_seed(vec![91; 32], Algorithm::Ed25519)
+    let wrong = ApplicationReleaseV1 {
+        issuer: KeyPair::from_seed(vec![91; 32], Algorithm::Ed25519)
             .public_key()
             .clone(),
     };
@@ -222,17 +152,7 @@ fn generic_release_refuses_missing_registration_wrong_key_or_reintroduced_asset_
         Value::String("caller-selected-token".into()),
     );
     let bytes = canonical(&document);
-    assert!(
-        signed_app(
-            &RuntimeTrust {
-                authority: RuntimeAuthority::ApplicationReleaseV1,
-                key: f.key.public_key().clone()
-            },
-            &bytes,
-            &sign_generic(&f, &bytes)
-        )
-        .is_err()
-    );
+    assert!(signed_app(&issuer(&f.key), &bytes, &sign(&f.key, &bytes)).is_err());
     let mut input = f.originals();
     input.2.push(0);
     assert!(load(&f, &input, &[]).is_err());
@@ -240,7 +160,7 @@ fn generic_release_refuses_missing_registration_wrong_key_or_reintroduced_asset_
 #[test]
 fn generic_release_genesis_key_must_be_the_genesis_authority_key() {
     let f = BaseFixture::new();
-    let original = selection(&f);
+    let original = f.originals();
     let input = RuntimeOriginals {
         app_manifest: &original.0,
         envelope: &original.1,
@@ -268,14 +188,31 @@ fn generic_release_genesis_key_must_be_the_genesis_authority_key() {
 }
 
 fn generic_session(f: &BaseFixture, android: bool, mutation: Option<&str>) -> [Vec<u8>; 3] {
-    let proof_key = g1_key(31);
+    session_for(
+        f,
+        android,
+        mutation,
+        31,
+        "00000000-0000-4000-8000-000000000001",
+        1500,
+    )
+}
+fn session_for(
+    f: &BaseFixture,
+    android: bool,
+    mutation: Option<&str>,
+    seed: u8,
+    device: &str,
+    proof_time: u64,
+) -> [Vec<u8>; 3] {
+    let proof_key = g1_key(seed);
     let point = proof_key.verifying_key().to_sec1_point(false);
     let x = URL_SAFE_NO_PAD.encode(point.x().unwrap());
     let y = URL_SAFE_NO_PAD.encode(point.y().unwrap());
     let jwk = format!("{{\"crv\":\"P-256\",\"kty\":\"EC\",\"x\":\"{x}\",\"y\":\"{y}\"}}");
     let encode = |value: Value| URL_SAFE_NO_PAD.encode(norito::json::to_json(&value).unwrap());
     let header = encode(norito::json!({"alg":("EdDSA"),"typ":("JWT")}));
-    let mut claims = norito::json!({"sub":("alice@example.test"),"dataspace_id":("universal-provider"),"roles":[("WALLET_USER")],"iat":(1000),"nbf":(1000),"exp":(2000),"iss":("community-provider"),"aud":("universal-provider"),"device_id":("00000000-0000-4000-8000-000000000001"),"client_app":(if android {"org.example.wallet"}else{"TEAM.org.example.wallet"}),"cnf":{"jkt":(URL_SAFE_NO_PAD.encode(BlobV1::of(jwk.as_bytes()).sha256))}});
+    let mut claims = norito::json!({"sub":("alice@example.test"),"dataspace_id":("universal-provider"),"roles":[("WALLET_USER")],"iat":(1000),"nbf":(1000),"exp":(2000),"iss":("community-provider"),"aud":("universal-provider"),"device_id":(device),"client_app":(if android {"org.example.wallet"}else{"TEAM.org.example.wallet"}),"cnf":{"jkt":(URL_SAFE_NO_PAD.encode(BlobV1::of(jwk.as_bytes()).sha256))}});
     if let Some(key @ ("iss" | "aud" | "dataspace_id" | "client_app")) = mutation {
         object_mut(&mut claims).insert(key.into(), Value::String("foreign".into()));
     }
@@ -288,7 +225,7 @@ fn generic_session(f: &BaseFixture, android: bool, mutation: Option<&str>) -> [V
     let header = encode(
         norito::json!({"typ":("dpop+jwt"),"alg":("ES256"),"jwk":{"kty":("EC"),"crv":("P-256"),"x":(x),"y":(y)}}),
     );
-    let mut claims = norito::json!({"htm":("POST"),"htu":("https://provider.example/v1/kagemusha/enrollment"),"iat":(1500),"jti":("00000000-0000-4000-8000-000000000002"),"ath":(URL_SAFE_NO_PAD.encode(BlobV1::of(&token).sha256))});
+    let mut claims = norito::json!({"htm":("POST"),"htu":("https://provider.example/v1/kagemusha/enrollment"),"iat":(proof_time),"jti":("00000000-0000-4000-8000-000000000002"),"ath":(URL_SAFE_NO_PAD.encode(BlobV1::of(&token).sha256))});
     if mutation == Some("htu") {
         object_mut(&mut claims).insert(
             "htu".into(),
@@ -309,7 +246,7 @@ fn generic_session(f: &BaseFixture, android: bool, mutation: Option<&str>) -> [V
 #[test]
 fn generic_provider_sessions_bind_selected_role_apps_origin_and_root() {
     let f = BaseFixture::new();
-    let original = selection(&f);
+    let original = f.originals();
     let (_temp, parent) = private_registration_root();
     let (source, _) = registration(&f, &parent, "registered", 6, 2);
     let selected = load(&f, &original, &source).unwrap();
@@ -355,7 +292,7 @@ fn generic_release_selects_only_the_apple_root_original() {
     let f = BaseFixture::new();
     let (_temp, parent) = private_registration_root();
     let (source, _) = registration(&f, &parent, "roots", 6, 2);
-    let original = selection(&f);
+    let original = f.originals();
     load(&f, &original, &source).unwrap();
     // Re-sign the whole release around a changed runtime so only the platform rows differ.
     let resigned = |change: &dyn Fn(&mut Map)| {
@@ -369,7 +306,7 @@ fn generic_release_selects_only_the_apple_root_original() {
             Value::String(hex::encode(BlobV1::of(&runtime).sha256)),
         );
         let app = canonical(&app);
-        let envelope = sign_generic(&f, &app);
+        let envelope = sign(&f.key, &app);
         (app, envelope, runtime)
     };
     // The retired Android root DER is refused even when well formed.
@@ -396,7 +333,7 @@ fn generic_release_selects_only_the_apple_root_original() {
 #[test]
 fn generic_provider_selection_rejects_ambiguous_or_foreign_signed_scope() {
     let f = BaseFixture::new();
-    let (_, _, runtime) = selection(&f);
+    let (_, _, runtime) = f.originals();
     let runtime = json(&runtime, WALLET_RUNTIME_MAX, true).unwrap();
     let sessions = field(object(&runtime).unwrap(), "sessions").unwrap();
     let selected = f.load().unwrap();
@@ -430,4 +367,116 @@ fn generic_provider_selection_rejects_ambiguous_or_foreign_signed_scope() {
     };
     rows.push(rows[0].clone());
     assert!(session::universal_authorities(&duplicate, android, apple).is_err());
+}
+#[test]
+fn renewed_session_requires_the_same_signed_device_and_dpop_key() {
+    let f = BaseFixture::new();
+    let selection = f.load().unwrap();
+    for android in [true, false] {
+        let originals = generic_session(&f, android, None);
+        let current = selection
+            .enrollment_session(android, originals.each_ref().map(Vec::as_slice))
+            .unwrap();
+        let renewed = session_for(
+            &f,
+            android,
+            None,
+            31,
+            "00000000-0000-4000-8000-000000000001",
+            1600,
+        );
+        let renewed = selection
+            .enrollment_session(android, renewed.each_ref().map(Vec::as_slice))
+            .unwrap();
+        current.require_renewal_identity(&renewed).unwrap();
+        assert_eq!(renewed.config.session_expires_at_ms, 1_661_000);
+        for (seed, device) in [
+            (32, "00000000-0000-4000-8000-000000000001"),
+            (31, "00000000-0000-4000-8000-000000000003"),
+        ] {
+            let foreign = session_for(&f, android, None, seed, device, 1600);
+            let foreign = selection
+                .enrollment_session(android, foreign.each_ref().map(Vec::as_slice))
+                .unwrap();
+            // These are individually valid signed sessions, not malformed DATA.
+            assert!(current.require_renewal_identity(&foreign).is_err());
+        }
+    }
+}
+#[test]
+fn enrolled_session_requires_signed_fi_token_bound_proof_and_exact_root() {
+    let f = BaseFixture::new();
+    let selection = f.load().unwrap();
+    for android in [true, false] {
+        let originals = generic_session(&f, android, None);
+        let session = selection
+            .enrollment_session(android, originals.each_ref().map(Vec::as_slice))
+            .unwrap();
+        assert!(session.matches(originals.each_ref().map(Vec::as_slice)));
+        assert_eq!(session.config.actor, b"alice@example.test");
+        assert_eq!(session.config.fi, b"universal-provider");
+        assert_eq!(session.config.release, b"independent-provider-release");
+        assert_eq!(session.config.session_valid_from_ms, 1_440_000);
+        assert_eq!(session.config.session_expires_at_ms, 1_561_000);
+        assert_eq!(
+            session.config.attestation_root_der,
+            (!android).then(|| SESSION_ROOT.to_vec())
+        );
+        assert!(
+            selection
+                .enrollment_session(!android, originals.each_ref().map(Vec::as_slice))
+                .is_err()
+        );
+        for field in 0..3 {
+            let mut changed = originals.clone();
+            match changed[field].first_mut() {
+                Some(byte) => *byte ^= 1,
+                // Android selects no root original: any offered root bytes are refused.
+                None => changed[field] = SESSION_ROOT.to_vec(),
+            }
+            assert!(
+                selection
+                    .enrollment_session(android, changed.each_ref().map(Vec::as_slice))
+                    .is_err()
+            );
+        }
+    }
+    // Apple requires the exact selected root original; it is never optional.
+    let mut apple = generic_session(&f, false, None);
+    apple[2].clear();
+    assert!(
+        selection
+            .enrollment_session(false, apple.each_ref().map(Vec::as_slice))
+            .is_err()
+    );
+}
+
+#[test]
+fn public_sdk_never_installs_a_self_signed_issuer_or_acquires_a_platform() {
+    let f = BaseFixture::new();
+    let original = f.originals();
+    let (_temp, parent) = private_registration_root();
+    let (source, _) = registration(&f, &parent, "registered", 6, 2);
+    // These exact originals pass the independently anchored release verifier.
+    load(&f, &original, &source).unwrap();
+    for android in [false, true] {
+        let request = RuntimeOriginals {
+            app_manifest: &original.0,
+            envelope: &original.1,
+            wallet_runtime: &original.2,
+            verifier_pack: TEST_PACK,
+            producer_inventory: TEST_CATALOG,
+            signed_genesis: &f.genesis,
+            originals_root: TEST_ROOT,
+            registration_source: &source,
+        };
+        let refused = install(
+            request,
+            android,
+            || -> Result<(CallbackPlatform, std::path::PathBuf)> {
+                panic!("a public SDK installation cannot acquire a platform")
+            },
+        );
+        assert_eq!(refused.err(), Some(Failure::code(ARTIFACTS_UNAVAILABLE)));
+    }
 }

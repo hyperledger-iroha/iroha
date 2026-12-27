@@ -39,7 +39,7 @@ fn main() {
     for (key, value) in [
         ("contract_address", contract_address.to_string()),
         ("contract_code_hash", expected_code_hash.to_string()),
-        ("contract_alias", "bisp::hbl.sbp".to_owned()),
+        ("contract_alias", "benefit::banka.retailnet".to_owned()),
         ("contract_entrypoint", "spend_to_merchant".to_owned()),
     ] {
         metadata.insert(key.parse().expect("metadata key"), Json::new(value));

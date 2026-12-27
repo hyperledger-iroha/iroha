@@ -297,7 +297,7 @@ class PrivateSettlementLeakageAuditTests(unittest.TestCase):
             account = (
                 "soraQｺK1ｽevヰhﾄヰKｱCﾀpFﾊsｾW3mヱSPJﾚqｦﾖｾB2ﾉｿWeﾔﾊhpﾒfQqﾓｷScｺｽｶdﾜﾖｽﾇﾂYQFBX1"
             )
-            asset = "7ZepsJTHCVLKsrFFNZGSRGZgvBhv"
+            asset = "6TEAJqbb8oEPmLncoNiMRbLEK6tw"
             manifest = root / "canaries.json"
             manifest.write_text(
                 json.dumps(

@@ -1308,7 +1308,7 @@ class ProducingRun(Fixture):
 
 
 class HarnessLayouts(Fixture):
-    """The BPNG pipeline's record layouts bind as strictly as the first."""
+    """The SAMPLE pipeline's record layouts bind as strictly as the first."""
 
     def test_nested_image_digest_and_matching_commit_are_accepted(self):
         for stage, out in ((fk.COMPILE_TEST, self.final),

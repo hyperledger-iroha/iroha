@@ -66,10 +66,9 @@ public static class VerifyingKeyBackendTags
         "productionapproved", "productioncertified", "productionclaim",
         "claimedproduction", "mainnetready", "mainnetcomplete", "mainnetclaim",
         "claimedmainnet", "mainnetcertified", "mainnetapproved", "mainnetrelease",
-        "auditedproduction", "externallyaudited", "thirdpartyaudited",
-        "boiaudited", "auditedmainnet", "externalaudit", "auditpassed",
+        "audited", "externalaudit", "auditpassed",
         "auditapproved", "auditsignoff", "auditclaim", "claimedaudit",
-        "securityreviewpassed", "securityauditpassed", "securityaudited",
+        "securityreviewpassed", "securityauditpassed",
         "externalsecurityreview", "certifiedproduction", "certifiedmainnet",
         "releaseready", "releaseapproved", "releasecertified",
     };

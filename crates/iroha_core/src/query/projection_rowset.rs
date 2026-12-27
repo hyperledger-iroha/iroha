@@ -332,10 +332,10 @@ mod tests {
             7,
             vec![QueryProjectionAccountRow {
                 account_id: "alice@wonderland".to_owned(),
-                primary_alias: Some("alice@hbl.paynet".to_owned()),
+                primary_alias: Some("alice@banka.paynet".to_owned()),
                 primary_alias_name: Some("alice".to_owned()),
                 primary_alias_dataspace: Some("paynet".to_owned()),
-                primary_alias_domain: Some("hbl.paynet".to_owned()),
+                primary_alias_domain: Some("banka.paynet".to_owned()),
                 has_primary_alias: true,
             }],
         ));
@@ -363,10 +363,10 @@ mod tests {
                     account_id: "alice@wonderland".to_owned(),
                     scope: "global".to_owned(),
                     quantity: "123.45".parse().expect("quantity"),
-                    primary_alias: Some("alice@hbl.paynet".to_owned()),
+                    primary_alias: Some("alice@banka.paynet".to_owned()),
                     primary_alias_name: Some("alice".to_owned()),
                     primary_alias_dataspace: Some("paynet".to_owned()),
-                    primary_alias_domain: Some("hbl.paynet".to_owned()),
+                    primary_alias_domain: Some("banka.paynet".to_owned()),
                     has_primary_alias: true,
                 }],
             ));

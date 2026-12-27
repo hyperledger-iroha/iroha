@@ -43,8 +43,8 @@ where
 fn typed_payload_smoke_matches_serde_json() {
     let aliases = BTreeMap::from([
         ("default", "demo@paynet"),
-        ("fi", "ops@hbl.paynet"),
-        ("merchant", "shop@ubl.paynet"),
+        ("fi", "ops@banka.paynet"),
+        ("merchant", "shop@bankb.paynet"),
     ]);
     let payload = TypedPayload {
         id: 7,

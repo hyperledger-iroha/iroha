@@ -18,7 +18,7 @@ def kwargs():
 
 def args():
     return (
-        "boi.job.fixture",
+        "example.job.fixture",
         Ed25519KeyPair.from_private_key(bytes([0x71]) * 32).account_id(discriminant=753),
         "irohac1qyqqqqqqqqqqqqputuv64zhf0a0a4hhlqdj2lhnwuzq4xjq3qexfh",
         "01" * 32,

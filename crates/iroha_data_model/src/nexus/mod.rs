@@ -3131,9 +3131,8 @@ mod tests {
             ..LaneConfig::default()
         }
     }
-    /// The fresh Taira layout: three public universal lanes, restricted dpn (3), is2 (4),
-    /// cbsi (6) and is (7), and the public data space (5), one data space per participant lane.
-    fn taira_reset_catalog_lanes() -> Vec<LaneConfig> {
+    /// Synthetic mixed-visibility catalog with one data space per participant lane.
+    fn mixed_catalog_lanes() -> Vec<LaneConfig> {
         let dataspace = |seed: u64| DataSpaceId::new(0x7a1a_0000_0000_0000 | seed);
         let mut lanes = vec![
             visibility_lane(0, "core", DataSpaceId::UNIVERSAL, LaneVisibility::Public),
@@ -3146,11 +3145,11 @@ mod tests {
             visibility_lane(2, "zk", DataSpaceId::UNIVERSAL, LaneVisibility::Public),
         ];
         for (id, alias, visibility) in [
-            (3, "dpn", LaneVisibility::Restricted),
-            (4, "is2", LaneVisibility::Restricted),
+            (3, "demoa", LaneVisibility::Restricted),
+            (4, "demob", LaneVisibility::Restricted),
             (5, "public", LaneVisibility::Public),
-            (6, "cbsi", LaneVisibility::Restricted),
-            (7, "is", LaneVisibility::Restricted),
+            (6, "democ", LaneVisibility::Restricted),
+            (7, "demod", LaneVisibility::Restricted),
         ] {
             lanes.push(visibility_lane(
                 id,
@@ -3165,7 +3164,7 @@ mod tests {
     fn lane_catalog_keeps_one_visibility_per_dataspace_and_public_universal_lanes() {
         let lane_count = NonZeroU32::new(8).expect("nonzero");
         let catalog =
-            LaneCatalog::new(lane_count, taira_reset_catalog_lanes()).expect("Taira reset layout");
+            LaneCatalog::new(lane_count, mixed_catalog_lanes()).expect("mixed catalog layout");
         assert_eq!(
             catalog.dataspace_visibility(DataSpaceId::UNIVERSAL),
             Some(LaneVisibility::Public)
@@ -3178,20 +3177,20 @@ mod tests {
         }
         assert_eq!(catalog.dataspace_visibility(DataSpaceId::new(99)), None);
 
-        let mut mixed = taira_reset_catalog_lanes();
-        let cbsi = mixed[6].dataspace_id;
+        let mut mixed = mixed_catalog_lanes();
+        let democ = mixed[6].dataspace_id;
         mixed.push(visibility_lane(
             8,
-            "cbsi-public",
-            cbsi,
+            "democ-public",
+            democ,
             LaneVisibility::Public,
         ));
         assert_eq!(
             LaneCatalog::new(NonZeroU32::new(9).unwrap(), mixed),
-            Err(LaneCatalogError::MixedDataspaceVisibility { dataspace: cbsi })
+            Err(LaneCatalogError::MixedDataspaceVisibility { dataspace: democ })
         );
 
-        let mut restricted_universal = taira_reset_catalog_lanes();
+        let mut restricted_universal = mixed_catalog_lanes();
         restricted_universal[2].visibility = LaneVisibility::Restricted;
         assert_eq!(
             LaneCatalog::new(lane_count, restricted_universal),

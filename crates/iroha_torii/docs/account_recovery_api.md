@@ -12,8 +12,8 @@ recovery. It is deliberately narrower than the generic recovery instructions:
   canceled or had already expired before the account controller changed.
 
 Corporate authorization, identity/KYB reverification, notifications, and the
-two independent Inori operator approvals remain application-level gates. A DPN
-service must complete those gates before asking the corresponding guardian
+any independent operator approvals remain application-level gates. A service
+must complete those gates before asking the corresponding guardian
 accounts to sign the native approval transactions. An off-chain approval is
 never a substitute for an Ed25519 transaction signature.
 
@@ -97,7 +97,7 @@ Preparation example for one guardian approval:
 
 ```json
 {
-  "account_alias": "dpncompany…@universal",
+  "account_alias": "company…@universal",
   "request_generation": 1,
   "signer_account_id": "<guardian-account-id>",
   "fee_payment": {
@@ -141,7 +141,7 @@ request whose retained hashes all satisfy the following checks:
 - `terminal_at_ms` is a positive ledger timestamp; and
 - its status is `CANCELED` or `EXPIRED`, never `FINALIZED`.
 
-An empty invalidation list is complete when no proposal was outstanding. A DPN
+An empty invalidation list is complete when no proposal was outstanding. A
 reconciler must fail closed when the completion flag is false, the alias or
 controller does not match its frozen intent, or any expected proposal hash is
 missing.
@@ -159,6 +159,6 @@ rekey intentionally retains its existing proposal-preservation semantics.
 - Use ledger time, not an application clock, for the cooling period.
 - Notify affected company and compliance subjects outside Torii before and
   throughout the cooling period.
-- Retain the DPN corporate-authorization/KYB evidence alongside the native
+- Retain the corporate-authorization/KYB evidence alongside the native
   request, guardian signer ids, finalization transaction, resolved controller,
   and status response.

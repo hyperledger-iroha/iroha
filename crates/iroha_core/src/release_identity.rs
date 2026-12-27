@@ -12,7 +12,6 @@ pub struct CompiledBuildMetadata {
     version: &'static str,
     source_commit: Option<&'static str>,
     sealed_source_commit: Option<&'static str>,
-    dpn_validator_release_commit: Option<&'static str>,
     cargo_features: Option<&'static str>,
     target_triple: Option<&'static str>,
 }
@@ -24,7 +23,6 @@ impl CompiledBuildMetadata {
         version: &'static str,
         source_commit: Option<&'static str>,
         sealed_source_commit: Option<&'static str>,
-        dpn_validator_release_commit: Option<&'static str>,
         cargo_features: Option<&'static str>,
         target_triple: Option<&'static str>,
     ) -> Self {
@@ -32,7 +30,6 @@ impl CompiledBuildMetadata {
             version,
             source_commit,
             sealed_source_commit,
-            dpn_validator_release_commit,
             cargo_features,
             target_triple,
         }
@@ -47,7 +44,6 @@ impl CompiledBuildMetadata {
             self.version,
             self.source_commit,
             self.sealed_source_commit,
-            self.dpn_validator_release_commit,
             self.cargo_features,
             self.target_triple,
         )
@@ -93,7 +89,6 @@ impl CompiledBuildMetadata {
 pub struct BuildIdentity {
     version: &'static str,
     source_commit: &'static str,
-    dpn_validator_release_commit: Option<&'static str>,
     cargo_features: Option<&'static str>,
     target_triple: Option<&'static str>,
 }
@@ -128,7 +123,6 @@ impl BuildIdentity {
         version: &'static str,
         source_commit: Option<&'static str>,
         sealed_source_commit: Option<&'static str>,
-        dpn_validator_release_commit: Option<&'static str>,
         cargo_features: Option<&'static str>,
         target_triple: Option<&'static str>,
     ) -> Result<Self, BuildIdentityError> {
@@ -146,7 +140,6 @@ impl BuildIdentity {
         Ok(Self {
             version,
             source_commit,
-            dpn_validator_release_commit,
             cargo_features,
             target_triple,
         })
@@ -194,10 +187,6 @@ impl BuildIdentity {
         iroha_torii_shared::status::BuildStatus {
             version: self.version.to_owned(),
             git_commit_sha: self.source_commit.to_owned(),
-            dpn_validator_release_commit: self
-                .dpn_validator_release_commit
-                .unwrap_or("unknown")
-                .to_owned(),
             cargo_features: self.cargo_features.unwrap_or("unknown").to_owned(),
             target_triple: self.target_triple.unwrap_or("unknown").to_owned(),
             wire_schema_hash: hex::encode(wire_schema_hash()),
@@ -279,7 +268,6 @@ macro_rules! compiled_build_metadata {
             env!("CARGO_PKG_VERSION"),
             option_env!("VERGEN_GIT_SHA"),
             option_env!("IROHA_GIT_COMMIT_HASH"),
-            option_env!("IROHA_DPN_VALIDATOR_RELEASE_COMMIT"),
             option_env!("VERGEN_CARGO_FEATURES"),
             option_env!("VERGEN_CARGO_TARGET_TRIPLE"),
         )
@@ -366,7 +354,6 @@ mod tests {
                 version,
                 source,
                 sealed,
-                Some(OTHER),
                 Some("daemon"),
                 Some("target"),
             );
@@ -376,7 +363,6 @@ mod tests {
                     version,
                     source,
                     sealed,
-                    Some(OTHER),
                     Some("daemon"),
                     Some("target"),
                 )
@@ -386,15 +372,13 @@ mod tests {
             assert_eq!(build.cargo_features_label(), "daemon");
             assert_eq!(build.sealed_source_commit(), sealed);
         }
-        let build =
-            CompiledBuildMetadata::from_compiled_parts("3.0.0", None, None, None, None, None);
+        let build = CompiledBuildMetadata::from_compiled_parts("3.0.0", None, None, None, None);
         assert_eq!(build.source_commit_label(), "unknown");
         assert_eq!(build.cargo_features_label(), "unknown");
         assert_eq!(build.sealed_source_commit(), None);
         let build = CompiledBuildMetadata::from_compiled_parts(
             "3.0.0",
             Some("local-fast-build"),
-            None,
             None,
             None,
             None,
@@ -418,18 +402,18 @@ mod tests {
             Some("1234567890abcdef1234567890abcdef12345678\n"),
         ] {
             assert_eq!(
-                BuildIdentity::from_compiled_parts("3.0.0", source, None, None, None, None),
+                BuildIdentity::from_compiled_parts("3.0.0", source, None, None, None),
                 Err(BuildIdentityError::InvalidSource)
             );
         }
         for version in ["", " 3.0.0", "3.0.0\n"] {
             assert_eq!(
-                BuildIdentity::from_compiled_parts(version, Some(SOURCE), None, None, None, None),
+                BuildIdentity::from_compiled_parts(version, Some(SOURCE), None, None, None),
                 Err(BuildIdentityError::InvalidSource)
             );
         }
         assert_eq!(
-            BuildIdentity::from_compiled_parts("3.0.0", None, Some(SOURCE), None, None, None),
+            BuildIdentity::from_compiled_parts("3.0.0", None, Some(SOURCE), None, None),
             Err(BuildIdentityError::InvalidSource)
         );
         for (source, sealed) in [
@@ -439,14 +423,7 @@ mod tests {
             ("local-fast-build", "local-fast-build"),
         ] {
             assert_eq!(
-                BuildIdentity::from_compiled_parts(
-                    "3.0.0",
-                    Some(source),
-                    Some(sealed),
-                    None,
-                    None,
-                    None
-                ),
+                BuildIdentity::from_compiled_parts("3.0.0", Some(source), Some(sealed), None, None),
                 Err(BuildIdentityError::ConflictingSealedSource)
             );
         }
@@ -454,28 +431,16 @@ mod tests {
 
     #[test]
     fn development_identity_cannot_admit_a_release() {
-        let development = BuildIdentity::from_compiled_parts(
-            "3.0.0",
-            Some("local-fast-build"),
-            None,
-            None,
-            None,
-            None,
-        )
-        .unwrap();
+        let development =
+            BuildIdentity::from_compiled_parts("3.0.0", Some("local-fast-build"), None, None, None)
+                .unwrap();
         assert_eq!(
             development.release_source_commit(),
             Err(BuildIdentityError::DevelopmentSource)
         );
-        let release = BuildIdentity::from_compiled_parts(
-            "3.0.0",
-            Some(SOURCE),
-            Some(SOURCE),
-            None,
-            None,
-            None,
-        )
-        .unwrap();
+        let release =
+            BuildIdentity::from_compiled_parts("3.0.0", Some(SOURCE), Some(SOURCE), None, None)
+                .unwrap();
         assert_eq!(release.release_source_commit(), Ok(SOURCE));
         assert_ne!(release.build_fingerprint(), development.build_fingerprint());
     }
@@ -486,7 +451,6 @@ mod tests {
             "3.0.0",
             Some(SOURCE),
             Some(SOURCE),
-            Some(OTHER),
             Some("telemetry"),
             Some("aarch64-apple-darwin"),
         )
@@ -495,7 +459,6 @@ mod tests {
             "3.0.0",
             Some(SOURCE),
             Some(SOURCE),
-            None,
             Some("cli"),
             Some("aarch64-apple-darwin"),
         )
@@ -504,7 +467,6 @@ mod tests {
             "3.0.0",
             Some(SOURCE),
             Some(SOURCE),
-            None,
             Some("dev-tools"),
             Some("aarch64-unknown-linux-gnu"),
         )
@@ -516,17 +478,14 @@ mod tests {
             Hash::new(b"3.0.01234567890abcdef1234567890abcdef12345678")
         );
         for changed in [
-            BuildIdentity::from_compiled_parts("3.0.1", Some(SOURCE), None, None, None, None)
-                .unwrap(),
-            BuildIdentity::from_compiled_parts("3.0.0", Some(OTHER), None, None, None, None)
-                .unwrap(),
+            BuildIdentity::from_compiled_parts("3.0.1", Some(SOURCE), None, None, None).unwrap(),
+            BuildIdentity::from_compiled_parts("3.0.0", Some(OTHER), None, None, None).unwrap(),
         ] {
             assert_ne!(daemon.build_fingerprint(), changed.build_fingerprint());
         }
         let status = daemon.status();
         assert_eq!(status.version, daemon.version());
         assert_eq!(status.git_commit_sha, SOURCE);
-        assert_eq!(status.dpn_validator_release_commit, OTHER);
         assert_eq!(status.cargo_features, "telemetry");
         assert_eq!(status.target_triple, "aarch64-apple-darwin");
         assert_eq!(status.wire_schema_hash, hex::encode(wire_schema_hash()));

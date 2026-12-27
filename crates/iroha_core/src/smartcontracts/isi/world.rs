@@ -31569,7 +31569,7 @@ seiyaku GovernanceLifecycle { permission CanEnactGovernance;
             "halo2/ipa:third-party-audited",
             "stark/fri/audit-signoff",
             "stark/fri/externally-audited",
-            "stark/fri/boi-audited",
+            "stark/fri/example-audited",
             "stark/fri/external-security-review",
             "stark/fri/security-review-passed",
             "stark/fri/S.e.c.u.r.i.t.yReviewPassed",

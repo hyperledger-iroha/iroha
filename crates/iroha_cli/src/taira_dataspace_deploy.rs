@@ -2623,7 +2623,7 @@ mod tests {
             let arguments = [
                 "test",
                 command,
-                "dpn.toml",
+                "definition.toml",
                 "--trust",
                 "/private/network.json",
             ];
@@ -2654,7 +2654,7 @@ mod tests {
             Wrapper::try_parse_from([
                 "test",
                 action,
-                "dpn.toml",
+                "definition.toml",
                 "--trust",
                 "trust.json",
                 "--timeout-ms",
@@ -3372,7 +3372,7 @@ mod tests {
             LaneConfig::default(),
             LaneConfig {
                 id: LaneId::new(7),
-                alias: "is".into(),
+                alias: "sandbox".into(),
                 dataspace_id: DataSpaceId::new(77),
                 ..LaneConfig::default()
             },
@@ -4449,7 +4449,7 @@ mod tests {
             .is_err()
         );
         for action in ["plan", "apply", "status"] {
-            let arguments = ["test", action, "dpn.toml", "--trust", "trust.json"];
+            let arguments = ["test", action, "definition.toml", "--trust", "trust.json"];
             assert!(Wrapper::try_parse_from(arguments).is_ok());
             for retired in [
                 "--manifest",

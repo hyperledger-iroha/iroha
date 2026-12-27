@@ -63,9 +63,9 @@ def archive_summary(output):
     rows = [dict(role=role, tip=dict(height=124, hash="b"*64), checkpoint_omissions=0,
                  state=str(host.STATE / ".public-reset-control-v1" / role / "rollback" / nonce / "state"))
             for role in host.ROLES]
-    return dict(status="archived", previous_network_id=NETWORK, network_id=NEXT, dataspace_id="8648377547929788715",
+    return dict(status="archived", previous_network_id=NETWORK, network_id=NEXT,
                 previous_commit=OLD, journal=host.JOURNALS[0],
-                path=str(output / "bpng-archive.json"), authorization_nonce=nonce, validators=rows)
+                path=str(output / "history-archive.json"), authorization_nonce=nonce, validators=rows)
 
 
 class Controller(unittest.TestCase):
@@ -161,9 +161,9 @@ class Controller(unittest.TestCase):
                 deploy.routes(dict(self.profile, edge_user=edge))
         self.remote.assert_not_called()
 
-    def test_catalog8_requires_owner_transition(self):
-        self.remote.return_value = {"action": "catalog8-occupied"}
-        with self.assertRaisesRegex(RuntimeError, "BPNG catalog8"):
+    def test_unrecognized_installation_stops_before_build(self):
+        self.remote.return_value = {"action": "unrecognized"}
+        with self.assertRaisesRegex(RuntimeError, "unrecognized Taira installation"):
             deploy.deploy(self.args)
         self.build.assert_not_called()
         self.local.assert_not_called()
@@ -311,15 +311,15 @@ class Controller(unittest.TestCase):
                           {"state": str(host.STATE / host.ROLES[-1])}, {"checkpoint_omissions": -1}):
             receipt = archive_summary(host.RUNTIME / operation)
             receipt["validators"][-1].update(patch_row)
-            with self.subTest(patch_row=patch_row), self.assertRaisesRegex(RuntimeError, "incomplete BPNG"):
+            with self.subTest(patch_row=patch_row), self.assertRaisesRegex(RuntimeError, "incomplete Taira history"):
                 deploy.record_archive(self.state, operation, decision, NEXT, receipt)
-            self.assertFalse((self.state / "bpng-archive.json").exists())
+            self.assertFalse((self.state / "history-archive.json").exists())
         receipt = archive_summary(host.RUNTIME / operation)
         receipt["validators"][0].update(tip=dict(height=125, hash="f"*64), checkpoint_omissions=5)
         with contextlib.redirect_stderr(io.StringIO()) as err:
             deploy.record_archive(self.state, operation, decision, NEXT, receipt)
         self.assertIn("already absent", err.getvalue())
-        self.assertEqual(deploy.read(self.state / "bpng-archive.json"), receipt)
+        self.assertEqual(deploy.read(self.state / "history-archive.json"), receipt)
 
     def incompatible_child(self, script, args, attempt, phase):
         if phase != "update":
@@ -343,7 +343,7 @@ class Controller(unittest.TestCase):
         self.assertEqual(deploy.read(self.state / "network.json"), {"network_id": NETWORK})
         attempt, = self.state.glob("attempt-*")
         self.assertFalse((attempt / "completed.json").exists())
-        self.assertFalse((attempt / "bpng-archive.json").exists())
+        self.assertFalse((attempt / "history-archive.json").exists())
 
     def test_exit_code_alone_and_stale_candidate_or_network_never_request_genesis(self):
         for field, replacement in (("reason", "timeout"), ("commit", OLD), ("network_id", NEXT),
@@ -372,8 +372,8 @@ class Controller(unittest.TestCase):
         decision = dict(replacement, schema="taira.owner-replacement.v1", decision="approved",
                         tips=[dict(role=r, kura_tip=dict(height=124, hash="b"*64)) for r in host.ROLES])
         return dict(completed=True, commit=REV, qualification_scope="full_inrou", network_id=NEXT,
-                    decision=decision, catalog8_undisturbed=True,
-                    bpng_archive=archive_summary(host.RUNTIME / operation)) | changes
+                    decision=decision,
+                    history_archive=archive_summary(host.RUNTIME / operation)) | changes
 
     def test_owner_exception_replaces_only_its_named_network_and_rotates_the_anchor_last(self):
         self.approve_exception()
@@ -396,7 +396,7 @@ class Controller(unittest.TestCase):
         self.assertEqual(deploy.read(self.state / "network.json"), {"network_id": NEXT})
         attempt, = self.state.glob("attempt-*")
         self.assertTrue(deploy.read(attempt / "completed.json")["fresh_genesis"])
-        self.assertEqual(deploy.read(attempt / "bpng-archive.json")["previous_network_id"], NETWORK)
+        self.assertEqual(deploy.read(attempt / "history-archive.json")["previous_network_id"], NETWORK)
 
     def test_unconfined_validator_after_the_replacement_fails_with_the_new_anchor_and_can_be_repeated(self):
         self.approve_exception()
@@ -468,7 +468,7 @@ class Controller(unittest.TestCase):
     def test_failed_or_unproved_replacement_keeps_the_original_anchor(self):
         self.approve_exception()
         inspected = self.remote.return_value
-        bad = (dict(completed=False), dict(bpng_archive={"status": "unverified"}), dict(network_id=NETWORK),
+        bad = (dict(completed=False), dict(history_archive={"status": "unverified"}), dict(network_id=NETWORK),
                dict(decision={"network_id": NETWORK, "sccp_operator": "ed0120" + "B"*64, "commit": REV}))
         for change in (None, *bad):
             def remote(route, attempt, name, function, *args):
@@ -520,7 +520,7 @@ class Controller(unittest.TestCase):
                 deploy.deploy(self.args)
                 self.assertEqual(deploy.read(self.state / "network.json"), {"network_id": NEXT})
                 self.assertEqual([call.args[3] for call in self.remote.call_args_list].count("initialize"), 1)
-                archive, = self.state.glob("attempt-*/bpng-archive.json")
+                archive, = self.state.glob("attempt-*/history-archive.json")
                 self.assertEqual(deploy.read(archive)["previous_network_id"], NETWORK)
                 self.assertTrue((archive.parent / "completed.json").is_file())
                 # The anchor moved once. Later runs do not ask again.
@@ -533,7 +533,7 @@ class Controller(unittest.TestCase):
     def test_recovery_never_follows_an_unproved_or_unrelated_network(self):
         foreign = dict(network_id=NETWORK, sccp_operator="ed0120" + "B"*64, commit=REV)
         for change in (dict(completed=True, extra=1), dict(commit=OLD), dict(network_id=NETWORK),
-                       dict(decision=foreign), dict(bpng_archive={"status": "unverified"}),
+                       dict(decision=foreign), dict(history_archive={"status": "unverified"}),
                        dict(qualification_scope="core_testnet")):
             with self.subTest(change=change):
                 self.lose_the_connection(**change)
@@ -558,14 +558,14 @@ class Controller(unittest.TestCase):
 
     def test_first_install_rejects_replacement_receipts_before_pinning_a_network(self):
         result = dict(completed=True, commit=REV, qualification_scope="full_inrou", network_id=NEXT)
-        for extra in (dict(previous_network_id=NETWORK), dict(bpng_archive={"status": "archived"})):
+        for extra in (dict(previous_network_id=NETWORK), dict(history_archive={"status": "archived"})):
             self.remote.side_effect = [{"action": "initialize"}, result | extra]
             with self.subTest(extra=extra), self.assertRaisesRegex(RuntimeError, "did not complete"):
                 deploy.deploy(self.args)
             self.assertEqual(self.remote.call_args.args[3], "initialize")
             self.assertFalse((self.state / "network.json").exists())
         self.assertFalse(list(self.state.glob("attempt-*/completed.json")))
-        self.assertFalse(list(self.state.glob("attempt-*/bpng-archive.json")))
+        self.assertFalse(list(self.state.glob("attempt-*/history-archive.json")))
 
     def test_rejects_unconfirmed_or_reduced_fresh_result(self):
         self.remote.side_effect = [{"action": "initialize"}, dict(completed=True, commit=REV,
@@ -687,7 +687,8 @@ class Host(unittest.TestCase):
             guard.mkdir(parents=True)
             (guard / "guard.json").write_text("{}")
         self.locks = stack.enter_context(patch.object(host.guest, "deployment_locks", return_value=contextlib.nullcontext()))
-        self.command = stack.enter_context(patch.object(host.guest, "command", return_value=b"not-found\n"))
+        self.command = stack.enter_context(patch.object(host.guest, "command",
+            side_effect=lambda argv, **kw: b"not-found\n" if argv[1] == "show" else b""))
         self.digest = stack.enter_context(patch.object(host.guest, "native_digest", side_effect=lambda p: DIGESTS[p.name]))
         self.identity = stack.enter_context(patch.object(host.guest, "public_identity", return_value={"height":120}))
         listener = stack.enter_context(patch.object(host.socket, "socket"))
@@ -809,9 +810,9 @@ class Host(unittest.TestCase):
         self.enterContext(patch.object(host.os, "readlink", side_effect=readlink))
         return attempt
 
-    def test_unpinned_completed_cutover_recovers_network_even_beside_catalog8(self):
+    def test_unpinned_completed_cutover_recovers_network_on_shared_host(self):
         self.commission()
-        (host.UNITS / host.CATALOG_UNITS[0]).touch()
+        (host.UNITS / "taira-extra-validator.service").touch()
         row = host.inspect_host(None, PORTS, RENDERER, OLD)
         self.assertEqual(row["commissioning"], dict(PROOF, receipt_sha256=self.receipt, network_id=NEXT))
         self.assertEqual(row["deployment"]["network_id"], NEXT)
@@ -876,144 +877,50 @@ class Host(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "no native positive-height"):
                 self.inspect(REV)
 
-    def test_catalog8_cannot_be_confused_with_an_empty_host(self):
-        unit = host.UNITS / "taira-public-catalog8-validator-3.service"
-        unit.touch()
-        self.assertEqual(self.inspect(), {"action": "catalog8-occupied"})
-        self.locks.assert_not_called()
-        with self.assertRaisesRegex(RuntimeError, "occupies Taira"):
-            host.vacant()
-        unit.unlink()
-        self.command.return_value = b"loaded\n"
-        with self.assertRaisesRegex(RuntimeError, "catalog8"):
+    def test_unknown_validators_block_reset_even_when_only_loaded_or_only_installed(self):
+        foreign = host.UNITS / "taira-extra-validator.service"
+        foreign.touch()
+        with self.assertRaisesRegex(RuntimeError, "unrecognized Taira validator"):
             self.inspect()
-
-    def test_catalog8_allows_only_a_complete_verified_native_installation(self):
-        self.install()
-        for name in host.CATALOG_UNITS:
-            (host.UNITS / name).touch()
-        ports = host.api_ports(host.OVH_BASE_PORT)
-        observed = host.inspect_host(NEXT, ports, RENDERER, OLD)
-        self.assertEqual(observed["action"], "adopt")
-        self.assertEqual(observed["deployment"]["network_id"], NEXT)
-        self.assertEqual(host.guest.PORTS, tuple(ports))
-        self.assertEqual(self.identity.call_count, len(host.ROLES))
         self.locks.assert_called_once()
-        self.identity.side_effect = RuntimeError("stale network")
-        with self.assertRaisesRegex(RuntimeError, "stale network"):
-            host.inspect_host(NEXT, ports, RENDERER, OLD)
-        (host.CONFIG / host.ROLES[-1] / "current").unlink()
-        self.assertEqual(self.inspect(), {"action": "catalog8-occupied"})
+        self.bind.assert_not_called()
+        foreign.unlink()
+        for command in ("list-unit-files", "list-units"):
+            self.command.side_effect = lambda argv, **kw: b"taira-extra-validator.service loaded\n" if argv[1] == command else b""
+            with self.subTest(command), self.assertRaisesRegex(RuntimeError, "unrecognized Taira validator"):
+                self.inspect()
         self.bind.assert_not_called()
 
-    def test_catalog8_rechecked_under_lock_after_native_selectors_disappear(self):
+    def test_native_units_can_be_inspected_but_replay_cannot_replace_a_shared_installation(self):
+        self.install()
+        (host.UNITS / "taira-extra-validator.service").touch()
+        self.assertEqual(self.inspect()["action"], "adopt")
+        self.identity.side_effect = RuntimeError("stale network")
+        with self.assertRaisesRegex(RuntimeError, "stale network"):
+            self.inspect()
+        _, decision = incompatible_plan(installation(), "2"*64)
+        with self.assertRaisesRegex(RuntimeError, "unrecognized Taira validator"):
+            host.incompatible_installation(REV, "2"*64, DIGESTS, decision)
+        (host.CONFIG / host.ROLES[-1] / "current").unlink()
+        with self.assertRaisesRegex(RuntimeError, "mixed validator selectors"):
+            self.inspect()
+        self.bind.assert_not_called()
+
+    def test_dedicated_seats_rechecked_under_lock_after_native_selectors_disappear(self):
         for role in host.ROLES:
             (host.CONFIG / role / "current").symlink_to(self.root / "absent")
-        (host.UNITS / host.CATALOG_UNITS[0]).touch()
 
         @contextlib.contextmanager
         def lock(request):
             for role in host.ROLES:
                 (host.CONFIG / role / "current").unlink()
+            (host.UNITS / "taira-extra-validator.service").touch()
             yield
 
         self.locks.side_effect = lock
-        with self.assertRaisesRegex(RuntimeError, "occupies Taira"):
+        with self.assertRaisesRegex(RuntimeError, "unrecognized Taira validator"):
             self.inspect()
         self.bind.assert_not_called()
-
-    def test_catalog8_blocks_replacement_even_with_existing_native_selectors(self):
-        self.install()
-        _, decision = incompatible_plan(installation(), "2"*64)
-        unit = host.UNITS / host.CATALOG_UNITS[0]
-        unit.touch()
-        with self.assertRaisesRegex(RuntimeError, "occupies Taira"):
-            host.incompatible_installation(REV, "2"*64, DIGESTS, decision)
-        self.locks.assert_called_once()
-        unit.unlink()
-        self.command.return_value = b"loaded\n"
-        with self.assertRaisesRegex(RuntimeError, "catalog8"):
-            host.incompatible_installation(REV, "2"*64, DIGESTS, decision)
-
-    def catalog8(self):
-        """Model the original four processes with separate Kura locks and systemd projections."""
-        ports = host.api_ports(host.OVH_BASE_PORT)
-        self.commission(ports=ports)
-        self.enterContext(patch.object(host, "CATALOG_ROOT", self.root / "candidates"))
-        self.enterContext(patch.object(host, "PROC", self.root / "proc"))
-        self.genesis.side_effect = lambda role, height: (NETWORK[5:69].lower()
-                                                       if role.startswith("peer") else "1"*64)
-        base = host.CATALOG_ROOT / "old-catalog"
-        executable = base / f"releases/{REV}-{DIGESTS['iroha3d_taira']}/bin/iroha3d_taira"
-        executable.parent.mkdir(parents=True)
-        executable.touch()
-        mounts = "1 0 8:1 / / rw - ext4 /dev/disk rw\n"
-        (host.PROC / "self").mkdir(parents=True)
-        (host.PROC / "self/mountinfo").write_text(mounts)
-        self.props = {}
-        for i, name in enumerate(host.CATALOG_UNITS):
-            process = host.PROC / str(100 + i)
-            (process / "fd").mkdir(parents=True)
-            config = base / f"beacon/seat-{host.CATALOG_SEATS[i]}/live.toml"
-            config.parent.mkdir(parents=True)
-            config.touch()
-            cwd = base / f"network/state/peer{i}"
-            cwd.mkdir(parents=True)
-            lock = base / f"network/storage/peer{i}/.kura.lock"
-            lock.parent.mkdir(parents=True)
-            lock.touch()
-            (process / "fd/22").symlink_to(lock)
-            (process / "cwd").symlink_to(cwd)
-            (process / "root").symlink_to("/")
-            (process / "exe").symlink_to(executable)
-            (process / "cmdline").write_bytes(f"{executable}\0--config\0{config}\0--sora\0".encode())
-            masks = [f"2 1 0:9 / {base}/network/runtime/taira-runtime-signers rw - tmpfs tmpfs rw\n"]
-            for j, seat in enumerate(host.CATALOG_SEATS):
-                if j != i:
-                    for target in (f"beacon/seat-{seat}", f"network/state/peer{j}",
-                                   f"network/storage/peer{j}", f"network/storage/peer{j}-sumeragi-bodies"):
-                        masks.append(f"3 1 0:6 /systemd/inaccessible/dir {base}/{target} rw - tmpfs tmpfs rw\n")
-            # ReadWritePaths and BindPaths appear as identity mounts of this seat's own paths.
-            signer = base / f"network/runtime/taira-runtime-signers/peer{i}.private_key"
-            signer.parent.mkdir(parents=True, exist_ok=True)
-            signer.touch()
-            info = cwd.stat().st_dev
-            device = f"{os.major(info)}:{os.minor(info)}"
-            for path in (config.parent, config, signer, cwd, lock.parent):
-                masks.append(f"4 1 {device} {path} {path} rw - ext4 /dev/disk rw\n")
-            (process / "mountinfo").write_text(mounts + "".join(masks))
-            fragment = host.UNITS / name
-            fragment.touch()
-            drop = host.UNITS.with_name("system.control") / (name + ".d/50-MemoryMax.conf")
-            drop.parent.mkdir(parents=True)
-            drop.touch()
-            self.props[name] = dict(Id=name, LoadState="loaded", ActiveState="active", SubState="running",
-                MainPID=process.name, ControlPID="0", InvocationID=f"{i+1:032x}", FragmentPath=str(fragment),
-                DropInPaths=str(drop) if i else "", NeedDaemonReload="no", Job="", User="root",
-                WorkingDirectory=str(cwd), RootDirectory="", RootImage="", BindPaths="", PrivateMounts="no",
-                BindReadOnlyPaths="/etc/localtime")
-        def command(argv, **kwargs):
-            self.assertEqual(argv[:2], ["/usr/bin/systemctl", "show"])
-            return "\n".join(f"{k}={v}" for k, v in self.props[argv[-1]].items()).encode()
-        self.command.side_effect = command
-        return dict(installation(), network_id=NEXT, ports=ports)
-
-    def test_retained_catalog8_requires_its_complete_live_cohort(self):
-        with self.assertRaisesRegex(RuntimeError, "must keep running, but its unit files are missing"):
-            host.retained_catalog8()
-        self.catalog8()
-        rows = host.retained_catalog8()
-        self.assertEqual(len(rows), 4)
-        self.assertEqual({row[1] for row in rows}, {f"{REV}-{DIGESTS['iroha3d_taira']}"})
-        self.identity.assert_called_with(3, expected_commit=REV)
-        self.assertEqual(host.guest.NETWORK, None)
-        self.genesis.side_effect = lambda role, height: "7"*64
-        with self.assertRaisesRegex(RuntimeError, "retained genesis differs"):
-            host.retained_catalog8()
-        self.assertEqual(host.guest.NETWORK, None)
-        (host.UNITS / host.CATALOG_UNITS[3]).unlink()
-        with self.assertRaisesRegex(RuntimeError, "missing: " + host.CATALOG_UNITS[3]):
-            host.retained_catalog8()
 
     def edge_configuration(self, name, base, ports, extra=""):
         rows = [edge.EdgeValidator(f"{name}-{i}", f"{name}_{i}".replace("-", "_"), "taira.sora.org",
@@ -1035,7 +942,7 @@ class Host(unittest.TestCase):
                 sha256=hashlib.sha256(before.encode()).hexdigest(),
                 file=dict(path=str(published), identity=dict(uid=1000))))))), self.root)
         return (check, self.edge_configuration("taira-validator", 28879, (9442, 9444, 9443, 9441)),
-                self.edge_configuration("catalog8", 18879, (19441, 19442, 19443, 19444)))
+                self.edge_configuration("public", host.guest.ORIGINAL_PORTS[0] - 1, (10441, 10442, 10443, 10444)))
 
     def test_edge_candidate_keeps_the_routes_of_the_original_network(self):
         check, taira, original = self.edge_check()
@@ -1056,7 +963,7 @@ class Host(unittest.TestCase):
                 (taira + original, (taira + original).replace("server_name taira.sora.org;\n", "", 8), "drops or"),
                 (taira + routed, taira + routed.replace("/a;", "/b;"), "drops or changes"),
                 (taira, taira + original, "listeners and host names"),
-                (taira, shadow.replace("203.0.113.10:9441 ssl", "203.0.113.10:19441 ssl"), "listeners and host names"),
+                (taira, shadow.replace("203.0.113.10:9441 ssl", "203.0.113.10:10441 ssl"), "listeners and host names"),
                 (taira, taira.replace("listen 203.0.113.10:9441 ssl", "listen 203.0.113.10:9441 ssl default_server"),
                  "listeners and host names"),
                 (taira, taira.replace("server_name taira.sora.org", "server_name taira.sora.org other.sora.org"),
@@ -1072,9 +979,9 @@ class Host(unittest.TestCase):
         check, taira, original = self.edge_check()
         both, tls = taira + original, "ssl_protocols TLSv1.3;\n"
         # Another Taira site on a listener of the original network.
-        neighbor = ("server { listen 203.0.113.10:19441 ssl; server_name other.sora.org; ssl_protocols TLSv1.3; "
+        neighbor = ("server { listen 203.0.113.10:10441 ssl; server_name other.sora.org; ssl_protocols TLSv1.3; "
                     "location / { proxy_pass http://127.0.0.1:28880; } }\n")
-        hiding = "server { listen 203.0.113.10:19441 ssl; server_name taira.sora.org; return 200; }\n"
+        hiding = "server { listen 203.0.113.10:10441 ssl; server_name taira.sora.org; return 200; }\n"
         refused = {
             # Without a `listen` line nginx answers on port 80, and without a name for every host.
             "no listener": (both, both + "server { server_name other.sora.org; return 200; }\n", "listeners and"),
@@ -1084,7 +991,7 @@ class Host(unittest.TestCase):
             "hidden route": (both, hiding + both, "listeners and host names"),
             "other default": (both, original + taira, "listeners and host names"),
             "lost Taira servers": (both, original, "listeners and host names"),
-            "quoted listener": (both, both.replace("ssl;", "ssl; 'listen' 203.0.113.10:19441 ssl;", 1), "listeners and"),
+            "quoted listener": (both, both.replace("ssl;", "ssl; 'listen' 203.0.113.10:10441 ssl;", 1), "listeners and"),
             "lost setting": (tls + both, both, "nginx setting"),
             "repeated setting": (tls + both, tls + tls + both, "nginx setting"),
             "changed setting": (tls + both, tls.replace("1.3", "1.2") + both, "nginx setting"),
@@ -1101,34 +1008,36 @@ class Host(unittest.TestCase):
             with self.subTest(name):
                 check(before, after)
 
-    def test_catalog8_guard_rejects_unit_overrides_mount_aliases_and_lost_kura_custody(self):
-        self.catalog8()
-        first = self.props[host.CATALOG_UNITS[0]]
-        for key, value in (("ActiveState", "inactive"), ("FragmentPath", "/other"),
-                           ("BindPaths", "/mnt"), ("BindReadOnlyPaths", str(host.CONFIG)),
-                           ("RootDirectory", "/other"), ("WorkingDirectory", str(host.STATE / "native/peer0")),
-                           ("DropInPaths", "/etc/extra.conf")):
-            with self.subTest(key=key), patch.dict(first, {key:value}), self.assertRaises(RuntimeError):
-                host.retained_catalog8()
-        proc = host.PROC / "100"
-        mounts = proc / "mountinfo"
-        raw = mounts.read_text()
-        base = host.CATALOG_ROOT / "old-catalog"
-        for changed in (raw + f"2 1 8:1 {host.STATE} /alias rw - ext4 /dev/disk rw\n",
-                        raw + f"2 1 999:1 {base}/network/state/peer0 {base}/network/state/peer0 rw - ext4 /d rw\n",
-                        raw + f"2 1 8:1 {base}/network/state/peer1 {base}/network/state/peer1 rw - ext4 /d rw\n",
-                        raw.replace("peer1", "peer0"), raw.replace("inaccessible/dir", "other/dir"),
-                        raw.replace("old-catalog", "another-catalog")):
-            mounts.write_text(changed)
-            with self.assertRaisesRegex(RuntimeError, "mount overlaps"):
-                host.retained_catalog8()
-        mounts.write_text(raw)
-        (proc / "fd/22").unlink()
-        with self.assertRaisesRegex(RuntimeError, "own Kura store"):
-            host.retained_catalog8()
+    def test_original_public_network_recheck_binds_build_heights_and_restores_probe_targets(self):
+        guest = host.guest
+        previous = guest.ROLES, guest.PORTS, guest.NETWORK
+        def observe(index, *, expected_commit, minimum_height):
+            self.assertEqual((guest.NETWORK, guest.PORTS), (guest.ORIGINAL_TAIRA, guest.ORIGINAL_PORTS))
+            self.assertEqual(expected_commit, OLD)
+            self.assertIn(minimum_height, (1, 120 + index))
+            return {"height": 120 + index}
+        self.identity.side_effect = observe
+        with patch.object(guest, "public_get", return_value={"build": {"git_commit_sha": OLD}}) as status:
+            observation = host.verify_original_network()
+            self.assertEqual(observation, dict(network_id=guest.ORIGINAL_TAIRA, commit=OLD,
+                                               heights=[120, 121, 122, 123]))
+            self.assertEqual(host.verify_original_network(observation), observation)
+            status.assert_called_once_with(0, "/status")
+            self.assertEqual(self.identity.call_count, 8)
+            self.assertEqual(self.identity.call_args.kwargs["minimum_height"], 123)
+        self.assertEqual((guest.ROLES, guest.PORTS, guest.NETWORK), previous)
+        for changed in (dict(network_id=NEXT), dict(heights=[1, 2]), dict(commit="invalid")):
+            with self.subTest(changed), self.assertRaises(RuntimeError):
+                host.verify_original_network(observation | changed)
+        self.identity.side_effect = RuntimeError("regression")
+        with self.assertRaisesRegex(RuntimeError, "regression"):
+            host.verify_original_network(observation)
+        self.assertEqual((guest.ROLES, guest.PORTS, guest.NETWORK), previous)
 
     def test_approved_predecessor_uses_host_evidence_for_the_one_named_network(self):
-        deployment = self.catalog8()
+        ports = host.api_ports(host.OVH_BASE_PORT)
+        self.commission(ports=ports)
+        deployment = dict(ports=ports)
         request = dict(network_id=NEXT, sccp_operator=OPERATOR, commit=THIRD)
         with self.assertRaisesRegex(RuntimeError, "one other Taira network"):
             host.approved_predecessor(request, deployment["ports"], RENDERER)
@@ -1136,15 +1045,14 @@ class Host(unittest.TestCase):
         self.enterContext(patch.object(host.guest, "REPLACEABLE_TAIRA", NEXT))
         for role in host.ROLES:
             (host.STATE / role / host.JOURNALS[0]).write_bytes(b"h" * 96)
-        found, decision, neighbors = host.approved_predecessor(request, deployment["ports"], RENDERER)
+        found, decision = host.approved_predecessor(request, deployment["ports"], RENDERER)
         self.assertEqual((found["network_id"], found["ports"]), (NEXT, deployment["ports"]))
-        self.assertEqual(len(neighbors), 4)
         self.assertEqual(decision["decision"], "approved")
         self.assertEqual([row["kura_tip"]["height"] for row in decision["tips"]], [3]*4)
         with self.assertRaises(RuntimeError):
             host.approved_predecessor(request, host.api_ports(18080), RENDERER)
-        self.props[host.CATALOG_UNITS[2]]["ActiveState"] = "failed"
-        with self.assertRaisesRegex(RuntimeError, "Catalog8 service binding"):
+        (host.UNITS / "taira-extra-validator.service").touch()
+        with self.assertRaisesRegex(RuntimeError, "unrecognized Taira validator"):
             host.approved_predecessor(request, deployment["ports"], RENDERER)
 
     def test_outcome_of_a_lost_replacement_rests_on_its_own_host_evidence(self):
@@ -1153,25 +1061,25 @@ class Host(unittest.TestCase):
         attempt = self.commission()
         operation = attempt.name
         replacement = dict(network_id=NETWORK, sccp_operator=OPERATOR, commit=OLD)
-        started = dict(decision=dict(replacement, decision="approved"), catalog8=[["base", "release", 7, "f"*32]])
+        started = dict(decision=dict(replacement, decision="approved"), original={"observation": "bound"})
+        original = self.enterContext(patch.object(host, "verify_original_network"))
         capture = dict(previous_network_id=NETWORK, commit=OLD)
         deploy.retry.write_public(attempt / "owner-decision.json", started)
-        deploy.retry.write_public(attempt / "bpng-capture.json", capture)
+        deploy.retry.write_public(attempt / "history-capture.json", capture)
         def outcome(name=operation, request=replacement):
             return host.replacement_outcome(name, request, PORTS, RENDERER)
         archive = self.enterContext(patch.object(history, "verify_archive", return_value="archive"))
-        neighbors = self.enterContext(patch.object(host, "retained_catalog8", return_value=started["catalog8"]))
         found = dict(completed=True, commit=OLD, network_id=NEXT, qualification_scope="full_inrou",
-                     decision=started["decision"], bpng_archive="archive", catalog8_undisturbed=True)
+                     decision=started["decision"], history_archive="archive")
         self.assertEqual(outcome(), found)
         archive.assert_called_once_with(attempt, capture, NEXT)
+        original.assert_called_once_with(started["original"])
         self.locks.assert_called_once()
         self.assertEqual(self.probe.call_count, 4)
-        for failure in (RuntimeError("stopped"), host.subprocess.TimeoutExpired("systemctl", 15), ValueError("pid"),
-                        IndexError("parents"), KeyError("MainPID")):
-            neighbors.side_effect = failure
-            with self.subTest(failure=failure):
-                self.assertEqual(outcome(), dict(found, catalog8_undisturbed=False))
+        original.side_effect = RuntimeError("original network offline")
+        with self.assertRaisesRegex(RuntimeError, "original network offline"):
+            outcome()
+        original.side_effect = None
         # Another operation, owner decision or release is not this controller's replacement.
         self.assertEqual(outcome("cutover-" + "9"*32), {"completed": False})
         with self.assertRaisesRegex(RuntimeError, "invalid replacement operation"):
@@ -1208,11 +1116,8 @@ class Host(unittest.TestCase):
         for role in host.ROLES:
             (host.STATE / role / host.JOURNALS[0]).write_bytes(b"h" * 64)
         request = dict(network_id=NEXT, sccp_operator=OPERATOR, commit="c"*40)
-        with self.assertRaisesRegex(RuntimeError, "original BPNG network must keep running"):
-            host.approved_predecessor(request, ports, RENDERER)
-        with patch.object(host, "retained_catalog8", return_value=["original"]):
-            found, decision, neighbors = host.approved_predecessor(request, ports, RENDERER)
-        self.assertEqual(neighbors, ["original"])
+        found, decision = host.approved_predecessor(request, ports, RENDERER)
+        self.assertEqual(decision["network_id"], NEXT)
         self.assertEqual(found["current"]["kind"], "completed-update")
         self.assertEqual((found["config_release"], found["current"]["commit"]), (OLD, REV))
         self.assertEqual(found["current"]["local_plan_sha256"], hashlib.sha256(
@@ -1220,11 +1125,12 @@ class Host(unittest.TestCase):
 
     def test_only_positive_vacancy_allows_fresh(self):
         self.assertEqual(self.inspect(), {"action": "initialize"})
-        self.assertEqual(self.command.call_count, 8)
-        self.command.return_value = b"loaded\n"
+        self.assertEqual(self.command.call_count, 6)
+        default = self.command.side_effect
+        self.command.side_effect = lambda argv, **kw: b"loaded\n" if argv[1] == "show" else b""
         with self.assertRaisesRegex(RuntimeError, "systemd"):
             self.inspect()
-        self.command.return_value = b"not-found\n"
+        self.command.side_effect = default
         for path in (host.STATE / host.ROLES[0] / "snapshot", host.unit_path(host.ROLES[1]),
                      host.CONFIG / host.ROLES[2] / "current"):
             path.symlink_to(self.root / "absent")
@@ -1282,7 +1188,7 @@ class Host(unittest.TestCase):
         done = dict(commit=REV, network_id=NETWORK, state_preserved=True, runtime_update_complete=True)
         deploy.retry.write_public(directory/"result.json", done)
         self.assertEqual(self.inspect(), {"action": "resume", "plan": plan})
-        (host.UNITS / host.CATALOG_UNITS[0]).touch()
+        (host.UNITS / "taira-extra-validator.service").touch()
         self.assertEqual(self.inspect(), {"action": "resume", "plan": plan})
         (directory/"result.json").write_text(json.dumps(dict(done, state_preserved=False)))
         with self.assertRaisesRegex(RuntimeError, "completed update"):
@@ -1369,6 +1275,8 @@ class Host(unittest.TestCase):
         replacement = dict(network_id=NETWORK, sccp_operator=OPERATOR, commit=REV)
         decision = {"approved": True}
         capability = object()
+        observed = {"observation": "bound"}
+        original = self.enterContext(patch.object(host, "verify_original_network", return_value=observed))
         events = []
         def apply(output, *args, **kwargs):
             self.assertEqual(kwargs, dict(apply=True, deployment=deployment))
@@ -1376,14 +1284,13 @@ class Host(unittest.TestCase):
             events.append("apply")
             return dict(completed=True, commit=REV, network_id=NEXT, previous_network_id=NETWORK,
                         qualification_scope="full_inrou")
-        def run(digit, cohort=("same", "same", "same")):
+        def run(digit):
             events.clear()
-            self.command.side_effect = [REV.encode(), b""]
-            with patch.object(host, "retained_catalog8", side_effect=cohort[1:]):
-                return host.initialize(REV, "2"*64, "cutover-" + digit*32, DIGESTS, replacement=replacement)
+            self.command.side_effect = [REV.encode(), b"", b"", b""]
+            return host.initialize(REV, "2"*64, "cutover-" + digit*32, DIGESTS, replacement=replacement)
         with patch.object(host.guest, "require_ovh_host"), patch.object(sys, "path", sys.path.copy()), \
              contextlib.chdir(self.root), patch.object(host.subprocess, "run"), \
-             patch.object(host, "approved_predecessor", return_value=(deployment, decision, "same")) as approved, \
+             patch.object(host, "approved_predecessor", return_value=(deployment, decision)) as approved, \
              patch.object(reset, "check_vacant") as vacant, \
              patch.object(reset, "check_occupied", return_value=(capability, [], [])) as occupied, \
              patch.object(host, "require_retained_routes") as routes, \
@@ -1394,8 +1301,8 @@ class Host(unittest.TestCase):
             report = run("1")
             self.assertEqual(events, ["capture", "apply", "verify"])
             self.assertFalse(host.attempt_runs(host.RUNTIME / ("cutover-" + "1"*32)))
-            self.assertEqual((report["decision"], report["bpng_archive"], report["catalog8_undisturbed"]),
-                             (decision, "archive", True))
+            self.assertEqual((report["decision"], report["history_archive"]),
+                             (decision, "archive"))
             approved.assert_called_once_with(replacement, ports, RENDERER)
             occupied.assert_called_once_with(host.RUNTIME / "authority", deployment)
             vacant.assert_not_called()
@@ -1404,7 +1311,16 @@ class Host(unittest.TestCase):
             self.assertEqual([call.args for call in routes.call_args_list],
                              [(capability, host.RUNTIME / "authority")] * 2)
             self.assertEqual(deploy.read(host.RUNTIME / ("cutover-" + "1"*32) / "owner-decision.json"),
-                             dict(decision=decision, catalog8="same"))
+                             dict(decision=decision, original=observed))
+            self.assertEqual([call.args for call in original.call_args_list], [(), (observed,), (observed,)])
+            for probes, digit, actions in (([observed, RuntimeError("unavailable")], "6", ["capture"]),
+                                           ([observed, observed, RuntimeError("unavailable")], "4",
+                                            ["capture", "apply", "verify"])):
+                original.side_effect = probes
+                with self.assertRaisesRegex(RuntimeError, "unavailable"):
+                    run(digit)
+                self.assertEqual(events, actions)
+            original.side_effect = None
             # A public route of the original network that would change stops the replacement twice.
             for effects, stage in (([RuntimeError("route")], "7"), ([None, RuntimeError("route")], "8")):
                 routes.side_effect = effects
@@ -1412,11 +1328,13 @@ class Host(unittest.TestCase):
                     run(stage)
                 self.assertNotIn("apply", events)
             routes.side_effect = None
-            # A changed neighbor stops the replacement beforehand and is reported afterwards.
-            with self.assertRaisesRegex(RuntimeError, "before the replacement"):
-                run("3", ("same", "other"))
+            # Recheck dedicated units after the expensive genesis and history operations.
+            foreign = host.UNITS / "taira-extra-validator.service"
+            foreign.touch()
+            with self.assertRaisesRegex(RuntimeError, "unrecognized Taira validator"):
+                run("3")
             self.assertEqual(events, ["capture"])
-            self.assertFalse(run("4", ("same", "same", RuntimeError("stopped")))["catalog8_undisturbed"])
+            foreign.unlink()
             prepare.return_value = {"network_id": NETWORK}
             with self.assertRaisesRegex(RuntimeError, "identity did not change"):
                 run("5")
@@ -1440,7 +1358,7 @@ class Host(unittest.TestCase):
         manifest = output / "source-manifest.json"
         public = dict(completed=True, commit=REV, network_id=NETWORK, qualification_scope="full_inrou")
         genesis = dict(network_id=NETWORK)
-        self.command.side_effect = [REV.encode() + b"\n", b""] + [b"not-found\n"] * 12
+        self.command.side_effect = [REV.encode() + b"\n", b"", b"", b""] + [b"not-found\n"] * 4 + [b"", b""]
         with patch.object(host.guest, "require_ovh_host"), patch.object(sys, "path", sys.path.copy()), \
              contextlib.chdir(self.root), patch.object(reset, "check_vacant") as check, \
              patch.object(host.subprocess, "run") as run, \
@@ -1463,21 +1381,21 @@ class Host(unittest.TestCase):
                              [("127.0.0.1", p) for p in (*range(28880, 28884), *range(21337, 21341))])
             apply.assert_called_once_with(output, bins, REV, genesis, manifest, host.RUNTIME / "authority", apply=True)
             # Never project away evidence that this was actually a replacement.
-            self.command.side_effect = [REV.encode() + b"\n", b""] + [b"not-found\n"] * 12
+            self.command.side_effect = [REV.encode() + b"\n", b"", b"", b""] + [b"not-found\n"] * 4 + [b"", b""]
             apply.return_value = dict(public, previous_network_id=NEXT)
             with self.assertRaisesRegex(RuntimeError, "did not prove full Taira deployment"):
                 host.initialize(REV, "2"*64, "cutover-" + "3"*32, DIGESTS, base_port=18080)
             self.assertEqual(prepare.call_args.kwargs, dict(base_port=18080, public_origins=None))
             # A listener may appear between inspection and first installation.
-            self.command.side_effect = [REV.encode() + b"\n", b""] + [b"not-found\n"] * 12
+            self.command.side_effect = [REV.encode() + b"\n", b"", b"", b""] + [b"not-found\n"] * 4 + [b"", b""]
             self.bind.side_effect = OSError("in use")
             apply.reset_mock()
             with self.assertRaisesRegex(RuntimeError, "127.0.0.1:28880"):
                 host.initialize(REV, "2"*64, "cutover-" + "4"*32, DIGESTS)
             apply.assert_not_called()
-            self.command.side_effect = [REV.encode(), b""] + [b"not-found\n"] * 8
-            prepare.side_effect = lambda *a, **kw: (host.UNITS / host.CATALOG_UNITS[0]).touch()
-            with self.assertRaisesRegex(RuntimeError, "occupies Taira"):
+            self.command.side_effect = [REV.encode(), b"", b"", b""] + [b"not-found\n"] * 4 + [b"", b""]
+            prepare.side_effect = lambda *a, **kw: (host.UNITS / "taira-extra-validator.service").touch()
+            with self.assertRaisesRegex(RuntimeError, "unrecognized Taira validator"):
                 host.initialize(REV, "2"*64, "cutover-" + "5"*32, DIGESTS)
             apply.assert_not_called()
 

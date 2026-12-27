@@ -20,8 +20,8 @@ import org.junit.jupiter.api.Test;
  * {@code java/iroha_android/.../IrohaPeerNfcV1AdversarialTests}.
  */
 final class IrohaPeerNfcJavaConsumerTest {
-  private static final IrohaPeerNfcApplicationIdentifierV1 BPNG =
-      IrohaPeerNfcApplicationIdentifierV1.fromHex("F05047444B4E464301");
+  private static final IrohaPeerNfcApplicationIdentifierV1 SAMPLE =
+      IrohaPeerNfcApplicationIdentifierV1.fromHex("F04558414D504C4501");
   private static final byte[] SESSION = filled(16, 0x11);
   private static final byte[] REQUEST_HASH = filled(32, 0x22);
   private static final byte[] PAYMENT_HASH = filled(32, 0x44);
@@ -31,7 +31,7 @@ final class IrohaPeerNfcJavaConsumerTest {
     final IrohaPeerNfcCommandV1 request =
         new IrohaPeerNfcCommandV1.ReadRequest(SESSION, REQUEST_HASH, 17L, 23);
     final IrohaPeerNfcCommandV1 decodedRequest =
-        IrohaPeerNfcAPDUCodecV1.decode(IrohaPeerNfcAPDUCodecV1.encode(request), BPNG);
+        IrohaPeerNfcAPDUCodecV1.decode(IrohaPeerNfcAPDUCodecV1.encode(request), SAMPLE);
     assertEquals(request, decodedRequest);
     assertEquals(IrohaPeerNfcOperationV1.READ_REQUEST, decodedRequest.getOperation());
     final IrohaPeerNfcCommandV1.ReadRequest typedRequest =
@@ -44,13 +44,13 @@ final class IrohaPeerNfcJavaConsumerTest {
         new IrohaPeerNfcCommandV1.Write(SESSION, PAYMENT_HASH, 29L, new byte[] {0x55, 0x66});
     final IrohaPeerNfcCommandV1.Write decodedPayment =
         (IrohaPeerNfcCommandV1.Write)
-            IrohaPeerNfcAPDUCodecV1.decode(IrohaPeerNfcAPDUCodecV1.encode(payment), BPNG);
+            IrohaPeerNfcAPDUCodecV1.decode(IrohaPeerNfcAPDUCodecV1.encode(payment), SAMPLE);
     assertEquals(29L, decodedPayment.offset);
     assertArrayEquals(new byte[] {0x55, 0x66}, decodedPayment.getBytes());
 
     for (final IrohaPeerNfcCommandV1 command :
         Arrays.asList(
-            new IrohaPeerNfcCommandV1.SelectApplication(BPNG),
+            new IrohaPeerNfcCommandV1.SelectApplication(SAMPLE),
             IrohaPeerNfcCommandV1.GetIntake.INSTANCE,
             IrohaPeerNfcCommandV1.GetInfo.INSTANCE,
             new IrohaPeerNfcCommandV1.ReadRequest(SESSION, REQUEST_HASH, 0L, 64),
@@ -62,7 +62,7 @@ final class IrohaPeerNfcJavaConsumerTest {
       final byte[] encoded = IrohaPeerNfcAPDUCodecV1.encode(command);
       assertArrayEquals(
           encoded,
-          IrohaPeerNfcAPDUCodecV1.encode(IrohaPeerNfcAPDUCodecV1.decode(encoded, BPNG)));
+          IrohaPeerNfcAPDUCodecV1.encode(IrohaPeerNfcAPDUCodecV1.decode(encoded, SAMPLE)));
     }
   }
 
@@ -72,7 +72,7 @@ final class IrohaPeerNfcJavaConsumerTest {
     final IrohaPeerNfcExceptionV1 failure =
         assertThrows(
             IrohaPeerNfcExceptionV1.class,
-            () -> IrohaPeerNfcAPDUCodecV1.decode(aliasedGetInfo, BPNG));
+            () -> IrohaPeerNfcAPDUCodecV1.decode(aliasedGetInfo, SAMPLE));
     assertEquals(IrohaPeerNfcErrorV1.INVALID_APDU, failure.error);
     assertEquals(
         IrohaPeerNfcStatusWordV1.WRONG_DATA, IrohaPeerNfcStatusWordV1.forError(failure.error));
@@ -91,16 +91,16 @@ final class IrohaPeerNfcJavaConsumerTest {
   @Test
   void javaCardAnswersOnlyItsOwnApplicationIdentifier() {
     final IrohaPeerNfcCardEndpointV1 card =
-        IrohaPeerNfcCardEndpointV1.direct(BPNG,
+        IrohaPeerNfcCardEndpointV1.direct(SAMPLE,
             new IrohaPeerNfcReceiverSessionV1(SESSION,
                 IrohaPeerNfcTestFixturesV1.INSTANCE.getRequest().encode()));
-    final byte[] selectBpng =
-        IrohaPeerNfcAPDUCodecV1.encode(new IrohaPeerNfcCommandV1.SelectApplication(BPNG));
+    final byte[] selectSample =
+        IrohaPeerNfcAPDUCodecV1.encode(new IrohaPeerNfcCommandV1.SelectApplication(SAMPLE));
     final byte[] selectProtocol =
         IrohaPeerNfcAPDUCodecV1.encode(
             new IrohaPeerNfcCommandV1.SelectApplication(
                 IrohaPeerNfcApplicationIdentifierV1.PROTOCOL));
-    assertEquals(IrohaPeerNfcStatusWordV1.SUCCESS, card.process(selectBpng).statusWord);
+    assertEquals(IrohaPeerNfcStatusWordV1.SUCCESS, card.process(selectSample).statusWord);
     assertEquals(IrohaPeerNfcStatusWordV1.NOT_FOUND, card.process(selectProtocol).statusWord);
     final IrohaPeerNfcIntakeRecordV1 intake =
         IrohaPeerNfcIntakeRecordV1.decode(
@@ -149,7 +149,7 @@ final class IrohaPeerNfcJavaConsumerTest {
     for (final int instruction : new int[] {0x31, 0x32, 0x33, 0x34}) {
       final byte[] retired = new byte[] {(byte) 0x80, (byte) instruction, 0, 0, 0};
       assertThrows(IrohaPeerNfcExceptionV1.class,
-          () -> IrohaPeerNfcAPDUCodecV1.decode(retired, BPNG));
+          () -> IrohaPeerNfcAPDUCodecV1.decode(retired, SAMPLE));
     }
   }
 

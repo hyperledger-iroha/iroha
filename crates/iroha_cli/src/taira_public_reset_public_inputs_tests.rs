@@ -30,6 +30,7 @@ impl Fixture {
             &line(self.canary.public_key()),
             &self.nexus_context,
         )
+        .map(|(record, _)| record)
     }
 
     #[cfg(unix)]
@@ -300,7 +301,11 @@ fn publishes_complete_public_bundle_and_reuses_identical_request() {
             .unwrap()
             .ino()
     );
-    assert_eq!(load(&args.output_dir).unwrap(), fixture.derive().unwrap());
+    let (record, genesis) = load_with_genesis(&args.output_dir).unwrap();
+    assert_eq!(record, fixture.derive().unwrap());
+    assert_eq!(load(&args.output_dir).unwrap(), record);
+    assert_eq!(genesis.canonical_wire(), original.as_slice());
+    assert_eq!(genesis.expected_hash(), fixture.block.hash());
     assert_eq!(
         fs::read(args.localnet_dir.join("genesis.signed.nrt")).unwrap(),
         original

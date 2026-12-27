@@ -25,7 +25,7 @@
                 return current.status == 7
                     && current.remaining == 42
                     && current.merchant_aliases.len() == 1
-                    && current.merchant_aliases.contains("merchant@sbp")
+                    && current.merchant_aliases.contains("merchant@retailnet")
                     && current.merchant_accounts.len() == 1
                     && current.merchant_accounts.contains(context::authority())
                     && missing.status == 0

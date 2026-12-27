@@ -13,10 +13,7 @@ shipping bytes are the canonically stripped generated outputs consumed by the
 ## Prerequisites
 
 Run Gradle from `kotlin/`. Follow [the Android native build instructions](../../../README.md#step-2-build-native-libraries-for-client-android)
-to configure the build environment, including the product's public wallet
-runtime authority and Ed25519 trust key. The native build requires both
-`MOBILE_SDK_WALLET_RUNTIME_AUTHORITY` and
-`MOBILE_SDK_WALLET_RUNTIME_TRUST_ED25519_HEX`.
+to configure the build environment. The public SDK ships without an installed wallet issuer.
 
 - Use JDK 21, Android SDK Platform 37, NDK r30 (`30.0.16248370`), Python 3.12,
   Rust 1.99.1 and cargo-ndk 4.1.2. Set `ANDROID_NDK_HOME` to the pinned NDK.

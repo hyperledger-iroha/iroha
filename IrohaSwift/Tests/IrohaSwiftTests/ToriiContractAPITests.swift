@@ -17,7 +17,7 @@ final class ToriiContractAPITests: XCTestCase {
         try signingKeypair.sign(IrohaHash.hash(contractTransactionPayload)).base64EncodedString()
     }
     private let merchantAccount = "soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8"
-    private let contractAlias = "bisp::hbl.sbp"
+    private let contractAlias = "benefit::banka.retailnet"
     private let contractAddress = "irohac1qyqqqqqqqqqqqqz6putm9wv6wkf4r22v02ktg4af7n3n7egd607g2"
     private let assetId = "62Fk4FPcMuLvW5QjDGNF2a4jAmjM"
     private let codeHash = String(repeating: "a", count: 63) + "b"
@@ -117,7 +117,7 @@ final class ToriiContractAPITests: XCTestCase {
             "operation_kind": "contract_call",
             "status": submitted ? "submitted" : "pending_signature",
             "transport": "torii",
-            "dataspace": "hbl.sbp",
+            "dataspace": "banka.retailnet",
             "contract_alias": contractAlias,
             "contract_address": contractAddress,
             "code_hash_hex": codeHash,
@@ -137,7 +137,7 @@ final class ToriiContractAPITests: XCTestCase {
         var value: [String: Any] = [
             "ok": true,
             "submitted": submitted,
-            "dataspace": "hbl.sbp",
+            "dataspace": "banka.retailnet",
             "contract_address": contractAddress,
             "code_hash_hex": codeHash,
             "abi_hash_hex": abiHash,
@@ -207,7 +207,7 @@ final class ToriiContractAPITests: XCTestCase {
             return try self.response(for: request, json: [
                 "contract_alias": self.contractAlias,
                 "contract_address": self.contractAddress,
-                "dataspace": "hbl.sbp",
+                "dataspace": "banka.retailnet",
                 "contract_alias_binding": [
                     "alias": self.contractAlias,
                     "status": "permanent",
@@ -224,9 +224,9 @@ final class ToriiContractAPITests: XCTestCase {
 
     func testResolveContractAliasRejectsUnboundDuplicateAndUnknownResponses() async {
         let payloads = [
-            "{\"contract_alias\":\"other::hbl.sbp\",\"contract_address\":\"\(contractAddress)\",\"dataspace\":\"hbl.sbp\"}",
-            "{\"contract_alias\":\"\(contractAlias)\",\"contract_alias\":\"\(contractAlias)\",\"contract_address\":\"\(contractAddress)\",\"dataspace\":\"hbl.sbp\"}",
-            "{\"contract_alias\":\"\(contractAlias)\",\"contract_address\":\"\(contractAddress)\",\"dataspace\":\"hbl.sbp\",\"legacy\":true}",
+            "{\"contract_alias\":\"other::banka.retailnet\",\"contract_address\":\"\(contractAddress)\",\"dataspace\":\"banka.retailnet\"}",
+            "{\"contract_alias\":\"\(contractAlias)\",\"contract_alias\":\"\(contractAlias)\",\"contract_address\":\"\(contractAddress)\",\"dataspace\":\"banka.retailnet\"}",
+            "{\"contract_alias\":\"\(contractAlias)\",\"contract_address\":\"\(contractAddress)\",\"dataspace\":\"banka.retailnet\",\"legacy\":true}",
         ]
         for payload in payloads {
             StubURLProtocol.handler = { request in

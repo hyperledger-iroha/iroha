@@ -10,20 +10,19 @@ import java.util.concurrent.Executors
 
 /**
  * Exact public installation originals, retained as bounded DATA until Native authenticates them.
- * The independent application trust key is compiled into Native and cannot be supplied here.
+ * The trusted Rust host binds the application issuer once at startup. An unbound bridge
+ * returns ArtifactsUnavailable (-4) before authentication.
  *
  * [originalsRoot] is the exact UTF-8 absolute path to the retained private financial directory:
  * verifier-pack.norito, producer-inventory.norito, transport.json, financial-originals.json and
  * wallet-originals/. Native opens the original files without following links and verifies the
  * complete authenticated catalog. This constructor neither reads nor creates that directory.
  *
- * [registrationSource] is canonical asset registration transport DATA. Generic app release
- * requires it; fixed deployment adapters require empty bytes. Native authenticates its whole
- * prefix and successful Global Register before creating any platform owner.
+ * Installation requires the canonical [registrationSource]. Native authenticates the complete
+ * prefix and successful global registration before creating any platform owner.
  *
- * The four signed base originals are mandatory. The financial trio is all present or all absent.
- * Complete absence still enters Native base authentication, then ArtifactsUnavailable (-4)
- * with no installed owner. Partial financial offers are invalid.
+ * Installation also requires all four signed base originals and all three financial originals.
+ * The constructor accepts an absent financial set but rejects partial sets.
  */
 class KagemushaWalletInstallationOriginalsV1(
     appManifest: ByteArray,

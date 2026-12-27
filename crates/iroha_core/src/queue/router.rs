@@ -13856,7 +13856,7 @@ mod tests {
         let second_dataspace = DataSpaceId::new(11);
         let router = ConfigLaneRouter::new(
             default_routing_policy(),
-            dataspace_catalog(&[(first_dataspace, "paynet"), (second_dataspace, "cbuae")]),
+            dataspace_catalog(&[(first_dataspace, "paynet"), (second_dataspace, "settlenet")]),
             catalog_with_lane_dataspaces(&[
                 (LaneId::SINGLE, DataSpaceId::UNIVERSAL),
                 (LaneId::new(2), first_dataspace),
@@ -13871,7 +13871,7 @@ mod tests {
                     DomainId::try_new("merchant", "paynet").expect("domain id"),
                 ))),
                 InstructionBox::from(Register::domain(Domain::new(
-                    DomainId::try_new("issuer", "cbuae").expect("domain id"),
+                    DomainId::try_new("issuer", "settlenet").expect("domain id"),
                 ))),
             ]),
         );
@@ -13921,7 +13921,7 @@ mod tests {
         let second_dataspace = DataSpaceId::new(11);
         let router = ConfigLaneRouter::new(
             default_routing_policy(),
-            dataspace_catalog(&[(first_dataspace, "paynet"), (second_dataspace, "cbuae")]),
+            dataspace_catalog(&[(first_dataspace, "paynet"), (second_dataspace, "settlenet")]),
             catalog_with_lane_dataspaces(&[
                 (LaneId::SINGLE, DataSpaceId::UNIVERSAL),
                 (LaneId::new(2), first_dataspace),
@@ -14076,12 +14076,12 @@ mod tests {
     fn asset_home_proved_state_coverage_overlay_state_resolved_conflict_routes_to_universal() {
         let (alice_id, alice_keypair) = gen_account_in("wonderland");
         let paynet = DataSpaceId::new(10);
-        let cbuae = DataSpaceId::new(11);
-        let dataspace_catalog = dataspace_catalog(&[(paynet, "paynet"), (cbuae, "cbuae")]);
+        let settlenet = DataSpaceId::new(11);
+        let dataspace_catalog = dataspace_catalog(&[(paynet, "paynet"), (settlenet, "settlenet")]);
         let lane_catalog = catalog_with_lane_dataspaces(&[
             (LaneId::SINGLE, DataSpaceId::UNIVERSAL),
             (LaneId::new(2), paynet),
-            (LaneId::new(3), cbuae),
+            (LaneId::new(3), settlenet),
         ]);
         let router = default_router(dataspace_catalog.clone(), lane_catalog.clone());
         let asset_definition = AssetDefinitionId::derive_from_components(
@@ -14097,7 +14097,7 @@ mod tests {
                     AssetId::of(asset_definition.clone(), alice_id.clone()),
                 )),
                 InstructionBox::from(Register::domain(Domain::new(
-                    DomainId::try_new("issuer", "cbuae").expect("domain id"),
+                    DomainId::try_new("issuer", "settlenet").expect("domain id"),
                 ))),
             ]),
         );
@@ -14217,22 +14217,22 @@ mod tests {
         let (alice_id, alice_keypair) = gen_account_in("wonderland");
         let (bob_id, _) = gen_account_in("wonderland");
         let paynet = DataSpaceId::new(10);
-        let cbuae = DataSpaceId::new(11);
+        let settlenet = DataSpaceId::new(11);
         let router = ConfigLaneRouter::new(
             LaneRoutingPolicy {
                 default_lane: LaneId::new(2),
                 default_dataspace: paynet,
                 rules: vec![],
             },
-            dataspace_catalog(&[(paynet, "paynet"), (cbuae, "cbuae")]),
+            dataspace_catalog(&[(paynet, "paynet"), (settlenet, "settlenet")]),
             catalog_with_lane_dataspaces(&[
                 (LaneId::SINGLE, DataSpaceId::UNIVERSAL),
                 (LaneId::new(2), paynet),
-                (LaneId::new(3), cbuae),
+                (LaneId::new(3), settlenet),
             ]),
         );
         let primary_domain = DomainId::try_new("settlement", "paynet").expect("domain id");
-        let counter_domain = DomainId::try_new("settlement", "cbuae").expect("domain id");
+        let counter_domain = DomainId::try_new("settlement", "settlenet").expect("domain id");
         let primary_definition = AssetDefinitionId::derive_from_components(
             primary_domain.clone(),
             "usd".parse().expect("asset definition name"),
@@ -14535,7 +14535,7 @@ mod tests {
                     },
                 }],
             },
-            dataspace_catalog(&[(zk_dataspace, "zk"), (contract_dataspace, "sbp")]),
+            dataspace_catalog(&[(zk_dataspace, "zk"), (contract_dataspace, "retailnet")]),
             catalog_with_lane_dataspaces(&[
                 (LaneId::SINGLE, DataSpaceId::UNIVERSAL),
                 (LaneId::new(2), zk_dataspace),
@@ -14615,14 +14615,14 @@ mod tests {
     #[test]
     fn smart_contract_deploy_rule_with_universal_target_builds_native_amx_plan() {
         let (alice_id, alice_keypair) = gen_account_in("wonderland");
-        let is_dataspace = DataSpaceId::new(6_647_857_470_246_403_404);
+        let fixture_space = DataSpaceId::new(4_611_686_018_427_387_905);
         let router = ConfigLaneRouter::new(
             LaneRoutingPolicy {
                 default_lane: LaneId::SINGLE,
                 default_dataspace: DataSpaceId::UNIVERSAL,
                 rules: vec![LaneRoutingRule {
                     lane: LaneId::new(3),
-                    dataspace: Some(is_dataspace),
+                    dataspace: Some(fixture_space),
                     matcher: LaneRoutingMatcher {
                         account: None,
                         instruction: Some("smartcontract::deploy".to_owned()),
@@ -14630,10 +14630,10 @@ mod tests {
                     },
                 }],
             },
-            dataspace_catalog(&[(is_dataspace, "is")]),
+            dataspace_catalog(&[(fixture_space, "sandbox")]),
             catalog_with_lane_dataspaces(&[
                 (LaneId::SINGLE, DataSpaceId::UNIVERSAL),
-                (LaneId::new(3), is_dataspace),
+                (LaneId::new(3), fixture_space),
             ]),
         );
         let code = vec![0xCA, 0xFE, 0xBA, 0xBE];
@@ -14674,7 +14674,7 @@ mod tests {
         assert_eq!(
             plan.participants,
             vec![RouteLeg::new(
-                RoutingDecision::new(LaneId::new(3), is_dataspace),
+                RoutingDecision::new(LaneId::new(3), fixture_space),
                 RouteLegRole::Participant,
             )]
         );
@@ -14695,7 +14695,7 @@ mod tests {
                 .expect_err("expected completed routing rejection"),
             &(RoutingResolveError::ConflictingTransactionDataspaceTargets {
                 first_dataspace_id: DataSpaceId::UNIVERSAL,
-                second_dataspace_id: is_dataspace,
+                second_dataspace_id: fixture_space,
             }),
             format_args!(
                 "strict policy must reject a universal coordinator with a private participant"
@@ -15251,7 +15251,8 @@ mod tests {
             (LaneId::new(2), dataspace_id),
         ]);
         let router = default_router(dataspace_catalog.clone(), lane_catalog.clone());
-        let id_seed_domain = DomainId::try_new("cash", "sbp").expect("asset definition id seed");
+        let id_seed_domain =
+            DomainId::try_new("cash", "retailnet").expect("asset definition id seed");
         let asset_definition = iroha_data_model::asset::AssetDefinitionId::derive_from_components(
             id_seed_domain,
             "pkr".parse().expect("asset definition name"),
@@ -15419,7 +15420,7 @@ mod tests {
         let (sender_id, sender_keypair) = gen_account_in("wonderland");
         let (receiver_id, _) = gen_account_in("wonderland");
         let (dataspace_id, lane_id, dataspace_catalog, lane_catalog, router) =
-            routed_dataspace_fixture("sbp");
+            routed_dataspace_fixture("retailnet");
         let transparent_asset_definition =
             iroha_data_model::asset::AssetDefinitionId::derive_from_components(
                 DomainId::try_new("cash", "universal").expect("asset definition domain"),
@@ -15445,23 +15446,23 @@ mod tests {
                     opaque_asset_definition.clone(),
                     "pkr".to_owned(),
                     AssetBalancePolicy::DataspaceRestricted,
-                    Some(DomainId::try_new("cash", "sbp").expect("owning domain")),
+                    Some(DomainId::try_new("cash", "retailnet").expect("owning domain")),
                 )
                 .build(&sender_id),
             ],
             dataspace_catalog.clone(),
             lane_catalog,
         );
-        bind_asset_definition_alias(&mut state, &opaque_asset_definition, "pkr#sbp");
+        bind_asset_definition_alias(&mut state, &opaque_asset_definition, "pkr#retailnet");
         add_unlabeled_account_with_alias(
             &mut state,
             &sender_id,
-            account_alias("sender@ubl.sbp", &dataspace_catalog),
+            account_alias("sender@bankb.retailnet", &dataspace_catalog),
         );
         add_unlabeled_account_with_alias(
             &mut state,
             &receiver_id,
-            account_alias("receiver@hbl.sbp", &dataspace_catalog),
+            account_alias("receiver@banka.retailnet", &dataspace_catalog),
         );
         let state_view = state.view();
         for account_id in [&sender_id, &receiver_id] {
@@ -15861,14 +15862,14 @@ mod tests {
     fn mixed_declared_asset_aliases_use_participant_coordinator() {
         let (sender_id, sender_keypair) = gen_account_in("wonderland");
         let paynet = DataSpaceId::new(10);
-        let cbuae = DataSpaceId::new(11);
+        let settlenet = DataSpaceId::new(11);
         let router = ConfigLaneRouter::new(
             default_routing_policy(),
-            dataspace_catalog(&[(paynet, "paynet"), (cbuae, "cbuae")]),
+            dataspace_catalog(&[(paynet, "paynet"), (settlenet, "settlenet")]),
             catalog_with_lane_dataspaces(&[
                 (LaneId::SINGLE, DataSpaceId::UNIVERSAL),
                 (LaneId::new(2), paynet),
-                (LaneId::new(3), cbuae),
+                (LaneId::new(3), settlenet),
             ]),
         );
         let pkr_id = AssetDefinitionId::parse_address_literal(
@@ -15903,7 +15904,7 @@ mod tests {
             id: aed_id,
             name: "aed".to_owned(),
             description: None,
-            alias: Some("aed#cbuae".parse().expect("asset alias")),
+            alias: Some("aed#settlenet".parse().expect("asset alias")),
             spec: NumericSpec::integer(),
             mintable: Mintable::Infinitely,
             logo: None,
@@ -15930,7 +15931,8 @@ mod tests {
         let (receiver_id, _) = gen_account_in("wonderland");
         let (dataspace_id, _lane_id, dataspace_catalog, lane_catalog, router) =
             routed_dataspace_fixture("paynet");
-        let owning_domain = DomainId::try_new("cash", "sbp").expect("asset definition domain");
+        let owning_domain =
+            DomainId::try_new("cash", "retailnet").expect("asset definition domain");
         let asset_definition = AssetDefinitionId::derive_from_components(
             owning_domain.clone(),
             "pkr".parse().expect("asset definition name"),
@@ -16278,8 +16280,9 @@ mod tests {
     fn explicit_dataspace_scoped_mint_routes_to_private_bucket() {
         let (alice_id, alice_keypair) = gen_account_in("wonderland");
         let (dataspace_id, lane_id, dataspace_catalog, lane_catalog, router) =
-            routed_dataspace_fixture("sbp");
-        let owning_domain = DomainId::try_new("cash", "sbp").expect("asset definition domain");
+            routed_dataspace_fixture("retailnet");
+        let owning_domain =
+            DomainId::try_new("cash", "retailnet").expect("asset definition domain");
         let asset_definition = AssetDefinitionId::derive_from_components(
             owning_domain.clone(),
             "pkr".parse().expect("asset definition name"),
@@ -16328,8 +16331,9 @@ mod tests {
         let (alice_id, alice_keypair) = gen_account_in("wonderland");
         let (bob_id, _) = gen_account_in("wonderland");
         let (dataspace_id, lane_id, dataspace_catalog, lane_catalog, router) =
-            routed_dataspace_fixture("sbp");
-        let owning_domain = DomainId::try_new("cash", "sbp").expect("asset definition domain");
+            routed_dataspace_fixture("retailnet");
+        let owning_domain =
+            DomainId::try_new("cash", "retailnet").expect("asset definition domain");
         let asset_definition = AssetDefinitionId::derive_from_components(
             owning_domain.clone(),
             "pkr".parse().expect("asset definition name"),
@@ -16378,7 +16382,7 @@ mod tests {
     fn global_asset_explicit_dataspace_scoped_mint_routes_to_universal() {
         let (alice_id, alice_keypair) = gen_account_in("wonderland");
         let (dataspace_id, _lane_id, dataspace_catalog, lane_catalog, router) =
-            routed_dataspace_fixture("sbp");
+            routed_dataspace_fixture("retailnet");
         let owning_domain = DomainId::try_new("cash", "paynet").expect("asset definition domain");
         let asset_definition = AssetDefinitionId::derive_from_components(
             owning_domain.clone(),
@@ -16427,7 +16431,7 @@ mod tests {
     fn global_asset_explicit_dataspace_scoped_burn_routes_to_universal() {
         let (alice_id, alice_keypair) = gen_account_in("wonderland");
         let (dataspace_id, _lane_id, dataspace_catalog, lane_catalog, router) =
-            routed_dataspace_fixture("sbp");
+            routed_dataspace_fixture("retailnet");
         let asset_definition = AssetDefinitionId::derive_from_components(
             DomainId::try_new("cash", "universal").expect("asset definition domain"),
             "pkr".parse().expect("asset definition name"),
@@ -16470,7 +16474,7 @@ mod tests {
         let (alice_id, alice_keypair) = gen_account_in("wonderland");
         let (bob_id, _) = gen_account_in("wonderland");
         let (dataspace_id, _lane_id, dataspace_catalog, lane_catalog, router) =
-            routed_dataspace_fixture("sbp");
+            routed_dataspace_fixture("retailnet");
         let asset_definition = AssetDefinitionId::derive_from_components(
             DomainId::try_new("cash", "universal").expect("asset definition domain"),
             "pkr".parse().expect("asset definition name"),
@@ -16859,11 +16863,11 @@ mod tests {
         settlement_id: &str,
     ) -> (FxCorridorPolicy, InstructionBox) {
         let source_asset_definition_id = AssetDefinitionId::derive_from_components(
-            DomainId::try_new("cbuae", "universal").expect("source asset domain"),
+            DomainId::try_new("settlenet", "universal").expect("source asset domain"),
             "aed".parse().expect("source asset name"),
         );
         let destination_asset_definition_id = AssetDefinitionId::derive_from_components(
-            DomainId::try_new("sbp", "universal").expect("destination asset domain"),
+            DomainId::try_new("retailnet", "universal").expect("destination asset domain"),
             "pkr".parse().expect("destination asset name"),
         );
         let corridor = FxCorridorPolicy {
@@ -16875,8 +16879,8 @@ mod tests {
             destination_dataspace,
             destination_asset_definition_id: destination_asset_definition_id.clone(),
             allowed_destination_alias_domains: BTreeSet::from([
-                DomainId::try_new("hbl", "sbp").expect("HBL alias domain"),
-                DomainId::try_new("ubl", "sbp").expect("UBL alias domain"),
+                DomainId::try_new("banka", "retailnet").expect("BANKA alias domain"),
+                DomainId::try_new("bankb", "retailnet").expect("BANKB alias domain"),
             ]),
             oracle_feed_id: "mobile_aed_pkr_rate".parse().expect("FX corridor feed id"),
             max_oracle_age_ms: 60_000,
@@ -16991,8 +16995,8 @@ mod tests {
             default_routing_policy(),
             dataspace_catalog(&[
                 (private_dataspace, "private"),
-                (source_dataspace, "cbuae"),
-                (destination_dataspace, "sbp"),
+                (source_dataspace, "settlenet"),
+                (destination_dataspace, "retailnet"),
             ]),
             catalog_with_lane_dataspaces(&[
                 (LaneId::SINGLE, DataSpaceId::UNIVERSAL),
@@ -17095,8 +17099,10 @@ mod tests {
         let destination_dataspace = DataSpaceId::new(12);
         let source_lane = LaneId::new(3);
         let destination_lane = LaneId::new(4);
-        let dataspace_catalog =
-            dataspace_catalog(&[(source_dataspace, "cbuae"), (destination_dataspace, "sbp")]);
+        let dataspace_catalog = dataspace_catalog(&[
+            (source_dataspace, "settlenet"),
+            (destination_dataspace, "retailnet"),
+        ]);
         let lane_catalog = catalog_with_lane_dataspaces(&[
             (LaneId::SINGLE, DataSpaceId::UNIVERSAL),
             (source_lane, source_dataspace),
@@ -17261,7 +17267,10 @@ mod tests {
         let destination_lane = LaneId::new(4);
         let router = ConfigLaneRouter::new(
             default_routing_policy(),
-            dataspace_catalog(&[(source_dataspace, "cbuae"), (destination_dataspace, "sbp")]),
+            dataspace_catalog(&[
+                (source_dataspace, "settlenet"),
+                (destination_dataspace, "retailnet"),
+            ]),
             catalog_with_lane_dataspaces(&[
                 (LaneId::SINGLE, DataSpaceId::UNIVERSAL),
                 (LaneId::new(3), source_dataspace),
@@ -17382,8 +17391,10 @@ mod tests {
         let destination_dataspace = DataSpaceId::new(12);
         let source_lane = LaneId::new(3);
         let destination_lane = LaneId::new(4);
-        let dataspace_catalog =
-            dataspace_catalog(&[(source_dataspace, "cbuae"), (destination_dataspace, "sbp")]);
+        let dataspace_catalog = dataspace_catalog(&[
+            (source_dataspace, "settlenet"),
+            (destination_dataspace, "retailnet"),
+        ]);
         let lane_catalog = catalog_with_lane_dataspaces(&[
             (LaneId::SINGLE, DataSpaceId::UNIVERSAL),
             (source_lane, source_dataspace),
@@ -18347,8 +18358,8 @@ mod tests {
         let destination_lane = LaneId::new(4);
         let dataspace_catalog = dataspace_catalog(&[
             (private_dataspace, "private"),
-            (source_dataspace, "cbuae"),
-            (destination_dataspace, "sbp"),
+            (source_dataspace, "settlenet"),
+            (destination_dataspace, "retailnet"),
         ]);
         let lane_catalog = catalog_with_lane_dataspaces(&[
             (LaneId::SINGLE, DataSpaceId::UNIVERSAL),
@@ -18482,8 +18493,8 @@ mod tests {
         let non_deploy_lane = LaneId::new(5);
         let deploy_lane = LaneId::new(6);
         let dataspace_catalog = dataspace_catalog(&[
-            (source_dataspace, "cbuae"),
-            (destination_dataspace, "sbp"),
+            (source_dataspace, "settlenet"),
+            (destination_dataspace, "retailnet"),
             (non_deploy_dataspace, "domain_policy"),
             (deploy_dataspace, "deploy_policy"),
         ]);
@@ -18614,7 +18625,10 @@ mod tests {
                     },
                 }],
             },
-            dataspace_catalog(&[(source_dataspace, "cbuae"), (destination_dataspace, "sbp")]),
+            dataspace_catalog(&[
+                (source_dataspace, "settlenet"),
+                (destination_dataspace, "retailnet"),
+            ]),
             catalog_with_lane_dataspaces(&[
                 (LaneId::SINGLE, DataSpaceId::UNIVERSAL),
                 (source_lane, source_dataspace),
@@ -18690,7 +18704,10 @@ mod tests {
                     },
                 }],
             },
-            dataspace_catalog(&[(source_dataspace, "cbuae"), (destination_dataspace, "sbp")]),
+            dataspace_catalog(&[
+                (source_dataspace, "settlenet"),
+                (destination_dataspace, "retailnet"),
+            ]),
             catalog_with_lane_dataspaces(&[
                 (LaneId::SINGLE, DataSpaceId::UNIVERSAL),
                 (source_lane, source_dataspace),
@@ -18756,7 +18773,10 @@ mod tests {
         let destination_lane = LaneId::new(4);
         let router = ConfigLaneRouter::new(
             default_routing_policy(),
-            dataspace_catalog(&[(source_dataspace, "cbuae"), (destination_dataspace, "sbp")]),
+            dataspace_catalog(&[
+                (source_dataspace, "settlenet"),
+                (destination_dataspace, "retailnet"),
+            ]),
             catalog_with_lane_dataspaces(&[
                 (LaneId::SINGLE, DataSpaceId::UNIVERSAL),
                 (source_lane, source_dataspace),
@@ -18862,8 +18882,8 @@ mod tests {
                 }],
             },
             dataspace_catalog(&[
-                (source_dataspace, "cbuae"),
-                (destination_dataspace, "sbp"),
+                (source_dataspace, "settlenet"),
+                (destination_dataspace, "retailnet"),
                 (deploy_dataspace, "deploy_policy"),
             ]),
             lane_catalog,
@@ -18936,8 +18956,8 @@ mod tests {
         let contract_lane = LaneId::new(5);
         let deploy_policy_lane = LaneId::new(6);
         let dataspace_catalog = dataspace_catalog(&[
-            (source_dataspace, "cbuae"),
-            (destination_dataspace, "sbp"),
+            (source_dataspace, "settlenet"),
+            (destination_dataspace, "retailnet"),
             (contract_dataspace, "contracts"),
             (deploy_policy_dataspace, "private_deploy"),
         ]);
@@ -19054,8 +19074,10 @@ mod tests {
             crate::sns::dataspace_id_for_sns_alias("alpha").expect("dynamic dataspace id");
         let source_lane = LaneId::new(3);
         let destination_lane = LaneId::new(4);
-        let dataspace_catalog =
-            dataspace_catalog(&[(source_dataspace, "cbuae"), (destination_dataspace, "sbp")]);
+        let dataspace_catalog = dataspace_catalog(&[
+            (source_dataspace, "settlenet"),
+            (destination_dataspace, "retailnet"),
+        ]);
         let lane_catalog = catalog_with_lane_dataspaces(&[
             (LaneId::SINGLE, DataSpaceId::UNIVERSAL),
             (source_lane, source_dataspace),
@@ -19125,9 +19147,9 @@ mod tests {
         let auxiliary_lane = LaneId::new(5);
         let destination_lane = LaneId::new(4);
         let dataspace_catalog = dataspace_catalog(&[
-            (source_dataspace, "cbuae"),
+            (source_dataspace, "settlenet"),
             (auxiliary_dataspace, "sepa"),
-            (destination_dataspace, "sbp"),
+            (destination_dataspace, "retailnet"),
         ]);
         let lane_catalog = catalog_with_lane_dataspaces(&[
             (LaneId::SINGLE, DataSpaceId::UNIVERSAL),
@@ -19142,11 +19164,11 @@ mod tests {
             lane_catalog.clone(),
         );
         let source_asset_definition_id = AssetDefinitionId::derive_from_components(
-            DomainId::try_new("cbuae", "universal").expect("source asset domain"),
+            DomainId::try_new("settlenet", "universal").expect("source asset domain"),
             "aed".parse().expect("source asset name"),
         );
         let destination_asset_definition_id = AssetDefinitionId::derive_from_components(
-            DomainId::try_new("sbp", "universal").expect("destination asset domain"),
+            DomainId::try_new("retailnet", "universal").expect("destination asset domain"),
             "pkr".parse().expect("destination asset name"),
         );
         let corridor = FxCorridorPolicy {
@@ -19158,8 +19180,8 @@ mod tests {
             destination_dataspace,
             destination_asset_definition_id: destination_asset_definition_id.clone(),
             allowed_destination_alias_domains: BTreeSet::from([
-                DomainId::try_new("hbl", "sbp").expect("HBL alias domain"),
-                DomainId::try_new("ubl", "sbp").expect("UBL alias domain"),
+                DomainId::try_new("banka", "retailnet").expect("BANKA alias domain"),
+                DomainId::try_new("bankb", "retailnet").expect("BANKB alias domain"),
             ]),
             oracle_feed_id: "mobile_aed_pkr_rate".parse().expect("FX corridor feed id"),
             max_oracle_age_ms: 60_000,
@@ -19205,7 +19227,7 @@ mod tests {
         let settlement_instruction =
             InstructionBox::from(SettlementInstructionBox::SettleFxCorridor(settlement));
         let dvp_source_domain =
-            DomainId::try_new("cash", "cbuae").expect("source DVP asset domain");
+            DomainId::try_new("cash", "settlenet").expect("source DVP asset domain");
         let dvp_auxiliary_domain =
             DomainId::try_new("securities", "sepa").expect("auxiliary DVP asset domain");
         let dvp_source_definition = AssetDefinitionId::derive_from_components(

@@ -22,7 +22,7 @@ fn stored_continuation_fixture_for_test() -> StoredContinuationFixture {
     let xor: AssetDefinitionId = "6TEAJqbb8oEPmLncoNiMRbLEK6tw"
         .parse()
         .expect("canonical XOR id");
-    let universal_domain = DomainId::try_new("boi", "universal").expect("universal domain");
+    let universal_domain = DomainId::try_new("example", "universal").expect("universal domain");
     let restricted_domain = DomainId::try_new("bank", "restricted").expect("restricted domain");
     let id = |name: &str| {
         AssetDefinitionId::derive_from_components(

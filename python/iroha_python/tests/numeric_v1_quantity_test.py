@@ -100,13 +100,13 @@ def test_repo_and_settlement_quantity_builders_reject_alternate_inputs(
     quantity: object,
 ) -> None:
     builders = (
-        RepoCashLeg("cash#is", quantity),  # type: ignore[arg-type]
-        RepoCollateralLeg("bond#is", quantity),  # type: ignore[arg-type]
+        RepoCashLeg("cash#labnet", quantity),  # type: ignore[arg-type]
+        RepoCollateralLeg("bond#labnet", quantity),  # type: ignore[arg-type]
         SettlementLeg(
-            "cash#is",
+            "cash#labnet",
             quantity,
-            "alice@is",
-            "bob@is",  # type: ignore[arg-type]
+            "alice@labnet",
+            "bob@labnet",  # type: ignore[arg-type]
         ),
     )
     for builder in builders:
@@ -120,16 +120,16 @@ def test_repo_agreement_readback_rejects_noncanonical_quantities(quantity: objec
         "items": [
             {
                 "id": "repo-1",
-                "initiator": "alice@is",
-                "counterparty": "bob@is",
+                "initiator": "alice@labnet",
+                "counterparty": "bob@labnet",
                 "custodian": None,
-                "cash_leg": {"asset_definition_id": "cash#is", "quantity": quantity},
-                "cash_source": "cash#is::bob@is",
+                "cash_leg": {"asset_definition_id": "cash#labnet", "quantity": quantity},
+                "cash_source": "cash#labnet::bob@labnet",
                 "collateral_leg": {
-                    "asset_definition_id": "bond#is",
+                    "asset_definition_id": "bond#labnet",
                     "quantity": "120",
                 },
-                "collateral_custody_asset": "bond#is::bob@is",
+                "collateral_custody_asset": "bond#labnet::bob@labnet",
                 "rate_bps": 250,
                 "maturity_timestamp_ms": 2_000,
                 "initiated_timestamp_ms": 1_000,
@@ -148,13 +148,13 @@ def test_repo_agreement_readback_rejects_noncanonical_quantities(quantity: objec
 def test_repo_agreement_readback_requires_quantity_fields() -> None:
     payload = {
         "id": "repo-1",
-        "initiator": "alice@is",
-        "counterparty": "bob@is",
+        "initiator": "alice@labnet",
+        "counterparty": "bob@labnet",
         "custodian": None,
-        "cash_leg": {"asset_definition_id": "cash#is"},
-        "cash_source": "cash#is::bob@is",
-        "collateral_leg": {"asset_definition_id": "bond#is", "quantity": "120"},
-        "collateral_custody_asset": "bond#is::bob@is",
+        "cash_leg": {"asset_definition_id": "cash#labnet"},
+        "cash_source": "cash#labnet::bob@labnet",
+        "collateral_leg": {"asset_definition_id": "bond#labnet", "quantity": "120"},
+        "collateral_custody_asset": "bond#labnet::bob@labnet",
         "rate_bps": 250,
         "maturity_timestamp_ms": 2_000,
         "initiated_timestamp_ms": 1_000,

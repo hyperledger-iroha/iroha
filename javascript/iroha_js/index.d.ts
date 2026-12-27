@@ -66,9 +66,6 @@ export interface TairaTestnetProfile {
   readonly toriiBaseUrl: "https://taira.sora.org";
   readonly chainId: "fc56984b-2be7-431d-840e-21514d1883f0";
   readonly i105Discriminant: 369;
-  readonly dsAssetDefinitionId: "7ZepsJTHCVLKsrFFNZGSRGZgvBhv";
-  readonly dsAssetAlias: "ds#boi.is";
-  readonly dsAssetScale: 2;
   readonly xorAssetDefinitionId: "6TEAJqbb8oEPmLncoNiMRbLEK6tw";
   readonly xorAssetAlias: "xor#universal";
   readonly xorAssetScale: 9;
@@ -1303,14 +1300,16 @@ export interface RetailRecipientLookupResponse {
   resolved: boolean;
   account_id: string;
   alias_fqn: string;
-  fi_id: "hbl.sbp" | "ubl.sbp";
+  /** Canonical `domain.dataspace` alias scope. */
+  fi_id: string;
   full_name?: string;
 }
 
 export interface RetailRecipientRouteResponse {
   account_id: string;
   alias_fqn: string;
-  fi_id: "hbl.sbp" | "ubl.sbp";
+  /** Canonical `domain.dataspace` alias scope. */
+  fi_id: string;
 }
 
 export interface FeeSponsorProgramId {
@@ -5965,7 +5964,6 @@ export interface ToriiRuntimeReleaseSupport {
   build: {
     version: string;
     gitCommitSha: string;
-    dpnValidatorReleaseCommit: string;
     cargoFeatures: string;
     targetTriple: string;
     wireSchemaHash: string;
@@ -13923,7 +13921,7 @@ export function buildActivateRetailDailyLimitV1InstructionJson(options: {
 export function buildBindRetailIdentityV1InstructionJson(options: {
   attestation: {
     body: {
-      domain: "iroha.bpng.retail-identity.v1";
+      domain: "iroha.retail-identity.v1";
       asset_definition_id: string;
       physical_dataspace: number | string | bigint;
       policy_revision: number | string | bigint;

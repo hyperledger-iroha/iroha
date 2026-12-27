@@ -14,7 +14,7 @@ use norito::codec::{Decode, Encode};
 use std::collections::BTreeSet;
 
 /// Domain of an issuer signature over one exact retail identity binding.
-pub const RETAIL_IDENTITY_ATTESTATION_DOMAIN_V1: &str = "iroha.bpng.retail-identity.v1";
+pub const RETAIL_IDENTITY_ATTESTATION_DOMAIN_V1: &str = "iroha.retail-identity.v1";
 /// Physical consensus-state namespace for the one owner-installed policy.
 pub const RETAIL_POLICY_STATE_PREFIX_V1: &str = "retail_day_policy_v1/";
 /// Physical consensus-state namespace for the immutable activation marker.

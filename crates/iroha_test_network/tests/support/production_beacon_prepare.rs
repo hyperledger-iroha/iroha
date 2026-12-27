@@ -385,7 +385,10 @@ fn bind_routed_account(parameters: &mut Parameters, authority: &str) -> Result<(
 
 #[test]
 fn signed_lane_policy_places_only_the_routed_account_on_the_public_test_lane() -> Result<()> {
-    use iroha_data_model::sumeragi_lanes::{SumeragiFixedLane, SumeragiLaneMember};
+    use iroha_data_model::{
+        sns::{DATASPACE_ALIAS_SUFFIX_ID, NameSelectorV1},
+        sumeragi_lanes::{SumeragiFixedLane, SumeragiLaneMember},
+    };
     use iroha_model_base::topology::DataSpaceId;
 
     let mut parameters = Parameters::default();
@@ -411,12 +414,16 @@ fn signed_lane_policy_places_only_the_routed_account_on_the_public_test_lane() -
     let lane = LaneId::new(super::ROUTED_LANE);
     policy.fixed.push(SumeragiFixedLane {
         lane,
-        dataspace: DataSpaceId::new(5),
+        dataspace: DataSpaceId::from_hash(
+            &NameSelectorV1::new(DATASPACE_ALIAS_SUFFIX_ID, super::ROUTED_SPACE)
+                .expect("canonical public data space alias")
+                .name_hash(),
+        ),
         committee,
     });
     policy.routes.push(SumeragiLaneRoute {
         lane: LaneId::new(0),
-        account: Some("*@dpn".into()),
+        account: Some("*@universal".into()),
         instruction: None,
     });
     parameters

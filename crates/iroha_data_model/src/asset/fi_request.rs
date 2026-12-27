@@ -83,10 +83,10 @@ pub fn normalize_asset_fi_context_request_v1(
     let request = object(&value)?;
     let schema = text(request, "schema", 64)?;
     let (ios, transfer) = match schema {
-        "boi.wallet-fi-context-evidence.ios.v1" => (true, false),
-        "boi.wallet-fi-context-evidence.android.v1" => (false, false),
-        "boi.wallet-fi-context-evidence.ios.transfer.v1" => (true, true),
-        "boi.wallet-fi-context-evidence.android.transfer.v1" => (false, true),
+        "iroha.wallet-fi-context-evidence.ios.v1" => (true, false),
+        "iroha.wallet-fi-context-evidence.android.v1" => (false, false),
+        "iroha.wallet-fi-context-evidence.ios.transfer.v1" => (true, true),
+        "iroha.wallet-fi-context-evidence.android.transfer.v1" => (false, true),
         _ => return Err("unsupported FI request schema or operation".into()),
     };
     let (scope_value, runtime_manifest_sha256, uid, fi_participant) = if ios {
@@ -114,7 +114,7 @@ pub fn normalize_asset_fi_context_request_v1(
                 "uidController",
             ],
         )?;
-        if text(binding, "schema", 64)? != "boi.wallet-fi-context.v1" {
+        if text(binding, "schema", 64)? != "iroha.wallet-fi-context.v1" {
             return Err("unsupported FI binding schema".into());
         }
         if json::to_vec(field(request, "binding")?)
@@ -600,8 +600,8 @@ pub(crate) fn fixture_request_v1(ios: bool) -> Vec<u8> {
             Value::from(format!("{wallet}/demo")),
         );
         norito::json!({
-            "schema": "boi.wallet-fi-context-evidence.ios.v1",
-            "binding": {"schema": "boi.wallet-fi-context.v1", "walletScope": scope,
+            "schema": "iroha.wallet-fi-context-evidence.ios.v1",
+            "binding": {"schema": "iroha.wallet-fi-context.v1", "walletScope": scope,
                 "runtimeManifestDigest": ("44".repeat(32)), "uid": ("55".repeat(32)),
                 "fiParticipant": "fi-fixture", "fiAccountId": fi, "uidController": null},
             "ownerKeyIdentity": "protected-key-generation-7", "minimumCertifiedHeight": 9_007_199_254_740_993_u64,
@@ -609,7 +609,7 @@ pub(crate) fn fixture_request_v1(ios: bool) -> Vec<u8> {
         })
     } else {
         norito::json!({
-            "schema": "boi.wallet-fi-context-evidence.android.v1", "walletScope": (json::to_json(&scope).unwrap()),
+            "schema": "iroha.wallet-fi-context-evidence.android.v1", "walletScope": (json::to_json(&scope).unwrap()),
             "runtimeManifestDigest": ("44".repeat(32)), "ownerKeyIdentity": "protected-key-generation-7",
             "networkId": network, "chainId": "fi-parser-fixture", "assetDefinitionId": asset,
             "walletAccount": wallet, "uid": ("55".repeat(32)), "fiParticipant": "fi-fixture",
@@ -984,9 +984,9 @@ mod tests {
         let request = value.as_object_mut().unwrap();
         let link = request["target"].clone();
         let schema = if ios {
-            "boi.wallet-fi-context-evidence.ios.transfer.v1"
+            "iroha.wallet-fi-context-evidence.ios.transfer.v1"
         } else {
-            "boi.wallet-fi-context-evidence.android.transfer.v1"
+            "iroha.wallet-fi-context-evidence.android.transfer.v1"
         };
         request.insert("schema".into(), Value::from(schema));
         request.insert(

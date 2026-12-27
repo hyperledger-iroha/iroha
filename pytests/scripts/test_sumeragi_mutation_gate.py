@@ -3993,13 +3993,20 @@ def test_completed_native_amx_proof_has_original_graph_retry_mutation():
     assert 'Error::Source("completed portable proof is not retained")' in implementation
     mutation = implementation.split('sumeragi_core_mutation = "HC159"', 1)[1].split("namespace?;", 1)[0]
     assert "self.portable = PortableProof::Unbuilt;" in mutation
-    control = (ROOT / "crates/iroha_core/src/sumeragi/amx/proof_tests.rs").read_text()
-    assert "fn " + name + "(" in control
+    source = ROOT / "crates/iroha_core/src"
+    control = named_rust_function((source / "sumeragi/amx/proof_tests.rs").read_text(), name)
     assert "NativeContextArchiveError::Io" in control
     assert "crate::test_allocations::allocations_during" in control
     assert "norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX)" in control
     assert "completed proof fields must refund only after their last owner" in control
-    assert "fs::rename(&self.retained, &self.original)" in control
+    assert "let replacement = NamespaceChange::new(&chain);" in control
+    assert control.index("replacement.replace();") < control.index("NamespaceChange::refused(&error)")
+    assert control.index("NamespaceChange::refused(&error)") < control.index("replacement.restore();")
+    archive = (source / "unit_test_support/archive.rs").read_text()
+    assert "self.unavailable.take().unwrap().restore();" in archive
+    assert "fs::rename(&self.held, &self.original)" in named_rust_function(archive, "restore_inner")
+    windows = (source / "sumeragi/test_chain/windows_archive.rs").read_text()
+    assert "assert_eq!(dacl(&self.directory), self.original)" in named_rust_function(windows, "restore")
 
 
 
@@ -5197,9 +5204,17 @@ def test_detached_native_amx_source_controls_keep_real_partial_and_completed_cus
     assert "assert_eq!(prefix, &original_file[..prefix.len()])" in body
     assert "assert_eq!(owned.acquired_frame().unwrap(), original_file)" in body
     assert "borrowed portable observer must finish before detach" in body
-    assert "amx_proof_backing_identity(&proof), original" in body
-    assert "detach moves completed original owners without allocation" in body
-    assert "before_drop - original.allocation_bytes" in body
+    completed = named_rust_function(
+        body, "persisted_amx_detach_after_final_guard_refusal_moves_completed_graph_without_work"
+    )
+    assert "amx_proof_backing_identity(&proof), original" in completed
+    assert "before_drop - original.allocation_bytes" in completed
+    # Only Windows charges allocations for the namespace checks around each transfer.
+    assert "let namespace = read.namespace_check_allocations();" in completed
+    compact = re.sub(r"\s+", "", completed)
+    assert "assert_eq!(allocations,2*namespace," in compact
+    assert "assert_eq!(allocations,3*namespace," in compact
+    assert "assert_eq!(budget.reserved_bytes(),before_detach);" in compact
     assert "changed.carrier_hash" in body
     reader = (ROOT / "crates/iroha_core/src/query/native_context_archive/read.rs").read_text()
     assert "#[cfg(test)]\n    pub(crate) fn acquired_prefix" in reader
@@ -5277,8 +5292,15 @@ def test_prepared_intent_worker_retains_completed_original_context_before_later_
                  "original_paid_intent_historical_replay_preserves_exact_record_and_repetition_identity",
                  "rejected_paid_prepare_overlay_never_publishes_outbound_intent"]:
         assert "fn " + name + "(" in controls
+    refusal = named_rust_function(
+        controls, "original_paid_intent_namespace_refusal_retains_both_buffers_and_exact_commit_retry"
+    )
+    hidden = refusal.index("UnavailableArchive::new(&directory)")
+    restored = refusal.index("unavailable.restore();")
+    assert hidden < refusal.index("worker.commit(&block, &qc).is_err()") < restored
+    assert restored < refusal.index("worker.commit(&block, &qc).unwrap();")
     for obligation in ["AllocationRefusal::Capacity", "budget.try_reserve_bytes", "context_pointer",
-                       "intent_pointer", "worker.pending_commit", "fs::rename(&hidden, &directory)",
+                       "intent_pointer", "worker.pending_commit",
                        "CommitTelemetryOrigin::HistoricalReplay", "completed_replay", "foreign_pool"]:
         assert re.sub(r"\s+", "", obligation) in re.sub(r"\s+", "", controls)
 
@@ -5713,8 +5735,18 @@ def test_owned_native_amx_issuer_moves_refusal_without_a_second_verifier_or_deco
                  "owned_issuer_carries_final_namespace_refusal_without_rebuilding_completed_graph",
                  "owned_issuer_retains_original_decoder_refusal_and_rejects_substituted_carrier_fields"]:
         assert "fn " + name + "(" in controls
+    partial = named_rust_function(
+        controls, "owned_issuer_preserves_partial_frame_and_same_pool_without_an_extra_poll"
+    )
+    retry = named_rust_function(
+        controls, "owned_issuer_carries_final_namespace_refusal_without_rebuilding_completed_graph"
+    )
+    assert "let namespace = read.namespace_check_allocations();" in partial
+    assert "assert_eq!(allocations,2*namespace," in re.sub(r"\s+", "", partial)
+    assert "let namespace = original.source.namespace_check_allocations();" in retry
+    assert "assert_eq!(allocations,3*namespace," in re.sub(r"\s+", "", retry)
     for obligation in ["CertifiedTestChain::start", "chain.commit_at(2_000", "probe_portable_prepared_once",
-                       "assert_eq!(allocations, 0)", "original.source.portable", "replacement.restore()",
+                       "original.source.portable", "replacement.restore()",
                        "cause.decode_resource_error().is_some()", "changed.carrier_hash", "before_drop - observed.get().unwrap().bytes"]:
         assert obligation in controls
 
@@ -6399,8 +6431,12 @@ def test_restarted_prepared_intent_mutation_uses_original_funded_delivery_and_fi
     for evidence in ("paid_roots()", "roots.prepare(", "authenticate_original_prepared(",
                      "CertifiedTestChain::start(", "restored.replay_from(", "same_pool("):
         assert evidence in fixture
-    refusal = controls.split("fn " + names[1] + "()", 1)[1].split("#[test]", 1)[0]
-    assert refusal.index("replacement.borrow_mut().restore()") < refusal.index("assert!(matches!(refused")
+    refusal = named_rust_function(controls, names[1])
+    assert "NamespaceChange::new(chain)" in refusal
+    attempt = refusal.index("let refused = read.complete_next();")
+    assert refusal.index("replacement.replace();") < attempt < refusal.index("replacement.restore();")
+    assert refusal.index("replacement.restore();") < refusal.index("assert!(matches!(refused")
+    assert "NamespaceChange::refused(cause)" in refusal
     assert "completed restarted intent must retain exact funded relay through final original namespace refusal" in refusal
     assert "retained_instruction()" in refusal and "original_pointers" in refusal
     for name in names + (
@@ -7164,8 +7200,7 @@ def test_original_native_amx_worker_replay_owns_parked_resumption_and_preserves_
     assert '.pending = None' not in boundary and 'decode_retained_leg' not in boundary
     assert 'AllocationBudget::new' not in source and 'set_limit_bytes' not in source
     control = (core / 'sumeragi/executor_amx_retry_tests.rs').read_text()
-    assert control.count('fn '+name.rsplit('::', 1)[1]+'(') == 1
-    replay = control.split('fn '+name.rsplit('::', 1)[1]+'(', 1)[1].split('fn original_quantity_layout(', 1)[0]
+    replay = named_rust_function(control, name.rsplit('::', 1)[1])
     assert 'proposal_with_transactions' in replay
     assert 'chain.sign(&customer, [invalid.into()], time)' in replay
     assert 'chain.sign(&customer, [instruction], time + 1)' in replay

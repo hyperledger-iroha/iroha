@@ -4,7 +4,7 @@ seiyaku CompilerFixture { permission NftAdmin;
 kotoage fn main() authorize(NftAdmin) {
   ledger::nft::set_metadata(
     nft: NftId::parse("n0$wonderland.universal"),
-    key: Name::parse("dpn_metadata"),
+    key: Name::parse("lab_metadata"),
     value: Json::parse("{\"meta\":1}"),
   );
 }
