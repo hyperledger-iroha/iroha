@@ -188,7 +188,7 @@ SOURCES = (
     ),
     SourceSpec(
         'crates/kotodama_toolchain/src/koto_test_driver_tests.rs',
-        '574ec709a9c2bb8f14733da3358ecaeb8494b284177b375fcc58376a76991ee5',
+        '23d1e908c4a2c8087dd3efba866804ef37d2e6ab2dc640dab2b205284b433a67',
         (
             AssetSpec('001.ko', 'e005c7a50dbd95fc718ff68174019a8313a923d497efe1eab9dbfb3f161e9d52', 892, True),
             AssetSpec('002.ko', '63961644f937f1cc2e56f76506f3578fc93067ce0da0da17203855519f13394d', 217, True),
