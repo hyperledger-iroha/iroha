@@ -13,8 +13,8 @@
 //!   200, and the chain crosses a mandatory pulse that verifies against the installed session.
 //!
 //! Genesis is today's Kagami Taira network re-targeted to the profile (the P2 genesis builder
-//! replaces this, TODO(P2)): content of the Taira catalog the profile omits (the Digital Shekel
-//! data space and validator seats on lanes the profile does not define) is removed. The short-epoch
+//! replaces this, TODO(P2)): omit domains and assets outside the profile's data spaces and
+//! validator seats on lanes the profile does not define. The short-epoch
 //! beacon fixture also omits Taira’s optional SCCP initialization, which requires hour-long epochs. The protocol
 //! custody account becomes the profile's keyless account, the `NPoS` epoch becomes the qual
 //! profile's, and Kagami signs it against the flattened profile render of validator 0.
@@ -80,7 +80,7 @@ mod profile_files;
 use profile_files::{owner_only_dir, private_file, workspace};
 #[path = "support/public_profile_catalog.rs"]
 mod public_profile_catalog;
-use public_profile_catalog::{profile_lanes, taira_catalog_only};
+use public_profile_catalog::ProfileCatalog;
 #[path = "support/profile_peers.rs"]
 mod profile_peers;
 use profile_peers::{Peers, configure_lifecycle, profile_daemon};
@@ -272,8 +272,8 @@ fn profile_manifest(
     profile_custody: &str,
 ) -> Result<()> {
     let _discriminant = ChainDiscriminantGuard::enter(369);
-    let lanes = profile_lanes(profile)?;
     let raw = RawGenesisTransaction::from_path(kagami.join("genesis.json"))?;
+    let catalog = ProfileCatalog::new(profile, raw.instructions())?;
     let mut value = json::value::to_value(&raw)?;
     let transactions = value
         .get_mut("transactions")
@@ -292,8 +292,7 @@ fn profile_manifest(
                 "genesis instruction count changed during serialization"
             );
             for (instruction, typed) in instructions.drain(..).zip(original.instructions()) {
-                if profile_allows_instruction(profile, typed) && !taira_catalog_only(typed, &lanes)
-                {
+                if profile_allows_instruction(profile, typed) && !catalog.excludes(typed) {
                     kept.push(instruction);
                 }
             }
@@ -1010,22 +1009,21 @@ fn short_epoch_qual_genesis_excludes_only_sccp_initialization_from_the_beacon_fi
 
 #[test]
 fn taira_catalog_content_is_recognized() {
-    let lanes = BTreeSet::from([0, 1, 2, 3]);
+    let profile = Profile::compiled(PROFILE).unwrap();
+    let catalog = ProfileCatalog::new(&profile, []).unwrap();
     use iroha_data_model::{domain::Domain, isi::Register};
     use iroha_model_base::domain::DomainId;
     let domain = |id: &str| {
         Register::domain(Domain::new(DomainId::parse_fully_qualified(id).unwrap())).into()
     };
-    assert!(taira_catalog_only(&domain("boi.is"), &lanes));
+    assert!(catalog.excludes(&domain("bank.lab")));
     let mut nested = json::from_str::<Value>(r#"{"a":["x-old-y",{"b":"old"}],"c":1}"#).unwrap();
     assert_eq!(replace_text(&mut nested, "old", "new"), 2);
     assert_eq!(
         nested,
         json::from_str::<Value>(r#"{"a":["x-new-y",{"b":"new"}],"c":1}"#).unwrap()
     );
-    assert!(!taira_catalog_only(&domain("x.universal"), &lanes));
-    let profile = Profile::compiled(PROFILE).unwrap();
-    assert_eq!(profile_lanes(&profile).unwrap(), lanes);
+    assert!(!catalog.excludes(&domain("bank.universal")));
     assert_eq!(hex_lower(&[0x0a, 0xff]), "0aff");
 }
 
