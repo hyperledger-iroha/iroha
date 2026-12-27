@@ -4546,7 +4546,7 @@ fn halo2_verify_with_instance_noncanonical_ipa() {
             Circuit, ConstraintSystem, Error as PlonkError, VerifyingKey, keygen_pk, keygen_vk,
         },
         poly::{Rotation, commitment::Params as _},
-        transcript::{Blake2bWrite, Challenge255},
+        transcript::{Blake2bWrite, Challenge255, TranscriptWriterBuffer as _},
     };
     use rand_core_06::OsRng;
 
@@ -4681,7 +4681,7 @@ fn ipa_vote_bool_commit_zk1() {
             Circuit, ConstraintSystem, Error as PlonkError, VerifyingKey, keygen_pk, keygen_vk,
         },
         poly::Rotation,
-        transcript::{Blake2bWrite, Challenge255},
+        transcript::{Blake2bWrite, Challenge255, TranscriptWriterBuffer as _},
     };
     use rand_core_06::OsRng;
 
@@ -4761,7 +4761,7 @@ fn halo2_verify_rejects_vk_without_bytes() {
         halo2curves::pasta::{EqAffine as Curve, Fp as Scalar},
         plonk::{VerifyingKey, keygen_pk, keygen_vk},
         poly::commitment::Params as _,
-        transcript::{Blake2bWrite, Challenge255},
+        transcript::{Blake2bWrite, Challenge255, TranscriptWriterBuffer as _},
     };
     use rand_core_06::OsRng;
 
@@ -4854,7 +4854,7 @@ fn ipa_anon_transfer_commit_zk1() {
         halo2curves::pasta::{EqAffine as Curve, Fp as Scalar},
         plonk::{VerifyingKey, keygen_pk, keygen_vk},
         poly::commitment::Params as _,
-        transcript::{Blake2bWrite, Challenge255},
+        transcript::{Blake2bWrite, Challenge255, TranscriptWriterBuffer as _},
     };
     use rand_core_06::OsRng;
 
@@ -4954,7 +4954,7 @@ fn ipa_vote_bool_commit_merkle2_zk1() {
         halo2curves::pasta::{EqAffine as Curve, Fp as Scalar},
         plonk::{VerifyingKey, keygen_pk, keygen_vk},
         poly::commitment::Params as _,
-        transcript::{Blake2bWrite, Challenge255},
+        transcript::{Blake2bWrite, Challenge255, TranscriptWriterBuffer as _},
     };
     use rand_core_06::OsRng;
 
@@ -7806,7 +7806,7 @@ mod pasta_tiny {
         pub struct Poseidon2ChipWrapper;
 
         #[derive(Clone)]
-        pub struct PoseidonHashCells<F> {
+        pub struct PoseidonHashCells<F: halo2_proofs::halo2curves::ff::Field> {
             pub digest: AssignedCell<F, F>,
             pub left: AssignedCell<F, F>,
             pub right: AssignedCell<F, F>,
@@ -13822,6 +13822,7 @@ mod tests {
     ))]
     #[test]
     fn halo2_verify_anon_transfer_2x2_merkle16_poseidon_ipa_zk1_noncanonical() {
+        use ff::Field as _;
         use ff::PrimeField as _;
         use halo2_proofs::{
             halo2curves::pasta::{EqAffine as Curve, Fp as Scalar},
@@ -14445,6 +14446,7 @@ mod tests {
     ))]
     #[test]
     fn halo2_verify_anon_transfer_2x2_merkle8_poseidon_ipa_zk1_noncanonical() {
+        use ff::Field as _;
         use ff::PrimeField as _;
         use halo2_proofs::{
             halo2curves::pasta::{EqAffine as Curve, Fp as Scalar},
@@ -15048,6 +15050,7 @@ mod tests {
     ))]
     #[test]
     fn halo2_verify_tiny_commit_open_ipa_zk1_duplicate_i10p_last_wins() {
+        use ff::Field as _;
         use halo2_proofs::{
             halo2curves::pasta::{EqAffine as Curve, Fp as Scalar},
             plonk::{VerifyingKey, keygen_pk, keygen_vk},
@@ -15129,6 +15132,7 @@ mod tests {
     ))]
     #[test]
     fn halo2_verify_tiny_commit_open_ipa_zk1_duplicate_i10p_last_wrong_rejects() {
+        use ff::Field as _;
         use halo2_proofs::{
             halo2curves::pasta::{EqAffine as Curve, Fp as Scalar},
             plonk::{VerifyingKey, keygen_pk, keygen_vk},

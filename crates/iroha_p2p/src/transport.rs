@@ -653,7 +653,13 @@ pub mod turn {
 
     /// Attempt to connect to a TURN relay specified via the `P2P_TURN` env var.
     pub async fn connect_via_env() -> std::io::Result<TcpStream> {
-        let endpoint = std::env::var("P2P_TURN")
+        connect_from_env_value(std::env::var("P2P_TURN")).await
+    }
+
+    async fn connect_from_env_value(
+        value: Result<String, std::env::VarError>,
+    ) -> std::io::Result<TcpStream> {
+        let endpoint = value
             .map_err(|_| std::io::Error::new(std::io::ErrorKind::NotFound, "P2P_TURN not set"))?;
         TcpStream::connect(endpoint).await
     }
@@ -662,8 +668,9 @@ pub mod turn {
     mod tests {
         #[tokio::test(flavor = "current_thread")]
         async fn turn_env_absent_errors() {
-            std::env::remove_var("P2P_TURN");
-            let err = super::connect_via_env().await.unwrap_err();
+            let err = super::connect_from_env_value(Err(std::env::VarError::NotPresent))
+                .await
+                .unwrap_err();
             assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
         }
     }
