@@ -115,6 +115,12 @@ jobs:
     steps:
       - *rust_checkout
       - *bindings_jdk
+      - &linux_audio
+        name: Install ALSA headers for the IVM audio feature
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install --no-install-recommends -y libasound2-dev pkg-config
+          pkg-config --exists alsa
       - &cuda_compiler
         name: Install the CUDA compiler for IVM kernels
         run: bash ci/install_cuda_compiler.sh
@@ -139,6 +145,7 @@ jobs:
     steps:
       - *rust_checkout
       - *bindings_jdk
+      - *linux_audio
       - *cuda_compiler
       - uses: Swatinem/rust-cache@v2
         with:
