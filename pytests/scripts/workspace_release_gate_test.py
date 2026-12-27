@@ -68,6 +68,18 @@ RELEASE_GATE_BUILD = "cargo build --locked --offline --workspace"
 WORKSPACE_TEST_FEATURES = (
     "iroha_torii/test-fixtures,iroha_release_bundle/dev-tools,iroha_native_source_delivery/dev-tools,iroha_core/dev-tools"
 )
+WORKSPACE_TEST_COMMAND = "cargo test --locked --workspace --no-fail-fast --features " + WORKSPACE_TEST_FEATURES
+WORKSPACE_TEST_PROGRAMS = {
+    "TEST_NETWORK_BIN_IROHAD": "iroha3d",
+    "TEST_NETWORK_BIN_IROHAD_TAIRA": "iroha3d_taira",
+    "TEST_NETWORK_BIN_IROHAD_DISPOSABLE_BROKER": "iroha_test_runtime_provider_broker",
+    "TEST_NETWORK_BIN_IROHAD_PRIVATE_SETTLEMENT_ROUTES": "iroha3d_private_settlement_routes",
+    "TEST_NETWORK_BIN_IROHA": "iroha",
+    "KAGAMI_BIN": "kagami",
+    "TEST_NETWORK_BIN_SORAFS_CLI": "sorafs_cli",
+    "IROHA_BIN": "iroha",
+    "KOTO_BIN": "koto",
+}
 RELEASE_GATE_BUILD_STEP = "- name: Build the full workspace"
 DIAGNOSTIC_CONDITION = (
     "    if: ${{ github.event_name == 'schedule' || inputs.run_diagnostics }}"
@@ -724,7 +736,7 @@ def _validate_release_workflow(workflow: str, nextest_config: str | None = None)
             "name: workspace-release-compile-units",
             f"path: {COMPILE_UNIT_REPORT}",
             "if-no-files-found: error",
-            "cargo test --locked --workspace --no-fail-fast --features " + WORKSPACE_TEST_FEATURES,
+            WORKSPACE_TEST_COMMAND,
         ),
         "coverage": (
             "mold --run cargo llvm-cov nextest --workspace --locked --features "
@@ -768,7 +780,7 @@ def _validate_release_workflow(workflow: str, nextest_config: str | None = None)
         if f"toolchain: {PINNED_RUST}" not in job:
             errors.append(f"{job_name} must pin Rust {PINNED_RUST}")
 
-        if job_name in ("doc", "clippy"):
+        if job_name in ("doc", "clippy", "test"):
             python_setup = (
                 "      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0\n"
                 "        with:\n"
@@ -782,6 +794,26 @@ def _validate_release_workflow(workflow: str, nextest_config: str | None = None)
 
         if job_name == "release-diagnostics":
             errors.extend(_validate_release_gate_job(job, nextest_config))
+        if job_name == "test":
+            # Cargo tests cannot build network children. Resolve all programs
+            # from the same locked, feature-isolated staging invocation.
+            binaries = ",".join(sorted(set(WORKSPACE_TEST_PROGRAMS.values())))
+            commands_in_order = [
+                'test "$WORKFLOW_SHA" = "$source_sha"',
+                'IROHA_TEST_REQUIRE_NETWORK: "1"',
+                'IROHA_TEST_SKIP_BUILD: "1"',
+                'RUST_TEST_THREADS: "1"',
+                'export VERGEN_GIT_SHA="$GITHUB_SHA"',
+                'binaries="$network_root/bin"',
+                'python3 scripts/rust_ci.py build-binaries \\',
+                f'--binaries {binaries} \\',
+                '--output-dir "$binaries"',
+                *(f'export {key}="$binaries/{name}"' for key, name in WORKSPACE_TEST_PROGRAMS.items()),
+                WORKSPACE_TEST_COMMAND,
+            ]
+            lines = [line.strip() for line in job.splitlines()]
+            if [line for line in lines if line in commands_in_order] != commands_in_order:
+                errors.append("test must prebuild and bind same-source programs before Cargo tests")
 
         normalized_job = _normalized(job)
         for command in commands[job_name]:
@@ -964,7 +996,13 @@ def _validate_pr_parity(workflow: str) -> list[str]:
             'printf \'TEST_NETWORK_BIN_SORAFS_CLI=%s/sorafs_cli\\n\' "$binaries"',
             'RUST_TEST_THREADS: "1"',
             'IROHA_TEST_REQUIRE_NETWORK: "1"',
-            'python3 scripts/rust_ci.py run --packages "${{ matrix.packages }}" --checks clippy,build,test,doc',
+            "timeout-minutes: ${{ matrix.integration_slice && 360 || 240 }}",
+            'python3 scripts/rust_ci.py run --packages "${{ matrix.packages }}" --checks clippy,build,test,doc '
+            '--integration-slice "${{ matrix.integration_slice }}"',
+            "if: matrix.lane == 'integration'",
+            'cargo test --locked -p integration_tests --test core_api -- --ignored --exact "$case_name" --list',
+            'grep -Fx "$case_name: test" cargo test --locked -p integration_tests --test core_api '
+            '-- --ignored --exact "$case_name"',
         ),
         **{
             name: (
@@ -1060,6 +1098,27 @@ def test_workspace_release_workflow_is_exact_sha_and_complete() -> None:
 
     workflow = RELEASE_WORKFLOW.read_text(encoding="utf-8")
     assert _validate_release_workflow(workflow) == []
+
+
+def test_workspace_test_programs_cover_the_declared_network_consumers_and_koto() -> None:
+    """Network children and external Kotodama examples must run on a cold target."""
+    manifest = tomllib.loads((ROOT / "ci/rust_lanes.toml").read_text())
+    required = set().union(*manifest["package_binaries"].values(), {"koto"})
+    assert set(WORKSPACE_TEST_PROGRAMS.values()) == required
+
+
+@pytest.mark.parametrize(("old", "new"), (
+    ("--binaries iroha,iroha3d,", "--binaries iroha,"),
+    ('IROHA_TEST_REQUIRE_NETWORK: "1"', 'IROHA_TEST_REQUIRE_NETWORK: "0"'),
+    ('RUST_TEST_THREADS: "1"', 'RUST_TEST_THREADS: "24"'),
+    ('export TEST_NETWORK_BIN_IROHAD="$binaries/iroha3d"', "true"),
+    ('export KOTO_BIN="$binaries/koto"', 'export KOTO_BIN="/usr/local/bin/koto"'),
+    ('export IROHA_BIN="$binaries/iroha"', WORKSPACE_TEST_COMMAND),
+))
+def test_workspace_tests_require_prebuilt_programs_before_running(old: str, new: str) -> None:
+    workflow = RELEASE_WORKFLOW.read_text()
+    changed = _replace_once_in_job(workflow, "test", old, new)
+    assert "test must prebuild and bind same-source programs before Cargo tests" in _validate_release_workflow(changed)
 
 
 def test_release_workflow_diagnostics_are_optional_and_nonblocking() -> None:
@@ -1699,6 +1758,10 @@ def test_release_workflow_guard_rejects_weakening(
                 "python3 -m pytest -q pytests/scripts/check_kotodama_docs_test.py",
             ),
             "PR workflow must execute the workspace release semantics guard",
+        ),
+        (
+            lambda workflow: _replace_once(workflow, '--integration-slice "${{ matrix.integration_slice }}"', ""),
+            "PR rust_network is missing selected-binary behavior",
         ),
         (
             lambda workflow: _replace_once(

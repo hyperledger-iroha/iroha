@@ -176,6 +176,14 @@
           "role": "source"
         },
         {
+          "path": "crates/iroha_core/src/state/axt_source_transfer/ordinary.rs",
+          "role": "source"
+        },
+        {
+          "path": "crates/iroha_core/src/state/axt_source_transfer/ordinary/positive.rs",
+          "role": "source"
+        },
+        {
           "path": "crates/iroha_core/src/state/fastpq_quantity_capture_tests.rs",
           "role": "test"
         },
@@ -4871,10 +4879,6 @@
           "role": "source"
         },
         {
-          "path": "crates/iroha_core/src/smartcontracts/isi/identifier_tests.rs",
-          "role": "test"
-        },
-        {
           "path": "crates/iroha_core/src/smartcontracts/isi/kaigi/privacy.rs",
           "role": "source"
         },
@@ -4921,10 +4925,6 @@
         {
           "path": "crates/iroha_core_zk/src/verification/tests.rs",
           "role": "test"
-        },
-        {
-          "path": "crates/iroha_torii/src/lib.rs",
-          "role": "source"
         }
       ]
     },

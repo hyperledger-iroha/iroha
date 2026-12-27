@@ -2,7 +2,7 @@
 //! Control records use the tenure's precharged cells, never data grants.
 use super::*;
 use bytes::BufMut;
-use record::Binding;
+use record::{BULK_LOW_MIN, Binding, MEDIUM_LOW_MIN};
 use tokio::time::Instant;
 
 mod path_delay;
@@ -106,6 +106,15 @@ struct Queued<T> {
     body: Body<T>,
     ownership: OutboundPostOwnership,
 }
+
+/// Only storage and its writer charge may cross a completed Data flush.
+/// The next post always supplies its own ownership, header and nonce.
+struct FlushedData {
+    record: Vec<u8>,
+    spare_raw: Vec<u8>,
+    lease: SharedByteLease,
+}
+
 /// One Data record or a bounded write of independently sealed controls.
 struct Writing {
     record: Vec<u8>,
@@ -117,20 +126,15 @@ struct Writing {
     bytes: Option<SharedByteLease>,
 }
 impl Writing {
-    /// A transport-control record with an authenticated empty body.
-    fn control<E: Enc>(
-        crypto: &cryptographer::Cryptographer<E>,
-        header: Header,
-    ) -> Result<Self, Error> {
-        Self::controls(crypto, std::slice::from_ref(&header))
-    }
-
+    /// Transport controls with independently authenticated empty bodies.
     fn controls<E: Enc>(
         crypto: &cryptographer::Cryptographer<E>,
+        layout: &ncore::FixedFrameLayout<Header>,
         headers: &[Header],
+        buffer: Vec<u8>,
     ) -> Result<Self, Error> {
         Ok(Self {
-            record: record::seal_controls(crypto, headers)?,
+            record: record::seal_controls(crypto, layout, headers, buffer)?,
             spare_raw: Vec::new(),
             offset: 0,
             class: None,
@@ -219,6 +223,8 @@ struct Reading {
     parsed: Option<Header>,
     /// Alignment padding followed by exactly the sealed bytes read so far.
     body: Vec<u8>,
+    /// Empty control-sized allocation parked while a grant funds the body.
+    parked_control: Vec<u8>,
     body_start: usize,
     body_end: usize,
     reservation: Option<Reservation>,
@@ -248,6 +254,7 @@ impl Reading {
             header_read: 0,
             parsed: None,
             body: Vec::new(),
+            parked_control: Vec::new(),
             body_start: 0,
             body_end: 0,
             reservation: None,
@@ -305,6 +312,11 @@ impl Reading {
                 .checked_add(align - 1)
                 .ok_or(Error::FrameTooLarge)?;
             if let Some(grant) = self.reservation.as_mut() {
+                // Large Data uses its own charge. Preserve the fixed cell
+                // for the next control across both fresh and reused bodies.
+                if needed > RETAINED_RECEIVE_BYTES && self.body.capacity() <= MAX_CRYPTO_OVERHEAD {
+                    self.parked_control = std::mem::take(&mut self.body);
+                }
                 // A different compression ratio can change the wire extent
                 // even for identical grants. Drop undersized storage before
                 // allocating a replacement under this grant.
@@ -317,10 +329,18 @@ impl Reading {
                 let capacity = if needed <= RETAINED_RECEIVE_BYTES {
                     needed.next_power_of_two()
                 } else if header.zstd_len != 0 {
-                    // Equal grants can compress to slightly different sizes.
-                    // The checked 1/8 saving above 16 KiB covers this slack
-                    // within the grant. The read limit stays exact.
-                    needed.next_multiple_of(1024)
+                    // Even at a fixed compression level, a different tag or
+                    // payload can push a successor over a 1 KiB boundary.
+                    // Round more coarsely only for an already funded handoff.
+                    // At 64 KiB the 1/8 saving covers 8 KiB of slack.
+                    let quantum = if header.plaintext >= MEDIUM_LOW_MIN as u64
+                        && ledger.low_storage_successor(header.plaintext).is_some()
+                    {
+                        4096
+                    } else {
+                        1024
+                    };
+                    needed.next_multiple_of(quantum)
                 } else {
                     needed
                 };
@@ -338,7 +358,7 @@ impl Reading {
             && self
                 .reservation
                 .as_ref()
-                .is_some_and(|grant| grant.class == Class::Low && grant.plaintext >= 128 * 1024)
+                .is_some_and(|grant| grant.class == Class::Low && grant.plaintext >= BULK_LOW_MIN)
         {
             BULK_READ_BUDGET
         } else {
@@ -376,8 +396,9 @@ impl Reading {
         self.body_start = 0;
         self.body_end = 0;
         self.body.clear();
-        if self.body.capacity() > RETAINED_RECEIVE_BYTES {
-            self.body = Vec::new();
+        // The large body may already have moved into the next grant.
+        if self.body.capacity() > RETAINED_RECEIVE_BYTES || self.parked_control.capacity() != 0 {
+            self.body = std::mem::take(&mut self.parked_control);
         }
         // On authentication or decode failure, free the body before its
         // reservation wakes another reader waiting for those bytes.
@@ -397,6 +418,8 @@ pub(in crate::peer) struct CreditStream<E: Enc, T: Pload + ClassifyTopic> {
     write: Box<dyn AsyncWrite + Send + Unpin>,
     reading: Reading,
     writing: Option<Writing>,
+    /// One precharged control cell, empty while a control write owns it.
+    control_buffer: Vec<u8>,
     read_first: bool,
     ledger: Ledger,
     queued: [VecDeque<Queued<T>>; CLASS_COUNT],
@@ -423,6 +446,9 @@ pub(in crate::peer) struct CreditStream<E: Enc, T: Pload + ClassifyTopic> {
     isolated_requests: u8,
     /// Next exact successor and number of remaining consecutive grants.
     advance: Option<(Header, usize)>,
+    /// One cleared raw record under the Low writer charge, only while an
+    /// authenticated successor is outstanding and the Low writer is idle.
+    advance_storage: Option<FlushedData>,
     /// At most one timer on an otherwise idle delayed stream. No per-step allocation.
     pending_tail: Option<(std::pin::Pin<Box<tokio::time::Sleep>>, Tail)>,
     /// Consumed by the very next authenticated inbound record, whatever its kind.
@@ -484,6 +510,7 @@ impl<E: Enc, T: Pload + ClassifyTopic> CreditStream<E, T> {
             write,
             reading,
             writing: None,
+            control_buffer: Vec::new(),
             read_first: false,
             ledger: Ledger::new(source),
             queued: std::array::from_fn(|_| VecDeque::new()),
@@ -508,6 +535,7 @@ impl<E: Enc, T: Pload + ClassifyTopic> CreditStream<E, T> {
             last_gossip_len: 0,
             isolated_requests: 0,
             advance: None,
+            advance_storage: None,
             pending_tail: None,
             expected_tail: None,
         })
@@ -541,7 +569,7 @@ impl<E: Enc, T: Pload + ClassifyTopic> CreditStream<E, T> {
         &self,
         header: Header,
         payload: &T,
-        flushed: Option<Writing>,
+        flushed: Option<FlushedData>,
     ) -> Result<Body<T>, Error> {
         let length = usize::try_from(header.plaintext).map_err(|_| Error::Format)?;
         let charge = length
@@ -552,32 +580,32 @@ impl<E: Enc, T: Pload + ClassifyTopic> CreditStream<E, T> {
         // On a size change release the previous record and its charge
         // before attempting the new reservation.
         let class = header.class()?;
-        let reuse = flushed.filter(|old| {
-            old.class == Some(class) && old.bytes.as_ref().is_some_and(|b| b.bytes == charge)
-        });
+        let budget = &self.send_bytes[class.index()];
+        let reuse = flushed
+            .filter(|old| old.lease.bytes == charge && Arc::ptr_eq(&old.lease.budget, budget));
         let (recycled, bytes) = if let Some(old) = reuse {
-            (
-                (old.record, old.spare_raw),
-                old.bytes.expect("checked writer lease"),
-            )
+            ((old.record, old.spare_raw), old.lease)
         } else {
-            let bytes = self.send_bytes[class.index()]
-                .try_reserve(charge, false)
-                .ok_or(Error::Format)?;
+            let bytes = budget.try_reserve(charge, false).ok_or(Error::Format)?;
             ((Vec::new(), Vec::new()), bytes)
         };
-        // During promotion the new head is still in slot zero. Immediate
-        // preparation happens on an empty queue and keeps no spare storage.
+        // During promotion the new head is still in slot zero. A matching
+        // successor can arrive while the head awaits its grant or flush.
+        // Keep its cleared raw allocation under the same two-body charge
+        // unless the next post is already known to have a different size.
         let keep_raw = class == Class::Low
             && self.queued[class.index()]
                 .get(1)
-                .is_some_and(|next| next.header.plaintext == header.plaintext);
+                .map_or(length >= MEDIUM_LOW_MIN, |next| {
+                    next.header.plaintext == header.plaintext
+                });
+        let queued = !self.queued[class.index()].is_empty();
         let record = record::PreparedRecord::data::<E>(
             header,
-            length,
+            &self.reading.layout,
             payload,
             payload.topic(),
-            self.path_delay.path(),
+            self.path_delay.path().level(length, queued),
             recycled,
             keep_raw,
         )?;
@@ -622,7 +650,16 @@ impl<E: Enc, T: Pload + ClassifyTopic> CreditStream<E, T> {
             && length <= record::GOSSIP_ADVANCE_MAX as usize
             && payload.topic() == crate::network::message::Topic::TxGossip;
         let (body, ownership) = if immediate {
-            let prepared = match self.prepare(header, payload, None) {
+            // A mismatched Low post must release the idle writer charge
+            // before reserving a new one. Other classes have separate budgets.
+            let storage = if class == Class::Low {
+                self.advance_storage.take().filter(|_| {
+                    small_gossip && self.advance.is_some_and(|(next, _)| next == header)
+                })
+            } else {
+                None
+            };
+            let prepared = match self.prepare(header, payload, storage) {
                 Ok(body) => body,
                 Err(e) => return Err((e, post)),
             };
@@ -685,29 +722,49 @@ impl<E: Enc, T: Pload + ClassifyTopic> CreditStream<E, T> {
             self.ping.as_ref().is_some_and(|(_, sent)| !*sent),
             self.pong.is_some(),
         );
+        let mut controls = |headers: &[Header]| {
+            Writing::controls(
+                &self.crypto,
+                &self.reading.layout,
+                headers,
+                std::mem::take(&mut self.control_buffer),
+            )
+        };
         while let Some(rank) = next_ready_rank(ready, self.cursor) {
             let writing = if rank == PING_RANK {
                 let (header, sent) = self.ping.as_mut().expect("ready ping");
                 if let Some((advance, _)) = self.advance.take() {
                     // The next heartbeat provides a bounded opportunity to
                     // return unused capacity without a separate idle timer.
+                    self.advance_storage = None;
                     self.pending_tail = None;
-                    self.writing = Some(Writing::control(
-                        &self.crypto,
-                        advance.with_kind(Kind::Return),
-                    )?);
+                    self.writing = Some(controls(&[advance.with_kind(Kind::Return)])?);
                     return Ok(());
                 }
-                let writing = Writing::control(&self.crypto, *header)?;
+                let writing = controls(std::slice::from_ref(header))?;
                 *sent = true;
                 writing
             } else if rank == PONG_RANK {
-                Writing::control(&self.crypto, self.pong.take().expect("ready pong"))?
+                controls(&[self.pong.take().expect("ready pong")])?
             } else {
                 let i = Class::SCHEDULE[rank / 3].index();
                 match rank % 3 {
                     0 => {
                         let backlog = self.queued[i].len() > 1;
+                        // Before a ready Data turn, only a bulk head and bulk
+                        // requests justify putting extra controls on the wire.
+                        // Without Data, keep grouping above the advance limit.
+                        let data_ready = queues[i].1;
+                        let group_min = if data_ready {
+                            BULK_LOW_MIN as u64
+                        } else {
+                            u64::from(record::GOSSIP_ADVANCE_MAX) + 1
+                        };
+                        let can_group = backlog
+                            && i == Class::Low.index()
+                            && !check_grants
+                            && ready & !(REQUEST_RANKS[i] << 1) == REQUEST_RANKS[i]
+                            && (!data_ready || self.queued[i][0].header.plaintext >= group_min);
                         let mut waiting = self.queued[i].iter_mut();
                         let post = waiting
                             .find(|p| p.phase == Phase::Waiting)
@@ -719,12 +776,7 @@ impl<E: Enc, T: Pload + ClassifyTopic> CreditStream<E, T> {
                         if i == Class::Low.index() {
                             self.path_delay.sent(post.header.sequence);
                         }
-                        if backlog
-                            && i == Class::Low.index()
-                            && !check_grants
-                            && ready == REQUEST_RANKS[i]
-                            && post.header.plaintext > u64::from(record::GOSSIP_ADVANCE_MAX)
-                        {
+                        if can_group && post.header.plaintext >= group_min {
                             // Determine the group before sealing so that even
                             // a full control cell only needs one allocation.
                             let width = 4
@@ -734,7 +786,7 @@ impl<E: Enc, T: Pload + ClassifyTopic> CreditStream<E, T> {
                             let slots = (ENVELOPE_BYTES / width).min(headers.len());
                             let mut count = 1;
                             for next in waiting.take(slots.saturating_sub(1)) {
-                                if next.header.plaintext <= u64::from(record::GOSSIP_ADVANCE_MAX)
+                                if next.header.plaintext < group_min
                                     || next.header.kind()? != Kind::Request
                                 {
                                     break;
@@ -743,9 +795,9 @@ impl<E: Enc, T: Pload + ClassifyTopic> CreditStream<E, T> {
                                 count += 1;
                                 next.phase = Phase::Requested;
                             }
-                            Writing::controls(&self.crypto, &headers[..count])?
+                            controls(&headers[..count])?
                         } else {
-                            Writing::control(&self.crypto, post.header)?
+                            controls(std::slice::from_ref(&post.header))?
                         }
                     }
                     1 => {
@@ -760,7 +812,7 @@ impl<E: Enc, T: Pload + ClassifyTopic> CreditStream<E, T> {
                             ready &= !GRANT_RANKS;
                             continue;
                         };
-                        Writing::control(&self.crypto, header)?
+                        controls(&[header])?
                     }
                 }
             };
@@ -933,10 +985,7 @@ impl<E: Enc, T: Pload + ClassifyTopic> CreditStream<E, T> {
                 // successor. Controls and speculative advances never get one.
                 if reservation.class == Class::Low
                     && (header.zstd_len != 0 || body.capacity() > RETAINED_RECEIVE_BYTES)
-                    && let Some(next) = self.ledger.requests[Class::Low.index()].front_mut()
-                    && !next.advance
-                    && let Some(grant) = next.reservation.as_mut()
-                    && grant.plaintext == reservation.plaintext
+                    && let Some(grant) = self.ledger.low_storage_successor(header.plaintext)
                 {
                     if body.capacity() > RETAINED_RECEIVE_BYTES {
                         body.clear();
@@ -1014,7 +1063,14 @@ impl<E: Enc, T: Pload + ClassifyTopic> CreditStream<E, T> {
                     .with_kind(Kind::Tail);
                     // Cancellation while the socket is blocked must leave
                     // the writer free for a real post, grant or heartbeat.
-                    let mut marker = Writing::control(&self.crypto, header)?;
+                    // Only this idle marker races a live read that borrows
+                    // the stream layout. Resolve its layout on timer expiry.
+                    let mut marker = Writing::controls(
+                        &self.crypto,
+                        &Header::layout()?,
+                        &[header],
+                        std::mem::take(&mut self.control_buffer),
+                    )?;
                     marker.write_chunk(&mut *self.write).await?;
                     self.pending_tail = None;
                     // From the first byte through flush, preserve the offset
@@ -1059,21 +1115,40 @@ impl<E: Enc, T: Pload + ClassifyTopic> CreditStream<E, T> {
                 // Only a completed flush can transfer storage. The exact post
                 // has already received its acknowledgement in advance().
                 let flushed = self.writing.take().expect("completed writer");
+                let Some(class) = flushed.class else {
+                    if flushed.record.capacity() <= ENVELOPE_BYTES {
+                        self.control_buffer = flushed.record;
+                        self.control_buffer.clear();
+                    }
+                    return Ok(None);
+                };
                 if let Some(key) = flushed.tail
                     && self.path_delay.path() == record::GossipPath::Delayed
                     && self.queued.iter().all(VecDeque::is_empty)
                 {
                     self.pending_tail = Some((Box::pin(tokio::time::sleep(TAIL_DELAY)), key));
                 }
-                if let Some(class) = flushed.class {
-                    let queue = &self.queued[class.index()];
-                    if let Some(head) = queue.front() {
-                        let Body::Retained(payload) = &head.body else {
-                            return Err(Error::Format);
-                        };
-                        let prepared = self.prepare(head.header, payload, Some(flushed))?;
-                        self.queued[class.index()][0].body = prepared;
-                    }
+                let queue = &self.queued[class.index()];
+                let mut storage = FlushedData {
+                    record: flushed.record,
+                    spare_raw: flushed.spare_raw,
+                    lease: flushed.bytes.ok_or(Error::Format)?,
+                };
+                if let Some(head) = queue.front() {
+                    let Body::Retained(payload) = &head.body else {
+                        return Err(Error::Format);
+                    };
+                    let prepared = self.prepare(head.header, payload, Some(storage))?;
+                    self.queued[class.index()][0].body = prepared;
+                } else if class == Class::Low
+                    && let Some((next, _)) = self.advance
+                    && storage.record.len() as u64 > next.plaintext
+                {
+                    // Only a raw record exceeds the canonical length.
+                    // Never park a second allocation for an idle stream.
+                    storage.record.clear();
+                    storage.spare_raw = Vec::new();
+                    self.advance_storage = Some(storage);
                 }
                 Ok(None)
             }

@@ -38,7 +38,7 @@ GRAIN = 64  # Every buddy block starts and ends on this multiple.
 SEATS, BODIES, BOND = range(3, 1001), range(2, 11), range(1, 18)
 # Requests of the worker by the point at which a checked input leaves it.
 BEFORE_STAMP = ("envelope_network", "envelope_scope", "envelope_profile")
-STAGES = ("context_network", "list_digest", *BEFORE_STAMP, "stamp", "proof", "complete")
+STAGES = ("context_network", "body_digest", "list_digest", "policy_hash", *BEFORE_STAMP, "stamp", "proof", "complete")
 # Sizes and alignments of compiled types. The journal of the finished worker must
 # contain the same values, so a layout change is refused and not assumed.
 HOOK_ARC = (32, 8)          # two counts and one boxed trait object
@@ -97,17 +97,18 @@ def requests(seats: int, bodies: int, bond: int, limbs: int, stage: str = "compl
     ]
     if stage == "context_network":
         return found
-    # ScopedBallotContextV1::new checks the list before encoding the policy.
-    # This prefix describes the isolated digest mutation, not every possible
-    # structural or derived-field failure reported as context_check.
-    found += [
-        *profile(), *validated, ("body", body, 1), ("body", body, 1),
-        ("sealed_list", roster, 1), ("proof_list", roster, 1), ("list.concat", roster, 1),
-    ]
+    # Each fixed-width mutation stops at its own comparison in derive_checked.
+    found += [*profile(), *validated, ("body", body, 1), ("body", body, 1)]
+    if stage == "body_digest":
+        return found
+    found += [("sealed_list", roster, 1), ("proof_list", roster, 1), ("list.concat", roster, 1)]
     if stage == "list_digest":
         return found
+    found.append(("policy", policy, 1))
+    if stage == "policy_hash":
+        return found
     found += [
-        ("policy", policy, 1), *opaque, ("context.encoded", context, 1), ("scoped_context", *SCOPED_CONTEXT),
+        *opaque, ("context.encoded", context, 1), ("scoped_context", *SCOPED_CONTEXT),
         # check_block_ballot_v1
         ("decode.counters", *COUNTERS), ("decode.counters", *COUNTERS), ("proof", wire.PROOF, 1),
     ]

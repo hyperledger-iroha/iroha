@@ -55,6 +55,19 @@ ZK_MODE_BIT = 0x01
 MAP_PATH = Path("scripts/ivm_artifacts.tsv")
 ATTRIBUTES_PATH = Path(".gitattributes")
 TEST_SOURCE = Path("crates/ivm/docs/examples/19_contract_flow_test.test.ko")
+REVIEW_ROOT = Path("crates/kotodama_toolchain/tests/review")
+# These sources exercise deliberate compiler refusals. Keep them subject to
+# formatting and require the designated refusal instead of accepting any error.
+REVIEW_DIAGNOSTICS = {
+    "exact_literal.ko": "E_DECIMAL_MANTISSA_OVERFLOW",
+    "guard.ko": "E_SPEC_IMPURE",
+    "guard.test.ko": "E_SPEC_IMPURE",
+    "minter.ko": "E_SPEC_IMPURE",
+    "new_rule.test.ko": "E_VERIFY_REFUTED",
+    "proof_helper.ko": "E_RESERVED_DECLARATION",
+    "visits.ko": "E_IMMUTABLE_ASSIGNMENT",
+    "visits.test.ko": "E_IMMUTABLE_ASSIGNMENT",
+}
 FILTERED_TEST_FRAGMENT = "actor_helpers"
 EXACT_TEST_NAME = "actor_helpers_roundtrip"
 OWNER_MANIFEST_SCHEMA = "iroha.kotodama.generated-owner.v1"
@@ -898,6 +911,10 @@ def validate_sources(
 
     if TEST_SOURCE not in sources:
         raise GoldenError(f"missing canonical test module {TEST_SOURCE}")
+    run([koto, "fmt", "--check", *sources], root)
+    review = [source for source in sources if source.parent == REVIEW_ROOT]
+    validate_review_sources(koto, root, review, staging_root)
+    sources = [source for source in sources if source.parent != REVIEW_ROOT]
     test_sources = [source for source in sources if source.name.endswith(".test.ko")]
     ordinary = [source for source in sources if source not in test_sources]
     zk_sources = sorted(
@@ -918,10 +935,61 @@ def validate_sources(
         )
     standard_sources = sorted(set(ordinary) - set(zk_sources))
 
-    run([koto, "fmt", "--check", *sources], root)
     for command in source_check_commands(koto, standard_sources, zk_sources):
         run(command, root)
     validate_additional_test_sources(koto, root, test_sources, staging_root)
+
+
+def validate_review_sources(
+    koto: Path, root: Path, review: Sequence[Path], staging_root: Path
+) -> None:
+    """Check the CLI review project with fresh dependency images and no ambient files."""
+    names = {path.name for path in review}
+    required = set(REVIEW_DIAGNOSTICS) | {
+        "coffee.ko", "contradictory.ko", "decimal_witness.ko", "quantity_witness.ko",
+        "exact_literal_ok.ko", "payer.ko", "verified_payer.ko", "proof_statement.ko",
+        "quad_caller.ko", "pool.ko", "step.ko", "step.test.ko", "old_rule.ko", "new_rule.ko",
+    }
+    if missing := required - names:
+        raise GoldenError(f"missing CLI regression inputs: {sorted(missing)}")
+    with tempfile.TemporaryDirectory(prefix="review.", dir=staging_root) as raw:
+        project = Path(raw)
+        for path in review:
+            (project / path.name).write_bytes((root / path).read_bytes())
+        for source, artifact in [("old_rule.ko", "prior.to"), ("pool.ko", "pool.to")]:
+            run([koto, "build", "--out", artifact, source], project)
+        for name in sorted(names):
+            command = ([koto, "test", "run", "--seed", "0", "--format", "json", name]
+                       if name.endswith(".test.ko") else [koto, "check", name])
+            if name not in REVIEW_DIAGNOSTICS and name != "step.test.ko":
+                run(command, project)
+                continue
+            result = subprocess.run(command, cwd=project, capture_output=True, text=True, umask=0o077)
+            if name == "step.test.ko":
+                if result.returncode != 11:
+                    raise GoldenError(f"{name}: expected a test failure, got {result.returncode}")
+                validate_mantissa_failure(result.stdout)
+                continue
+            diagnostic = f"error[{REVIEW_DIAGNOSTICS[name]}]"
+            if (result.returncode != 8 or not result.stderr.startswith(diagnostic)
+                    or (name == "new_rule.test.ko" and "retained state" not in result.stderr)):
+                raise GoldenError(f"{name}: expected {diagnostic}, got {result.returncode}: {result.stderr}")
+
+
+def validate_mantissa_failure(output: str) -> None:
+    """The boundary test must reach the VM and fail on the specified numeric operation."""
+    try:
+        report = json.loads(output)
+        test, = report["tests"]
+        kind = test["failure"]["fault"]["kind"]
+        if (type(report["failed"]) is int and report["failed"] == 1
+                and type(report["passed"]) is int and report["passed"] == 0 and test["passed"] is False
+                and test["name"] == "next_price" and kind["kind"] == "Numeric"
+                and kind["value"]["kind"] == "MantissaOverflow"):
+            return
+    except (KeyError, TypeError, ValueError):
+        pass
+    raise GoldenError("step.test.ko: expected a single MantissaOverflow in next_price")
 
 
 def validate_additional_test_sources(

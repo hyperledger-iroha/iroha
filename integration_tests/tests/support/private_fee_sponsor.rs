@@ -1,5 +1,5 @@
 //! Paid private sponsorship on a signed child with four real validators.
-//! The parent pin is local to this fixture. This does not qualify parent anchoring.
+//! One test pins a fixture parent. A second relays the same paid history to a live parent.
 
 use super::*;
 use iroha_data_model::{
@@ -12,11 +12,14 @@ use iroha_data_model::{
         FeeSponsorProgramId, FeeSponsorProgramRevision, FeeSponsorRule, FeeSponsorRuleEffect,
         FeeSponsorRuleSelector,
     },
+    private_dataspace::PrivateDataspaceCursor,
     query::asset::FindAssetById,
     transaction::TransactionEntrypoint,
 };
 use iroha_test_samples::{BOB_ID, BOB_KEYPAIR, CARPENTER_ID, CARPENTER_KEYPAIR};
 
+#[path = "private_fee_sponsor/anchor.rs"]
+mod anchor;
 mod paid_execution;
 
 const MODULE: &str = "iroha.dataspace.fee_sponsorship.v1";
@@ -122,13 +125,36 @@ fn setup(at: u64) -> Result<Vec<InstructionBox>> {
     ])
 }
 
-fn activate(network: &Network, client: &Client) -> Result<ChangeSetV1> {
+// Reuse the network's actual resolver, including source-bound release admission.
+// The digest identifies these executable bytes. Release approval is a separate decision.
+fn candidate_digest() -> Result<[u8; 32]> {
+    let program = iroha_test_network::Program::Irohad.resolve_skip_build()?;
+    let binary = std::fs::File::open(program.diagnostic_path()?)?;
+    let metadata = binary.metadata()?;
+    ensure!(metadata.is_file() && metadata.len() > 0);
+    let (digest, bytes) = iroha_crypto::sha256_reader_bounded(binary, metadata.len())?;
+    ensure!(
+        bytes == metadata.len(),
+        "validator candidate changed during hashing"
+    );
+    program.revalidate()?;
+    Ok(digest)
+}
+
+fn activate(
+    network: &Network,
+    client: &Client,
+    parent_network_id: NetworkId,
+) -> Result<ChangeSetV1> {
     let original = iroha_core::runtime::guarded_child_foundation_selection_id()?;
-    let change = draft(network, MODULE, harness::tip(client)? + 12, 0x53)?;
+    let digest = candidate_digest()?;
+    eprintln!("private sponsor validator SHA-256 {}", hex::encode(digest));
+    let change = draft_with_qualification(network, MODULE, harness::tip(client)? + 12, digest)?;
     ensure!(change.predecessor == original && change.successor != original);
     let id = change.id()?;
-    let schedule = certificate(
+    let schedule = certificate_for_parent(
         network,
+        parent_network_id,
         &policy(),
         0,
         ChildRuntimeAdminActionV1::Schedule {
@@ -162,6 +188,13 @@ fn balance(client: &Client, owner: &AccountId) -> Result<Quantity> {
         .clone())
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct ChildAudit {
+    context: Hash,
+    burned: Quantity,
+    decisions: Vec<PrivateDataspaceCursor>,
+}
+
 // Every validator supplies the whole history, so a missing, duplicated, substituted
 // or unpaid rejection cannot masquerade as the expected balance after restart.
 fn audit(
@@ -169,7 +202,7 @@ fn audit(
     tip: u64,
     expected: &BTreeMap<HashOf<SignedTransaction>, u64>,
     rejected: u64,
-) -> Result<(Hash, Quantity)> {
+) -> Result<ChildAudit> {
     let original = child_verifier(network)?;
     let mut agreed = None;
     for peer in network.validators() {
@@ -180,12 +213,18 @@ fn audit(
         let mut failed = false;
         let mut total = Quantity::zero();
         let mut end = None;
+        let mut decisions = Vec::new();
         for height in 1..=tip {
             let proof = client
                 .client()
                 .get_sumeragi_finality_proof(height.try_into()?, verifier.root_scope())?;
             let certified = verifier.verify(&proof)?;
             end = Some(certified.context_id());
+            decisions.push(PrivateDataspaceCursor {
+                height: certified.height(),
+                consensus_hash: certified.core_hash().0,
+                result: certified.result().0,
+            });
             if height == 1 {
                 continue;
             }
@@ -239,16 +278,46 @@ fn audit(
             balance(&client, &custody())? == remaining
                 && balance(&client, &CARPENTER_ID)? == Quantity::one()
         );
-        let cut = (end.ok_or_else(|| eyre!("missing child tip"))?, total);
-        ensure!(agreed.get_or_insert_with(|| cut.clone()) == &cut);
+        let cut = ChildAudit {
+            context: end.ok_or_else(|| eyre!("missing child tip"))?,
+            burned: total,
+            decisions,
+        };
+        if let Some(previous) = &agreed {
+            ensure!(
+                previous == &cut,
+                "validators disagree on the paid child history"
+            );
+        } else {
+            agreed = Some(cut);
+        }
     }
     agreed.ok_or_else(|| eyre!("no validator supplied sponsorship evidence"))
 }
 
 #[test]
 fn four_validators_qualify_private_fee_sponsorship() -> Result<()> {
+    qualify(None)
+}
+
+#[test]
+#[ignore = "8 validators across 2 roots; use IROHA_TEST_NETWORK_PARALLELISM=2 and isolated permits"]
+fn four_validators_anchor_private_fee_sponsorship() -> Result<()> {
+    let Some((global, runtime)) = sandbox::start_network_blocking_or_skip(
+        anchor::builder()?,
+        "four_validators_anchor_private_fee_sponsorship_parent",
+    )?
+    else {
+        return Ok(());
+    };
+    ensure!(global.validators().len() == 4);
+    qualify(Some((&global, &runtime)))
+}
+
+fn qualify(global: Option<(&Network, &tokio::runtime::Runtime)>) -> Result<()> {
+    let parent_network_id = global.map_or_else(parent, |(network, _)| network.network_id());
     let Some((network, runtime)) = sandbox::start_network_blocking_or_skip(
-        child_builder(true)?,
+        child_builder(true, parent_network_id)?,
         "four_validators_qualify_private_fee_sponsorship",
     )?
     else {
@@ -270,7 +339,7 @@ fn four_validators_qualify_private_fee_sponsorship() -> Result<()> {
             .is_err()
     );
     harness::await_height_on_every_peer(&network, harness::tip(&alice)?)?;
-    let change = activate(&network, &alice)?;
+    let change = activate(&network, &alice, parent_network_id)?;
     let due = change.effective_height + 2;
     let setup_hash = alice
         .submit_all(setup(due)?, fee())
@@ -401,16 +470,9 @@ fn four_validators_qualify_private_fee_sponsorship() -> Result<()> {
     let before = audit(&network, tip, &expected, rejected)?;
     eprintln!(
         "private sponsor registration {due}, paid {paid}, included rejection {rejected}, rollover {rolled}, total burn {}, certified tip {tip} {}",
-        before.1, before.0
+        before.burned, before.context
     );
-    for peer in network.validators() {
-        runtime.block_on(peer.shutdown());
-    }
-    for peer in network.validators() {
-        let layers: Vec<_> = network.config_layers_for_peer(peer).collect();
-        runtime.block_on(peer.start_checked(layers.iter(), None))?;
-    }
-    harness::await_height_on_every_peer(&network, tip)?;
+    restart(&network, &runtime, tip)?;
     ensure!(audit(&network, tip, &expected, rejected)? == before);
     assert_record(
         &network,
@@ -424,5 +486,27 @@ fn four_validators_qualify_private_fee_sponsorship() -> Result<()> {
     eprintln!(
         "all four validators recovered the identical fee history and spent beneficiary counter without successor traffic"
     );
+    if let Some((global, parent_runtime)) = global {
+        anchor::qualify(global, parent_runtime, &network, &before)?;
+        ensure!(
+            harness::tip(&alice)? == tip,
+            "unexpected child traffic during relay"
+        );
+    }
+    ensure!(
+        candidate_digest()? == change.qualification,
+        "validator candidate changed"
+    );
     Ok(())
+}
+
+fn restart(network: &Network, runtime: &tokio::runtime::Runtime, tip: u64) -> Result<()> {
+    for peer in network.validators() {
+        runtime.block_on(peer.shutdown());
+    }
+    for peer in network.validators() {
+        let layers: Vec<_> = network.config_layers_for_peer(peer).collect();
+        runtime.block_on(peer.start_checked(layers.iter(), None))?;
+    }
+    harness::await_height_on_every_peer(network, tip)
 }

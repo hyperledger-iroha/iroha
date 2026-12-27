@@ -153,6 +153,7 @@ __attribute__((constructor)) static void install(void) {
     /* The separately built charged workers supply the registration path.
      * Only their dedicated count runs receive an observer and control page. */
     require(program && (!strcmp(program, "canonical_resource_probe") ||
+                        !strcmp(program, "canonical_registration") ||
                         !strcmp(program, "release-accel-resource_contract") ||
                         !strcmp(program, "release-portable-resource_contract") ||
                         !strcmp(program, "site_counter_test")));

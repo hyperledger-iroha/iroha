@@ -232,7 +232,9 @@ theorem supported_activation_checked_parliament {b id r s x row}
   have passed := supported_activation_native_pass ok activated support
   cases hp : x.native .parliament <;> simp [nativePass, hp] at *
 
-/-- Supported activation passed the private sponsorship transition guard at the effective height. -/
+/-- Supported activation passed the private sponsorship check at the effective height.
+The native guard keeps the family together, requires signed child authority for a new
+owner and checks the previous owner's disable height on a custody switch. -/
 theorem supported_activation_checked_private_sponsorship {b id r s x row}
     (ok : runRow b id r s x = some row) (activated : row.outcome = .activated)
     (support : x.support = .supported) : x.native .privateSponsorship = true := by

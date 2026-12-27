@@ -350,17 +350,18 @@ fn torii_call_order_is_what_the_inventory_states() {
             < position(execute, "UnsupportedBackend(")
     );
     assert!(position(execute, "UnsupportedBackend(") < position(execute, "self.runtime("));
+    assert!(position(execute, "SignerMismatch") < position(execute, "evaluate_commitment("));
     assert!(
-        position(execute, "SignerMismatch")
-            < position(execute, "evaluate_commitment_with_hidden_program(")
+        position(execute, "evaluate_commitment(")
+            < position(execute, "request.normalized_input.zeroize()")
     );
     assert!(
         position(execute, "request.normalized_input.zeroize()")
-            < position(execute, "let mut evaluated = evaluation?")
+            < position(execute, "let evaluated = evaluation?")
     );
     assert!(
-        position(execute, "evaluated.output.zeroize()")
-            < position(execute, "let output = evaluated.opaque_id")
+        position(execute, "let output = evaluated.output")
+            < position(execute, "ram_lfe_output_hash(&output)")
     );
 
     // Recompute the exact owner input and authenticate the original opening
@@ -769,12 +770,10 @@ fn specification_states_the_normalizing_lowering_contract() {
         oracle
             .contains("The sibling `bgv_affine` module consumes affine forms with genuine RNS-BGV")
     );
-    assert!(oracle.contains("TODO(R.3, R.11): prove normalization and the encrypted relation"));
     assert!(
-        oracle.contains(
-            "TODO: R.3 must prove that the encrypted affine evaluation uses the committed"
-        )
+        oracle.contains("TODO(R.3, R.11): bound proof volume, authenticate client inputs and keys")
     );
+    assert!(oracle.contains("broadcast proof checks those columns against the committed tape"));
 }
 
 #[test]

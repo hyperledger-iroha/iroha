@@ -298,3 +298,167 @@ fn minamoto_inherits_complete_da_retention_policy() {
         );
     }
 }
+
+/// The peer reference uses blank assignments for inputs supplied by the operator.
+/// Single-comment values are defaults. Double comments describe optional overrides.
+fn peer_reference_template(include_defaults: bool) -> Table {
+    let fixture: Table = toml::from_str(include_str!("fixtures/base.toml")).unwrap();
+    let mut section = "";
+    let source = include_str!("../../../specs/references/peer.template.toml")
+        .lines()
+        .map(|line| {
+            if let Some(name) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+                section = name;
+            }
+            let Some(assignment) = line.strip_prefix("# ") else {
+                return line.to_owned();
+            };
+            let Some((key, value)) = assignment.split_once('=') else {
+                return line.to_owned();
+            };
+            let key = key.trim();
+            if !key.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') {
+                return line.to_owned();
+            }
+            if value.is_empty() {
+                if (section, key) == ("genesis", "file") {
+                    return r#"file = "./genesis.signed.nrt""#.to_owned();
+                }
+                let table = if section.is_empty() {
+                    &fixture
+                } else {
+                    fixture[section].as_table().unwrap()
+                };
+                return format!("{key} = {}", table[key]);
+            }
+            if include_defaults { assignment } else { line }.to_owned()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut template: Table = toml::from_str(&source).expect("valid peer reference TOML");
+    // Bind the deployment-owned genesis anchor to the same public test identity
+    // as the fixture, without requiring a local operator file.
+    let genesis = template.get_mut("genesis").unwrap().as_table_mut().unwrap();
+    genesis
+        .remove("expected_hash_file")
+        .expect("genesis anchor");
+    genesis.insert(
+        "expected_hash".into(),
+        fixture["genesis"]["expected_hash"].clone(),
+    );
+    template
+}
+
+#[test]
+fn peer_reference_template_matches_runtime_defaults() {
+    use iroha_config::parameters::user::Root;
+
+    let parse = |include_defaults| {
+        // A filename in the working directory resolves the same relative paths
+        // as built-in defaults. Inline sources synthesize a test source directory.
+        ConfigReader::new()
+            .without_env()
+            .with_toml_source(TomlSource::new(
+                "peer.toml".into(),
+                peer_reference_template(include_defaults),
+            ))
+            .read_and_complete::<Root>()
+            .expect("the peer reference must match the production schema")
+            .parse()
+            .expect("the peer reference must be valid after filling the required inputs")
+    };
+    let minimal = parse(false);
+    let mut explicit = parse(true);
+
+    // File and default origins differ by construction. Check these values first,
+    // then use the same origin for the full redacted runtime comparison.
+    assert_eq!(
+        minimal.common.chain_discriminant.value(),
+        explicit.common.chain_discriminant.value()
+    );
+    assert_eq!(
+        minimal.kura.store_dir.value(),
+        explicit.kura.store_dir.value()
+    );
+    assert_eq!(
+        minimal.snapshot.store_dir.value(),
+        explicit.snapshot.store_dir.value()
+    );
+    explicit.common.chain_discriminant = minimal.common.chain_discriminant.clone();
+    explicit.kura.store_dir = minimal.kura.store_dir.clone();
+    explicit.snapshot.store_dir = minimal.snapshot.store_dir.clone();
+    let expected = format!("{minimal:#?}");
+    let actual = format!("{explicit:#?}");
+    for (index, (default, configured)) in expected.lines().zip(actual.lines()).enumerate() {
+        assert_eq!(
+            default,
+            configured,
+            "peer default differs at runtime dump line {}",
+            index + 1
+        );
+    }
+    assert_eq!(expected.lines().count(), actual.lines().count());
+}
+
+#[test]
+fn queue_warnings_detect_unreachable_limits_without_changing_them() {
+    use std::{num::NonZeroUsize, time::Duration};
+
+    let mut config = read::<iroha_config::parameters::user::Root>(peer_reference_template(false))
+        .parse()
+        .unwrap();
+    assert!(config.queue_warnings().next().is_none());
+
+    // Exactly the global capacity, a full resend interval and explicitly
+    // unthrottled sweeps all have well-defined behavior.
+    config.queue.capacity_per_user = config.queue.capacity;
+    config.queue.transaction_time_to_live = Duration::from_secs(3);
+    config.queue.expired_cull_interval = Duration::ZERO;
+    assert!(config.queue_warnings().next().is_none());
+
+    config.queue.capacity = NonZeroUsize::MIN;
+    config.queue.transaction_time_to_live -= Duration::from_nanos(1);
+    config.queue.expired_cull_interval = Duration::from_micros(999);
+    let warnings: Vec<_> = config.queue_warnings().collect();
+    assert_eq!(warnings.len(), 3);
+    for setting in [
+        "capacity_per_user",
+        "transaction_time_to_live_ms",
+        "expired_cull_interval_ms",
+    ] {
+        assert!(
+            warnings.iter().any(|message| message.contains(setting)),
+            "{setting}"
+        );
+    }
+    assert_eq!(
+        config.queue.expired_cull_interval,
+        Duration::from_micros(999)
+    );
+}
+
+#[test]
+fn bad_key_reports_name_the_field_and_problem_without_printing_key_text() {
+    use iroha_config::parameters::user::Root;
+
+    for (field, header) in [("public_key", "ed0120"), ("private_key", "802620")] {
+        for (suffix, reason) in [
+            ("CAFEBABE1", "odd number"),
+            ("CAFE BABE", "whitespace"),
+            ("CAFE!C0D", "non-hexadecimal"),
+            ("CAFEBABE", "length"),
+        ] {
+            let mut template = peer_reference_template(false);
+            template.insert(field.into(), format!("{header}{suffix}").into());
+            let report = ConfigReader::new()
+                .without_env()
+                .with_toml_source(TomlSource::inline(template))
+                .read_and_complete::<Root>()
+                .expect_err("malformed key text");
+            let rendered = format!("{report:?}");
+            assert!(rendered.contains(field), "{rendered}");
+            assert!(rendered.contains(reason), "{rendered}");
+            assert!(!rendered.contains("CAFE"));
+        }
+    }
+}

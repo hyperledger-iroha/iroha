@@ -28,8 +28,13 @@ static TABLE: [u32; 256] = make_table();
 /// Computes CRC-32C (init `0xFFFFFFFF`, reflected, final xor `0xFFFFFFFF`).
 #[must_use]
 pub fn crc32c(bytes: &[u8]) -> u32 {
+    crc32c_parts(&[bytes])
+}
+
+/// Process consecutive slices without allocating a combined buffer.
+pub(crate) fn crc32c_parts(parts: &[&[u8]]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
-    for &byte in bytes {
+    for &byte in parts.iter().flat_map(|part| *part) {
         crc = TABLE[usize::from((crc as u8) ^ byte)] ^ (crc >> 8);
     }
     !crc
@@ -42,6 +47,7 @@ mod tests {
     #[test]
     fn matches_the_published_check_value() {
         assert_eq!(crc32c(b"123456789"), 0xE306_9283);
+        assert_eq!(crc32c_parts(&[b"123", b"", b"4567", b"89"]), 0xE306_9283);
     }
 
     #[test]

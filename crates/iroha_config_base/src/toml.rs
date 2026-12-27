@@ -23,6 +23,7 @@ use crate::ParameterId;
 /// fails closed.
 pub const MAX_TOML_SOURCE_BYTES: u64 = 1024 * 1024;
 /// A source of configuration in TOML format.
+#[derive(Clone)]
 pub struct TomlSource {
     path: PathBuf,
     table: Table,
@@ -34,15 +35,6 @@ impl std::fmt::Debug for TomlSource {
             .debug_struct("TomlSource")
             .field("path", &self.path)
             .finish_non_exhaustive()
-    }
-}
-impl Clone for TomlSource {
-    fn clone(&self) -> Self {
-        Self {
-            path: self.path.clone(),
-            table: self.table.clone(),
-            table_scrubber: self.table_scrubber,
-        }
     }
 }
 impl Drop for TomlSource {
@@ -360,7 +352,7 @@ impl<'a> Writer<'a> {
         Self { table }
     }
     /// Write a serializable value by path.
-    /// Recursively creates all path segments as tables if they don't exist.
+    /// Creates missing intermediate tables and ignores empty paths.
     /// The returned reference borrows the writer independently of the table's lifetime.
     /// Separate calls and temporary helper borrows can therefore reuse the writer.
     ///
@@ -369,23 +361,20 @@ impl<'a> Writer<'a> {
     /// - If there is existing non-table value along the path
     /// - If value cannot serialize into [`toml::Value`]
     pub fn write<P: WritePath, T: Into<toml::Value>>(&mut self, path: P, value: T) -> &mut Self {
-        let mut current: Option<(&mut Table, &str)> = None;
-        for i in path.path() {
-            if let Some((table, key)) = current {
-                let table = table
-                    .entry(key)
-                    .or_insert(toml::Value::Table(<_>::default()))
-                    .as_table_mut()
-                    .expect("expected a table");
-                current = Some((table, i))
-            } else {
-                // IDK why Rust allows it
-                current = Some((self.table, i))
-            }
+        let mut segments = path.path().into_iter();
+        let Some(mut key) = segments.next() else {
+            return self;
+        };
+        let mut table = &mut *self.table;
+        for next in segments {
+            table = table
+                .entry(key)
+                .or_insert_with(|| toml::Value::Table(Table::new()))
+                .as_table_mut()
+                .expect("expected a table");
+            key = next;
         }
-        if let Some((table, key)) = current {
-            table.insert(key.to_string(), value.into());
-        }
+        table.insert(key.to_owned(), value.into());
         self
     }
 }
@@ -763,6 +752,16 @@ mod tests {
         let valid = toml! { root.network.port = 8080 };
         assert!(known.find_unknown(&valid).is_empty());
     }
+    #[test]
+    fn writer_ignores_empty_paths_and_creates_nested_tables() {
+        let mut table = Table::new();
+        Writer::new(&mut table)
+            .write([], "ignored")
+            .write(["outer", "inner", "key"], 42)
+            .write([], "also ignored");
+        assert_eq!(table, toml::toml! { [outer.inner] key = 42 });
+    }
+
     #[test]
     fn writer_supports_sequential_standalone_writes() {
         let mut table = Table::new();

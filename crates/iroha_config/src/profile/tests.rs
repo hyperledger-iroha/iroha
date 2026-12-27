@@ -609,11 +609,11 @@ fn digests_are_pinned() {
     // Pipeline fee and ZK validity policies belong to committed parameters.
     // The signed staking recipe binds 21-day unbonding and 10000-bps maximum slashing.
     // The root fee policy is part of the signed genesis recipe (`[genesis_recipe.root_fees]`),
-    // with sponsor-vault custody and an explicit, empty fee-exemption set.
+    // with TEU work and byte rates, sponsor custody and an empty exemption set.
     // The profile binds the account commitments for custody and keyless roles.
     assert_eq!(
         profile.consensus_digest(4).unwrap().to_string(),
-        "d037c271f2063a250f65ff6632f4e8c3489f0147a066678429eb18242604da77"
+        "e0e14d13c5d3bc4aff001f5f7f33313d47b060977675a0441410049a3535e43f"
     );
     // The retired Torii KAGEMUSHA command policy is absent from this canonical input.
     // Native proof-backend selection above does not change this separate policy input.

@@ -108,3 +108,28 @@ fn id_hash() {
     assert!(set.contains(&OBJECT_1B));
     assert!(set.contains(&OBJECT_2A));
 }
+
+#[test]
+fn explicit_field_overrides_named_id_and_tuple_can_delegate() {
+    #[derive(Debug, IdEqOrdHash)]
+    struct Selected {
+        #[allow(unused)]
+        id: u32,
+        #[id]
+        selected: ObjectId,
+    }
+
+    #[derive(Debug, IdEqOrdHash)]
+    struct Delegated(#[id(transparent)] Selected);
+
+    let first = Delegated(Selected {
+        id: 1,
+        selected: ID_A,
+    });
+    let second = Delegated(Selected {
+        id: 2,
+        selected: ID_A,
+    });
+    assert_eq!(first.id(), &ID_A);
+    assert_eq!(first, second);
+}

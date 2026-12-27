@@ -1,5 +1,7 @@
 [package]
 name = "zk_ace_prover"
+description = "Transaction construction for the experimental ZK-ACE prover"
+repository.workspace = true
 edition.workspace = true
 version.workspace = true
 authors.workspace = true
@@ -11,6 +13,17 @@ workspace = true
 [dependencies]
 iroha_model_base = { workspace = true }
 iroha_core_privacy = { workspace = true, default-features = false }
-iroha_crypto = { workspace = true, features = ["consensus", "json", "gost", "sm"], default-features = false }
-iroha_data_model = { workspace = true, features = ["application-model", "transparent_api", "http"], default-features = false }
-norito = { workspace = true, default-features = false, features = ["node-codec"] }
+iroha_crypto = { workspace = true, features = [
+  "consensus",
+  "json",
+  "gost",
+  "sm",
+], default-features = false }
+iroha_data_model = { workspace = true, features = [
+  "application-model",
+  "transparent_api",
+  "http",
+], default-features = false }
+norito = { workspace = true, default-features = false, features = [
+  "node-codec",
+] }

@@ -46,6 +46,104 @@ fn global(tx: &mut StateTransaction<'_, '_>) {
 }
 
 #[test]
+fn axt_governed_universal_receipts_need_disable_notice_and_all_supporters() {
+    use crate::{
+        runtime::{self, attestation::sign_support},
+        sumeragi::test_chain::{CertifiedTestChain, TestChainConfig, fixture_keys},
+    };
+    use iroha_data_model::{parameter::Parameter, runtime::axt_source_receipts as receipts};
+
+    // Both scheduling probes extend the same certified keyed prefix. Keep each
+    // probe in a private overlay so neither changes the other's predecessor.
+    let mut world = World::new();
+    runtime::keyed_state::install_for_test(&mut world);
+    let mut rules = policy(2, 1);
+    rules.disable.blocks = 5;
+    let mut config = TestChainConfig::new(world, 1_000);
+    config.clock_bootstrap_in_genesis = true;
+    config
+        .genesis_parameters
+        .push(Parameter::Custom(rules.to_custom_parameter().unwrap()));
+    let mut chain = CertifiedTestChain::start(config).unwrap();
+    for height in 2..=4 {
+        chain.commit_at(height * 1_000, Vec::new());
+    }
+    let header = chain.proposal(Some(10_000), Vec::new()).header();
+    assert_eq!(header.height().get(), 5);
+    let signers = fixture_keys();
+    let committee = chain
+        .validators()
+        .iter()
+        .map(|(peer, _)| peer.public_key().clone())
+        .collect::<Vec<_>>();
+    assert_eq!(committee.len(), 4);
+    for supporters in [3, 4] {
+        let mut block = chain.state().block(header);
+        let mut tx = block.transaction();
+        let draft = |height| {
+            runtime::draft_addition(
+                &tx.world,
+                tx.network_id,
+                receipts::MODULE,
+                height,
+                [0xA7; 32],
+            )
+            .unwrap()
+        };
+        let short = proposal(&draft(9));
+        assert!(admit_proposal(&short.action, Some(&[]), &tx).is_err());
+        assert!(anonymous::admit_proposal(&short.action, &[], &tx).is_err());
+        let change = draft(10);
+        let id = change.id().unwrap();
+        let mut approved = proposal(&change);
+        let admitted = admit_proposal(&approved.action, Some(&[]), &tx).unwrap();
+        assert_eq!(
+            anonymous::admit_proposal(&approved.action, &[], &tx).unwrap(),
+            admitted
+        );
+        (approved.notice, approved.proposed_ms) = admitted;
+        assert_eq!(approved.notice, rules.disable);
+        enact(&mut tx, &approved).unwrap();
+        for signer in &signers[..supporters] {
+            let signed = sign_support(
+                &tx.world,
+                &committee,
+                chain.height(),
+                id,
+                signer,
+                [0xA8; 32],
+            )
+            .unwrap();
+            crate::runtime::change_set::attest(&mut tx, signed).unwrap();
+        }
+        activate_due(&mut tx.world, 9, 11_000, &committee).unwrap();
+        assert_eq!(
+            tx.world.runtime_selection.get().id().unwrap(),
+            change.predecessor
+        );
+        activate_due(&mut tx.world, 10, 12_000, &committee).unwrap();
+        let selected = tx.world.runtime_selection.get();
+        let record = tx.world.runtime_change_sets.get(&id).unwrap();
+        assert_eq!(record.attestations.len(), supporters);
+        assert_eq!(
+            receipts::selected(
+                selected,
+                &PublishedDefinitions(&tx.world.runtime_definitions)
+            )
+            .unwrap(),
+            supporters == 4
+        );
+        if supporters == 4 {
+            assert_eq!(record.status, ChangeSetStatusV1::Activated(10));
+            assert_eq!(selected.id().unwrap(), change.successor);
+        } else {
+            assert_eq!(record.status, ChangeSetStatusV1::Lapsed(10));
+            assert_eq!(selected.id().unwrap(), change.predecessor);
+        }
+    }
+}
+
+#[test]
 fn approval_freezes_the_current_width_and_keeps_the_original_notice() {
     for anonymous in [false, true] {
         let state = fixture();

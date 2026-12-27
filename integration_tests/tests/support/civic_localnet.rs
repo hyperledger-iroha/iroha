@@ -169,21 +169,13 @@ pub fn serve(directory: &Path) -> Result<()> {
     withdrawn.wrap_err("withdraw network.json")?;
     for process in processes {
         let process = process.ok_or_else(|| eyre!("a validator had no process"))?;
-        ensure!(!is_alive(process)?, "validator process {process} survived");
+        ensure!(
+            iroha_test_network::process_has_exited(process),
+            "could not confirm that validator process {process} exited"
+        );
     }
     eprintln!("civic localnet: all validators have stopped");
     Ok(())
-}
-
-/// Whether a process with this ID exists.
-fn is_alive(process: u32) -> Result<bool> {
-    let process = rustix::process::Pid::from_raw(i32::try_from(process)?)
-        .ok_or_else(|| eyre!("a process ID is zero"))?;
-    match rustix::process::test_kill_process(process) {
-        Ok(()) => Ok(true),
-        Err(rustix::io::Errno::SRCH) => Ok(false),
-        Err(error) => Err(error).wrap_err("look for a validator process"),
-    }
 }
 
 /// Publish the network once it serves the accounts, and make blocks until `stop` appears.

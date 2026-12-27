@@ -1075,6 +1075,63 @@ class KotodamaPerfGateTests(unittest.TestCase):
             with self.assertRaisesRegex(SystemExit, "original query fixture mismatch"):
                 prepare(root, self.root / "new.rs")
 
+    def test_query_library_adjustment_is_scoped_and_authenticated(self) -> None:
+        wrapper = runpy.run_path(str(ROOT / "scripts/kotodama_baseline_rustc.py"))
+        compiler_args = wrapper["compiler_args"]
+        root = self.root.resolve() / "base"
+        package = root / "crates/iroha_core"
+        source = root / wrapper["CORE_SOURCE"] / "lib.rs"
+        decoder = source.parent / wrapper["DECODER"]
+        decoder.parent.mkdir(parents=True)
+        source.write_text("// lib")
+        decoder.write_bytes(wrapper["ORIGINAL_GUARD"])
+        fixture = self.root.resolve() / "queries.rs"
+        mirror = fixture.with_suffix(".core")
+        args = ["--crate-name", "iroha_core", "--crate-type", "lib", str(source)]
+        features = ["--cfg", 'feature="bench"', "--cfg", 'feature="iroha-core-tests"']
+        warning = wrapper["WARNINGS"][("iroha_core", "lib")]
+        original = hashlib.sha256(decoder.read_bytes()).hexdigest()
+        effective = hashlib.sha256(wrapper["MEASURED_GUARD"]).hexdigest()
+        subprocess.run(["git", "init", "-q", root], check=True)
+        subprocess.run(["git", "-C", root, "add", "crates"], check=True)
+        read = subprocess.check_output
+
+        def command(cmd, **kwargs):
+            return "rustc 1.99.1" if cmd[0] == "rustc" else read(cmd, **kwargs)
+
+        with (
+            mock.patch.object(PERF, "_git_head", return_value=PERF.BASELINE_SHA),
+            mock.patch.object(PERF, "_require_git_paths_clean"),
+            mock.patch("subprocess.check_output", side_effect=command),
+            mock.patch.dict(os.environ, KOTODAMA_BASELINE_ROOT=str(root),
+                            CARGO_MANIFEST_DIR=str(package), KOTODAMA_BASELINE_QUERY_FIXTURE=str(fixture)),
+            mock.patch.dict(compiler_args.__globals__, ORIGINAL_DECODER_SHA256=original,
+                            EFFECTIVE_DECODER_SHA256=effective),
+        ):
+            for flags in ([], features[:2], features[2:]):
+                self.assertEqual(compiler_args("rustc", args + flags), [*args, *flags, warning])
+            self.assertFalse(mirror.exists())
+            result = compiler_args("rustc", args + features)
+            self.assertEqual(result, [*args[:-1], str(mirror / "lib.rs"), *features, warning])
+            self.assertEqual(compiler_args("rustc", args + features), result)
+            self.assertEqual(decoder.read_bytes(), wrapper["ORIGINAL_GUARD"])
+            self.assertEqual((mirror / wrapper["DECODER"]).read_bytes(), wrapper["MEASURED_GUARD"])
+            verify = wrapper["query_core_source"]
+            verify(root, fixture, create=False)
+            (mirror / "extra.rs").write_text("// extra")
+            with self.assertRaisesRegex(SystemExit, "unexpected frozen"):
+                verify(root, fixture, create=False)
+            (mirror / "extra.rs").unlink()
+            (mirror / "lib.rs").unlink()
+            (mirror / "lib.rs").symlink_to(source)
+            with self.assertRaisesRegex(SystemExit, "input drift"):
+                verify(root, fixture, create=False)
+            (mirror / "lib.rs").unlink()
+            (mirror / "lib.rs").write_bytes(source.read_bytes())
+            decoder.write_bytes(decoder.read_bytes() + b"// drift")
+            with self.assertRaisesRegex(SystemExit, "original query decoder mismatch"):
+                verify(root, fixture, create=False)
+
     def test_measured_query_artifact_uses_its_cargo_executable_and_exact_compiler_input(self) -> None:
         """An actual harness-free Cargo binary must match its pre-measurement identity."""
         wrapper = runpy.run_path(str(ROOT / "scripts/kotodama_baseline_rustc.py"))
@@ -1090,7 +1147,17 @@ class KotodamaPerfGateTests(unittest.TestCase):
         )
         original.write_text('fn main() { panic!("original bench must not run"); }\n')
         fixture = self.root.resolve() / "effective queries.rs"
-        fixture.write_text('fn main() { println!("measured effective query fixture"); }\n')
+        fixture.write_text('fn main() { assert!(iroha_core::compact()); println!("measured effective query fixture"); }\n')
+        decoder = base / wrapper["CORE_SOURCE"] / wrapper["DECODER"]
+        decoder.parent.mkdir(parents=True)
+        (package / "src/lib.rs").write_text(
+            '#[path = "smartcontracts/isi/query/fast_iter_decode.rs"] mod decoder;\n'
+            'pub use decoder::compact;\n'
+        )
+        decoder.write_bytes(b"pub fn compact() -> bool { false }")
+        adjusted = b"pub fn compact() -> bool { true }"
+        subprocess.run(["git", "init", "-q", base], check=True)
+        subprocess.run(["git", "-C", base, "add", "crates"], check=True)
         expected = hashlib.sha256(fixture.read_bytes()).hexdigest()
         # Fixture authentication is covered independently. Here real Cargo and rustc
         # supply the artifact messages, dep-info and the binary that Cargo actually runs.
@@ -1100,6 +1167,7 @@ class KotodamaPerfGateTests(unittest.TestCase):
             "compiler, *args = sys.argv[1:]\n"
             "args = [os.environ['KOTODAMA_BASELINE_QUERY_FIXTURE'] "
             "if arg.endswith('benches/queries.rs') else arg for arg in args]\n"
+            "args = [os.environ['CORE_FIXTURE'] if arg.endswith('src/lib.rs') else arg for arg in args]\n"
             "os.execvp(compiler, [compiler, *args])\n"
         )
         adapter.chmod(0o700)
@@ -1109,12 +1177,17 @@ class KotodamaPerfGateTests(unittest.TestCase):
         command = ["cargo", "bench", "--offline", "--features", "bench,iroha-core-tests",
                    "--bench", "queries", "--message-format=json-render-diagnostics"]
         with (
-            mock.patch.dict(verify.__globals__, EFFECTIVE_QUERY_SHA256=expected),
+            mock.patch.dict(verify.__globals__, EFFECTIVE_QUERY_SHA256=expected,
+                            ORIGINAL_GUARD=decoder.read_bytes(), MEASURED_GUARD=adjusted,
+                            ORIGINAL_DECODER_SHA256=hashlib.sha256(decoder.read_bytes()).hexdigest(),
+                            EFFECTIVE_DECODER_SHA256=hashlib.sha256(adjusted).hexdigest()),
             mock.patch.dict(os.environ, {
                 "KOTODAMA_BASELINE_ROOT": str(base), "CARGO_TARGET_DIR": str(target),
                 "KOTODAMA_BASELINE_QUERY_FIXTURE": str(fixture), "RUSTC_WRAPPER": str(adapter),
             }),
         ):
+            core = wrapper["query_core_source"](base, fixture, create=True)
+            os.environ["CORE_FIXTURE"] = str(core)
             built = subprocess.run([*command, "--no-run"], cwd=package, check=True,
                                    capture_output=True, text=True).stdout
             log.write_text(built)
@@ -1124,6 +1197,7 @@ class KotodamaPerfGateTests(unittest.TestCase):
             dep_info = binary.with_suffix(".d")
             self.assertEqual(identity["executable_sha256"], hashlib.sha256(binary.read_bytes()).hexdigest())
             self.assertEqual(identity["compiled_input_sha256"], expected)
+            self.assertEqual(identity["compiled_decoder_sha256"], hashlib.sha256(adjusted).hexdigest())
             measured = subprocess.run([*command, "--", "typed_core_query_", "--save-baseline", "base"],
                                       cwd=package, check=True, capture_output=True, text=True).stdout
             self.assertIn("measured effective query fixture", measured)
@@ -1131,6 +1205,17 @@ class KotodamaPerfGateTests(unittest.TestCase):
             verify(log, receipt, measured=True)
             with self.assertRaisesRegex(SystemExit, "stale or mismatched"):
                 verify(log, self.root / "stale.json", measured=False)
+            compiled = core.parent / wrapper["DECODER"]
+            compiled.write_bytes(decoder.read_bytes())
+            with self.assertRaisesRegex(SystemExit, "input drift"):
+                verify(log, receipt, measured=True)
+            compiled.write_bytes(adjusted)
+            library_dep = next(binary.parent.glob("iroha_core-*.d"))
+            saved = library_dep.read_text()
+            library_dep.write_text(saved.replace("fast_iter_decode.rs", "unrelated.rs"))
+            with self.assertRaisesRegex(SystemExit, "dep-info missing"):
+                verify(log, receipt, measured=True)
+            library_dep.write_text(saved)
             with binary.open("ab") as changed:
                 changed.write(b"substituted binary bytes")
             with self.assertRaisesRegex(SystemExit, "changed during measurement"):

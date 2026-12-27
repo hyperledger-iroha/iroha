@@ -77,7 +77,7 @@
   {
    "name": "iroha_core_zk",
    "path": "crates/iroha_core_zk",
-   "depends_on": ["fastpq_isi", "iroha_crypto", "iroha_zkp_halo2", "iroha_data_model", "fastpq_prover"]
+   "depends_on": ["fastpq_isi", "iroha_fhe", "iroha_crypto", "iroha_zkp_halo2", "iroha_data_model", "fastpq_prover"]
   },
   {
    "name": "iroha_core_privacy",
@@ -164,11 +164,13 @@
   },
   {
    "id": "execution_proof_relation_unavailable",
-   "claim": "Core rejects Proof-mode policies and receipts with the unavailable-relation error; no execution proof is verified anywhere.",
+   "claim": "Core rejects proof-mode policies and receipts. Experimental affine verifiers check the committed tape, the encrypted output, single-key decryption and identifier derivation. The proof streams exceed practical submission limits and do not establish input or evaluation-key provenance or circuit privacy.",
    "evidence": [
     {"path": "crates/iroha_core/src/smartcontracts/isi/ram_lfe.rs", "symbol": "PROOF_RELATION_UNAVAILABLE"},
     {"path": "crates/iroha_core/src/smartcontracts/isi/ram_lfe.rs", "symbol": "validate_policy_header"},
-    {"path": "crates/iroha_crypto/src/ram_lfe.rs", "symbol": "RamLfeVerificationMode::Proof"}
+    {"path": "crates/iroha_crypto/src/ram_lfe.rs", "symbol": "RamLfeVerificationMode::Proof"},
+    {"path": "crates/iroha_core_zk/src/ram_lfe_proof/execution/encrypted.rs", "symbol": "ExecutionContext::verify_execution"},
+    {"path": "crates/iroha_core_zk/src/ram_lfe_proof/decryption.rs", "symbol": "OpeningContext::verify_opening"}
    ]
   },
   {
@@ -183,7 +185,7 @@
   },
   {
    "id": "sdk_input_encryption_unavailable",
-   "claim": "Torii and the JavaScript SDK refuse input encryption with ram_lfe_encryption_unavailable. Swift, Kotlin, Python and C# expose no encryption helper. The Rust crypto crate can encode public test inputs for Taira only.",
+   "claim": "Torii and the JavaScript SDK refuse input encryption with ram_lfe_encryption_unavailable. Swift, Kotlin, Python and C# expose no encryption helper. Rust exposes the public Taira test-input encoder and a local, unqualified BGV affine input encryptor.",
    "evidence": [
     {"path": "crates/iroha_torii/src/lib.rs", "literal": "ram_lfe_encryption_unavailable"},
     {"path": "javascript/iroha_js/src/toriiClient.js", "literal": "ram_lfe_encryption_unavailable"}
@@ -360,6 +362,7 @@
      "role": "canonical",
      "callers_exhaustive": true,
      "callers": {
+      "crates/iroha_fhe/src/bgv/keys/decryption_witness.rs": ["CenteredPhase::write_coefficient"],
       "crates/iroha_fhe/src/constant_time.rs": ["FixedModulus::montgomery_reduce_lazy"],
       "crates/iroha_fhe/src/modular.rs": ["add_mod_u64", "mul_mod_u64"],
       "crates/iroha_fhe/src/natural.rs": ["Natural::div_rem_u64", "Natural::from_u128", "Natural::mul", "Natural::mul_u64"],
@@ -474,6 +477,7 @@
      "callers": {
       "crates/iroha_core_privacy/src/privacy_engines/jindo/ring.rs": ["JindoRnsPolynomialV1::scale_power_of_two"],
       "crates/iroha_core_privacy/src/privacy_engines/jindo/security.rs": ["check_prime_difference_classes_v1"],
+      "crates/iroha_core_zk/src/ram_lfe_proof/packing/transform.rs": ["encode"],
       "crates/iroha_crypto/src/fhe_bfv.rs": ["packed_plaintext_evaluation_points"],
       "crates/iroha_fhe/src/accel/avx2.rs": ["cyclic_ntt"],
       "crates/iroha_fhe/src/modular.rs": ["is_prime_u64", "is_primitive_root_of_order", "mod_inv_prime_u64", "primitive_root_of_order_with_candidate_limit"],
@@ -671,6 +675,7 @@
      "role": "canonical",
      "callers_exhaustive": true,
      "callers": {
+      "crates/iroha_core_zk/src/ram_lfe_proof/packing/transform.rs": ["encode"],
       "crates/iroha_fhe/src/accel/avx2.rs": ["cyclic_ntt"],
       "crates/iroha_fhe/src/accel/neon.rs": ["cyclic_ntt"],
       "crates/iroha_fhe/src/ntt.rs": ["cyclic_ntt_with"]
@@ -1500,6 +1505,7 @@
      "callers": {
       "crates/iroha_fhe/src/bgv/cipher.rs": ["centered_magnitude", "lift_centered_into"],
       "crates/iroha_fhe/src/bgv/encoding.rs": ["SlotEncoding::centered_magnitude", "SlotEncoding::slot_mask"],
+      "crates/iroha_fhe/src/bgv/keys/decryption_witness.rs": ["CenteredPhase::write_coefficient"],
       "crates/iroha_fhe/src/constant_time.rs": ["CenteredCrt3::reconstruct_mod_target", "FixedModulus::canonicalize_i64", "add_mod_canonical_u64", "reduce_once_u64", "select_i64"],
       "crates/iroha_fhe/src/rns_chain.rs": ["RnsBasis::digits_to_target"]
      }
@@ -1520,6 +1526,7 @@
      "callers_exhaustive": true,
      "callers": {
       "crates/iroha_fhe/src/bgv/cipher.rs": ["Plaintext::eq"],
+      "crates/iroha_fhe/src/bgv/keys/decryption_witness.rs": ["check_bound"],
       "crates/iroha_fhe/src/constant_time.rs": ["CenteredCrt3::reconstruct_mod_target"],
       "crates/iroha_fhe/src/rns_chain.rs": ["RnsBasis::exceeds_half_bit"]
      }
@@ -1533,6 +1540,7 @@
       "crates/iroha_core_privacy/src/privacy_engines/bootle_lantern/ring.rs": ["ApplicationPolynomialV1::centered_coefficient", "ProofPolynomialV1::centered_coefficient"],
       "crates/iroha_fhe/src/bgv/cipher.rs": ["centered_magnitude", "lift_centered_into"],
       "crates/iroha_fhe/src/bgv/encoding.rs": ["SlotEncoding::centered_magnitude", "SlotEncoding::prefix_mask"],
+      "crates/iroha_fhe/src/bgv/keys/decryption_witness.rs": ["check_bound"],
       "crates/iroha_fhe/src/constant_time.rs": ["CenteredCrt3::reconstruct_mod_target"],
       "crates/iroha_fhe/src/rns_chain.rs": ["RnsBasis::exceeds_half_bit"]
      }
@@ -2344,7 +2352,13 @@
       "crates/iroha_fhe/src/rns_chain.rs": ["RnsBasis::product"]
      }
     },
-    {"path": "crates/iroha_fhe/src/natural.rs", "symbol": "Natural::rem_u64", "role": "canonical", "callers_exhaustive": true, "callers": {}},
+    {
+     "path": "crates/iroha_fhe/src/natural.rs",
+     "symbol": "Natural::rem_u64",
+     "role": "canonical",
+     "callers_exhaustive": true,
+     "callers": {"crates/iroha_fhe/src/bgv/keys/decryption_witness.rs": ["check_bound"]}
+    },
     {"path": "crates/iroha_fhe/src/natural.rs", "symbol": "Natural::to_u128", "role": "canonical", "callers_exhaustive": true, "callers": {}},
     {"path": "crates/iroha_fhe/src/natural.rs", "symbol": "Natural::to_u64", "role": "canonical", "callers_exhaustive": true, "callers": {}},
     {
@@ -2601,6 +2615,7 @@
     "Up to 64 primes below 2^62 per basis; every basis product is odd, so centered representatives are unique and no tie rule is needed.",
     "Branch-free in residue values. RnsBasis::reconstruct_canonical and reconstruct_centered return Natural values and are for public data only.",
     "iroha_fhe::rns keeps the u128 reconstruction for the retained BFV adapters; the BGV path does not call it (tests/bgv_surface.rs).",
+    "The local BGV decryption witness checks the phase bound with RnsBasis::mixed_radix_in_place and reads the sign with RnsBasis::exceeds_half_bit. The caller scanner cannot infer the basis receiver type in check_bound.",
     "FastPQ RnsScaleDownPlan::build_witness calls CongruentScaleDown::dropped through its native: CongruentScaleDown field, then RnsBasis::mixed_radix_in_place and RnsBasis::exceeds_half_bit through the returned &RnsBasis. RnsCenteredExtensionPlan::build_witness calls the latter two through its native: RnsBasis field. The structural caller scanner does not infer stored-field or method-result receiver types; these concrete calls remain with the canonical iroha_fhe owner, while the three callers_exhaustive flags honestly record that scanner limitation."
    ],
    "implementations": [
@@ -3042,6 +3057,43 @@
    ]
   },
   {
+   "id": "ram_lfe.affine_scalar_constraints",
+   "owner": {"crate": "iroha_core_zk", "path": "crates/iroha_core_zk/src/ram_lfe_proof.rs"},
+   "tasks": ["R.3", "R.8"],
+   "reason": "The affine execution and identifier relations constrain F257 lane reduction, residue sums and the inverse packing transform over proof wires. The prover and verifier share these constraints. Public powers and index permutations call iroha_fhe. Native BGV encoding remains in iroha_fhe.",
+   "symbols": [
+    {"path": "crates/iroha_core_zk/src/ram_lfe_proof/execution/initialize.rs", "symbol": "reduce"},
+    {"path": "crates/iroha_core_zk/src/ram_lfe_proof/execution/machine.rs", "symbol": "add"},
+    {"path": "crates/iroha_core_zk/src/ram_lfe_proof/execution/machine.rs", "symbol": "residue_sum"},
+    {"path": "crates/iroha_core_zk/src/ram_lfe_proof/packing/transform.rs", "symbol": "encode"},
+    {"path": "crates/iroha_core_zk/src/ram_lfe_proof/packing/transform.rs", "symbol": "scale"}
+   ]
+  },
+  {
+   "id": "ram_lfe.affine_product_constraints",
+   "owner": {"crate": "iroha_core_zk", "path": "crates/iroha_core_zk/src/ram_lfe_proof/execution/encrypted.rs"},
+   "tasks": ["R.3", "R.8"],
+   "reason": "The affine execution relation derives negacyclic weights from the public broadcasts and constrains each output residue over proof wires. Four linked partial sums bind one word to the same hidden packed columns used by the projection proofs. iroha_crypto builds each broadcast from the native BGV operations in iroha_fhe.",
+   "symbols": [
+    {"path": "crates/iroha_core_zk/src/ram_lfe_proof/execution/encrypted.rs", "symbol": "Expansion::link"},
+    {"path": "crates/iroha_core_zk/src/ram_lfe_proof/execution/link.rs", "symbol": "Link::compute"},
+    {"path": "crates/iroha_core_zk/src/ram_lfe_proof/execution/product.rs", "symbol": "accumulate"}
+   ]
+  },
+  {
+   "id": "ram_lfe.affine_decryption_constraints",
+   "owner": {"crate": "iroha_core_zk", "path": "crates/iroha_core_zk/src/ram_lfe_proof/decryption.rs"},
+   "tasks": ["R.8"],
+   "reason": "The single-key BGV decryption relation constrains signed bounds, modular reduction and the negacyclic coefficient equations over proof wires. The prover and verifier use the same constraints for each public-key and output limb. Native key checks and decryption remain in iroha_fhe.",
+   "symbols": [
+    {"path": "crates/iroha_core_zk/src/ram_lfe_proof/decryption/arithmetic.rs", "symbol": "remainder"},
+    {"path": "crates/iroha_core_zk/src/ram_lfe_proof/decryption/arithmetic.rs", "symbol": "check"},
+    {"path": "crates/iroha_core_zk/src/ram_lfe_proof/decryption/relation.rs", "symbol": "bounded"},
+    {"path": "crates/iroha_core_zk/src/ram_lfe_proof/decryption/relation.rs", "symbol": "decoded"},
+    {"path": "crates/iroha_core_zk/src/ram_lfe_proof/decryption/relation.rs", "symbol": "Row::compute"}
+   ]
+  },
+  {
    "id": "execution_stark.goldilocks_transforms",
    "owner": {"crate": "iroha_execution_stark", "path": "crates/iroha_execution_stark/src/ntt.rs"},
    "tasks": ["B.1", "B.2", "B.3"],
@@ -3412,7 +3464,6 @@
     {"symbol": "RamLfeBackend"},
     {"symbol": "RamLfeBackend::require_production_support"},
     {"symbol": "evaluate_commitment"},
-    {"symbol": "evaluate_commitment_with_hidden_program"},
     {"symbol": "evaluate_diagnostic_commitment_with_hidden_program"},
     {"symbol": "evaluate_bfv_affine"},
     {"symbol": "evaluate_bfv_programmed"},
@@ -3427,7 +3478,7 @@
    "component": "Plaintext HKDF-SHA3-512 PRF backend that R.6 retires",
    "tasks": ["R.6"],
    "executes": ["plaintext_prf"],
-   "note": "Recorded under hkdf.ram_lfe_backend. It evaluates a keyed PRF on plaintext input and returns an input echo alongside the opaque digest; the authenticated Torii owner consumer clears the echo before exposing its opaque output.",
+   "note": "Recorded under hkdf.ram_lfe_backend. It evaluates a keyed PRF on plaintext input. The result carries the opaque PRF digest as its output bytes.",
    "path": "crates/iroha_crypto/src/ram_lfe.rs",
    "symbols": [{"symbol": "evaluate_hkdf_prf"}, {"symbol": "hkdf_request_transcript"}, {"symbol": "policy_commitment"}]
   },
@@ -3457,7 +3508,7 @@
    "component": "Hidden-program codec and the clearing execution trace",
    "tasks": ["R.0", "R.3"],
    "executes": [],
-   "note": "Canonical program bytes and the ciphertext trace owner; no arithmetic.",
+   "note": "Owns canonical program bytes, the six instruction words used by the affine projection and the clearing ciphertext trace.",
    "path": "crates/iroha_crypto/src/ram_lfe/program.rs",
    "symbols": [{"symbol": "HiddenRamFheProgram::from_bytes"}, {"symbol": "HiddenRamFheProgram::digest"}]
   },
@@ -3475,9 +3526,9 @@
    "id": "ram_lfe.canonical_v1_commitments",
    "scheme": "ram_lfe",
    "component": "Canonical V1 policy, function identity, query limit and commitment types",
-   "tasks": ["R.0"],
+   "tasks": ["R.0", "R.3", "R.8"],
    "executes": [],
-   "note": "Task R.0 owns this file; it defines commitments and limits, not evaluation.",
+   "note": "Defines commitments and limits. Public frame probes share the canonical encoding used for the affine projection and output derivation constraints.",
    "path": "crates/iroha_crypto/src/ram_lfe/canonical.rs",
    "symbols": [{"symbol": "RamLfePolicyV1::validate"}, {"symbol": "RamLfeFunctionIdentityV1::commit"}]
   },
@@ -3495,9 +3546,9 @@
    "id": "ram_lfe.initialization",
    "scheme": "ram_lfe",
    "component": "Deterministic derivation of initial memory lanes",
-   "tasks": ["R.0"],
+   "tasks": ["R.0", "R.3"],
    "executes": [],
-   "note": "Hash expansion and reduction of lanes modulo the plaintext modulus.",
+   "note": "Derives the lanes by hash expansion and modular reduction. Supplies the canonical initializer frame to the affine projection constraints.",
    "path": "crates/iroha_crypto/src/ram_lfe/initialization.rs",
    "symbols": [{"symbol": "derive_lanes_v1"}, {"symbol": "bfv_program_initializer_descriptor_hash"}]
   },
@@ -3517,7 +3568,7 @@
    "component": "Cleartext normal form of a V1 tape: the specification oracle of the normalizing lowering",
    "tasks": ["R.0"],
    "executes": [],
-   "note": "Folds the plaintext runs of a hidden tape into affine forms over F257 and keeps each multiplication, selection and scheduled refresh as one gate; it encrypts nothing. The affine forms now feed ram_lfe.bgv_affine_evaluation, which runs a fixed padded shared packed-routing schedule. The bounded compiler and evaluator now provide complete generic sixteen-layer arithmetic under an explicit public schedule. Proving the normalization, selecting qualified parameters, circuit privacy and encrypted refresh remain with R.3, R.7, C.3 and R.9.",
+   "note": "Folds plaintext runs of the hidden tape into affine forms over F257 and keeps each multiplication, selection and scheduled refresh as one gate. The affine forms feed either packed routing or the public broadcast schedule. The proof circuit independently projects the committed tape for the latter schedule. The bounded compiler and evaluator provide generic sixteen-layer arithmetic under an explicit public schedule. Parameter qualification, circuit privacy and encrypted refresh remain open.",
    "path": "crates/iroha_crypto/src/ram_lfe/normal_form.rs",
    "symbols": [{"symbol": "ram_lfe_reference_normalize_v1"}, {"symbol": "RamLfeNormalFormV1::evaluate"}]
   },
@@ -3751,8 +3802,18 @@
    "component": "Secret, public, relinearization and Galois keys, their generators, their canonical word and byte encodings with decoders, and the custody frame of the secret key",
    "tasks": ["C.3", "C.4", "C.8", "C.9", "R.11", "R.8", "R.7"],
    "executes": ["key_generation"],
-   "note": "Generators that take an entropy source or explicit coins are pub(super); only the fixture module re-exports them. A decoded key is well formed as an encoding only: nothing here authenticates a frame or proves a key equation.",
+   "note": "Key generation draws operating-system entropy. The witness constructor retains the sampled public-key error in a clearing owner. Ordinary generation discards the error before sampling switching keys. Explicit coins are available through fixtures. Decoding checks encoding only.",
    "path": "crates/iroha_fhe/src/bgv/keys.rs",
+   "symbols": []
+  },
+  {
+   "id": "rns_bgv.decryption_witness",
+   "scheme": "rns_bgv",
+   "component": "Local key and bounded two-component decryption witness checks",
+   "tasks": ["R.8"],
+   "executes": ["decryption"],
+   "note": "The local checker verifies the ternary secret and its transform, sampled public-key error, key equation, ciphertext shape, centered phase bound, ring equation at every retained prime and every plaintext coefficient. A trusted prover holding the secret key can borrow the checked secret, error and centered phase during a callback. The phase owner clears its sign and magnitude buffers on drop. The caller binds the key and ciphertext to the statement and clears any copies.",
+   "path": "crates/iroha_fhe/src/bgv/keys/decryption_witness.rs",
    "symbols": []
   },
   {
@@ -3901,10 +3962,10 @@
   {
    "id": "ram_lfe.bgv_affine_evaluation",
    "scheme": "ram_lfe",
-   "component": "Encrypted evaluation of affine normal forms through one padded shared packed-routing schedule",
-   "tasks": ["R.3", "R.7", "C.3"],
-   "executes": ["encryption", "evaluation"],
-   "note": "The client checks the public key and policy before packing the admitted input and encrypting with fresh entropy. Local receipt construction binds the prepared function, native BGV parameters, public and evaluation keys and both ciphertext frames to the policy and request. The affine evaluator routes the 64 encrypted inputs into 64 padded outputs through one shared BSGS/Horner map. Per-request constant and lane contributions use all 32 initialized lanes in one packed plaintext addition. The public profile fixes the level and routing support. The implementation covers arithmetic and exact noise admission. Committed normalization, key and input proofs, circuit privacy and production qualification remain open.",
+   "component": "Encrypted affine evaluation with packed routing or public broadcasts for the proof relation",
+   "tasks": ["R.3", "R.7", "R.8", "C.3"],
+   "executes": ["key_generation", "encryption", "evaluation", "decryption"],
+   "note": "The client checks the public key and policy before packing the admitted input and encrypting with fresh entropy. Local evaluation binds the prepared function, parameters, public and evaluation keys and both ciphertext frames to the policy and request. The plan selects packed BSGS/Horner routing or 64 public broadcasts multiplied by the private packed columns. Both schedules add the offset from the constant and all 32 initialized lanes. The single-key opener checks the key equation, bounded phase and full plaintext for the exact local result. It commits separately to the packed coefficients and ordered output slots. Only the prover owner can lend the checked witness to trusted proving code. Input and evaluation-key provenance, circuit privacy and production qualification remain open.",
    "path": "crates/iroha_crypto/src/ram_lfe/bgv_affine.rs",
    "symbols": []
   },
@@ -4344,10 +4405,11 @@
    "scheme": "ram_lfe",
    "kind": "protocol_reference",
    "path": "crates/iroha_crypto/src/ram_lfe.rs",
-   "note": "Tests exercise the diagnostic evaluator and open affine output slots locally to check byte semantics. The resolver returns ciphertexts.",
+   "note": "Tests exercise the diagnostic evaluator, inspect programmed execution traces and open affine output slots locally to check byte semantics. The resolver returns ciphertexts.",
    "symbols": [
     {"symbol": "evaluate_diagnostic_commitment", "cfg": ["test"], "test_only": true},
-    {"symbol": "decrypt_affine_outputs", "cfg": ["test"], "test_only": true}
+    {"symbol": "decrypt_affine_outputs", "cfg": ["test"], "test_only": true},
+    {"symbol": "evaluate_diagnostic_programmed_with_trace", "cfg": ["test"], "test_only": true}
    ]
   },
   {
@@ -4548,7 +4610,7 @@
    "id": "ram_lfe.bgv_affine_tests",
    "scheme": "ram_lfe",
    "kind": "protocol_reference",
-   "summary": "Encrypted affine normal-form results against canonical cleartext execution, fixed schedule/noise shape, incompatible input/profile/key refusals, maximum tape and clearing controls. No proof, circuit privacy or backend activation is established. The same affine test component includes bgv_affine_maximum_tests.rs, reached only by the external cfg(test) maximum_tests module: an explicit ignored N16384/q6 two-tape maximum-shape check, independent centered BigInt CRT and physical-noise bound assertions. This records test coverage, not a passed resource measurement or qualification.",
+   "summary": "Encrypted affine results against canonical cleartext execution, packed routing and proof broadcasts, noise checks, profile, key and ciphertext refusals, checked single-key witness access and clearing controls. The test-only maximum_tests module covers N16384/q6, N16384/q4 and N32768/q6 with independent centered BigInt CRT and physical noise checks. Those full-size tests are ignored by default. The tests establish no production resource or security qualification.",
    "path": "crates/iroha_crypto/src/ram_lfe/bgv_affine_tests.rs",
    "whole_file": true,
    "symbols": []
@@ -6141,7 +6203,6 @@
    "path": "crates/iroha_crypto/src/ram_lfe.rs",
    "production": {
     "ram_lfe.backends_and_evaluators": [
-     "Evaluator::evaluate",
      "RamLfeBackend::as_str",
      "RamLfeBackend::json_deserialize",
      "RamLfeBackend::json_serialize",
@@ -6158,10 +6219,8 @@
      "evaluate_bfv_affine",
      "evaluate_bfv_programmed",
      "evaluate_commitment",
-     "evaluate_commitment_with_hidden_program",
      "evaluate_diagnostic_commitment_with_hidden_program",
      "identifier_hashes_from_output_hash",
-     "identifier_hashes_from_program_output",
      "map_bfv_error",
      "ram_lfe_output_hash",
      "require_attestation_key",
@@ -6194,8 +6253,6 @@
      "default_bfv_programmed_hidden_program",
      "derive_program_initial_state",
      "evaluate_bfv_programmed_inner",
-     "evaluate_diagnostic_programmed_with_trace",
-     "evaluate_programmed_with_trace",
      "execute_hidden_program",
      "invalid_program_error",
      "program_register",
@@ -6225,7 +6282,7 @@
     ]
    },
    "test_gated": {
-    "ram_lfe.diagnostic_evaluation": ["decrypt_affine_outputs", "evaluate_diagnostic_commitment"],
+    "ram_lfe.diagnostic_evaluation": ["decrypt_affine_outputs", "evaluate_diagnostic_commitment", "evaluate_diagnostic_programmed_with_trace"],
     "ram_lfe.inline_unit_tests": ["mod phone_retail_nullifier_tests", "mod tests"]
    }
   },
@@ -6243,21 +6300,46 @@
      "RamLfeBgvAffineFunctionV1::evaluate",
      "RamLfeBgvAffineFunctionV1::prepare",
      "RamLfeBgvAffineInputV1::ciphertext",
+     "RamLfeBgvAffineOpeningKeyV1::checked_plaintext",
+     "RamLfeBgvAffineOpeningKeyV1::encryption_key",
+     "RamLfeBgvAffineOpeningKeyV1::evaluation_key",
+     "RamLfeBgvAffineOpeningKeyV1::generate",
+     "RamLfeBgvAffineOpeningKeyV1::open",
+     "RamLfeBgvAffineOpeningKeyV1::opening_key",
+     "RamLfeBgvAffineOpeningKeyV1::opening_witness",
+     "RamLfeBgvAffineOpeningWitnessV1::commitment",
+     "RamLfeBgvAffineOpeningWitnessV1::output",
+     "RamLfeBgvAffineOpeningWitnessV1::packed_commitment",
+     "RamLfeBgvAffineOpeningWitnessV1::statement",
+     "RamLfeBgvAffineOpeningWitnessV1::verify_blinding",
+     "RamLfeBgvAffineOpeningWitnessV1::verify_output",
      "RamLfeBgvAffinePlanV1::at_level",
      "RamLfeBgvAffinePlanV1::bind_encryption_key",
+     "RamLfeBgvAffinePlanV1::broadcast_at_level",
      "RamLfeBgvAffinePlanV1::check_inputs",
+     "RamLfeBgvAffinePlanV1::encoding",
      "RamLfeBgvAffinePlanV1::encrypt",
+     "RamLfeBgvAffinePlanV1::for_proof",
      "RamLfeBgvAffinePlanV1::galois_applications",
      "RamLfeBgvAffinePlanV1::galois_elements",
+     "RamLfeBgvAffinePlanV1::lowered_input",
      "RamLfeBgvAffinePlanV1::new",
      "RamLfeBgvAffinePlanV1::output_shape",
      "RamLfeBgvAffinePlanV1::plan_arithmetic",
      "RamLfeBgvAffinePlanV1::plan_arithmetic_at_level",
+     "RamLfeBgvAffinePlanV1::plan_packed",
+     "RamLfeBgvAffinePlanV1::plan_proof",
+     "RamLfeBgvAffinePlanV1::proof_broadcasts",
      "RamLfeBgvAffinePlanV1::require_review_parameters",
      "RamLfeBgvAffineProgramV1::evaluate",
      "RamLfeBgvAffineProgramV1::evaluate_preflighted",
      "RamLfeBgvAffineProgramV1::fmt",
-     "RamLfeBgvAffineProgramV1::from_normal_form"
+     "RamLfeBgvAffineProgramV1::from_normal_form",
+     "RamLfeBgvAffineProverV1::generate",
+     "RamLfeBgvAffineProverV1::opening_key",
+     "RamLfeBgvAffineProverV1::with_decryption_witness",
+     "RamLfeBgvAffineResultV1::ciphertext",
+     "RamLfeBgvAffineResultV1::statement"
     ]
    },
    "test_gated": {}
@@ -6419,6 +6501,8 @@
     "ram_lfe.canonical_v1_commitments": [
      "CommitmentWriter::flush",
      "CommitmentWriter::write",
+     "RamLfeAffineFrameV1::context",
+     "RamLfeAffineFrameV1::probe",
      "RamLfeAssociatedDataHashV1::commit",
      "RamLfeFunctionIdentityV1::commit",
      "RamLfeFunctionIdentityV1::id",
@@ -6514,6 +6598,7 @@
      "derive_lanes_v1",
      "derive_residues",
      "expand_lanes",
+     "probe_frame",
      "reduce_byte",
      "reduce_lane",
      "validate_associated_data"
@@ -6632,6 +6717,7 @@
    "production": {
     "ram_lfe.program_codec_and_trace": [
      "DecodedOwner::decode_from_slice",
+     "HiddenRamFheInstruction::tape_words",
      "HiddenRamFheProgram::builder",
      "HiddenRamFheProgram::digest",
      "HiddenRamFheProgram::encoded_len_exact",
@@ -7071,7 +7157,9 @@
      "EvaluationKeys::relinearization",
      "EvaluationKeys::to_bytes",
      "KeySet::generate",
+     "KeySet::generate_keys",
      "KeySet::generate_with",
+     "KeySet::generate_with_decryption_witness",
      "PublicKey::canonical_words",
      "PublicKey::check_profile",
      "PublicKey::components",
@@ -7080,6 +7168,7 @@
      "PublicKey::from_canonical_words",
      "PublicKey::from_coins",
      "PublicKey::generate",
+     "PublicKey::generate_retaining_error",
      "PublicKey::generate_with",
      "PublicKey::profile_identity",
      "PublicKey::to_bytes",
@@ -7119,6 +7208,28 @@
      "masked_error",
      "small_automorphism",
      "small_to_evaluation"
+    ]
+   },
+   "test_gated": {"rns_bgv.unit_tests": ["mod tests"]}
+  },
+  {
+   "path": "crates/iroha_fhe/src/bgv/keys/decryption_witness.rs",
+   "production": {
+    "rns_bgv.decryption_witness": [
+     "CenteredPhase::drop",
+     "CenteredPhase::magnitudes",
+     "CenteredPhase::negative",
+     "CenteredPhase::new",
+     "CenteredPhase::stride",
+     "CenteredPhase::write_coefficient",
+     "DecryptionKeyWitness::check",
+     "DecryptionKeyWitness::check_claim",
+     "DecryptionKeyWitness::check_key",
+     "DecryptionKeyWitness::new",
+     "DecryptionKeyWitness::with_witness",
+     "check_bound",
+     "check_phase",
+     "check_words"
     ]
    },
    "test_gated": {"rns_bgv.unit_tests": ["mod tests"]}
@@ -12133,7 +12244,7 @@
   "ram_lfe_backend": {
    "disposition": "retire",
    "retired_by": "R.6",
-   "summary": "`HkdfSha3_512PrfV1` is the only backend `require_production_support` accepts. It evaluates a plaintext keyed PRF in the authenticated Torii owner path. Core validates pinned signed policy and receipt metadata, original openings, bounded leases and independent phone attestations. The low-level evaluator echoes normalized input, but the Torii owner path clears that echo and returns only the opaque PRF digest. This path provides neither encrypted evaluation nor a program-execution proof; both BFV backends remain refused for production.",
+   "summary": "`HkdfSha3_512PrfV1` is the only backend `require_production_support` accepts. It evaluates a plaintext keyed PRF in the authenticated Torii owner path. Core validates pinned signed policy and receipt metadata, original openings, bounded leases and independent phone attestations. The evaluator returns the opaque digest as its output. Torii clears the normalized request before handling the result. This path provides neither encrypted evaluation nor a program-execution proof. Both BFV backends remain refused for production.",
    "replacement": "R.6 still requires genuine class-bound replacements before retiring this current plaintext owner-PRF consumer, its backend tag and Signed mode. Retirement must reject old tags at Norito/JSON decoding and registration without an alias; an empty census is not replacement evidence.",
    "users": [
     {"path": "artifacts/openapi/torii.json", "kind": "source_anchor", "literals": ["hkdf-sha3-512-prf-v1"]},
@@ -12529,7 +12640,7 @@
     {
      "path": "crates/iroha_torii/src/identifier_resolution/owner_prf.rs",
      "symbol": "IdentifierResolutionService::execute_owner_prf",
-     "note": "The authenticated owner path validates the supported signed HKDF policy and runtime keys, evaluates the exact network/program/input transcript, clears the echoed input and returns only opaque PRF output."
+     "note": "The authenticated owner path validates the supported signed HKDF policy and runtime keys, evaluates the exact network/program/input transcript, clears the request input and returns the opaque PRF digest."
     },
     {
      "path": "crates/iroha_torii/src/identifier_resolution/owner_prf.rs",
@@ -13615,7 +13726,7 @@
    "component": "iroha_crypto",
    "role": "ram_lfe_implementation",
    "tasks": ["R.0", "R.6", "R.8", "C.3", "R.3", "R.7"],
-   "summary": "RAM-LFE policy, backend, program, trace and canonical V1 owners, including the HKDF backend and the phone nullifier derivation recorded in the hkdf section. Includes the unqualified affine and complete generic bounded BGV evaluators of canonical normal forms under a fixed padded public schedule; runtime activation, normalization proof and circuit privacy remain incomplete.",
+   "summary": "RAM-LFE policy, backend, program, trace and canonical V1 owners, including the HKDF backend and the phone nullifier derivation recorded in the hkdf section. Includes unqualified affine and generic bounded BGV evaluation, separate affine routing and proof schedules, and a single-key opener with a dedicated prover owner. Runtime activation, authenticated input and key generation, and circuit privacy remain incomplete.",
    "files": [
     {"path": "crates/iroha_crypto/benches/ram_lfe_preparation.rs", "patterns": ["bgv", "fhe", "ram_lfe"], "test_only": true},
     {"path": "crates/iroha_crypto/src/ram_lfe.rs", "patterns": ["bfv", "bgv", "fhe", "hkdf", "hkdf_ram_lfe", "ram_lfe", "rns"]},
@@ -15539,14 +15650,32 @@
    "id": "core_zk.ram_lfe_and_bfv_relations",
    "component": "iroha_core_zk",
    "role": "consumer",
-   "tasks": ["R.3", "R.7", "C.8", "C.5"],
-   "summary": "Core ZK owners that name BFV, RAM-LFE or MKHE: the unavailable RAM-LFE relation prototypes, the BFV full-bootstrap STARK verification surface and the MKHE RNS-native source spool adapter.",
+   "tasks": ["R.3", "R.7", "R.8", "C.8", "C.5"],
+   "summary": "Core ZK has experimental proof streams for affine BGV execution and single-key opening. The execution verifier checks the hidden offset and 64 packed columns against the committed tape, recomputes public input broadcasts and checks every output ciphertext word. The opening verifier checks the key and decryption equations and shares a packed plaintext commitment with the identifier circuit. Both streams exceed practical submission limits. Core admits no RAM-LFE proof. This group also includes test-only execution prototypes, the BFV full-bootstrap STARK verifier and the MKHE RNS-native source spool adapter.",
    "files": [
+    {"path": "crates/iroha_core_zk/Cargo.toml", "patterns": ["fhe"]},
     {"path": "crates/iroha_core_zk/src/lib.rs", "patterns": ["bfv", "fhe", "mkhe", "ram_lfe", "rns"]},
     {"path": "crates/iroha_core_zk/src/ram_lfe_byte.rs", "patterns": ["ram_lfe"], "cfg": ["test"], "test_only": true},
     {"path": "crates/iroha_core_zk/src/ram_lfe_byte_tests.rs", "patterns": ["ram_lfe"], "cfg": ["test"], "test_only": true},
     {"path": "crates/iroha_core_zk/src/ram_lfe_poseidon.rs", "patterns": ["bfv", "ram_lfe"], "cfg": ["test"], "test_only": true},
     {"path": "crates/iroha_core_zk/src/ram_lfe_poseidon_tests.rs", "patterns": ["ram_lfe"], "cfg": ["test"], "test_only": true},
+    {"path": "crates/iroha_core_zk/src/ram_lfe_proof.rs", "patterns": ["bgv", "ram_lfe"]},
+    {"path": "crates/iroha_core_zk/src/ram_lfe_proof/affine_test.rs", "patterns": ["bgv", "fhe", "ram_lfe"], "cfg": ["test"], "test_only": true},
+    {"path": "crates/iroha_core_zk/src/ram_lfe_proof/backend.rs", "patterns": ["ram_lfe"]},
+    {"path": "crates/iroha_core_zk/src/ram_lfe_proof/circuit.rs", "patterns": ["bgv", "ram_lfe"]},
+    {"path": "crates/iroha_core_zk/src/ram_lfe_proof/decryption.rs", "patterns": ["bgv", "fhe", "ram_lfe"]},
+    {"path": "crates/iroha_core_zk/src/ram_lfe_proof/decryption/arithmetic.rs", "patterns": ["bgv", "fhe", "negacyclic", "ntt", "ram_lfe"]},
+    {"path": "crates/iroha_core_zk/src/ram_lfe_proof/decryption/relation.rs", "patterns": ["bgv", "ram_lfe", "rns"]},
+    {"path": "crates/iroha_core_zk/src/ram_lfe_proof/decryption/tests.rs", "patterns": ["bgv", "ram_lfe"], "cfg": ["test"], "test_only": true},
+    {"path": "crates/iroha_core_zk/src/ram_lfe_proof/execution.rs", "patterns": ["bgv", "fhe", "ram_lfe"]},
+    {"path": "crates/iroha_core_zk/src/ram_lfe_proof/execution/encrypted.rs", "patterns": ["bgv", "fhe", "negacyclic", "ram_lfe"]},
+    {"path": "crates/iroha_core_zk/src/ram_lfe_proof/execution/frames.rs", "patterns": ["ram_lfe"]},
+    {"path": "crates/iroha_core_zk/src/ram_lfe_proof/execution/initialize.rs", "patterns": ["ram_lfe"]},
+    {"path": "crates/iroha_core_zk/src/ram_lfe_proof/execution/link.rs", "patterns": ["ram_lfe"]},
+    {"path": "crates/iroha_core_zk/src/ram_lfe_proof/execution/machine.rs", "patterns": ["ram_lfe"]},
+    {"path": "crates/iroha_core_zk/src/ram_lfe_proof/execution/product.rs", "patterns": ["bgv", "fhe", "ram_lfe"]},
+    {"path": "crates/iroha_core_zk/src/ram_lfe_proof/execution/tests.rs", "patterns": ["bgv", "fhe", "ram_lfe"], "cfg": ["test"], "test_only": true},
+    {"path": "crates/iroha_core_zk/src/ram_lfe_proof/packing/transform.rs", "patterns": ["bgv", "fhe", "negacyclic", "ntt", "ram_lfe"]},
     {"path": "crates/iroha_core_zk/src/ram_lfe_test_support.rs", "patterns": ["ram_lfe"], "cfg": ["test"], "test_only": true},
     {"path": "crates/iroha_core_zk/src/ram_lfe_word.rs", "patterns": ["bfv", "ram_lfe"], "cfg": ["test"], "test_only": true},
     {"path": "crates/iroha_core_zk/src/ram_lfe_word_tests.rs", "patterns": ["ram_lfe"], "cfg": ["test"], "test_only": true},
@@ -15680,7 +15809,12 @@
     {"path": "crates/iroha_core/src/smartcontracts/isi/mod.rs", "patterns": ["fhe", "ram_lfe"]},
     {"path": "crates/iroha_core/src/smartcontracts/isi/ram_lfe.rs", "patterns": ["bfv", "hkdf", "hkdf_ram_lfe", "ram_lfe"]},
     {"path": "crates/iroha_core/src/smartcontracts/isi/ram_lfe/preflight.rs", "patterns": ["ram_lfe"]},
-    {"path": "crates/iroha_core/src/smartcontracts/isi/ram_lfe/preflight/tests.rs", "patterns": ["bgv", "fhe", "ram_lfe"], "cfg": ["test"], "test_only": true},
+    {
+     "path": "crates/iroha_core/src/smartcontracts/isi/ram_lfe/preflight/tests.rs",
+     "patterns": ["bgv", "fhe", "ram_lfe"],
+     "cfg": ["test"],
+     "test_only": true
+    },
     {"path": "crates/iroha_core/src/state.rs", "patterns": ["ram_lfe"]},
     {"path": "crates/iroha_core/src/state/authority_registry/complete/table_capture.rs", "patterns": ["ram_lfe"]},
     {"path": "crates/iroha_core/src/state/authority_registry/complete/table_capture/native_world.rs", "patterns": ["fhe"]},
@@ -16291,10 +16425,7 @@
     {"path": "specs/state_table_inventory.json", "patterns": ["bfv", "fhe", "hkdf", "hkdf_ram_lfe", "ram_lfe", "rns"]},
     {"path": "specs/zk_economic_invariants.json", "patterns": ["fhe", "ram_lfe"]},
     {"path": "specs/zk_operation_inventory.json", "patterns": ["bfv", "bgv", "fhe", "hkdf", "hkdf_ram_lfe", "mkhe", "ram_lfe", "rns"]},
-    {
-     "path": "specs/zk_primitive_workloads.json",
-     "patterns": ["bfv", "bgv", "fhe", "hkdf", "hkdf_ram_lfe", "mkhe", "ram_lfe", "rns"]
-    },
+    {"path": "specs/zk_primitive_workloads.json", "patterns": ["bfv", "bgv", "fhe", "hkdf", "hkdf_ram_lfe", "mkhe", "ram_lfe", "rns"]},
     {"path": "specs/zk_resource_contract.json", "patterns": ["bfv", "bgv", "fhe", "hkdf", "ram_lfe", "rns"]},
     {"path": "specs/zk_runtime_validity_census.json", "patterns": ["bfv", "bgv", "fhe", "mkhe", "ntt", "ram_lfe", "rns"]}
    ]
@@ -16312,7 +16443,7 @@
    "component": "iroha_fhe",
    "role": "fhe_implementation",
    "tasks": ["C.3", "C.4", "C.8", "C.9", "R.11", "R.8", "R.7"],
-   "summary": "The exact modular RNS-BGV starting candidate (C.3): profiles, coins, keys, encryption/decryption, leveled evaluation, hybrid key switching, noise/shape planning, slot encoding and costing. The local RAM-LFE affine primitive consumes it; no profile or production backend is qualified. Offline dealer-assisted custody and canonical subset weighting feed local consumed-subset opening under one trusted co-located owner. Distributed masked/proven threshold opening and malicious-party verification remain incomplete. Fixture access is test-only.",
+   "summary": "The RNS-BGV candidate provides profiles, coins, keys, encryption, decryption, leveled evaluation, hybrid key switching, noise and shape planning, slot encoding and costing. RAM-LFE consumes the arithmetic and local decryption witnesses. No production profile or backend is qualified. Offline dealer-assisted custody and canonical subset weighting support local opening under one trusted co-located owner. Distributed masked and proven threshold opening and malicious-party verification remain incomplete. Fixture access is test-only.",
    "files": [
     {"path": "crates/iroha_fhe/src/bgv/bootstrap.rs", "patterns": ["bgv", "fhe", "ntt", "rns"]},
     {"path": "crates/iroha_fhe/src/bgv/cipher.rs", "patterns": ["bgv", "fhe", "rns"]},
@@ -16330,6 +16461,7 @@
      "test_only": true
     },
     {"path": "crates/iroha_fhe/src/bgv/keys.rs", "patterns": ["bgv", "fhe", "negacyclic", "ntt", "rns"]},
+    {"path": "crates/iroha_fhe/src/bgv/keys/decryption_witness.rs", "patterns": ["bgv", "fhe", "ntt", "rns"]},
     {"path": "crates/iroha_fhe/src/bgv/metadata.rs", "patterns": ["bgv", "fhe"]},
     {"path": "crates/iroha_fhe/src/bgv/mod.rs", "patterns": ["bfv", "bgv", "fhe", "ntt", "ram_lfe", "rns"]},
     {"path": "crates/iroha_fhe/src/bgv/noise.rs", "patterns": ["bgv", "fhe"]},

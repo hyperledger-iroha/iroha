@@ -1,6 +1,7 @@
 Derive macro for `Identifiable` trait which also automatically implements [`Ord`], [`Eq`], and
-[`Hash`] for the annotated struct by delegating to it's identifier field. Identifier field for
-the struct can be selected by annotating the desired field with `#[id]` or `#[id(transparent)]`.
+[`Hash`] for the annotated struct by delegating to its identifier field. Use `#[id]` or `#[id(transparent)]` on
+exactly one field to select it explicitly, even when another field is named `id`.
+The derive rejects these attributes on the struct or on multiple fields.
 The use of `transparent` assumes that the field is also `Identifiable`, and the macro takes the
 field identifier of the annotated structure. In the absence of any helper attribute, the macro
 uses the field named `id` if there is such a field. Otherwise, the macro expansion fails.

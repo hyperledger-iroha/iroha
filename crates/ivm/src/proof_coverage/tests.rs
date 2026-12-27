@@ -2880,3 +2880,41 @@ fn rendered_inventory_matches_the_tracked_artifact() {
          `cargo run --locked -p ivm --features dev-tools --bin gen_proof_coverage_inventory -- --write`"
     );
 }
+
+#[test]
+fn axt_claim_errors_distinguish_host_calls_from_core_validation() {
+    let origins = |path: &str, variant: &str| {
+        VM_ERRORS
+            .iter()
+            .find(|entry| entry.variant == variant)
+            .expect("AXT error has an inventory entry")
+            .producers()
+            .into_iter()
+            .filter(|producer| producer.path == path)
+            .map(|producer| producer.origin)
+            .collect::<Vec<_>>()
+    };
+    // The host and Core's block and source-transfer checks share the validator.
+    let validator = "crates/iroha_core/src/block/valid/axt_spend.rs";
+    let axt = "crates/ivm_abi/src/axt.rs";
+    for (path, variant) in [
+        (validator, "PermissionDenied"),
+        (axt, "PermissionDenied"),
+        (axt, "NoritoInvalid"),
+    ] {
+        assert_eq!(
+            origins(path, variant),
+            vec![TrapOrigin::SyscallTrap, TrapOrigin::OutsideInvocation],
+            "{path} {variant}",
+        );
+    }
+    // The shared codec also serves other stages of the VM lifecycle.
+    assert!(
+        origins("crates/ivm_abi/src/codec.rs", "NoritoInvalid")
+            .contains(&TrapOrigin::OutsideInvocation)
+    );
+    assert_eq!(
+        origins(validator, "ExecutionDeferred"),
+        vec![TrapOrigin::LocalDeferral],
+    );
+}

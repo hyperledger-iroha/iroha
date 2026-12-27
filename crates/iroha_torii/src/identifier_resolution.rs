@@ -5,8 +5,7 @@ use iroha_crypto::{
     BfvIdentifierPublicParameters, BfvProgrammedPublicParameters, BfvRamProgramProfile,
     ClientRequest, Hash, HiddenRamFheProgram, KeyPair, RamLfeBackend, RamLfeError, RamLfeSecret,
     RamLfeVerificationMode, Signature, decode_bfv_programmed_public_parameters,
-    evaluate_commitment_with_hidden_program, identifier_hashes_from_output_hash,
-    ram_lfe_output_hash,
+    identifier_hashes_from_output_hash, ram_lfe_output_hash,
 };
 use iroha_data_model::{
     account::OpaqueAccountId,
@@ -183,24 +182,31 @@ impl IdentifierResolutionService {
         draft: &IdentifierResolutionDraft,
         claim: &IdentifierClaimRecord,
     ) -> Result<IdentifierResolutionReceipt, IdentifierResolutionError> {
-        self.issue_receipt(
+        require_supported_program_policy(program_policy)?;
+        draft.backend.require_production_support()?;
+        if claim.policy_id != policy.id
+            || claim.opaque_id != draft.opaque_id
+            || claim.receipt_hash != draft.receipt_hash
+            || claim.phone_retail_nullifier
+                != draft
+                    .phone_retail_canonicality
+                    .as_ref()
+                    .map(|attestation| attestation.payload.canonical_phone_nullifier)
+        {
+            return Err(IdentifierResolutionError::IdentifierPolicyMismatch);
+        }
+        if !claim.is_live_at(owner_prf::owner_prf_now_ms()?) {
+            return Err(IdentifierResolutionError::InvalidOutputOpening(
+                "identifier claim is outside its original lease".to_owned(),
+            ));
+        }
+        self.issue_claim_receipt(
             policy,
             program_policy,
             draft,
             claim.uaid,
             claim.account_id.clone(),
         )
-    }
-    /// Sign a receipt for a prospective claim before the ledger binding exists.
-    pub fn issue_claim_receipt(
-        &self,
-        policy: &IdentifierPolicy,
-        program_policy: &RamLfeProgramPolicy,
-        draft: &IdentifierResolutionDraft,
-        uaid: UniversalAccountId,
-        account_id: AccountId,
-    ) -> Result<IdentifierResolutionReceipt, IdentifierResolutionError> {
-        self.issue_receipt(policy, program_policy, draft, uaid, account_id)
     }
     /// Sign a generic RAM-LFE execution receipt.
     pub fn issue_execution_receipt(
@@ -224,6 +230,7 @@ impl IdentifierResolutionService {
         if draft.verification_mode != RamLfeVerificationMode::Signed {
             return Err(IdentifierResolutionError::ProofModeUnsupported);
         }
+        owner_prf::validate_owner_prf_lease(draft.executed_at_ms, draft.expires_at_ms)?;
         let payload = RamLfeExecutionReceiptPayload {
             program_id: program_policy.program_id.clone(),
             program_digest: draft.program_digest,
@@ -244,7 +251,10 @@ impl IdentifierResolutionService {
             attestation: RamLfeReceiptAttestation::Signed(signature),
         })
     }
-    fn issue_receipt(
+    /// Sign a receipt binding the authenticated opening to the supplied beneficiary.
+    /// For an existing ledger binding, use [`Self::sign_receipt`] to check
+    /// the claim and its original lease first.
+    pub fn issue_claim_receipt(
         &self,
         policy: &IdentifierPolicy,
         program_policy: &RamLfeProgramPolicy,
@@ -311,6 +321,19 @@ impl IdentifierResolutionService {
             .opening
             .verify_signature(&program_policy.output_opening_public_key)
             .map_err(|error| IdentifierResolutionError::InvalidOutputOpening(error.to_string()))?;
+        owner_prf::validate_owner_prf_lease(opening.opened_at_ms, opening.expires_at_ms)?;
+        // The opener authenticates the output. Derive both lookup keys from it
+        // even when a caller has supplied a mutually consistent draft and claim.
+        let program_bytes = program_id_bytes(&program_policy.program_id);
+        let (opaque_hash, receipt_hash) =
+            identifier_hashes_from_output_hash(&program_bytes, &opening.opened_output_hash);
+        if draft.opaque_id != OpaqueAccountId::from_hash(opaque_hash)
+            || draft.receipt_hash != receipt_hash
+        {
+            return Err(IdentifierResolutionError::InvalidOutputOpening(
+                "identifier binding differs from the authenticated output".to_owned(),
+            ));
+        }
         let execution = RamLfeExecutionReceiptPayload {
             program_id: program_policy.program_id.clone(),
             program_digest: draft.program_digest,
@@ -321,7 +344,7 @@ impl IdentifierResolutionService {
             parameter_digest: draft.parameter_digest,
             evaluation_key_digest: draft.evaluation_key_digest,
             output_hash: draft.output_hash,
-            associated_data_hash: Hash::new(program_id_bytes(&program_policy.program_id)),
+            associated_data_hash: Hash::new(program_bytes),
             executed_at_ms: draft.resolved_at_ms,
             expires_at_ms: draft.expires_at_ms,
         };
@@ -462,20 +485,7 @@ fn validate_output_opening(
             "opened output hash must not be zero".to_owned(),
         ));
     }
-    let now = crate::utils::unix_now_ms();
-    if payload.opened_at_ms > now {
-        return Err(IdentifierResolutionError::InvalidOutputOpening(
-            "opening timestamp is in the future".to_owned(),
-        ));
-    }
-    if payload
-        .expires_at_ms
-        .is_some_and(|expires_at_ms| expires_at_ms <= payload.opened_at_ms || expires_at_ms <= now)
-    {
-        return Err(IdentifierResolutionError::InvalidOutputOpening(
-            "opening is expired or has an invalid expiry".to_owned(),
-        ));
-    }
+    owner_prf::validate_owner_prf_lease(payload.opened_at_ms, payload.expires_at_ms)?;
     opening
         .verify_signature(&program_policy.output_opening_public_key)
         .map_err(|err| IdentifierResolutionError::InvalidOutputOpening(err.to_string()))
@@ -622,6 +632,7 @@ mod tests {
     fn execution_fixture(program_policy: &RamLfeProgramPolicy) -> RamLfeExecutionDraft {
         let output = b"typed execution output".to_vec();
         let output_hash = ram_lfe_output_hash(&output);
+        let executed_at_ms = crate::utils::unix_now_ms();
         RamLfeExecutionDraft {
             output,
             output_hash,
@@ -635,8 +646,8 @@ mod tests {
             evaluation_key_digest: Hash::new(b"evaluation-key fixture"),
             backend: program_policy.backend,
             verification_mode: RamLfeVerificationMode::Signed,
-            executed_at_ms: crate::utils::unix_now_ms(),
-            expires_at_ms: None,
+            executed_at_ms,
+            expires_at_ms: Some(executed_at_ms + 120_000),
         }
     }
     fn resolution_fixture(
@@ -1098,11 +1109,22 @@ mod tests {
             uaid: UniversalAccountId::from_hash(Hash::new(b"uaid")),
             account_id: owner.clone(),
             verified_at_ms: draft.resolved_at_ms,
-            expires_at_ms: None,
+            expires_at_ms: draft.expires_at_ms,
         };
         let receipt = service
             .sign_receipt(&policy, &program_policy, &draft, &claim)
             .expect("sign receipt");
+        let prospective = service
+            .issue_claim_receipt(
+                &policy,
+                &program_policy,
+                &draft,
+                claim.uaid,
+                claim.account_id.clone(),
+            )
+            .expect("sign prospective claim");
+        prospective.verify(signer.public_key()).unwrap();
+        assert_eq!(prospective.payload, receipt.payload);
         receipt
             .verify(signer.public_key())
             .expect("identifier signature");
@@ -1113,12 +1135,80 @@ mod tests {
         assert_eq!(receipt.payload.account_id, owner);
         assert_eq!(receipt.payload.opening, draft.opening);
 
+        for field in [
+            "policy",
+            "opaque",
+            "receipt",
+            "nullifier",
+            "unbounded",
+            "expired",
+            "future",
+        ] {
+            let mut changed = claim.clone();
+            match field {
+                "policy" => changed.policy_id = "email#other".parse().unwrap(),
+                "opaque" => changed.opaque_id = OpaqueAccountId::from_hash(Hash::new(b"other")),
+                "receipt" => changed.receipt_hash = Hash::new(b"other"),
+                "nullifier" => changed.phone_retail_nullifier = Some(Hash::new(b"other")),
+                "unbounded" => changed.expires_at_ms = None,
+                "expired" => {
+                    changed.verified_at_ms = 1;
+                    changed.expires_at_ms = Some(2);
+                }
+                "future" => {
+                    changed.verified_at_ms += 60_000;
+                }
+                _ => unreachable!(),
+            }
+            assert!(
+                service
+                    .sign_receipt(&policy, &program_policy, &draft, &changed)
+                    .is_err(),
+                "{field}"
+            );
+        }
+        let mut forged = draft.clone();
+        forged.receipt_hash = Hash::new(b"other");
+        let mut matching = claim.clone();
+        matching.receipt_hash = forged.receipt_hash;
+        assert!(matches!(
+            service.sign_receipt(&policy, &program_policy, &forged, &matching),
+            Err(IdentifierResolutionError::InvalidOutputOpening(_))
+        ));
+        for expiry in [None, Some(execution.executed_at_ms + 120_001)] {
+            let mut altered = execution.clone();
+            altered.expires_at_ms = expiry;
+            assert!(matches!(
+                service.issue_execution_receipt(&program_policy, &altered),
+                Err(IdentifierResolutionError::InvalidOutputOpening(_))
+            ));
+            let mut unbounded = draft.clone();
+            unbounded.expires_at_ms = expiry.map(|_| draft.resolved_at_ms + 120_001);
+            unbounded.opening.payload.expires_at_ms = unbounded.expires_at_ms;
+            unbounded.opening.signature =
+                checked_output_opening_signature(&signer, &unbounded.opening.payload);
+            assert!(matches!(
+                service.sign_receipt(&policy, &program_policy, &unbounded, &claim),
+                Err(IdentifierResolutionError::InvalidOutputOpening(_))
+            ));
+        }
+
         // Keep the signed opening intact while changing one public draft field.
         let mut wrong_hash = draft.clone();
         wrong_hash.output_hash = draft.output_ciphertext_hash;
         let mut wrong_time = draft;
         wrong_time.resolved_at_ms ^= 1;
         for changed in [wrong_hash, wrong_time] {
+            assert!(matches!(
+                service.issue_claim_receipt(
+                    &policy,
+                    &program_policy,
+                    &changed,
+                    claim.uaid,
+                    claim.account_id.clone(),
+                ),
+                Err(IdentifierResolutionError::InvalidOutputOpening(_))
+            ));
             assert!(matches!(
                 service.sign_receipt(&policy, &program_policy, &changed, &claim),
                 Err(IdentifierResolutionError::InvalidOutputOpening(_))
@@ -1324,6 +1414,8 @@ mod tests {
             "zero",
             "future",
             "expiry",
+            "unbounded",
+            "oversized",
         ] {
             let mut opening = valid.clone();
             match field {
@@ -1340,6 +1432,10 @@ mod tests {
                         crate::utils::unix_now_ms().saturating_add(60_000)
                 }
                 "expiry" => opening.payload.expires_at_ms = Some(opening.payload.opened_at_ms),
+                "unbounded" => opening.payload.expires_at_ms = None,
+                "oversized" => {
+                    opening.payload.expires_at_ms = Some(opening.payload.opened_at_ms + 120_001)
+                }
                 _ => unreachable!(),
             }
             opening.signature = checked_output_opening_signature(&signer, &opening.payload);

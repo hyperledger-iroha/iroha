@@ -44,10 +44,9 @@ and API regressions. JavaScript decodes the exact native state-vector envelope,
 statement-level source maps and structured diagnostic companions; retired shapes
 are rejected. The JavaScript current-compiler fixture is regenerated from
 its exact Rust and JavaScript source closure and passes canonical Rust admission.
-KDX10 keeps current-candidate native SDK, four-validator, full-workspace and
-release-artifact qualification explicit; component results do not close those
-gates. Native component test results belong to the candidate's validation record,
-not an assertion of release readiness.
+KDX10 tracks the native SDK, four-validator, workspace and release-artifact
+checks in the [G8 qualification checklist](kotodama_ivm_completion.md#g8-release-evidence-still-required).
+Record component results separately from release qualification for the reviewed candidate.
 
 The recovered 156 findings include alternatives and judgment calls, rather than
 156 literal implementation requirements. The retained authoring choices are:

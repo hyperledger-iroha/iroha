@@ -1,5 +1,6 @@
 module StepTests {
     koto_test { target: "./step.ko" }
+
     #[test]
     fn next_price() {
         let computed = test::invoke_kotoage(kotoage: "add", arguments: { x: 1e153 });

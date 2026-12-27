@@ -864,6 +864,9 @@ pub struct PrivateSettlementReconciliationCandidateV1 {
 /// One deterministic bounded page of nonterminal local records.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PrivateSettlementReconciliationPageV1 {
+    /// No durable certified, provisional or priced records anywhere in the store
+    /// at the page read. An empty candidate list alone cannot establish this.
+    pub store_empty: bool,
     /// Allowlisted candidates encountered in this page.
     pub candidates: Vec<PrivateSettlementReconciliationCandidateV1>,
     /// Exclusive content-address cursor for the next page, if any records remain.
@@ -2581,6 +2584,19 @@ impl PrivateSettlementFileSidecarStoreV1 {
             .lock()
             .map_err(|_| PrivateSettlementSidecarStoreErrorV1::Backend)?;
         ensure_healthy_v1(&state)?;
+        // Only a store-wide observation can rule out work for both the priced
+        // registration cursor and retention pruning. In particular, include
+        // shared priced evidence even when its final local leg was removed.
+        if state.index.is_empty()
+            && state.provisional_index.is_empty()
+            && state.priced.usage().records == 0
+        {
+            return Ok(PrivateSettlementReconciliationPageV1 {
+                store_empty: true,
+                candidates: Vec::new(),
+                next_cursor: None,
+            });
+        }
         let lower = after.map_or(std::ops::Bound::Unbounded, std::ops::Bound::Excluded);
         let mut certified = state
             .index
@@ -2636,6 +2652,7 @@ impl PrivateSettlementFileSidecarStoreV1 {
             None
         };
         Ok(PrivateSettlementReconciliationPageV1 {
+            store_empty: false,
             candidates,
             next_cursor,
         })
@@ -7209,6 +7226,25 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn reconciliation_page_reports_an_empty_store_only_after_checking_health() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let store = PrivateSettlementFileSidecarStoreV1::open(
+            &temp.path().join("idle"),
+            PrivateSettlementSidecarStoreConfigV1::default(),
+        )
+        .expect("open store");
+        let page = store.reconciliation_page(None, 1).expect("empty store");
+        assert!(page.store_empty);
+        assert!(page.candidates.is_empty());
+        assert!(page.next_cursor.is_none());
+        store.state.lock().expect("store state").poisoned = true;
+        assert_eq!(
+            store.reconciliation_page(None, 1),
+            Err(PrivateSettlementSidecarStoreErrorV1::Backend)
+        );
+    }
+
+    #[test]
     fn finality_reconciliation_is_exact_idempotent_restart_safe_and_releases_reservations() {
         let fixture = sidecar_fixture();
         let digest = fixture.sidecar.payload_digest();
@@ -7308,6 +7344,7 @@ pub(crate) mod tests {
             .reconciliation_page(None, 1)
             .expect("terminal page");
         assert!(complete_page.candidates.is_empty());
+        assert!(!complete_page.store_empty, "terminal custody needs pruning");
         assert!(complete_page.next_cursor.is_none());
         drop(reopened);
 
@@ -7752,13 +7789,9 @@ pub(crate) mod tests {
             store.reconcile_committed_state_v1(digest, Some(&receipt), None, 16),
             Ok(PrivateSettlementReconciliationOutcomeV1::Finalized)
         );
-        assert!(
-            store
-                .reconciliation_page(None, 1)
-                .expect("released page")
-                .candidates
-                .is_empty()
-        );
+        let page = store.reconciliation_page(None, 1).expect("released page");
+        assert!(page.candidates.is_empty());
+        assert!(!page.store_empty, "provisional custody needs pruning");
         drop(store);
 
         // Reopening rebuilds the release from the durable marker; the bytes

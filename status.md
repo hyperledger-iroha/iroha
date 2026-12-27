@@ -216,7 +216,7 @@ The combined test graph, complete resource funding and original Validate-to-Appl
 custody remain open. Component repairs do not establish one retained execution
 through finality and restart.
 
-The Windows SoraFS Node library passes 1,607 tests with three intentional
+The Windows SoraFS Node library passes 1,647 tests with three intentional
 ignores. Concurrent initialization retries transient metadata inspection
 on the same directory handle. The Node CLI passes 22 tests and the pin
 workflows pass 17. The SORA CARS release case still needs its distribution
@@ -236,11 +236,9 @@ and retained filesystem witnesses. These results do not qualify the combined
 Windows repairs, installed SDK packages or the release corridor.
 
 The [native Windows checks](docs/validation/windows_native.md) cover commit
-`0b866d2215` (December 15), with one uncommitted patch in the final rebuild,
-on Windows 11 build 26300 with MSVC Rust 1.99.1. No Windows run is recorded
-for the current tree. The six selections in that record passed 2,058 tests
-with three ignored. The Windows results in the rest of this paragraph come
-from that record. The checks pass for the CAR library, manifest builder,
+`c8466f0406` on MSVC Rust 1.99.1. All seven native consumer groups passed
+5,541 tests in 23 selections with the daemon test fixes. The unsigned
+packages use the clean commit. The checks pass for the CAR library, manifest builder,
 fetch, orchestrator, CLI and its parity and integration targets. Deployment
 authenticates signed genesis on a larger Windows worker stack. Signed
 moderation records accommodate ML-DSA-87 within
@@ -544,8 +542,9 @@ signatures. These changes apply only to empty State. Neither the inventory
 nor the [account ID cutover](specs/account_id_commitment.md) authorizes a
 migration. Roots with installed definitions require [governed additions](specs/runtime_upgrades.md#release-additions).
 
-Core’s release identity test expects `acd9edb4…` with keyed AXT spend
-anchor roots and the first-release IVM ABI V1 hash `53704f53…`.
+Core’s release, snapshot and trigger checks pin the compiled wire identity
+`acd9edb4…` including the keyed AXT spend anchor roots and first-release
+IVM ABI V1 hash `53704f53…`.
 [Coordinated decoder rollout](specs/ironwood_runtime_transition.md#mandatory-decoder-rollout-gate)
 still requires qualification of the changed signature schemas, availability
 frame bound and certified result bounds. The recorded rollout pin is `89515a0c…`.
@@ -621,7 +620,7 @@ oracle passes remain scoped to their recorded artifacts. The applied DER/RFC
 canonical-zero inversion repairs and expanded public phase counters require fresh
 native tests and compiled-caller review. Complete current ordinary privacy
 coverage, IVM execution, initialization and finalized-State binding remain open.
-[Taira](specs/ram_lfe_execution_proof.md#registered-programs-on-taira) admits signed affine and programmed BFV policies, owner execution, ciphertext receipts and snapshot restoration. SoraCloud exact-lift jobs use a publicly known test key and independently checked openings. Both paths require synthetic data. The separate [Taira RAM-LFE route](specs/ram_lfe_execution_proof.md#taira-affine-evaluation) accepts signed public challenges for RNS-BGV ciphertext multiplication and affine evaluation. It verifies the memory commitment and opening locally and issues no receipt. Both affine and nonlinear arithmetic use packed routing. Bounded and Refresh classes use one class-bound nonlinear kernel. Closed scalar ownership, exact source/plan/stage/key admission and one shared bootstrap preparation remain mandatory. Refresh updates one target bank while preserving the other state/base owners. Complete bounded, all three N128 Refresh tapes and the N256 cross-bank component workload pass independent output and phase checks. A separate unselected N65536 bootstrap/repeat diagnostic also passes. No production profile or complete encrypted application is qualified: construction-specific circular/KDM security, authenticated input/key/committed execution proofs, circuit privacy, full-size application resources, authenticated distributed opening and operation-v1 delivery remain unfinished.
+[Taira](specs/ram_lfe_execution_proof.md#registered-programs-on-taira) admits signed affine and programmed BFV policies, owner execution, ciphertext receipts and snapshot restoration. SoraCloud exact-lift jobs use a publicly known test key and independently checked openings. Both paths require synthetic data. The separate [Taira RAM-LFE route](specs/ram_lfe_execution_proof.md#taira-affine-evaluation) accepts signed public challenges for RNS-BGV ciphertext multiplication and affine evaluation. It verifies the memory commitment and opening locally and issues no receipt. Experimental [affine execution](specs/ram_lfe_execution_proof.md#private-affine-projections) and [opening](specs/ram_lfe_execution_proof.md#experimental-affine-identifier-derivation) verifiers bind the 64 input broadcasts, hidden map, ciphertext, single-key decryption and identifier to one receipt. A complete claim needs 10.385 TB of proof bytes before framing. Only component proofs are under test. All four relations exceed the VOLE backend's reviewed hash ranges. Core refuses proof-mode admission. Bounded and Refresh classes use one class-bound nonlinear kernel. Closed scalar ownership, exact source/plan/stage/key admission and one shared bootstrap preparation remain mandatory. Refresh updates one target bank while preserving the other state/base owners. Complete bounded, all three N128 Refresh tapes and the N256 cross-bank component workload pass independent output and phase checks. A separate unselected N65536 bootstrap/repeat diagnostic also passes. No production profile or complete encrypted application is qualified: construction-specific circular/KDM security, authenticated input/key/committed execution proofs, circuit privacy, full-size application resources, authenticated distributed opening and operation-v1 delivery remain unfinished.
 
 FastPQ transcript context binding now uses the existing sealed semantic view. Shared arbitrary-chain RNS scale-down and centered-extension components pass their current arithmetic, binding and cleanup checks. Complete key-switch/bootstrap proof composition, generic engine ownership and checked security accounting remain unfinished. Core output measurement preserves original local refusals and passes focused validation. Complete source-bound charging and finalized action results remain unfinished.
 
@@ -945,10 +944,11 @@ passes.
   allocation journal. The [worker ledger](scripts/parliament_ballot_worker_obligations.py)
   checks the hash schedule across 998 roster sizes and 26 outcomes,
   uses the fixture's actual policy width for counted calls and checks
-  five semantic refusal prefixes. It still lacks a current compiled
-  campaign, compiled registration and scalar
-  correspondence, native pre-admission, an all-path stack bound and
-  complete refusal coverage. The
+  seven semantic refusal prefixes. Its [signed diagnostic](scripts/parliament_ballot_signed_sites.py)
+  requires five transaction fixtures and checks portable scalar products
+  alongside the vote and standalone counters. Current compiled results
+  for these paths, native pre-admission, an all-path stack bound and
+  complete refusal coverage are still missing. The
   [December 22 campaign](docs/validation/parliament_ballot_resource_bindings_20261222/README.md)
   failed its 250 ms limit: 223 of 1,426 accelerated verifications on a shared
   Apple M1 Ultra took 250 ms or longer (3 of 186 canonical, none of 248

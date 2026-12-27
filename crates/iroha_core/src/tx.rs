@@ -6446,31 +6446,50 @@ fn enforce_lane_policies(
     if let Err(err) = manifest_registry.ensure_lane_ready(lane_id) {
         return Err(reject_not_permitted(err.message()).into());
     }
-    let manifest_status = manifest_registry.status(lane_id).cloned();
-    let lane_alias = manifest_status.as_ref().map_or_else(
-        || format!("lane-{}", lane_id.as_u32()),
-        |status| status.alias.clone(),
+    let manifest_status = manifest_registry.status(lane_id);
+    let lane_alias = manifest_status.map_or_else(
+        || Cow::Owned(format!("lane-{}", lane_id.as_u32())),
+        |status| Cow::Borrowed(status.alias.as_str()),
     );
-    let eligible_lanes = crate::state::nexus_manifest_authority_eligible_lanes_at_height(
-        lane_id,
-        dataspace_id,
-        &state_transaction.nexus,
-        state_transaction.block_height(),
-    );
-    if !eligible_lanes.contains(&lane_id) {
-        return Err(reject_lane_policy(
+    let nexus = &state_transaction.nexus;
+    let height = state_transaction.block_height();
+    let inactive = || {
+        reject_lane_policy(
             &lane_alias,
             "lane is not active in the routed dataspace at the current block height".to_string(),
         )
-        .into());
-    }
+    };
     // Validators, account-to-peer bindings, and quorum are dataspace authority. Hooks and
     // protected namespaces remain sourced from the exact target-lane rules below.
-    let dataspace_authority_rules = manifest_registry
-        .dataspace_authority_rules_for_lanes(lane_id, dataspace_id, &eligible_lanes)
+    let dataspace_authority_rules =
+        if matches!(nexus.lane_catalog.lanes(), [only] if only.id == lane_id) {
+            // An active target with no siblings owns the sole authority slot for
+            // both static and elastic lanes. Check the current height every time.
+            if crate::state::consensus_lane_dataspace_at_height(lane_id, nexus, height)
+                != Some(dataspace_id)
+            {
+                return Err(inactive().into());
+            }
+            manifest_registry.dataspace_authority_rules_for_single_lane(lane_id, dataspace_id)
+        } else {
+            let eligible_lanes = crate::state::nexus_manifest_authority_eligible_lanes_at_height(
+                lane_id,
+                dataspace_id,
+                nexus,
+                height,
+            );
+            if !eligible_lanes.contains(&lane_id) {
+                return Err(inactive().into());
+            }
+            manifest_registry.dataspace_authority_rules_for_lanes(
+                lane_id,
+                dataspace_id,
+                &eligible_lanes,
+            )
+        }
         .map_err(|err| reject_not_permitted(err.message()))?;
     let mut runtime_upgrade_present = false;
-    if let Some(status) = manifest_status.as_ref()
+    if let Some(status) = manifest_status
         && let Some(rules) = status.rules()
     {
         let governance_manifest = status.governance.is_some();
@@ -6556,9 +6575,7 @@ fn enforce_lane_policies(
             )
             .map_err(ExecutionAttemptError::Deferred)?)
     {
-        let module_name = manifest_status
-            .as_ref()
-            .and_then(|status| status.governance.as_deref());
+        let module_name = manifest_status.and_then(|status| status.governance.as_deref());
         enforce_runtime_upgrade_dataspace_policy(
             &lane_alias,
             dataspace_id,

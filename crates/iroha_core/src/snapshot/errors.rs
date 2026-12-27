@@ -8,9 +8,9 @@ use super::*;
 pub enum TryReadError {
     /// The snapshot was not found
     NotFound,
-    /// Failed reading/writing {1:?} from disk
+    /// Failed reading/writing {1:?} from disk: {0}
     IO(#[source] std::io::Error, PathBuf),
-    /// Error (de)serializing state snapshot
+    /// Error (de)serializing state snapshot: {0}
     Serialization(#[source] norito::json::Error),
     /// Original parameter Cell controls refused snapshot restoration: {0}
     StateParameterCell(#[source] mv::cell::CellInitializationError),
@@ -85,7 +85,7 @@ pub enum TryReadError {
     SignatureInvalid(String),
     /// Snapshot Merkle metadata missing at {0:?}
     MerkleMissing(PathBuf),
-    /// Snapshot Merkle metadata parse error
+    /// Snapshot Merkle metadata parse error: {0}
     MerkleMetadata(#[source] norito::json::Error),
     /// Snapshot Merkle metadata malformed (`{0}`)
     MerkleMetadataMalformed(String),
@@ -179,7 +179,7 @@ pub enum TryReadError {
         /// Height recorded by the malformed snapshot.
         snapshot_height: usize,
     },
-    /// Failed to reconcile snapshot block hashes with Kura
+    /// Failed to reconcile snapshot block hashes with Kura: {0}
     Kura(#[source] KuraError),
 }
 impl From<crate::state::deserialize::StateRestoreError> for TryReadError {
@@ -319,15 +319,15 @@ pub(crate) enum TryWriteError {
     },
     /// One stable snapshot observation could not be captured: {0}
     Capture(#[source] SnapshotCaptureError),
-    /// Failed reading/writing {1:?} from disk
+    /// Failed reading/writing {1:?} from disk: {0}
     IO(#[source] std::io::Error, PathBuf),
-    /// Error (de)serializing World State View snapshot
-    Serialization(norito::json::Error),
+    /// Error (de)serializing World State View snapshot: {0}
+    Serialization(#[source] norito::json::Error),
     /// Generated snapshot is not admissible through the restart reader: {0}
     RestartValidation(#[source] TryReadError),
-    /// Error (de)serializing snapshot Merkle metadata
-    MerkleSerialization(norito::json::Error),
-    /// Error signing snapshot digest
+    /// Error (de)serializing snapshot Merkle metadata: {0}
+    MerkleSerialization(#[source] norito::json::Error),
+    /// Error signing snapshot digest: {0}
     Signing(#[source] iroha_crypto::Error),
     /// Snapshot publication failed its stable-file or stable-directory integrity check: {0}
     PublicationIntegrity(String),
@@ -338,7 +338,7 @@ pub(crate) enum TryWriteError {
         /// Configured reader/writer limit.
         maximum: NonZeroUsize,
     },
-    /// Failed to read the exact durable Kura boundary
+    /// Failed to read the exact durable Kura boundary: {0}
     ExactKuraBoundary(#[source] KuraError),
     /// Refusing to write snapshot at state height `{state_height}` because durable Kura height is `{kura_height}`
     StateAheadOfKura {
@@ -685,5 +685,48 @@ mod restore_cause_tests {
         drop(pressure);
         drop(ChargedBuffer::<u8>::new(1, &pool).unwrap());
         assert_eq!(pool.reserved_bytes(), 0);
+    }
+}
+
+#[cfg(test)]
+mod diagnostic_tests {
+    use super::{TryReadError, TryWriteError};
+    use std::{error::Error, io, path::PathBuf};
+
+    #[test]
+    fn json_failures_keep_the_cause_and_location_in_single_line_logs() {
+        let cause = norito::json::Error::ExpectedDigits {
+            byte: 19,
+            line: 2,
+            col: 7,
+        };
+        let errors: [&dyn Error; 4] = [
+            &TryReadError::Serialization(cause.clone()),
+            &TryReadError::MerkleMetadata(cause.clone()),
+            &TryWriteError::Serialization(cause.clone()),
+            &TryWriteError::MerkleSerialization(cause.clone()),
+        ];
+        for error in errors {
+            let source = error.source().expect("retain JSON error");
+            assert!(source.is::<norito::json::Error>());
+            assert_eq!(source.to_string(), cause.to_string());
+            assert!(error.to_string().ends_with(&cause.to_string()), "{error}");
+        }
+    }
+
+    #[test]
+    fn snapshot_io_failures_report_the_path_and_os_error() {
+        let denied = || io::Error::new(io::ErrorKind::PermissionDenied, "access denied");
+        let path = PathBuf::from("checkpoint.nrt");
+        let errors: [&dyn Error; 2] = [
+            &TryReadError::IO(denied(), path.clone()),
+            &TryWriteError::IO(denied(), path),
+        ];
+        for error in errors {
+            let message = error.to_string();
+            assert!(message.contains("checkpoint.nrt"), "{message}");
+            assert!(message.contains("access denied"), "{message}");
+            assert!(error.source().unwrap().is::<io::Error>());
+        }
     }
 }

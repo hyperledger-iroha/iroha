@@ -233,7 +233,7 @@ fn upgrade_execute_enforces_capability_at_the_mutation_boundary() {
     use iroha_data_model::permission::Permissions;
     use iroha_executor_data_model::permission::executor::CanUpgradeExecutor;
     fn invalid_upgrade() -> iroha_data_model::isi::Upgrade {
-        iroha_data_model::isi::Upgrade::new(iroha_data_model::executor::Executor::new(
+        iroha_data_model::isi::Upgrade::executor(iroha_data_model::executor::Executor::new(
             IvmBytecode::from_compiled(Vec::new()),
         ))
     }

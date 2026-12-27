@@ -39,14 +39,14 @@ fn final_wrapper_layout_does_not_scale_with_value_and_immediate_move_drops_once(
         size_of::<FinalWrap<LargeValue>>(),
         size_of::<FinalWrap<u8>>()
     );
-    let wrapped = ReadingDoneValue::Fine(LargeValue::new()).into_final();
+    let wrapped = FinalWrap::from_result(Ok(LargeValue::new()), identity);
     assert_eq!(VALUE_DROPS.with(Cell::get), 0);
     let value = wrapped.unwrap();
     assert!(value.bytes.iter().all(|byte| *byte == 0x5a));
     assert_eq!(VALUE_DROPS.with(Cell::get), 0);
     drop(value);
     assert_eq!(VALUE_DROPS.with(Cell::get), 1);
-    let wrapped = ReadingDoneValue::Fine(LargeValue::new()).into_final();
+    let wrapped = FinalWrap::from_result(Ok(LargeValue::new()), identity);
     drop(wrapped);
     assert_eq!(VALUE_DROPS.with(Cell::get), 2);
 }
@@ -111,7 +111,7 @@ impl ReadConfig for Root {
             .finish_with_origin();
         let nested = reader.read_nested::<Nested>("nested");
         // Exercise the same immediate-value finalizer held by the deferred root closure.
-        let value = ReadingDoneValue::Fine(LargeValue::new()).into_final();
+        let value = FinalWrap::from_result(Ok(LargeValue::new()), identity);
         FinalWrap::value_fn(move || {
             ROOT_CONSTRUCTIONS.with(|count| count.set(count.get() + 1));
             Self {
@@ -179,7 +179,7 @@ fn reader_aggregates_errors_before_construction_and_drops_retained_values_once()
     assert_eq!(NESTED_CONSTRUCTIONS.with(Cell::get), 0);
     assert_eq!(VALUE_DROPS.with(Cell::get), 1);
     let mapper_called = Cell::new(false);
-    let errored = ReadingDoneValue::<u8>::Errored.into_final_with(|_| {
+    let errored = FinalWrap::from_result(Err::<u8, _>(()), |_| {
         mapper_called.set(true);
         LargeValue::new()
     });

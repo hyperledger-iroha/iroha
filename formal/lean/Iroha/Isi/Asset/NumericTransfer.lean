@@ -146,6 +146,8 @@ isi "iroha.transfer" / "Asset" where
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn ensure_usage_policy_for_accounts<'a>(",
     "crates/iroha_core/src/state.rs::pub fn numeric_spec_for(",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::pub(crate) fn ensure_numeric_asset_transfer_availability(",
+    "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn check_numeric_asset_availability_for_nonzero_transfer(",
+    "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn ensure_numeric_asset_holding_limit_for_account(",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn active_control_record(",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::pub(crate) fn prepare_outbound_asset_transfer_control_update(",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn bucket_start_ms(",

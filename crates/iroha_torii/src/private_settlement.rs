@@ -538,10 +538,18 @@ mod runtime_startup_tests {
             .expect("bounded sidecar configuration");
         let store = PrivateSettlementFileSidecarStoreV1::open(&store_root, config)
             .expect("open empty sidecar store");
-        assert_eq!(
-            reconcile_private_settlement_page_v1(&store, &state, None),
-            Ok(None)
-        );
+        // An idle tick must finish without acquiring the published journal
+        // or falling back to the blocking World reader during publication.
+        std::thread::scope(|scope| {
+            state.with_held_view_publication_for_reader_test(|_| {
+                let (tx, rx) = std::sync::mpsc::channel();
+                let (store, state) = (&store, &state);
+                scope.spawn(move || {
+                    let _ = tx.send(reconcile_private_settlement_page_v1(store, state, None));
+                });
+                assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(Ok(None)));
+            });
+        });
     }
 
     #[test]
@@ -1313,6 +1321,12 @@ fn reconcile_private_settlement_page_v1(
         .map_err(|_| PrivateSettlementReconciliationFailureV1::StoreRejected)?;
     if page.next_cursor.is_some() && page.next_cursor == cursor {
         return Err(PrivateSettlementReconciliationFailureV1::CursorDidNotAdvance);
+    }
+    // The healthy store had no durable records at the page read. A concurrent
+    // insertion belongs to the next tick. Avoid contending with status on the
+    // published hash journal simply to prune an empty store.
+    if page.store_empty {
+        return Ok(None);
     }
     // Independent cursor, including when this node holds no ordinary legs.
     store

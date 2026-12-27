@@ -10,14 +10,16 @@
 # See Cargo.toml.orig for the original contents.
 
 [package]
+# Cargo creates these files when packaging a crate.
+exclude = ["/Cargo.toml.orig", "/.cargo_vcs_info.json"]
 edition = "2018"
 rust-version = "1.61"
 name = "http-body-util"
 version = "0.1.5"
 authors = [
-    "Carl Lerche <me@carllerche.com>",
-    "Lucio Franco <luciofranco14@gmail.com>",
-    "Sean McArthur <sean@seanmonstar.com>",
+  "Carl Lerche <me@carllerche.com>",
+  "Lucio Franco <luciofranco14@gmail.com>",
+  "Sean McArthur <sean@seanmonstar.com>",
 ]
 build = false
 autolib = false
@@ -37,10 +39,7 @@ repository = "https://github.com/hyperium/http-body"
 
 [package.metadata.docs.rs]
 all-features = true
-rustdoc-args = [
-    "--cfg",
-    "docsrs",
-]
+rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
 channel = ["dep:tokio"]
@@ -78,12 +77,7 @@ default-features = false
 
 [dev-dependencies.tokio]
 version = "1"
-features = [
-    "macros",
-    "rt",
-    "sync",
-    "rt-multi-thread",
-]
+features = ["macros", "rt", "sync", "rt-multi-thread"]
 
 [[test]]
 name = "native_reclaim"

@@ -726,6 +726,11 @@ then holds. The `*_exact` theorems show that each Rust order returns exactly wha
 original order returns, including every refusal and its first error. The laws, as
 discharged in Rust:
 
+* When keyed AXT source receipts are selected, the checked proposal stages
+  prepaid carrier membership before execution. Keyed attachment checks the
+  signed source again before installation. A refusal at either site returns
+  before a seal is minted. `sealAfterAttach_exact` starts with the measured
+  attachment and makes no claim about membership admission.
 * `Seal` is minted by `attach_execution_outputs` after `OutputProposal::install`
   accepts the value under the frozen write-once limits. The exclusive owner lends
   only a shared proposal through the last commitment check. Reuse requires only
@@ -741,6 +746,10 @@ discharged in Rust:
   borrow remain live through installation. Reuse requires the same slice
   including its length, instruction registry, chain and unmetered compact
   profile after scheduling. Otherwise installation compares the wire itself.
+  A complete comparison also fixes every bare external entry. The ordered
+  AXT digest can replace each compact element prefix with its V1 wire length
+  and version byte. The count, remaining wire budget and end of the entry
+  sequence must agree. A miss leaves the typed digest writer in charge.
   Only the compared bare payload enters the new frame. All output checks,
   framing, checksum and identity measurement remain at installation.
 * `structure_canonical`, `rows_canonical`, `leaves_canonical`: those checks read only

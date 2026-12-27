@@ -92,6 +92,52 @@ pub fn compute_memory_leaf_digest(chunk: &[u8; 32]) -> [u8; 32] {
     out.copy_from_slice(&sha2::Sha256::digest(chunk));
     out
 }
+/// A path produced by the VM, before it is published to guest memory.
+pub(crate) struct CompactPath {
+    pub(crate) proof: CompactMerkleProof<[u8; 32]>,
+    pub(crate) root: [u8; 32],
+}
+
+impl CompactPath {
+    /// One encoding for guest stores and contiguous embedding responses.
+    /// The independently addressed root follows the proof only when requested.
+    pub(crate) fn emit_proof(
+        &self,
+        mut write: impl FnMut(&[u8]) -> Result<(), VMError>,
+    ) -> Result<(), VMError> {
+        let depth = self.proof.depth();
+        write(&[depth])?;
+        write(&self.proof.dirs().to_le_bytes())?;
+        write(&u32::from(depth).to_le_bytes())?;
+        for sibling in self.proof.siblings() {
+            write(&sibling.map(|hash| *hash.as_ref()).unwrap_or([0; 32]))?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn into_bundle(self) -> Result<CompactProofBundle, VMError> {
+        let mut siblings = Vec::new();
+        siblings
+            .try_reserve_exact(self.proof.siblings().len())
+            .map_err(|_| {
+                VMError::Deferred(crate::error::VmDeferral::ExecutionDeferred(
+                    crate::error::ExecutionDeferral::AllocationUnavailable,
+                ))
+            })?;
+        siblings.extend(
+            self.proof
+                .siblings()
+                .iter()
+                .map(|opt| opt.map(|hash| *hash.as_ref()).unwrap_or([0; 32])),
+        );
+        Ok(CompactProofBundle {
+            depth: self.proof.depth(),
+            dirs: self.proof.dirs(),
+            siblings,
+            root: self.root,
+        })
+    }
+}
 /// A compact proof bundle suitable for IPC: includes the compact proof header
 /// (depth, dirs), the sibling list encoded as raw bytes (32‑zero indicates a
 /// missing sibling), and the proof-local root bytes.
@@ -165,18 +211,11 @@ pub fn memory_compact_bundle(
             addr = addr,
         );
     }
-    let siblings: Vec<[u8; 32]> = cp
-        .siblings()
-        .iter()
-        .map(|opt| opt.map(|h| *h.as_ref()).unwrap_or([0u8; 32]))
-        .collect();
-    let root_bytes = *root.as_ref();
-    Ok(CompactProofBundle {
-        depth: cp.depth(),
-        dirs: cp.dirs(),
-        siblings,
-        root: root_bytes,
-    })
+    CompactPath {
+        proof: cp,
+        root: *root.as_ref(),
+    }
+    .into_bundle()
 }
 /// Build a `CompactProofBundle` for a register index using the in-process compact builder.
 ///
@@ -188,16 +227,9 @@ pub fn registers_compact_bundle(
     depth_cap: Option<usize>,
 ) -> Result<CompactProofBundle, VMError> {
     let (cp, root) = regs.merkle_compact(idx, depth_cap)?;
-    let siblings: Vec<[u8; 32]> = cp
-        .siblings()
-        .iter()
-        .map(|opt| opt.map(|h| *h.as_ref()).unwrap_or([0u8; 32]))
-        .collect();
-    let root_bytes = *root.as_ref();
-    Ok(CompactProofBundle {
-        depth: cp.depth(),
-        dirs: cp.dirs(),
-        siblings,
-        root: root_bytes,
-    })
+    CompactPath {
+        proof: cp,
+        root: *root.as_ref(),
+    }
+    .into_bundle()
 }

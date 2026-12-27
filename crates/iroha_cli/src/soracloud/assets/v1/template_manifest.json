@@ -60,8 +60,8 @@
     },
     {
       "path": "http_service_server_mjs.tmpl",
-      "byte_length": 3457,
-      "sha256": "4e69d3d7c90d761f1560dd38324a637edd9a370b320ea020de8df45f9df4b12b",
+      "byte_length": 3574,
+      "sha256": "8516e64dac33b81e5f917b0caa1a415d365ed41c70df84f0355a976d71cb440a",
       "layout": "UTF-8 Soracloud format template bytes with symbolic placeholders and LF endings",
       "source_preimages": [
         {
@@ -214,8 +214,8 @@
     },
     {
       "path": "split_app_live_server_mjs.tmpl",
-      "byte_length": 8988,
-      "sha256": "d1b8fbb574d2dee1e59e43d878e71bdb65a5c5a3d1d6c8d6d980376b46cef06c",
+      "byte_length": 9105,
+      "sha256": "5c57af4baf5e51a379de2a45f3196291a6954ada596239fb8ac97ee9823a3e84",
       "layout": "UTF-8 Soracloud format template bytes with symbolic placeholders and LF endings",
       "source_preimages": [
         {
@@ -247,8 +247,8 @@
     },
     {
       "path": "split_app_vault_dev_server_mjs.tmpl",
-      "byte_length": 6171,
-      "sha256": "e04025965aa43d57c624f8a5aaf506d14bf45ce91e2d34077cc8c831e1378fb7",
+      "byte_length": 6288,
+      "sha256": "f27c2a6338ee41348b10db406af1dd5916cc5386e33b7f4a975639c238e7bc8f",
       "layout": "UTF-8 Soracloud format template bytes with symbolic placeholders and LF endings",
       "source_preimages": [
         {

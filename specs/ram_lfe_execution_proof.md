@@ -6,8 +6,10 @@ proved [normalizing lowering](#normalizing-lowering) under one
 [fixed public schedule](#fixed-public-schedule) for each class profile. That
 lowering has a cleartext definition and an affine RNS-BGV evaluator under a
 fixed padded 64-output arithmetic schedule with public noise planning. The
-affine algorithm remains unqualified: circuit privacy, input/key proofs, the
-execution relation and opening proofs are not implemented. One generic nonlinear
+[experimental affine verifier](#private-affine-projections) links the hidden
+program to the output ciphertext and [single-key opening](#experimental-affine-identifier-derivation).
+The full stream exceeds 10 TB per claim and has no end-to-end qualification.
+Circuit privacy and authenticated inputs and keys remain open. One generic nonlinear
 evaluator implements the fixed bounded and Refresh-class arithmetic schedules;
 their committed normalization/execution proofs and production qualification
 remain unfinished.
@@ -152,15 +154,13 @@ The live identifier hashes, account authentication, network transport,
 ledger and proof system have separate security assumptions. These changes
 do not qualify that composition or establish quantum confidentiality.
 
-Execution produces ciphertext. The former execute response incorrectly signed a
-ciphertext hash as an opened-plaintext hash; that issuer and response field are
-removed. An identifier's independent plaintext opening currently comes from its
-pinned opening authority as a signature. That is a trusted attestation, not a
-decryption proof. `RamLfeOpeningV1` with decryption and PRF proofs replaces it.
+Taira BFV execution produces ciphertext. On the owner HKDF path, the pinned
+opening authority signs a separate opening over the opaque output hash.
+Neither signature proves decryption. The experimental verifier checks a `RamLfeOpeningV1` with
+decryption and PRF proofs outside ledger admission.
 
 The [Core receipt helper](../crates/iroha_core/src/smartcontracts/isi/ram_lfe.rs)
-refuses the unavailable relation before parsing any proof or key. The former
-generic verifier and four-payload-hash-limb acceptance path are removed. The
+refuses proof mode before parsing any proof or key. The
 [identifier consumer](../crates/iroha_core/src/smartcontracts/isi/identifier.rs)
 uses the same proof-mode refusal, independently of policy registration and receipt preflight.
 An otherwise valid replay-binding proof cannot establish program execution.
@@ -178,8 +178,8 @@ when an SDK row no longer matches its file.
 | `taira_bfv_key_material`, `encrypt_taira_bfv_input`, `evaluate_taira_bfv_with_hidden_program` | `crates/iroha_crypto/src/ram_lfe/taira_bfv.rs` | Taira-only BFV inputs and encrypted outputs. |
 | `taira_bfv_execution_metadata` | `crates/iroha_data_model/src/ram_lfe.rs` | Bind the registered BFV commitment to the serving genesis. |
 | `RamLfeBackend::require_production_support` | `crates/iroha_crypto/src/ram_lfe.rs` | Refuses the two BFV backends with the insecure-profile error. Accepts the HKDF backend. |
-| `require_supported_program_policy`, `issue_execution_receipt`, `issue_receipt` | `crates/iroha_torii/src/identifier_resolution.rs` | Refuses both BFV backend fields before private runtime lookup or receipt signing. |
-| `execute_owner_prf` | `crates/iroha_torii/src/identifier_resolution/owner_prf.rs` | Requires signed HKDF and the pinned resolver and opening keys before evaluating the authenticated owner's normalized input. Clears the evaluator input and echoed output, and returns only opaque PRF material. This is cleartext owner evaluation, not encrypted execution. |
+| `require_supported_program_policy`, `issue_execution_receipt`, `issue_claim_receipt` | `crates/iroha_torii/src/identifier_resolution.rs` | Refuses both BFV backend fields before private runtime lookup or receipt signing. |
+| `execute_owner_prf` | `crates/iroha_torii/src/identifier_resolution/owner_prf.rs` | Requires signed HKDF and the pinned resolver and opening keys before evaluating the authenticated owner's normalized input in cleartext. Clears the request input before handling the result. The output bytes are the opaque PRF digest. |
 | `derive_owner_prf` | `crates/iroha_torii/src/identifier_resolution/owner_prf.rs` | Re-evaluates the exact owner input, checks the original bounded opening lease and signature, and authenticates an independent pinned phone attestor before deriving the identifier. |
 | `owner_prf_opening` | `crates/iroha_torii/src/identifier_resolution/owner_prf.rs` | Checks the opening key and original lease before signing, then rechecks that same lease before delivery. |
 | `PROOF_RELATION_UNAVAILABLE`, `validate_program_policy`, `validate_execution_receipt_at` | `crates/iroha_core/src/smartcontracts/isi/ram_lfe.rs` | Proof-mode policies and receipts are refused before any proof or key is parsed. |
@@ -816,8 +816,8 @@ No class profile is qualified or selected
 ([open question 2](#open-construction-questions)). The `bgv_affine` module of
 `iroha_crypto::ram_lfe` supplies the affine arithmetic candidate: owner-side
 preparation splits each of the 64 padded affine output forms into encrypted
-input coefficients and a plaintext offset. Only the first 64 input slots
-contribute to the shared BSGS/Horner map. The evaluator knows the 32 initial
+input coefficients and a plaintext offset. The packed routing plan uses only the
+first 64 slots in the shared BSGS/Horner map. The evaluator knows the 32 initial
 lanes and computes each output's offset as its constant plus its lane dot
 product modulo 257. It adds all 64 offsets in one packed plaintext operation.
 The public map and the offset both have zero upper rows. Unused encrypted input
@@ -839,8 +839,10 @@ The local `RamLfeBgvAffineFunctionV1` preparation verifies the committed
 identity against its program key and tape once. For each request it checks
 the input and evaluation keys against the plan, derives the initial memory
 from the function identity and associated data, and returns the ciphertext
-and the execution-context-bound commitment to those lanes. The locally
-computed commitment still requires an execution proof for a remote verifier.
+and the execution-context-bound commitment to those lanes. The
+[experimental proof plan](#private-affine-projections) uses 64 public
+broadcasts instead of the BSGS/Horner split. Its verifier checks the memory
+commitment inside every column proof.
 
 The local client uses `RamLfeBgvAffinePlanV1::encrypt` to check the policy,
 profile and public key before packing the admitted input into 64 slots and
@@ -1250,12 +1252,12 @@ values. The initial lane generator retains its separate BLAKE3 XOF.
 | Function `RamLfeFunctionCommitmentV1` | `iroha.ram_lfe.v1.function_commitment` | `RamLfeFunctionCommitmentInputV1`: `plaintext_semantics`, `class`, `program_key`, `instruction_count`, `tape` |
 | Initializer `RamLfeInitializerCommitmentV1` | `iroha.ram_lfe.v1.initializer_key` | `RamLfeInitializerKeyInputV1`: `plaintext_semantics`, `class`, `function_commitment`, `program_key` |
 | State lanes, 1,024 output bytes | `iroha.ram_lfe.v1.initial_state` | `RamLfeInitializationInputV1`: `function_identity`, `associated_data_hash`, `program_key` |
-| Memory blinding, 32 secret bytes | `iroha.ram_lfe.v1.memory_blinding` | `RamLfeMemoryBlindingInputV1`: `function_identity`, `associated_data_hash`, `execution_context`, `program_key` |
+| Memory blinding, 48 secret bytes | `iroha.ram_lfe.v1.memory_blinding` | `RamLfeMemoryBlindingInputV1`: `function_identity`, `associated_data_hash`, `execution_context`, `program_key` |
 | Initialized memory `RamLfeInitializedMemoryCommitmentV1` | `iroha.ram_lfe.v1.initialized_memory` | `RamLfeInitializedMemoryInputV1`: `function_identity`, `associated_data_hash`, `blinding`, `lanes` |
 | Ordered output `RamLfeOutputCommitmentV1` | `iroha.ram_lfe.v1.ordered_output` | `RamLfeOrderedOutputInputV1`: `blinding`, `output_count`, `scalars` |
 
 `instruction_count` and `output_count` are u16. `lanes` and `scalars` are
-consecutive little-endian u16 values. `function_commitment` is the 32 raw bytes
+consecutive little-endian u16 values. `function_commitment` is the 48 raw bytes
 of the function commitment. The state lanes are the extendable output of their
 row, reduced as the descriptor states.
 
@@ -1355,6 +1357,142 @@ A receipt or an opening is a statement, not evidence. The execution relation
 proves the first. Decryption and PRF proofs prove the second. No opener,
 resolver or committee signature over either statement replaces those proofs.
 
+### Private affine projections
+
+The experimental [projection circuit](../crates/iroha_core_zk/src/ram_lfe_proof/execution.rs)
+checks one column of the affine map without the client's plaintext. Column
+zero gives the offset after initialization. Columns 1 through 64 give the
+coefficients of the corresponding input slots with all offsets set to zero.
+The circuit pads each 64-value column with 64 zeros, applies the same F257
+packing transform used for the opening and commits with SHA3-384 to ASCII
+`iroha.ram_lfe.v1.affine_packed_column`, a fresh private 32-byte blinding
+and the 128 coefficients in stride order as little-endian u16 values.
+The 288-byte statement binds the receipt commitment, function commitment,
+initializer, initialized memory, output commitment and column index in a
+zero-padded 48-byte field.
+
+The circuit checks a contiguous private tape of 1 through 256 instructions.
+It reconstructs the canonical unpadded function frame, including its length
+and CRC, under a fixed circuit shape. It checks the initializer and memory
+commitments, derives the 32 lanes from the BLAKE3 output, enforces operand
+ranges and register and memory transitions, and requires 1 through 64 writes
+to the ordered output. Unused slots are zero.
+
+The [encrypted execution verifier](../crates/iroha_core_zk/src/ram_lfe_proof/execution/encrypted.rs)
+reconstructs `RamLfeBgvAffinePlanV1::for_proof` on the affine F257 review
+profile. It checks the policy, request, key and ciphertext commitments and
+requires a fresh level 5 input shape. It switches to level 1 and reproduces
+the 64 masked broadcasts with seven Galois steps per input slot. The packed
+routing plan cannot substitute for this schedule.
+
+For each component, retained prime and coefficient, four consecutive
+[product proofs](../crates/iroha_core_zk/src/ram_lfe_proof/execution/link.rs)
+accumulate the negacyclic products of 16 public broadcasts and their hidden
+columns. Each block binds the same offset column. Only the last block of
+component zero adds the offset at stride 256. The public endpoints are zero
+and the exact output word. Salted commitments link intermediate residues.
+The 1,008-byte statement binds the receipt, word and block address, 17
+column commitments and both endpoints. Verification requires all 65
+projections followed by every block of all 131,072 output words. Input
+validity, evaluation key generation and circuit privacy remain separate
+R.11 obligations.
+
+### Experimental affine identifier derivation
+
+The [local opener](../crates/iroha_crypto/src/ram_lfe/bgv_affine.rs) generates
+one BGV key set. The encryption and opening roles commit to the same canonical
+public key frame under separate domains. The opening key accepts only a result
+from the policy-bound evaluator. It checks the policy, evaluation statement,
+key commitments, ciphertext shape and exact frame before decrypting. The
+opener checks F257 precision, scalar embedding and the zero upper half.
+The [local decryption check](../crates/iroha_fhe/src/bgv/keys/decryption_witness.rs)
+retains the sampled public-key error with the opening key. It checks the
+ternary secret, its transform, the error bound and public-key equation.
+At the ciphertext level it checks the centered phase bound, the decryption
+equation at every retained prime and every decoded plaintext coefficient.
+Only the dedicated prover owner can supply the private witness to the
+[decryption circuit](../crates/iroha_core_zk/src/ram_lfe_proof/decryption/relation.rs).
+For each of 32,768 coefficients, the verifier requires six public-key rows
+for `b + a*s = 257e` and two ciphertext rows for `c0 + c1*s = phase` in the
+negacyclic ring. A salted commitment binds the ternary secret across all
+rows. Another binds the index, signed error and centered phase across the
+eight limbs of each coefficient. Rows enforce the public error and planned
+phase bounds, exclude negative zero, and check reduction modulo 257 against
+the same packed commitment used by the identifier circuit. All off-stride
+coefficients must decode to zero. The 240-byte statement binds the opening,
+packed plaintext, both witness commitments and the index, prime and role.
+
+The [derivation prover](../crates/iroha_core_zk/src/ram_lfe_proof.rs) checks the
+original request, beneficiary, identifier replay domain, exclusive expiry and
+registered PRF material. It requires the exact receipt reconstructed from that
+local result. Its private inputs are an independent 48-byte key, a fresh
+32-byte output blinding and 64 ordered F257 scalars. The
+[circuit](../crates/iroha_core_zk/src/ram_lfe_proof/circuit.rs) constrains both
+secrets to be nonzero, checks every scalar is in 0 through 256 and enforces
+four equations over the same private inputs.
+
+- The registered key material is SHA3-384 of ASCII
+  `iroha.ram_lfe.v1.identifier_key` followed by the key. The policy commits
+  to these 48 public bytes using `RamLfePrfKeyCommitmentV1::commit`.
+- The opening binds the [ordered output commitment](#commitments) above,
+  including the fixed count of 64. The circuit derives the complete Norito
+  frame, including the CRC64, from the same canonical frame and linear checksum
+  update used for the affine projections.
+- The [packing circuit](../crates/iroha_core_zk/src/ram_lfe_proof/packing/transform.rs)
+  appends 64 zero slots and interpolates the 128 F257 coefficients with the
+  inverse negacyclic transform at root 3. It commits to ASCII
+  `iroha.ram_lfe.v1.affine_packed_plaintext`, the same 32-byte blinding
+  and each coefficient as a little-endian u16 using SHA3-384. The opener
+  independently commits to those coefficients at stride N/128 in the actual
+  decrypted plaintext after checking that every off-stride coefficient is zero.
+- The identifier is HMAC-SHA3-384 under that same key over ASCII
+  `iroha.ram_lfe.v1.identifier`, the 48-byte function identity and the
+  128 bytes of little-endian scalars, concatenated in this order. Fresh
+  blinding changes the opening commitment without changing the identifier.
+
+The [VOLE transcript](../crates/iroha_core_zk/src/ram_lfe_proof/backend.rs)
+binds the opening commitment, function identity, public key image, output
+commitment, identifier and packed plaintext commitment in that order. Each
+is 48 bytes. The opening commitment binds the receipt and its policy. The
+288-byte statement is specific to the derivation domain.
+
+`OpeningContext::verify_execution_and_opening` checks both ordered streams
+under the same authority, receipt, key and output frame. The local opener
+emits an `OpeningPart::Derivation` header before the first `OpeningPart::Row`.
+The verifier checks the header before reading execution proofs and consumes
+each decryption row once. It returns the identifier only after both exact
+streams end. Missing, repeated or misplaced headers invalidate the stream.
+The prover still requires a local evaluator result. A standalone remote
+opener needs authenticated delivery of that result. The
+[backend workload](../crates/iroha_core_zk/src/ram_lfe_proof/backend.rs)
+fixes the following sizes. Emitted constraints exclude Booleanity.
+
+| Relation | Proofs | Witness bits per proof | Emitted constraints per proof | Bytes per proof |
+| --- | ---: | ---: | ---: | ---: |
+| Projection | 65 | 3,226,448 | 3,237,204 | 13,321,406 |
+| Encrypted product | 524,288 | 2,831,232 | 2,831,183 | 11,691,140 |
+| Key and decryption | 262,144 | 3,931,648 | 3,896,949 | 16,230,356 |
+| Identifier | 1 | 357,872 | 358,450 | 1,488,530 |
+
+One claim requires 10,385,082,231,504 proof bytes before framing and
+commitments. This is a codec calculation. The
+[full-degree test](../crates/iroha_core_zk/src/ram_lfe_proof/affine_test.rs)
+checks all 131,072 ciphertext words by signed integer arithmetic, verifies
+all four block proofs of one word and all eight limb proofs of one opening
+coefficient, and checks rejection when both producers stop early. The
+opt-in `complete_affine_claim_stream` test connects both producers to the
+public verifier through synchronous channels and requires all 786,498
+proofs. It avoids persistent storage but still requires the full proving
+and verification work. No complete run has been qualified.
+
+All four relations exceed the
+[backend's published hash ranges](../crates/iroha_zkp_vole/src/params.rs).
+Even the identifier row has hash input lengths of 357,878 and 716,323
+against limits of 4,096 and 8,192. Independent backend qualification and
+a practical aggregate remain open. The phone-control relation separately
+requires the canonical unpadded number and provider credential. No Core
+admission path uses these streams.
+
 ### Cleartext reference
 
 `ram_lfe_reference_execute_v1` runs a tape of a declared class on plaintext with
@@ -1425,10 +1563,9 @@ its complete proof, privacy and qualification remain open.
 These are not decided by this contract. Each names its owner in the
 [delivery plan](zk_delivery_plan.md).
 
-1. **In-relation hash (R.3).** The relation must prove knowledge of the program
-   key and tape behind the function and initializer commitments and derive the
-   lanes and the memory blinding inside the shared proof engine. The cost of
-   BLAKE3 there is not measured. The
+1. **In-relation hash (R.3).** The experimental projection circuit checks the
+   program key, tape, initializer, lanes and memory blinding. The production
+   proof engine and its resource envelope remain open. The
    [Poseidon role table](ram_lfe_semantic_commitments.md) is a proposed
    alternative. Adopting another hash replaces the descriptor, these frames and
    every pinned vector together; it never adds a second accepted commitment.
@@ -1454,14 +1591,12 @@ These are not decided by this contract. Each names its owner in the
    their class limits remain fixed above; complete profile admission still
    requires worst-case noise/work, authenticated ciphertext/key/proof sizes,
    full-size encrypted execution, execution proofs and circuit privacy.
-6. **Opening and PRF (R.8).** The public opening material, the PRF, the carrier
-   of the derived identifier and any expiry of the opening itself are not chosen.
-   Local single-key or threshold decryption can pass its plaintext to
-   `RamLfeOrderedOutputV1::from_bgv_plaintext`. It checks the effective F257
-   precision, scalar embedding and zero upper half and returns exactly 64 slots.
-   Authentication still requires the opening relation. What an opening commits is decided: the 64 padded output slots
-   ([Commitments](#commitments)), which the decryption proof, the output
-   commitment and the output component of the PRF derivation all bind.
+6. **Opening and PRF (R.8).** The [experimental affine derivation](#experimental-affine-identifier-derivation)
+   binds the single-key decryption rows to the committed 64 slots and identifier.
+   The production key profile, proof volume, identifier carrier, opening
+   expiry rule and ledger verification remain open.
+   `RamLfeOrderedOutputV1::from_bgv_plaintext` also accepts threshold-decrypted
+   plaintexts. It checks the same precision, scalar embedding and padding.
 7. **Query-limit enforcement (R.8, R.11, R.12).** The limit, its scope and its
    counting rule are specified [above](#query-limit). Where State keeps the
    per-identity and per-beneficiary counts and the set of opened receipts, and
@@ -1485,10 +1620,11 @@ These are not decided by this contract. Each names its owner in the
 10. **Receipt consumers (R.12, R.4).** The time source for expiry, the replay
     set and whether two replay scopes suffice are decided where the receipt is
     consumed.
-11. **Proof of the normalizing lowering (R.3, R.7, R.9).** Whether the relation
-    constrains normalization step by step or proves equality with the
-    reference another way, and how it binds the normal form to the committed
-    tape, is not chosen. The cleartext oracle fixes what must be proved.
+11. **Proof of the normalizing lowering (R.3, R.7, R.9).** The affine
+    projection relation checks each transition for one column. The product
+    proofs bind every column to the broadcast schedule. A practical aggregate
+    and proofs of the bounded and refresh lowerings remain open.
+    The cleartext oracle fixes the required semantics.
 12. **Whether folding suffices (C.3).** Folding removes the growth of
     plaintext runs. Whether a candidate of this kind holds the padded maximum
     shape of each class after folding, with key switches, masking and

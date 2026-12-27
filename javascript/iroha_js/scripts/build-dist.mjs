@@ -52,6 +52,7 @@ const REQUIRED_OUTPUTS = [
   "kotodamaCompiler/client.js",
   "kotodamaCompiler/embeddedCallSchema.js",
   "kotodamaCompiler/embeddedNorito.js",
+  "kotodamaCompiler/embeddedStateSchema.js",
   "kotodamaCompiler/nativeBridge.js",
   "kotodamaCompiler/normalize.js",
 ];

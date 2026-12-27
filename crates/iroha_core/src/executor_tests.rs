@@ -2620,9 +2620,6 @@ include!("executor_contract_deployment_tests.rs");
 include!("executor_contract_owner_permission_tests.rs");
 #[test]
 fn initial_executor_genesis_rejects_unclassified_oracle_instruction() {
-    let keypair = checked_keypair();
-    let authority = AccountId::new(keypair.public_key().clone());
-    let account = Account::new(authority.clone()).build(&authority);
     let instruction: InstructionBox = iroha_data_model::isi::oracle::AggregateOracleFeed {
         feed_id: "genesis_oracle".parse().expect("feed id"),
         slot: 0,
@@ -2630,6 +2627,36 @@ fn initial_executor_genesis_rejects_unclassified_oracle_instruction() {
         evidence_hashes: Vec::new(),
     }
     .into();
+    assert_genesis_rejects_oracle_instruction(instruction);
+}
+
+#[test]
+fn initial_executor_genesis_rejects_post_genesis_oracle_inputs() {
+    use iroha_data_model::isi::oracle::{RegisterOracleFeed, SubmitOracleObservation};
+
+    let kit = iroha_data_model::oracle::kits::price_xor_usd();
+    assert_genesis_rejects_oracle_instruction(
+        RegisterOracleFeed {
+            feed: kit.feed_config,
+        }
+        .into(),
+    );
+    assert_genesis_rejects_oracle_instruction(
+        SubmitOracleObservation {
+            observation: kit
+                .observations
+                .into_iter()
+                .next()
+                .expect("sample observation"),
+        }
+        .into(),
+    );
+}
+
+fn assert_genesis_rejects_oracle_instruction(instruction: InstructionBox) {
+    let keypair = checked_keypair();
+    let authority = AccountId::new(keypair.public_key().clone());
+    let account = Account::new(authority.clone()).build(&authority);
     // This negative source is signed by the maintained builder; its actual Oracle
     // input must be refused by Initial before this candidate could publish genesis.
     let chain_id = ChainId::from("genesis-oracle-native-refusal");
@@ -4933,7 +4960,7 @@ fn initial_executor_denies_chain_and_foreign_controller_takeover_paths() {
         iroha_data_model::isi::SetParameter::new(iroha_data_model::parameter::Parameter::Custom(
             CustomParameter::new(custom_id, Json::new(1_u32)),
         ));
-    let upgrade = iroha_data_model::isi::Upgrade::new(data_model_executor::Executor::new(
+    let upgrade = iroha_data_model::isi::Upgrade::executor(data_model_executor::Executor::new(
         IvmBytecode::from_compiled(generate_denied_program("attacker executor")),
     ));
     let foreign_signatory = checked_keypair().public_key().clone();

@@ -237,12 +237,12 @@ fn public_plan_matches_independent_closed_noise_recurrence_at_candidate_size() {
         .unwrap();
         let encoding =
             SlotEncoding::new(&profile, profile.plaintext_precision(1).unwrap()).unwrap();
-        assert_eq!(
-            (plan.routing.baby_count(), plan.routing.giant_count()),
-            (8, 16)
-        );
+        let AffineSchedule::Packed(routing) = &plan.schedule else {
+            panic!("packed routing expected");
+        };
+        assert_eq!((routing.baby_count(), routing.giant_count()), (8, 16));
         assert_eq!(plan.galois_applications(), 22);
-        assert_eq!(plan.routing.plaintext_products(), 126);
+        assert_eq!(routing.plaintext_products(), 126);
         let l = encoding.vector_bound().l1;
         let k = profile.key_switch_noise(profile.top_level()).unwrap();
         // Of the 128 odd group elements, 129 and 255 do not map any lower-half
@@ -356,12 +356,12 @@ fn prepared_mapping_retains_only_public_support_and_clears_its_memory_coefficien
         format!("{owner:?}"),
         "[REDACTED RAM-LFE affine BGV program]"
     );
-    assert_eq!(plan.routing.coefficient_count(), 64 * 64);
-    assert_eq!(plan.routing.coefficient_bytes(), 8_192);
-    assert_eq!(
-        plan.routing.preparation_scratch_bytes(),
-        129 * size_of::<u32>()
-    );
+    let AffineSchedule::Packed(routing) = &plan.schedule else {
+        panic!("packed routing expected");
+    };
+    assert_eq!(routing.coefficient_count(), 64 * 64);
+    assert_eq!(routing.coefficient_bytes(), 8_192);
+    assert_eq!(routing.preparation_scratch_bytes(), 129 * size_of::<u32>());
     assert_eq!(owner.memory_coefficients.len(), 64 * 33);
     // The shared map populates its own clearing row scratch. The wrapper
     // allocates only the persistent memory coefficients before the request.
@@ -941,7 +941,9 @@ fn policy_bound_affine_evaluation_uses_the_exact_keys_input_and_result() {
         .unwrap();
     assert!(evaluator.evaluate(&other, b"request", context).is_err());
     assert!(evaluator.evaluate(&encrypted, &[0; 513], context).is_err());
-    let (ciphertext, statement) = evaluator.evaluate(&encrypted, b"request", context).unwrap();
+    let result = evaluator.evaluate(&encrypted, b"request", context).unwrap();
+    let ciphertext = result.ciphertext();
+    let statement = *result.statement();
     let ad = RamLfeAssociatedDataHashV1::commit(b"request").unwrap();
     let memory = RamLfeInitialMemoryV1::derive(&key, function.id().unwrap(), ad).unwrap();
     assert_eq!(
@@ -968,7 +970,7 @@ fn policy_bound_affine_evaluation_uses_the_exact_keys_input_and_result() {
             .unwrap(),
         }
     );
-    let decrypted = keys.secret.decrypt(&profile, &ciphertext).unwrap();
+    let decrypted = keys.secret.decrypt(&profile, ciphertext).unwrap();
     let reference = ram_lfe_reference_execute_v1(function.class, &tape, &memory, &input).unwrap();
     assert_eq!(
         RamLfeOrderedOutputV1::from_bgv_plaintext(&profile, &decrypted).unwrap(),
@@ -1000,5 +1002,612 @@ fn public_affine_planning_pins_the_exact_review_profile_before_private_work() {
             RamLfeBgvAffinePlanV1::at_level(&other, precision, other.top_level()).unwrap_err(),
             RamLfeBgvAffineErrorV1::UnreviewedParameters
         );
+        assert_eq!(
+            RamLfeBgvAffinePlanV1::for_proof(&other).unwrap_err(),
+            RamLfeBgvAffineErrorV1::UnreviewedParameters
+        );
+    }
+}
+
+#[test]
+fn affine_proof_plan_pins_review_geometry_and_exact_schedule() {
+    let profile = BgvProfile::new(BgvCandidate::AffineF257.review_parameters().unwrap()).unwrap();
+    let plan = RamLfeBgvAffinePlanV1::for_proof(&profile).unwrap();
+    let AffineSchedule::Proof(broadcast) = &plan.schedule else {
+        panic!("broadcast schedule expected");
+    };
+    let precision = profile.master_plaintext();
+    assert_eq!(plan.input, profile.plan_fresh(precision).unwrap());
+    assert_eq!(plan.input.level(), 5);
+    assert_eq!(plan.input.bound().to_u64(), Some(353_703_317));
+    assert_eq!(plan.galois_elements().len(), 7);
+    assert_eq!(plan.galois_applications(), 64 * 7);
+    let encoding = SlotEncoding::new(&profile, precision).unwrap();
+    let lowered = profile.plan_switch_to_level(&plan.input, 1).unwrap();
+    // Seven doublings contribute 128 copies of the masked source and
+    // 127 key-switch errors. Zero initialization and the offset add 128 each.
+    let expected = lowered
+        .bound()
+        .mul_u64(encoding.mask_bound().l1 * 128)
+        .add(&profile.key_switch_noise(1).unwrap().mul_u64(127));
+    assert_eq!(broadcast.level(), 1);
+    assert_eq!(broadcast.bound(), &expected);
+    assert_eq!(broadcast.bound().to_u64(), Some(4_450_390_386_988));
+    let output = plan.output_shape();
+    assert_eq!(output.plaintext_precision(), precision);
+    assert_eq!(output.level(), 1);
+    assert_eq!(output.components(), 2);
+    assert_eq!(
+        output.bound(),
+        &expected
+            .mul_u64(encoding.vector_bound().l1 * 64)
+            .add_u64(256)
+    );
+    assert_eq!(output.bound().to_u64(), Some(4_666_572_550_426_329_344));
+    assert!(output.bound() < profile.capacity(1).unwrap());
+    assert!(matches!(
+        RamLfeBgvAffinePlanV1::plan_proof(&arithmetic_profile(1)),
+        Err(RamLfeBgvAffineErrorV1::Bgv(
+            BgvError::NoiseBudgetExceeded { .. }
+        ))
+    ));
+}
+
+#[test]
+fn affine_proof_broadcasts_match_native_column_evaluation_and_reference() {
+    let profile = arithmetic_profile(4);
+    let plan = RamLfeBgvAffinePlanV1::plan_proof(&profile).unwrap();
+    let keys = keys(&profile, &plan);
+    let bytes = std::array::from_fn::<_, 63, _>(|i| u8::try_from((i * 29 + 5) % 256).unwrap());
+    let input = RamLfeReferenceInputV1::from_bytes(&bytes).unwrap();
+    let encrypted = encrypted_input(&profile, &keys, &input);
+    let memory = RamLfeInitialMemoryV1::from_lanes(&[41; 32]).unwrap();
+    let mut instructions = vec![Op::LoadState(0, 31)];
+    let mut columns = [[0_u64; SLOTS]; RAM_LFE_V1_INPUT_SLOTS];
+    for (slot, column) in (0_u16..).zip(&mut columns) {
+        column[0] = (u64::from(slot) * 37 + 256) % 257;
+        instructions.extend([
+            Op::LoadInput(1, slot),
+            Op::MulPlain(1, 1, column[0]),
+            Op::Add(0, 0, 1),
+        ]);
+    }
+    columns[63][1] = 1;
+    instructions.extend([
+        Op::Output(0),
+        Op::LoadInput(2, 63),
+        Op::SubPlain(2, 2, 1),
+        Op::Output(2),
+        Op::LoadConst(3, 19),
+        Op::Output(3),
+    ]);
+    let program = tape(instructions);
+    let actual = prepared(&plan, &program)
+        .evaluate(&profile, &plan, &memory, &encrypted, &keys.evaluation)
+        .unwrap();
+
+    // Assemble the complete ciphertext directly from the public broadcasts
+    // and the fixture columns, independent of preparation and normalization.
+    let precision = profile.master_plaintext();
+    let encoding = SlotEncoding::new(&profile, precision).unwrap();
+    let zero = Plaintext::constant(&profile, precision, 0).unwrap();
+    let mut sum = Ciphertext::trivial(&profile, &zero, 1).unwrap();
+    let mut broadcasts = plan
+        .proof_broadcasts(&profile, &encrypted, &keys.evaluation)
+        .unwrap();
+    assert_eq!(broadcasts.len(), columns.len());
+    for (slot, column) in columns.iter().enumerate() {
+        let broadcast = broadcasts.next().unwrap().unwrap();
+        let selected = keys.secret.decrypt(&profile, &broadcast).unwrap();
+        assert_eq!(selected.coefficients()[0], u64::from(input.slots()[slot]));
+        assert!(selected.coefficients()[1..].iter().all(|&word| word == 0));
+        let encoded = encoding.encode(&profile, column).unwrap();
+        let term = profile.mul_plain(&broadcast, &encoded).unwrap();
+        sum = profile.add(&sum, &term).unwrap();
+    }
+    assert!(broadcasts.next().is_none());
+    let mut offset = [0_u64; SLOTS];
+    offset[..3].copy_from_slice(&[41, 256, 19]);
+    let offset = encoding.encode(&profile, &offset).unwrap();
+    assert_eq!(actual, profile.add_plain(&sum, &offset).unwrap());
+    assert_eq!(&actual.shape(), plan.output_shape());
+    assert_eq!(
+        actual.shape().bound().to_u64(),
+        Some(36_621_342_752_112_896)
+    );
+    let opened = keys.secret.decrypt(&profile, &actual).unwrap();
+    let reference =
+        ram_lfe_reference_execute_v1(RamLfeClassV1::Affine, &program, &memory, &input).unwrap();
+    assert_eq!(
+        RamLfeOrderedOutputV1::from_bgv_plaintext(&profile, &opened).unwrap(),
+        reference.output().padded_for_opening()
+    );
+}
+
+#[test]
+fn affine_proof_rejects_wrong_schedule_shape_and_keys_and_clears_columns() {
+    let profile = arithmetic_profile(4);
+    let plan = RamLfeBgvAffinePlanV1::plan_proof(&profile).unwrap();
+    let packed =
+        RamLfeBgvAffinePlanV1::plan_arithmetic(&profile, profile.master_plaintext()).unwrap();
+    let keys = keys(&profile, &plan);
+    let input = RamLfeReferenceInputV1::from_bytes(&[8]).unwrap();
+    let cipher = encrypted_input(&profile, &keys, &input);
+    assert!(matches!(
+        packed.proof_broadcasts(&profile, &cipher, &keys.evaluation),
+        Err(RamLfeBgvAffineErrorV1::ScheduleMismatch)
+    ));
+    let lowered = profile.switch_to_level(&cipher, 1).unwrap();
+    assert!(matches!(
+        plan.proof_broadcasts(&profile, &lowered, &keys.evaluation),
+        Err(RamLfeBgvAffineErrorV1::InputShape)
+    ));
+    let empty = fixtures::evaluation_keys(
+        &profile,
+        &keys.secret,
+        &[],
+        &mut FixtureEntropy::new([41; 64]),
+    )
+    .unwrap();
+    assert!(matches!(
+        plan.proof_broadcasts(&profile, &cipher, &empty),
+        Err(RamLfeBgvAffineErrorV1::Bgv(BgvError::WrongSwitchingKey))
+    ));
+    let program = tape([Op::LoadInput(0, 0), Op::Output(0)]);
+    let memory = RamLfeInitialMemoryV1::from_lanes(&[0; 32]).unwrap();
+    let proof_owner = prepared(&plan, &program);
+    let packed_owner = prepared(&packed, &program);
+    for (owner, wrong_plan) in [(&proof_owner, &packed), (&packed_owner, &plan)] {
+        assert_eq!(
+            owner
+                .evaluate(&profile, wrong_plan, &memory, &cipher, &keys.evaluation)
+                .unwrap_err(),
+            RamLfeBgvAffineErrorV1::ScheduleMismatch
+        );
+    }
+    let before = cleared_cells();
+    drop(proof_owner);
+    assert_eq!(
+        cleared_cells() - before,
+        MEMORY_COEFFICIENTS + INPUT_COEFFICIENTS
+    );
+}
+
+/// Use an actual generated key set and encrypted tape at the bounded arithmetic
+/// test degree. Public planning still requires the complete affine profile.
+struct LocalOpening {
+    profile: BgvProfile,
+    prover: RamLfeBgvAffineProverV1,
+    policy: RamLfePolicyV1,
+    result: RamLfeBgvAffineResultV1,
+    another: RamLfeBgvAffineResultV1,
+}
+
+fn local_opening() -> LocalOpening {
+    use crate::{RamLfePrfKeyCommitmentV1, RamLfeQueryLimitV1, RamLfeRelationIdV1};
+    let profile = arithmetic_profile(4);
+    let plan =
+        RamLfeBgvAffinePlanV1::plan_arithmetic(&profile, profile.master_plaintext()).unwrap();
+    let (prover, public, evaluation) = RamLfeBgvAffineProverV1::generate(&profile, &plan).unwrap();
+    let opener = prover.opening_key();
+    let frame = public.to_bytes(&profile).unwrap();
+    assert_eq!(
+        opener.encryption_key(),
+        RamLfeEncryptionKeyCommitmentV1::commit(&frame).unwrap()
+    );
+    assert_eq!(
+        opener.opening_key(),
+        RamLfeOpeningKeyCommitmentV1::commit(&frame).unwrap()
+    );
+    assert_ne!(
+        opener.encryption_key().as_hash(),
+        opener.opening_key().as_hash()
+    );
+    assert_eq!(
+        opener.evaluation_key(),
+        RamLfeEvaluationKeyCommitmentV1::commit(&evaluation.to_bytes(&profile).unwrap()).unwrap()
+    );
+
+    let key = RamLfeProgramKeyV1::from_bytes([0x43; 32]).unwrap();
+    let program = tape([
+        Op::LoadInput(0, 1),
+        Op::AddPlain(0, 0, 1),
+        Op::Output(0),
+        Op::Output(1),
+    ]);
+    let function = RamLfeFunctionIdentityV1::commit(
+        RamLfeClassV1::Affine,
+        &key,
+        &program,
+        RamLfeQueryLimitV1::new(2, 2).unwrap(),
+    )
+    .unwrap();
+    let policy = RamLfePolicyV1 {
+        function,
+        profile: RamLfeProfileIdV1::from_descriptor(&profile.parameters().canonical_bytes())
+            .unwrap(),
+        encryption_key: opener.encryption_key(),
+        evaluation_key: opener.evaluation_key(),
+        opening_key: opener.opening_key(),
+        prf_key: RamLfePrfKeyCommitmentV1::commit(b"local prf").unwrap(),
+        relation: RamLfeRelationIdV1::from_descriptor(b"local relation").unwrap(),
+    };
+    let execute = |input: u8, context: &[u8]| {
+        let encrypted = plan
+            .encrypt(
+                &policy,
+                &profile,
+                &public,
+                &RamLfeReferenceInputV1::from_bytes(&[input]).unwrap(),
+            )
+            .unwrap();
+        let evaluator = RamLfeBgvAffineFunctionV1::prepare(&function, &key, &program, &plan)
+            .unwrap()
+            .bind_policy(&policy, &profile, &public, &evaluation)
+            .unwrap();
+        evaluator
+            .evaluate(
+                &encrypted,
+                context,
+                RamLfeExecutionContextIdV1::commit(context).unwrap(),
+            )
+            .unwrap()
+    };
+    let result = execute(255, b"request one");
+    let another = execute(11, b"request two");
+    LocalOpening {
+        profile,
+        prover,
+        policy,
+        result,
+        another,
+    }
+}
+
+#[test]
+fn affine_opening_binds_64_decrypted_slots_and_blinding() {
+    let LocalOpening {
+        profile,
+        prover,
+        policy,
+        result,
+        ..
+    } = local_opening();
+    let opener = prover.opening_key();
+    let blinding = RamLfeOutputBlindingV1::from_bytes([0x41; 32]).unwrap();
+    let witness = opener
+        .open(&profile, &policy, result.statement(), &result, &blinding)
+        .unwrap();
+    assert_eq!(witness.statement(), result.statement());
+    let mut slots = [0_u16; RAM_LFE_V1_MAX_OUTPUTS];
+    slots[0] = 256;
+    let expected = RamLfeOrderedOutputV1::from_scalars(&slots).unwrap();
+    assert_eq!(witness.output(), &expected);
+    let commitment = RamLfeOutputCommitmentV1::commit(&expected, &blinding).unwrap();
+    assert_eq!(witness.commitment(), commitment);
+    // The first slot holds -1. Its inverse transform is 2 * 3^(-i)
+    // because 128^-1 = -2 and 3^-1 = 86 in F257.
+    let mut digest = Sha3_384::new()
+        .chain_update(RamLfeBgvAffineOpeningWitnessV1::PACKED_DOMAIN)
+        .chain_update([0x41; 32]);
+    let mut coefficient = 2u16;
+    for _ in 0..128 {
+        digest.update(coefficient.to_le_bytes());
+        coefficient = coefficient * 86 % 257;
+    }
+    assert_eq!(&digest.finalize()[..], witness.packed_commitment());
+    witness.verify_output(commitment).unwrap();
+    witness.verify_blinding(&blinding).unwrap();
+
+    let short = RamLfeOrderedOutputV1::from_scalars(&[256, 0]).unwrap();
+    slots.swap(0, 1);
+    let reordered = RamLfeOrderedOutputV1::from_scalars(&slots).unwrap();
+    slots.swap(0, 1);
+    slots[63] = 1;
+    let changed = RamLfeOrderedOutputV1::from_scalars(&slots).unwrap();
+    let other_blinding = RamLfeOutputBlindingV1::from_bytes([0x42; 32]).unwrap();
+    assert!(matches!(
+        witness.verify_blinding(&other_blinding),
+        Err(RamLfeError::CommitmentMismatch)
+    ));
+    for other in [
+        RamLfeOutputCommitmentV1::commit(&short, &blinding).unwrap(),
+        RamLfeOutputCommitmentV1::commit(&reordered, &blinding).unwrap(),
+        RamLfeOutputCommitmentV1::commit(&changed, &blinding).unwrap(),
+        RamLfeOutputCommitmentV1::commit(&expected, &other_blinding).unwrap(),
+    ] {
+        assert!(matches!(
+            witness.verify_output(other),
+            Err(RamLfeError::CommitmentMismatch)
+        ));
+    }
+}
+
+#[test]
+fn affine_opening_rejects_same_profile_key_swaps_and_exact_frame_substitution() {
+    use crate::RamLfePrfKeyCommitmentV1;
+    let LocalOpening {
+        profile,
+        prover,
+        policy,
+        mut result,
+        mut another,
+    } = local_opening();
+    let mut opener = prover.opener;
+    let plan =
+        RamLfeBgvAffinePlanV1::plan_arithmetic(&profile, profile.master_plaintext()).unwrap();
+    let other_profile = arithmetic_profile(3);
+    assert!(RamLfeBgvAffineOpeningKeyV1::generate(&other_profile, &plan).is_err());
+    let (mut other, _, _) = RamLfeBgvAffineOpeningKeyV1::generate(&profile, &plan).unwrap();
+    let blinding = RamLfeOutputBlindingV1::from_bytes([11; 32]).unwrap();
+    let statement = *result.statement();
+    let second = *another.statement();
+    let before = cleared_cells();
+    // Keep the original policy, public commitments and frame intact. An
+    // unrelated secret must fail the key equation before any slot is read.
+    std::mem::swap(&mut opener.secret, &mut other.secret);
+    assert!(matches!(
+        opener.open(&profile, &policy, &statement, &result, &blinding),
+        Err(RamLfeBgvAffineFunctionErrorV1::Affine(
+            RamLfeBgvAffineErrorV1::Bgv(BgvError::DecryptionWitnessMismatch)
+        ))
+    ));
+    std::mem::swap(&mut opener.secret, &mut other.secret);
+    assert!(
+        other
+            .open(&profile, &policy, &statement, &result, &blinding)
+            .is_err()
+    );
+    assert!(
+        opener
+            .open(&other_profile, &policy, &statement, &result, &blinding)
+            .is_err()
+    );
+    assert!(
+        opener
+            .open(&profile, &policy, &statement, &another, &blinding)
+            .is_err()
+    );
+    for changed in [
+        RamLfePolicyV1 {
+            encryption_key: other.encryption_key(),
+            ..policy
+        },
+        RamLfePolicyV1 {
+            evaluation_key: other.evaluation_key(),
+            ..policy
+        },
+        RamLfePolicyV1 {
+            opening_key: other.opening_key(),
+            ..policy
+        },
+        RamLfePolicyV1 {
+            prf_key: RamLfePrfKeyCommitmentV1::commit(b"other prf").unwrap(),
+            ..policy
+        },
+    ] {
+        assert!(
+            opener
+                .open(&profile, &changed, &statement, &result, &blinding)
+                .is_err()
+        );
+    }
+    for changed in [
+        RamLfeBgvAffineEvaluationV1 {
+            context: second.context,
+            ..statement
+        },
+        RamLfeBgvAffineEvaluationV1 {
+            associated_data: second.associated_data,
+            ..statement
+        },
+        RamLfeBgvAffineEvaluationV1 {
+            input_ciphertext: second.input_ciphertext,
+            ..statement
+        },
+        RamLfeBgvAffineEvaluationV1 {
+            initialized_memory: second.initialized_memory,
+            ..statement
+        },
+        RamLfeBgvAffineEvaluationV1 {
+            output_ciphertext: second.output_ciphertext,
+            ..statement
+        },
+    ] {
+        assert!(
+            opener
+                .open(&profile, &policy, &changed, &result, &blinding)
+                .is_err()
+        );
+    }
+    // Internal corruption with the correct metadata and shape. External callers
+    // cannot construct or replace either part of the local result.
+    std::mem::swap(&mut result.ciphertext, &mut another.ciphertext);
+    assert_eq!(result.ciphertext().shape(), another.ciphertext().shape());
+    assert!(
+        opener
+            .open(&profile, &policy, &statement, &result, &blinding)
+            .is_err()
+    );
+    // Even a matching frame commitment cannot authorize a different output
+    // noise shape than the one planned when generating the key set.
+    let zero = Plaintext::constant(&profile, profile.master_plaintext(), 0).unwrap();
+    result.ciphertext = Ciphertext::trivial(&profile, &zero, plan.output_shape().level()).unwrap();
+    result.statement.output_ciphertext = RamLfeOutputCiphertextCommitmentV1::commit(
+        &result.ciphertext().to_bytes(&profile).unwrap(),
+    )
+    .unwrap();
+    assert_ne!(result.ciphertext().shape(), *plan.output_shape());
+    assert!(
+        opener
+            .open(&profile, &policy, result.statement(), &result, &blinding)
+            .is_err()
+    );
+    assert_eq!(
+        cleared_cells(),
+        before,
+        "invalid public inputs reached the slot buffer"
+    );
+}
+
+#[test]
+fn affine_opening_clears_decoding_scratch_and_blinding_on_return_error_and_unwind() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    let LocalOpening {
+        profile,
+        prover,
+        policy,
+        result,
+        ..
+    } = local_opening();
+    let wrong = RamLfeOutputCommitmentV1::commit(
+        &RamLfeOrderedOutputV1::from_scalars(&[1]).unwrap(),
+        &RamLfeOutputBlindingV1::from_bytes([0x41; 32]).unwrap(),
+    )
+    .unwrap();
+    let exercise = |reject: bool, unwind: bool| {
+        let blinding = RamLfeOutputBlindingV1::from_bytes([0x42; 32]).unwrap();
+        prover
+            .with_decryption_witness(
+                &profile,
+                &policy,
+                result.statement(),
+                &result,
+                &blinding,
+                |witness, _, _, _| {
+                    assert_eq!(witness.output().scalars().len(), RAM_LFE_V1_MAX_OUTPUTS);
+                    assert!(!unwind, "exercise unwind after decryption");
+                    witness.verify_output(if reject { wrong } else { witness.commitment() })
+                },
+            )
+            .unwrap()
+    };
+    for (reject, unwind) in [(false, false), (true, false), (false, true)] {
+        let before = cleared_cells();
+        let result = catch_unwind(AssertUnwindSafe(|| exercise(reject, unwind)));
+        if unwind {
+            assert!(result.is_err());
+        } else {
+            assert_eq!(result.unwrap().is_err(), reject);
+        }
+        assert!(cleared_cells() - before >= RAM_LFE_V1_MAX_OUTPUTS + 32);
+    }
+}
+
+#[test]
+fn affine_opening_prover_binds_every_phase_coefficient_to_the_local_opening() {
+    let LocalOpening {
+        profile,
+        prover,
+        policy,
+        result,
+        ..
+    } = local_opening();
+    let blinding = RamLfeOutputBlindingV1::from_bytes([0x58; 32]).unwrap();
+    let opener = prover.opening_key();
+    let local = opener
+        .open(&profile, &policy, result.statement(), &result, &blinding)
+        .unwrap();
+    let plain = opener
+        .secret
+        .decrypt(&profile, result.ciphertext())
+        .unwrap();
+    let commitment = prover
+        .with_decryption_witness(
+            &profile,
+            &policy,
+            result.statement(),
+            &result,
+            &blinding,
+            |opened, secret, error, phase| {
+                assert_eq!(opened.statement(), result.statement());
+                assert_eq!(opened.output(), local.output());
+                assert_eq!(opened.packed_commitment(), local.packed_commitment());
+                assert_eq!(secret.len(), profile.degree());
+                assert_eq!(error.len(), profile.degree());
+                assert!(secret.iter().all(|s| s.unsigned_abs() <= 1));
+                assert!(
+                    error
+                        .iter()
+                        .all(|e| e.unsigned_abs() <= profile.error_bound())
+                );
+                assert_eq!(phase.stride(), result.ciphertext().level() + 1);
+                assert_eq!(phase.negative().len(), profile.degree());
+                assert_eq!(phase.magnitudes().len(), phase.stride() * profile.degree());
+                for (i, words) in phase.magnitudes().chunks_exact(phase.stride()).enumerate() {
+                    // 2^64 = 1 modulo 257, including across multiple words.
+                    let magnitude = words.iter().fold(0, |sum, word| (sum + word % 257) % 257);
+                    let sign = phase.negative()[i];
+                    assert!(sign <= 1);
+                    let value = if sign == 1 {
+                        (257 - magnitude) % 257
+                    } else {
+                        magnitude
+                    };
+                    assert!(value == plain.coefficients()[i]);
+                }
+                opened.commitment()
+            },
+        )
+        .unwrap();
+    assert_eq!(commitment, local.commitment());
+}
+
+#[test]
+fn affine_opening_prover_refuses_substitution_and_noncanonical_padding_before_callback() {
+    let LocalOpening {
+        profile,
+        prover,
+        policy,
+        mut result,
+        another,
+    } = local_opening();
+    let blinding = RamLfeOutputBlindingV1::from_bytes([0x59; 32]).unwrap();
+    let refuse = |expected: &RamLfeBgvAffineEvaluationV1, supplied: &RamLfeBgvAffineResultV1| {
+        assert!(
+            prover
+                .with_decryption_witness(
+                    &profile,
+                    &policy,
+                    expected,
+                    supplied,
+                    &blinding,
+                    |_, _, _, _| -> () { panic!("invalid opening reached the witness consumer") },
+                )
+                .is_err()
+        );
+    };
+    refuse(result.statement(), &another);
+
+    // Only this internal test can replace a locally produced ciphertext and
+    // its commitment while retaining the exact admitted shape.
+    let precision = profile.master_plaintext();
+    let encoding = SlotEncoding::new(&profile, precision).unwrap();
+    let mut invalid_slots = [0; SLOTS];
+    invalid_slots[SLOTS - 1] = 1;
+    let upper_padding = encoding.encode(&profile, &invalid_slots).unwrap();
+    let mut malformed = vec![0; profile.degree()];
+    assert!(profile.degree() > SLOTS);
+    malformed[1] = 1;
+    let off_stride = Plaintext::new(&profile, precision, malformed).unwrap();
+    for plain in [upper_padding, off_stride] {
+        let current = result.ciphertext();
+        let fake = Ciphertext::trivial(&profile, &plain, current.level()).unwrap();
+        let replacement = Ciphertext::from_canonical_words(
+            &profile,
+            precision,
+            current.level(),
+            current.component_count(),
+            &fake.canonical_words(),
+            current.noise_bound(),
+        )
+        .unwrap();
+        assert_eq!(replacement.shape(), current.shape());
+        result.ciphertext = replacement;
+        result.statement.output_ciphertext = RamLfeOutputCiphertextCommitmentV1::commit(
+            &result.ciphertext().to_bytes(&profile).unwrap(),
+        )
+        .unwrap();
+        refuse(result.statement(), &result);
     }
 }

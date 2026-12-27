@@ -114,6 +114,7 @@ mod settlement_replay;
 /// Test-only observations of the original signed executor input.
 #[cfg(test)]
 pub(crate) mod signed_source_observation;
+mod swap_output;
 pub(crate) use settlement_replay::reject_committed_direct_payment;
 pub(crate) mod root_fees;
 pub use root_fees::private_sponsorship_enabled;
@@ -2622,6 +2623,17 @@ pub struct FeeSponsorRelayLeaseCapacity {
     /// Remaining verified allocation on the lease before this quote.
     pub remaining: Quantity,
 }
+/// Spendable input backing a single direct swap into the network currency.
+/// The queue holds this input once, even if two fee components consume the output.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SwapInputReservation {
+    /// Exact balance bucket debited by the swap.
+    pub asset: AssetId,
+    /// Full signed exact input.
+    pub amount: Quantity,
+    /// Spendable input at the observed state.
+    pub available: Quantity,
+}
 /// Read-only deterministic fee quote shared by queue admission and Torii.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FeeAdmissionQuote {
@@ -2645,6 +2657,8 @@ pub struct FeeAdmissionQuote {
     pub authority_balances: BTreeMap<AssetId, Quantity>,
     /// Exact authority balance bucket selected for each charge component.
     pub authority_charge_assets: BTreeMap<FeeChargeKind, AssetId>,
+    /// Conditional funding from swap proceeds. The opening XOR balance remains unchanged here.
+    pub swap_input: Option<SwapInputReservation>,
 }
 /// Unsigned quote result with the exact fee intent that should be signed.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -5558,9 +5572,42 @@ struct ValidatedFeeAdmission<'world> {
     program_revision: Option<u64>,
     capacities: BTreeMap<AssetDefinitionId, FeeSponsorCapacity>,
     authority_buckets: FeeComponents<AuthorityFeeBucket<'world>>,
+    swap_input: Option<SwapInputReservation>,
+}
+
+/// Keep the authority's opening XOR intact when admission depends on swap proceeds.
+struct SwapOutputFloor {
+    asset: AssetId,
+    opening: Quantity,
+}
+
+impl SwapOutputFloor {
+    fn check(self, world: &impl WorldReadOnly) -> Result<(), ValidationFail> {
+        let closing = world.assets().get(&self.asset);
+        if closing.map_or(!self.opening.is_zero(), |balance| {
+            balance.as_ref() < &self.opening
+        }) {
+            return Err(ValidationFail::NotPermitted(
+                "swap output does not cover the network fee".to_owned(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl ValidatedFeeAdmission<'_> {
+    fn swap_floor(&self, world: &impl WorldReadOnly) -> Option<SwapOutputFloor> {
+        self.swap_input.as_ref()?;
+        // A conditional admission has one global XOR bucket. Include custody
+        // reserves when comparing opening and closing ledger balances.
+        let asset = self.authority_buckets[0].asset.clone();
+        let opening = world
+            .assets()
+            .get(&asset)
+            .map_or_else(Quantity::zero, |balance| balance.as_ref().clone());
+        Some(SwapOutputFloor { asset, opening })
+    }
+
     fn into_quote(self) -> FeeAdmissionQuote {
         let mut authority_balances = BTreeMap::new();
         let mut authority_charge_assets = BTreeMap::new();
@@ -5578,6 +5625,7 @@ impl ValidatedFeeAdmission<'_> {
             capacities: self.capacities,
             authority_balances,
             authority_charge_assets,
+            swap_input: self.swap_input,
         }
     }
 
@@ -5735,6 +5783,11 @@ fn evaluate_nexus_fee_admission_payload<'world>(
             // Resolve every charge before reporting the least insufficient asset.
             // Components sharing a balance also share one custody reserve.
             requirements.sort_unstable_by(|a, b| a.asset.cmp(&b.asset));
+            let only_global_xor = private_fee_scope.is_none()
+                && matches!(requirements.as_slice(), [bucket]
+                    if bucket.asset.scope == AssetBalanceScope::Global
+                        && bucket.asset.definition == captured_fees.fee_asset_id);
+            let mut swap_input = None;
             let mut authority_buckets = FeeComponents::new();
             for bucket in requirements {
                 let payer_asset = &bucket.asset;
@@ -5761,7 +5814,17 @@ fn evaluate_nexus_fee_admission_payload<'world>(
                         ))
                     })?)
                 };
-                if fee_exceeds_limit(required, &available) {
+                let short = fee_exceeds_limit(required, &available);
+                if short && only_global_xor {
+                    swap_input = swap_output::eligible(
+                        world,
+                        payload,
+                        payer_asset.definition(),
+                        observation_time_ms,
+                        next_block_height,
+                    )?;
+                }
+                if short && swap_input.is_none() {
                     return Err(NexusFeeAdmissionError::rejected(
                         FeeRejectionCode::AuthorityPayerInsufficient,
                         format!(
@@ -5782,6 +5845,7 @@ fn evaluate_nexus_fee_admission_payload<'world>(
                 program_revision: None,
                 capacities: BTreeMap::new(),
                 authority_buckets,
+                swap_input,
             })
         }
         Some((program_id, program_revision)) => {
@@ -5807,6 +5871,7 @@ fn evaluate_nexus_fee_admission_payload<'world>(
                 program_revision: Some(program_revision),
                 capacities,
                 authority_buckets: FeeComponents::new(),
+                swap_input: None,
             })
         }
     }
@@ -5944,13 +6009,15 @@ fn fee_exempt_admission_quote(payload: &TransactionPayload) -> FeeAdmissionQuote
         capacities: BTreeMap::new(),
         authority_balances: BTreeMap::new(),
         authority_charge_assets: BTreeMap::new(),
+        swap_input: None,
     }
 }
-/// Discover the exact charge limits for an unsigned transaction draft.
+/// Discover the charge limits for an unsigned transaction draft.
 ///
-/// Callers may supply empty or stale limits. Core deterministically reaches a fixed point because
-/// the limits themselves contribute to the canonical byte fee, then returns the exact
-/// [`FeePaymentIntent`] to place in the payload before signing. Exempt payloads canonicalize
+/// Callers may supply empty or stale limits. The limits themselves contribute to the byte fee.
+/// Prefer an exact fixed point. A transfer-equivalent authority quote that cycles between
+/// canonical decimal widths returns a funded upper bound validated on the final payload.
+/// Sign the returned [`FeePaymentIntent`] unchanged. Exempt payloads canonicalize
 /// directly to empty charge limits. Queue admission intentionally uses the strict quote API.
 /// Supply the original parent's SCCP time separately from the fee observation horizon, as
 /// required by [`quote_nexus_fee_admission_payload`].
@@ -5975,6 +6042,8 @@ pub fn quote_nexus_fee_admission_draft(
     FeeAdmissionDraftQuote,
     crate::execution_attempt::ExecutionAttemptError<NexusFeeAdmissionError>,
 > {
+    use iroha_config::parameters::defaults::nexus::fees as transfer_rates;
+
     let fees = root_fees::quote_policy(world)?;
     if fee_exempt_payload(
         world,
@@ -5996,6 +6065,26 @@ pub fn quote_nexus_fee_admission_draft(
         });
     }
     let mut candidate = payload.clone();
+    // Match the committed rates only. A zero base excludes private roots, and
+    // nonzero work pricing excludes a second pipeline-gas component.
+    let transfer_pricing = matches!(candidate.fee_payment, FeePaymentIntent::Authority(_))
+        && fees.base_fee.is_zero()
+        && fees.per_instruction_fee.is_zero()
+        && fees.per_byte_fee == transfer_rates::per_byte_fee()
+        && fees.per_gas_unit_fee == transfer_rates::per_gas_unit_fee();
+    if transfer_pricing
+        && let FeePaymentIntent::Authority(payment) = &mut candidate.fee_payment
+        && payment.charge_limits.is_empty()
+    {
+        // The reference transfer has two fixed points. Starting at one TEU
+        // selects its shortest representation instead of the larger decimal.
+        payment.charge_limits.push(FeeChargeLimit::new(
+            FeeChargeKind::Nexus,
+            fees.fee_asset_id.clone(),
+            transfer_rates::transfer_equivalent_unit_fee(),
+        ));
+    }
+    let mut funded = Vec::new();
     // Canonical numeric and sequence encodings settle after only a few boundary
     // crossings. Keep a hard deterministic guard against malformed schedules.
     for _ in 0..32 {
@@ -6016,8 +6105,26 @@ pub fn quote_nexus_fee_admission_draft(
         )?;
         let recommended_intent =
             fee_intent_with_exact_bounds(&candidate.fee_payment, &quote.charges);
-        if candidate.fee_payment == recommended_intent {
-            let quote = evaluate_nexus_fee_admission_payload(
+        // Removing trailing decimal zeroes can shorten a higher charge's
+        // mantissa. Only after a repeated bound proves a cycle, take a
+        // descending step whose signed cap was itself checked for funding.
+        // Neither an untrusted input limit nor the seed counts as funded.
+        let cycle_cap = match (candidate.fee_payment.charge_limits(), &quote.charges[..]) {
+            ([limit], [charge])
+                if transfer_pricing
+                    && charge.kind == FeeChargeKind::Nexus
+                    && candidate.fee_payment != recommended_intent =>
+            {
+                let covers = fee_exceeds_limit(&limit.max_amount, &charge.max_bound)
+                    && funded.contains(&charge.max_bound)
+                    && funded.contains(&limit.max_amount);
+                funded.push(charge.max_bound.clone());
+                covers.then_some(&limit.max_amount)
+            }
+            _ => None,
+        };
+        if candidate.fee_payment == recommended_intent || cycle_cap.is_some() {
+            let mut quote = evaluate_nexus_fee_admission_payload(
                 world,
                 nexus,
                 fees,
@@ -6032,9 +6139,20 @@ pub fn quote_nexus_fee_admission_draft(
                 route_dataspace_id,
                 true,
             )?;
+            if let Some(cap) = cycle_cap {
+                // Torii's component and intent advertise the same maximum.
+                // Execution still bills the measured work and actual bytes.
+                let [charge] = &mut quote.charges[..] else {
+                    return Err(NexusFeeAdmissionError::ConfigInvalid(
+                        "transfer fee quote lost its unique Nexus component".to_owned(),
+                    )
+                    .into());
+                };
+                charge.max_bound.clone_from(cap);
+            }
             return Ok(FeeAdmissionDraftQuote {
                 quote: quote.into_quote(),
-                recommended_intent,
+                recommended_intent: candidate.fee_payment,
             });
         }
         candidate.fee_payment = recommended_intent;
@@ -8481,8 +8599,8 @@ impl Executor {
             == Some(crate::smartcontracts::isi::sccp::admission::SccpExemptClassV1::SelfClaim))
         .then(|| authority.clone());
         // Validate every non-exempt policy, retaining the quote for gas tails.
-        let fee_quote = if skip_nexus_fee {
-            None
+        let (fee_quote, swap_floor) = if skip_nexus_fee {
+            (None, None)
         } else {
             evaluate_nexus_fee_admission_payload(
                 &state_transaction.world,
@@ -8497,7 +8615,10 @@ impl Executor {
                 state_transaction.current_dataspace_id,
                 true,
             )
-            .map(ValidatedFeeAdmission::into_rejection_tail_quote)
+            .map(|admission| {
+                let floor = admission.swap_floor(&state_transaction.world);
+                (admission.into_rejection_tail_quote(), floor)
+            })
             .map_err(|error| {
                 state_transaction.attempt_error_to_validation_fail(
                     error.map_rejection(nexus_fee_admission_error_to_validation_fail),
@@ -8777,7 +8898,13 @@ impl Executor {
                     gas_asset_opt,
                     fee_sponsor.as_ref(),
                     skip_nexus_fee,
-                )
+                )?;
+                // The normal settlement above charges measured gas and Nexus fees once.
+                // Refuse the entire overlay if it had to spend any pre-swap XOR.
+                if let Some(floor) = swap_floor {
+                    floor.check(&state_transaction.world)?;
+                }
+                Ok(())
             }
             (Self::Initial | Self::UserProvided(_), executable_source::Body::Batch(items)) => {
                 if items.is_empty() {

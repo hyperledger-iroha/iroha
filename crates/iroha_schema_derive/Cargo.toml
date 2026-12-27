@@ -1,5 +1,7 @@
 [package]
 name = "iroha_schema_derive"
+description = "Derive macros for Iroha schema registrations and stable type names"
+repository.workspace = true
 
 edition.workspace = true
 version.workspace = true

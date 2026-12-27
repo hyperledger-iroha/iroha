@@ -58,9 +58,12 @@ This crate hosts cross-component tests for Iroha.
 - Release acceptance must require its network fixtures instead of accepting sandbox-related skips.
   Run the dynamic-access serialization gate with
   `IROHA_TEST_REQUIRE_NETWORK=1 cargo test -p integration_tests --test core_api contracts::dynamic_and_helper_hidden_contract_writes_serialize_on_four_peers -- --exact --nocapture`.
-  Two callers prepare at different peers, sign their own drafts, and submit
-  both writes in one batch. The test checks both applied heights match and
-  every peer reports the sum at the same contract address and map key.
+  Two callers prepare at different peers and sign their own drafts with a shared
+  creation time 7.5 seconds ahead, within this fixture's signed 10-second clock
+  drift bound. Every validator must acknowledge the same ordered pair before
+  that time. The test requires both hashes in one certified block and checks
+  that every peer reports the sum at the same contract address and map key.
+  A transport batch alone cannot guarantee inclusion in one block.
   The Kotodama/IVM V1 release gate is
   `IROHA_TEST_REQUIRE_NETWORK=1 IROHA_TEST_SERIALIZE_NETWORKS=1 cargo test --locked -p integration_tests --test core_api contracts::contract_v1_executes_and_survives_four_peer_native_finality_restart -- --exact --nocapture --test-threads=1`.
   It authenticates the signed NPoS/mandatory-DA genesis contract, requires
@@ -81,8 +84,21 @@ This crate hosts cross-component tests for Iroha.
   payment restrictions, included rejection burns, beneficiary limits across
   revocation and rollover, concurrent submissions and cold restart. It checks
   certified input and output proofs and reconciles the custody balance at
-  the same final tip on each peer. Parent anchoring and native AMX recovery
-  have separate qualification runs.
+  the same final tip on each peer. The upgrade draft binds the SHA-256 of
+  the selected validator executable. The test checks it again at the end.
+- Run the parent anchoring gate with two isolated network permits and
+  `IROHA_TEST_NETWORK_PARALLELISM=2 IROHA_TEST_REQUIRE_NETWORK=1 IROHA_FAIL_ON_SANDBOX_SKIP=1 cargo test --locked --release -p integration_tests --test core_api child_runtime_admin::private_fee_sponsor::four_validators_anchor_private_fee_sponsorship -- --exact --include-ignored --nocapture --test-threads=1`.
+  Leave network serialization unset. This case creates a four-validator
+  Global parent and a signed private child with four distinct validators.
+  After the paid child journey and restart, the owner pays for its alias,
+  registers the signed genesis and relays each compact anchor in order.
+  The test compares every parent record proof with the certified child
+  decisions on all four parent peers, including after parent restart.
+  The child stays idle during relay. To exercise a particular candidate,
+  supply the ordinary validator via `TEST_NETWORK_BIN_IROHAD` and build the
+  disposable test broker separately. An executable digest identifies a
+  run. [Release admission](../docs/source/sumeragi_prebuilt_bundle.md)
+  also requires independent provenance and a supported launch environment.
 - The child runtime administrator gate is
   `IROHA_TEST_REQUIRE_NETWORK=1 cargo test --locked -p integration_tests --test core_api child_runtime_admin::four_validators_authorize_support_activate_and_restart_child_runtime -- --exact --nocapture --test-threads=1`.
   It starts four validators from signed child-foundation genesis, rejects a foreign
@@ -297,7 +313,16 @@ replay. Both accounts must finish empty. A separately paid replay must reject,
 and another bank restart must retain
 the original successful carrier, execution-output hash, fee receipt and Decision.
 The cold audit also requires exactly one rejection with the replay's original
-signed wire. The 240-second settlement deadline covers both banks. Failure
+signed wire. A service restart has one 120-second deadline covering peer
+shutdown, process startup, Strict replay and fresh HTTP readiness. A timeout
+reports the expired phase. When shutdown finished, the diagnostic includes
+both elapsed times and the process running flag. Only the new server's
+readiness event permits the test to continue. Shutdown must finish strictly
+before that deadline to start a replacement. A ready result at the deadline
+is late, including the final check after synchronous Global proof verification
+or the last quiescent height observation.
+
+The subsequent 240-second settlement deadline covers both banks. Failure
 diagnostics report their certified heights, carriers and balance checks separately.
 This P0 isolation deliberately pauses the Global relay and is separate from the
 autonomous healthy/idle-finality cases above.

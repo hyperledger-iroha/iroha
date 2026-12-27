@@ -10,15 +10,15 @@
 
 use std::collections::VecDeque;
 
-use crate::crc::crc32c;
+use crate::crc::{crc32c, crc32c_parts};
 use crate::fountain::{Atom, FountainDecoder, RepairTable, split_payload};
-use crate::kana::{KanaKind, KanaLane, encode_kana_lane, kana_data, kana_first_id};
+use crate::kana::{KanaLane, encode_kana_lane, kana_first_id};
 use crate::lanes::{
     ATOM_LEN, ATOMS_PER_FRAME, D_ATOMS, D_DATA, FIELD_ATOMS, FIELD_DATA, FrameCells,
     LANE_HEADER_LEN, Lane, encode_lane,
 };
 use crate::layout::{KANA_BANDS, SECTORS};
-use crate::turns::{TURN_ATOMS, encode_turn_lane, turn_data, turn_first_id};
+use crate::turns::{TURN_ATOMS, encode_turn_lane, turn_first_id};
 
 /// Version/profile byte of the beacon: format version 6, layout profile 0.
 pub const FORMAT_VERSION: u8 = 0x60;
@@ -166,41 +166,59 @@ pub enum DLane {
     Atoms(AtomPacket),
 }
 
-fn parse_header(data: &[u8]) -> LaneHeader {
-    LaneHeader {
-        tag: data[0],
-        frame: u16::from_be_bytes([data[1], data[2]]),
-    }
-}
-
-fn parse_atoms(lane: Lane, data: &[u8], header: LaneHeader, count: usize) -> AtomPacket {
-    let atoms = (0..count)
-        .map(|i| {
-            let start = LANE_HEADER_LEN + i * ATOM_LEN;
-            let mut atom = [0u8; ATOM_LEN];
-            atom.copy_from_slice(&data[start..start + ATOM_LEN]);
-            atom
+impl LaneHeader {
+    pub(crate) fn parse(data: &[u8]) -> Option<Self> {
+        let &[tag, high, low, ..] = data else {
+            return None;
+        };
+        Some(Self {
+            tag,
+            frame: u16::from_be_bytes([high, low]),
         })
-        .collect();
-    AtomPacket {
-        beacon: None,
-        header,
-        first_id: lane_first_id(lane, header.frame),
-        atoms,
+    }
+
+    fn bytes(self) -> [u8; LANE_HEADER_LEN] {
+        let [high, low] = self.frame.to_be_bytes();
+        [self.tag, high, low]
+    }
+
+    /// Every check binds the body to the shown frame and the physical lane.
+    pub(crate) fn check(self, code: u8, body: &[u8]) -> u32 {
+        crc32c_parts(&[&self.bytes(), &[code], body])
+    }
+
+    pub(crate) fn checked_data(self, code: u8, atoms: impl Iterator<Item = u8>) -> Vec<u8> {
+        let mut data = Vec::with_capacity(atoms.size_hint().0 + 4);
+        data.extend(atoms);
+        data.extend_from_slice(&self.check(code, &data).to_be_bytes());
+        data
+    }
+
+    /// Verify a turn or kana payload before copying any atoms into the assembler.
+    pub(crate) fn checked_atoms(self, code: u8, count: usize, data: &[u8]) -> Option<&[Atom]> {
+        let (body, check) = data.split_at_checked(count * ATOM_LEN)?;
+        if check.len() != 4 || check != self.check(code, body).to_be_bytes() {
+            return None;
+        }
+        Some(body.as_chunks::<ATOM_LEN>().0)
+    }
+
+    pub(crate) fn packet(self, first_id: u32, atoms: &[Atom]) -> AtomPacket {
+        AtomPacket {
+            beacon: None,
+            header: self,
+            first_id,
+            atoms: atoms.to_vec(),
+        }
     }
 }
 
-/// Bind the stream identity to both the outer header and its physical lane.
 fn beacon_check(header: LaneHeader, lane: Lane, meta: &[u8]) -> [u8; 4] {
-    let mut bytes = [0; LANE_HEADER_LEN + 1 + BEACON_META_LEN];
-    bytes[0] = header.tag;
-    bytes[1..3].copy_from_slice(&header.frame.to_be_bytes());
-    bytes[3] = match lane {
+    let code = match lane {
         Lane::Field(sector) => sector,
         Lane::D => SECTORS as u8,
     };
-    bytes[4..].copy_from_slice(meta);
-    crc32c(&bytes).to_be_bytes()
+    header.check(code, meta).to_be_bytes()
 }
 
 fn beacon_body(header: LaneHeader, lane: Lane, meta: StreamMeta) -> Atom {
@@ -238,13 +256,16 @@ pub fn parse_atom_lane(lane: Lane, data: &[u8]) -> Option<AtomPacket> {
     if usize::from(sector) >= SECTORS || data.len() != FIELD_DATA {
         return None;
     }
-    let header = parse_header(data);
-    if sector != field_beacon_sector(header.frame) {
-        return Some(parse_atoms(lane, data, header, FIELD_ATOMS));
-    }
-    let beacon = parse_beacon(header, lane, &data[FIELD_DATA - ATOM_LEN..])?;
-    let mut packet = parse_atoms(lane, data, header, FIELD_ATOMS - 1);
-    packet.beacon = Some(beacon);
+    let header = LaneHeader::parse(data)?;
+    let (atoms, _) = data[LANE_HEADER_LEN..].as_chunks::<ATOM_LEN>();
+    let (atoms, beacon) = if sector == field_beacon_sector(header.frame) {
+        let (body, rest) = atoms.split_last()?;
+        (rest, Some(parse_beacon(header, lane, body)?))
+    } else {
+        (atoms, None)
+    };
+    let mut packet = header.packet(lane_first_id(lane, header.frame), atoms);
+    packet.beacon = beacon;
     Some(packet)
 }
 
@@ -254,11 +275,14 @@ pub fn parse_d_lane(data: &[u8]) -> Option<DLane> {
     if data.len() != D_DATA {
         return None;
     }
-    let header = parse_header(data);
+    let header = LaneHeader::parse(data)?;
     if is_beacon_frame(header.frame) {
         parse_beacon(header, Lane::D, &data[LANE_HEADER_LEN..]).map(DLane::Beacon)
     } else {
-        Some(DLane::Atoms(parse_atoms(Lane::D, data, header, D_ATOMS)))
+        let (atoms, _) = data[LANE_HEADER_LEN..].as_chunks::<ATOM_LEN>();
+        Some(DLane::Atoms(
+            header.packet(lane_first_id(Lane::D, header.frame), atoms),
+        ))
     }
 }
 
@@ -415,72 +439,47 @@ impl StreamEncoder {
         (self.source.len() + 16).div_ceil(CYCLE * (FIELD_ATOMS - 1)) * CYCLE
     }
 
-    fn atoms(&self, first_id: u32, count: usize) -> Vec<u8> {
+    fn atoms(&self, first_id: u32, count: usize) -> impl Iterator<Item = u8> {
         (0..count as u32)
-            .flat_map(|i| self.repairs.atom(&self.source, self.meta.crc, first_id + i))
-            .collect()
+            .flat_map(move |i| self.repairs.atom(&self.source, self.meta.crc, first_id + i))
     }
 
     /// The data bytes of every lane of `frame`, turn lanes included.
     #[must_use]
     pub fn lane_data(&self, frame: u16) -> LaneData {
-        let header = [self.meta.tag(), (frame >> 8) as u8, frame as u8];
         let lane_header = LaneHeader {
             tag: self.meta.tag(),
             frame,
         };
-        let build = |lane: Lane, body: Vec<u8>| {
-            let mut data = header.to_vec();
-            data.extend_from_slice(&body);
+        let build = |lane: Lane| {
+            let beacon = match lane {
+                Lane::D => is_beacon_frame(frame),
+                Lane::Field(sector) => sector == field_beacon_sector(frame),
+            };
+            let mut data = Vec::with_capacity(lane.data_len());
+            data.extend_from_slice(&lane_header.bytes());
+            let count = lane.atoms() - usize::from(beacon);
+            data.extend(self.atoms(lane_first_id(lane, frame), count));
+            if beacon {
+                data.extend_from_slice(&beacon_body(lane_header, lane, self.meta));
+            }
             debug_assert_eq!(data.len(), lane.data_len());
             data
         };
-        let fields = Lane::FIELDS.map(|lane| {
-            let carries_beacon = lane == Lane::Field(field_beacon_sector(frame));
-            let mut body = self.atoms(
-                lane_first_id(lane, frame),
-                FIELD_ATOMS - usize::from(carries_beacon),
-            );
-            if carries_beacon {
-                body.extend_from_slice(&beacon_body(lane_header, lane, self.meta));
-            }
-            build(lane, body)
-        });
-        let d = if is_beacon_frame(frame) {
-            build(
-                Lane::D,
-                beacon_body(lane_header, Lane::D, self.meta).to_vec(),
-            )
-        } else {
-            build(Lane::D, self.atoms(lane_first_id(Lane::D, frame), D_ATOMS))
-        };
-        debug_assert!(fields.iter().all(|f| f.len() == FIELD_DATA));
-        let turns = core::array::from_fn(|s| {
-            let sector = s as u8;
-            turn_data(
-                lane_header,
-                sector,
-                &self.atoms(turn_first_id(frame, sector), TURN_ATOMS),
-            )
-        });
-        let kana = core::array::from_fn(|b| {
-            [KanaKind::Polarity, KanaKind::Glyph].map(|kind| {
-                let lane = KanaLane {
-                    band: b as u8,
-                    kind,
-                };
-                kana_data(
-                    lane_header,
-                    lane,
-                    &self.atoms(kana_first_id(frame, lane), lane.atoms()),
-                )
-            })
-        });
         LaneData {
-            d,
-            fields,
-            turns,
-            kana,
+            fields: Lane::FIELDS.map(build),
+            d: build(Lane::D),
+            turns: core::array::from_fn(|s| {
+                let sector = s as u8;
+                let atoms = self.atoms(turn_first_id(frame, sector), TURN_ATOMS);
+                lane_header.checked_data(sector, atoms)
+            }),
+            kana: core::array::from_fn(|b| {
+                KanaLane::pair(b as u8).map(|lane| {
+                    let atoms = self.atoms(kana_first_id(frame, lane), lane.atoms());
+                    lane_header.checked_data(lane.code(), atoms)
+                })
+            }),
         }
     }
 
@@ -494,13 +493,8 @@ impl StreamEncoder {
             fields: core::array::from_fn(|s| encode_lane(Lane::FIELDS[s], &data.fields[s])),
             turns: core::array::from_fn(|s| encode_turn_lane(s as u8, &data.turns[s])),
             kana: core::array::from_fn(|b| {
-                [KanaKind::Polarity, KanaKind::Glyph].map(|kind| {
-                    let lane = KanaLane {
-                        band: b as u8,
-                        kind,
-                    };
-                    encode_kana_lane(lane, &data.kana[b][usize::from(kind == KanaKind::Glyph)])
-                })
+                let lanes = KanaLane::pair(b as u8);
+                core::array::from_fn(|i| encode_kana_lane(lanes[i], &data.kana[b][i]))
             }),
         }
     }
@@ -509,25 +503,15 @@ impl StreamEncoder {
     #[must_use]
     pub fn cells(&self, frame: u16) -> FrameCells {
         let words = self.words(frame);
-        let mut cells = FrameCells::from_words(
-            &words.d,
-            [
-                &words.fields[0],
-                &words.fields[1],
-                &words.fields[2],
-                &words.fields[3],
-            ],
+        let mut cells =
+            FrameCells::from_words(&words.d, words.fields.each_ref().map(Vec::as_slice));
+        cells.set_turns(words.turns.each_ref().map(Vec::as_slice));
+        cells.set_kana(
+            words
+                .kana
+                .each_ref()
+                .map(|band| band.each_ref().map(Vec::as_slice)),
         );
-        cells.set_turns([
-            &words.turns[0],
-            &words.turns[1],
-            &words.turns[2],
-            &words.turns[3],
-        ]);
-        cells.set_kana([
-            [&words.kana[0][0], &words.kana[0][1]],
-            [&words.kana[1][0], &words.kana[1][1]],
-        ]);
         cells
     }
 }
@@ -822,6 +806,32 @@ mod tests {
                 _ => assembler.push_atoms(&parse_atom_lane(*lane, &data).expect("atoms")),
             }
         }
+    }
+
+    #[test]
+    fn checked_lane_binds_header_code_and_exact_body_length() {
+        let header = LaneHeader {
+            tag: 7,
+            frame: 0x1234,
+        };
+        let atoms = [42; ATOM_LEN];
+        let data = header.checked_data(3, atoms.into_iter());
+        assert_eq!(LaneHeader::parse(&[7, 0x12]), None);
+        assert_eq!(LaneHeader::parse(&[7, 0x12, 0x34, 0]), Some(header));
+        assert_eq!(header.bytes(), [7, 0x12, 0x34]);
+        assert_eq!(
+            header.check(3, &atoms),
+            crc32c(&[&[7, 0x12, 0x34, 3][..], &atoms].concat())
+        );
+        assert_eq!(header.checked_atoms(3, 1, &data), Some(&[atoms][..]));
+        for end in 0..data.len() {
+            assert!(header.checked_atoms(3, 1, &data[..end]).is_none());
+        }
+        let mut extra = data.clone();
+        extra.push(0);
+        assert!(header.checked_atoms(3, 1, &extra).is_none());
+        assert!(header.checked_atoms(2, 1, &data).is_none());
+        assert!(header.checked_atoms(3, 2, &data).is_none());
     }
 
     #[test]

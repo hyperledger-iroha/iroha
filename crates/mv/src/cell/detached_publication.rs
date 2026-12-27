@@ -1,5 +1,6 @@
 //! Caller-owned reacquisition of the exact retained EBR pair.
 use super::*;
+use crate::publication::DetachedState;
 use concread::ebrcell::EbrCellWriterAcquisition;
 use iroha_allocation::release::DeferredReleaseBatch;
 
@@ -115,27 +116,19 @@ enum Phase<'a, V: CellValue, A, I, C: Send + Sync + 'static> {
 pub struct DetachedPublicationSlot<'a, V: CellValue, A, I, C: Send + Sync + 'static = Untracked> {
     target: &'a Cell<V, C>,
     phase: Phase<'a, V, A, I, C>,
-    attempted: bool,
-    complete: bool,
-    retryable: bool,
-    released: bool,
+    pub(super) state: DetachedState,
     cleanup: PublicationCleanup<I>,
 }
 impl<'a, V: CellValue, A, I, C: Send + Sync + 'static> DetachedPublicationSlot<'a, V, A, I, C> {
     pub(super) fn new(original: Detached<V, A, C>, target: &'a Cell<V, C>) -> Self {
-        let mut cleanup = PublicationCleanup::empty();
-        cleanup.writer_batches = [
-            Some(target.blocks_released.deferred_batch()),
-            Some(target.revert_released.deferred_batch()),
-        ];
         Self {
             target,
             phase: Phase::Original(original),
-            attempted: false,
-            complete: false,
-            retryable: true,
-            released: false,
-            cleanup,
+            state: DetachedState::Fresh,
+            cleanup: PublicationCleanup::for_writers(
+                &target.blocks_released,
+                &target.revert_released,
+            ),
         }
     }
     /// Borrow the original journal while its caller retains all siblings.
@@ -143,16 +136,9 @@ impl<'a, V: CellValue, A, I, C: Send + Sync + 'static> DetachedPublicationSlot<'
         &mut self,
         admit: impl FnOnce(&Detached<V, A, C>, &Cell<V, C>) -> Result<I, E>,
     ) -> Result<(), PublicationPreparationError<E>> {
-        assert!(
-            !self.attempted && !self.released,
-            "original preparation is one-shot"
-        );
-        self.attempted = true;
-        self.retryable = false;
+        self.state.begin();
         let result = self.prepare_inner(admit);
-        // This is intentionally after the callee: unwind cannot grant retry.
-        self.retryable = true;
-        self.complete = result.is_ok();
+        self.state.finish(result.is_ok());
         result
     }
     fn prepare_inner<E>(
@@ -186,20 +172,9 @@ impl<'a, V: CellValue, A, I, C: Send + Sync + 'static> DetachedPublicationSlot<'
         let Phase::Acquiring { revert, blocks, .. } = &mut self.phase else {
             unreachable!()
         };
-        revert.acquire(
-            &self.target.revert,
-            &self.target.revert_released,
-            self.cleanup.writer_batches[1]
-                .as_mut()
-                .expect("original undo release"),
-        )?;
-        blocks.acquire(
-            &self.target.blocks,
-            &self.target.blocks_released,
-            self.cleanup.writer_batches[0]
-                .as_mut()
-                .expect("original current release"),
-        )?;
+        let [current, undo] = self.cleanup.writer_batches();
+        revert.acquire(&self.target.revert, &self.target.revert_released, undo)?;
+        blocks.acquire(&self.target.blocks, &self.target.blocks_released, current)?;
         let Phase::Acquiring {
             revert,
             blocks,
@@ -232,31 +207,19 @@ impl<'a, V: CellValue, A, I, C: Send + Sync + 'static> DetachedPublicationSlot<'
     }
     /// Inspect readiness without consuming or dropping the original custody.
     pub(super) fn is_prepared(&self) -> bool {
-        self.complete && !self.released
+        self.state == DetachedState::Ready
     }
     /// Unlock every original physical phase and retain payload and callbacks.
     /// This is terminal and cannot promote cleanup to journal authority.
     pub fn release_writers(&mut self) {
-        if self.released {
+        if !self.state.begin_release() {
             return;
         }
-        self.released = true;
-        self.retryable = false;
-        self.complete = false;
         match &mut self.phase {
             Phase::Acquiring { revert, blocks, .. } => {
-                blocks.release(
-                    &self.target.blocks,
-                    self.cleanup.writer_batches[0]
-                        .as_mut()
-                        .expect("original current release"),
-                );
-                revert.release(
-                    &self.target.revert,
-                    self.cleanup.writer_batches[1]
-                        .as_mut()
-                        .expect("original undo release"),
-                );
+                let [current, undo] = self.cleanup.writer_batches();
+                blocks.release(&self.target.blocks, current);
+                revert.release(&self.target.revert, undo);
             }
             Phase::Prepared(prepared) => prepared.writers.release(),
             _ => {}
@@ -265,33 +228,21 @@ impl<'a, V: CellValue, A, I, C: Send + Sync + 'static> DetachedPublicationSlot<'
     /// Return the exact original journal after a normal refusal or complete abort.
     /// Actual releases and installation remain in this caller-owned slot.
     pub fn recover_original(&mut self) -> Detached<V, A, C> {
-        assert!(
-            self.retryable && !self.released,
-            "unwound/released preparation grants no journal"
-        );
-        self.released = true;
-        self.complete = false;
+        self.state.recover();
         match std::mem::replace(&mut self.phase, Phase::Empty) {
             Phase::Original(original) => original,
             Phase::Acquiring {
                 revert,
                 blocks,
                 metadata,
-            } => Detached {
-                blocks: blocks.into_owned(
-                    &self.target.blocks,
-                    self.cleanup.writer_batches[0]
-                        .as_mut()
-                        .expect("original current release"),
-                ),
-                revert: revert.into_owned(
-                    &self.target.revert,
-                    self.cleanup.writer_batches[1]
-                        .as_mut()
-                        .expect("original undo release"),
-                ),
-                metadata,
-            },
+            } => {
+                let [current, undo] = self.cleanup.writer_batches();
+                Detached {
+                    blocks: blocks.into_owned(&self.target.blocks, current),
+                    revert: revert.into_owned(&self.target.revert, undo),
+                    metadata,
+                }
+            }
             Phase::Prepared(prepared) => {
                 let (original, cleanup) = prepared.abort();
                 self.cleanup = cleanup; // only inactive partial-acquisition batches remain here
@@ -300,36 +251,24 @@ impl<'a, V: CellValue, A, I, C: Send + Sync + 'static> DetachedPublicationSlot<'
             Phase::Empty => panic!("original journal already transferred"),
         }
     }
-    /// Move the same fully prepared pair into its terminal publisher.
     /// Internal exact-owner transfer for a distinct execution-suspension capability.
     /// The caller retains this emptied slot and all original cleanup beside resumed writers.
     pub(super) fn take_prepared(&mut self) -> PreparedPublication<'a, V, A, I, C> {
-        assert!(
-            self.complete && !self.released,
-            "complete original pair required"
-        );
-        self.released = true;
+        self.state.take_prepared();
         let Phase::Prepared(prepared) = std::mem::replace(&mut self.phase, Phase::Empty) else {
             unreachable!()
         };
         prepared
     }
+    /// Move the same fully prepared pair into its terminal publisher.
     pub fn into_prepared(mut self) -> PreparedPublication<'a, V, A, I, C> {
-        assert!(
-            self.complete && !self.released,
-            "complete original pair required"
-        );
-        self.released = true;
-        let Phase::Prepared(prepared) = std::mem::replace(&mut self.phase, Phase::Empty) else {
-            unreachable!()
-        };
-        prepared
+        self.take_prepared()
     }
     /// Transfer retained cleanup only after normal recovery of the original journal.
     /// Terminally abandoned or unwound slots cannot use this recovery-only transfer.
     pub fn into_cleanup(mut self) -> PublicationCleanup<I> {
         assert!(
-            self.retryable && self.released && matches!(self.phase, Phase::Empty),
+            self.state == DetachedState::Transferred && matches!(self.phase, Phase::Empty),
             "original journal must first be recovered"
         );
         std::mem::replace(&mut self.cleanup, PublicationCleanup::empty())

@@ -1,1 +1,12 @@
-seiyaku Pool { error enum PoolError { Bad = 1 } view fn double(int amount) authorize(anyone) -> int requires(amount >= 0 && amount <= 1000, PoolError::Bad) ensures(result == amount * 2) { amount * 2 } }
+seiyaku Pool {
+    error enum PoolError {
+        Bad = 1,
+    }
+
+    view fn double(int amount) authorize(anyone) -> int
+        requires(amount >= 0 && amount <= 1000, PoolError::Bad)
+        ensures(result == amount * 2)
+    {
+        amount * 2
+    }
+}

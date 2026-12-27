@@ -14,6 +14,8 @@ dyld_info, and one directory with the evidence of a build of the current checkou
     DIR/{accel,portable}/sites.json                 parliament_ballot_site_counts.py
     DIR/timing/build.json and raw release binaries  measure_parliament_ballot_cold.py --stage build
     DIR/{accel,portable}/registration/              parliament_ballot_registration_sites.py
+    DIR/{accel,portable}/canonical_registration     signed V1 diagnostic
+    DIR/{accel,portable}/signed-registration/       parliament_ballot_signed_sites.py
     DIR/{accel,portable}/refusals/                  parliament_ballot_worker_refusals.py
     DIR/{accel,portable}/shapes.json                parliament_ballot_worker_shapes.py
     DIR/site_counter.dylib                          the library that counted
@@ -32,6 +34,7 @@ from functools import cached_property
 import json
 from pathlib import Path
 import re
+import stat
 import struct
 import subprocess
 import tomllib
@@ -63,8 +66,13 @@ ROOT = Path(__file__).resolve().parents[1]
 MODES = mining.MODES
 FIXTURES = {name: int(name[1:].partition("-")[0]) for name in cold.FULL}
 WORKER = "crates/iroha_parliament_ballot/examples/canonical_resource_probe"
-BUILD = ("cargo build --jobs 1 --locked --release -p iroha_parliament_ballot "
-         "--example canonical_resource_probe --example canonical_resource_fixtures --message-format json")
+REGISTRATION = "canonical_registration"
+BUILD_EXAMPLES = {
+    Path(WORKER).name: "worker_sha256",
+    mining.GENERATOR: "generator_sha256",
+    REGISTRATION: "registration_sha256",
+}
+EXAMPLE_SOURCES = tuple(f"crates/iroha_parliament_ballot/examples/{name}.rs" for name in BUILD_EXAMPLES)
 TARGET = "aarch64-apple-darwin"
 BUILD_PATHS = ("HOME", "PATH", "TMPDIR", "CARGO_HOME", "RUSTUP_HOME", "DEVELOPER_DIR")
 GUARD = 16384  # One native page of an Apple ARM64 system on each side of the stack.
@@ -109,6 +117,29 @@ class Unproven(ValueError):
         self.facts = facts
 
 
+def evidence_root(path: Path) -> Path:
+    """Reject aliases of the worker directory before deriving paths for child processes."""
+    root = Path(path).absolute()
+    try:
+        require(root.resolve() == root, "linked or ambiguous worker root")
+    except RuntimeError as error:
+        raise ValueError("cyclic worker root") from error
+    return root
+
+
+def evidence_member(path: Path, message: str | None = None, *, nonempty: bool = False) -> Path:
+    """Require an independent regular file before reading a retained worker or receipt."""
+    try:
+        info = path.lstat()
+    except FileNotFoundError as error:
+        if message is None:
+            raise
+        raise ValueError(message) from error
+    require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and path.resolve() == path.absolute()
+            and (not nonempty or info.st_size > 0), message or f"linked or invalid evidence member: {path}")
+    return path
+
+
 def checked_manifest(raw: bytes, root: Path, *, exhaustive: bool) -> dict[str, str]:
     """Verify a relative SHA256SUMS list without following links or accepting aliases."""
     members = {}
@@ -119,10 +150,14 @@ def checked_manifest(raw: bytes, root: Path, *, exhaustive: bool) -> dict[str, s
                 and not Path(name).is_absolute() and ".." not in Path(name).parts
                 and Path(name).as_posix() == name and path.resolve() == root.resolve() / name,
                 f"invalid or duplicate manifest path: {name}")
+        if exhaustive:
+            evidence_member(path, f"missing or changed file: {name} (linked evidence is invalid)")
         require(path.is_file() and probe.digest(path.read_bytes()) == value, f"missing or changed file: {name}")
         members[name] = value
     require(members, "empty evidence manifest")
     if exhaustive:
+        require(evidence_member(root / "SHA256SUMS", "missing or linked campaign manifest").read_bytes() == raw,
+                "campaign manifest differs from the recorded bytes")
         files = set()
         for p in root.rglob("*"):
             require(not p.is_symlink() and (p.is_dir() or p.is_file()),
@@ -138,7 +173,7 @@ def check_features(mode: str, rows: list[dict]) -> None:
     """Bind exact feature lists to the local packages that supplied the example and providers."""
     require(mode in MODES and isinstance(rows, list) and all(isinstance(r, dict) for r in rows),
             "invalid Cargo feature evidence")
-    for target in ("canonical_resource_probe", "canonical_resource_fixtures", "iroha_parliament_ballot",
+    for target in (*BUILD_EXAMPLES, "iroha_parliament_ballot",
                    "iroha_parliament_ballot_proof", "iroha_zkp_vole", "aes"):
         package = "iroha_parliament_ballot" if target.startswith("canonical_") else target
         manifest = f"crates/{package}/Cargo.toml"
@@ -204,12 +239,12 @@ class Mode:
 
     def __init__(self, root: Path, mode: str, repo: Path = ROOT):
         self.repo = repo
-        self.name, self.directory = mode, root.resolve() / mode
-        self.worker = (self.directory / "canonical_resource_probe").read_bytes()
+        self.name, self.directory = mode, evidence_root(root) / mode
+        self.worker = evidence_member(self.directory / "canonical_resource_probe", nonempty=True).read_bytes()
 
     def json(self, name: str) -> dict:
         """Read one evidence file and refuse duplicate keys."""
-        return probe.strict_json((self.directory / name).read_text())
+        return probe.strict_json(evidence_member(self.directory / name).read_text())
 
     @cached_property
     def image(self) -> worker_image.Image:
@@ -239,7 +274,7 @@ class Mode:
         originals = {}
         for mode in MODES:
             path = root / mode / "build-record.json"
-            raw = path.read_bytes()
+            raw = evidence_member(path).read_bytes()
             originals[path] = probe.digest(raw)
             record = probe.strict_json(raw.decode())
             require(record["mode"] == mode, "mining receipt names the wrong build")
@@ -251,10 +286,10 @@ class Mode:
     def campaign(self) -> list[dict]:
         """Check every retained case again from its raw evidence."""
         root = self.directory / "campaign"
+        members = checked_manifest(evidence_member(root / "SHA256SUMS").read_bytes(), root, exhaustive=True)
         require((root / "canonical_resource_probe").read_bytes() == self.worker, f"{self.name}: campaign of another worker")
         require((root / "build-record.json").read_bytes() == (self.directory / "build-record.json").read_bytes(),
                 f"{self.name}: campaign records another build")
-        members = checked_manifest((root / "SHA256SUMS").read_bytes(), root, exhaustive=True)
         summary = self.json("campaign/summary.json")
         require(summary["schema"] == "parliament-canonical-resource-campaign-v1"
                 and all(summary[key] is False for key in ("all_inputs_covered", "all_native_allocations_covered",
@@ -291,7 +326,7 @@ class Mode:
     def boundaries(self) -> list[dict]:
         """Replay supplementary semantic refusals and exact allocation boundaries."""
         root = self.directory / "refusals"
-        checked_manifest((root / "SHA256SUMS").read_bytes(), root, exhaustive=True)
+        checked_manifest(evidence_member(root / "SHA256SUMS").read_bytes(), root, exhaustive=True)
         summary = self.json("refusals/summary.json")
         require(summary["mode"] == self.name and summary["worker_sha256"] == probe.digest(self.worker)
                 and summary["pass"] is True and summary["profile_qualified"] is False,
@@ -314,7 +349,7 @@ class Evidence:
 
     def __init__(self, root: Path | None, repo: Path):
         require(root is not None, "no worker executables were supplied (--workers DIR)")
-        self.root, self.repo = Path(root).resolve(), repo.resolve()
+        self.root, self.repo = evidence_root(root), repo.resolve()
         self.modes = [Mode(self.root, mode, self.repo) for mode in MODES]
 
     @cached_property
@@ -333,7 +368,9 @@ def build_commands(mode: str) -> dict[str, list[str]]:
     return {"rustc": ["rustc", "-vV"], "cargo": ["cargo", "-Vv"],
             f"tree-{mode}": ["cargo", "tree", "--locked", "-p", "iroha_parliament_ballot",
                              "--prefix", "none", "--format", "{p}", *features],
-            f"build-{mode}": [*BUILD.split(), *features]}
+            f"build-{mode}": ["cargo", "build", "--jobs", "1", "--locked", "--release", "-p",
+                              "iroha_parliament_ballot", *(arg for name in BUILD_EXAMPLES for arg in ("--example", name)),
+                              "--message-format", "json", *features]}
 
 
 def build_environment(root: Path, inherited) -> dict[str, str]:
@@ -376,7 +413,7 @@ def build_transcript(root: Path, repo: Path, mode: str) -> tuple[dict[str, str],
         parts = {}
         for suffix in ("command.json", "exit", "out", "err"):
             path = root / f"{label}.{suffix}"
-            require(path.resolve() == path and path.is_file(), f"missing or linked build evidence: {path.name}")
+            evidence_member(path, f"missing or linked build evidence: {path.name}")
             parts[suffix] = path.read_bytes()
             hashes[path.name] = probe.digest(parts[suffix])
         command = probe.strict_json(parts["command.json"].decode())
@@ -408,7 +445,7 @@ def tree_packages(repo: Path, tree: str) -> set[Path]:
 
 def build_artifacts(log: bytes, root: Path, repo: Path, mode: str,
                     packages: set[Path]) -> tuple[list[dict], dict[str, Path]]:
-    """Derive the feature table and both fresh release binaries from Cargo's raw stream."""
+    """Derive the feature table and all three fresh release binaries from Cargo's raw stream."""
     artifacts = [probe.strict_json(line) for line in log.decode().splitlines()]
     require(artifacts and all(isinstance(e, dict) for e in artifacts)
             and all(e.get("reason") in ("compiler-artifact", "compiler-message", "build-script-executed")
@@ -428,37 +465,37 @@ def build_artifacts(log: bytes, root: Path, repo: Path, mode: str,
         else:
             require(path.is_absolute() and event["package_id"].startswith("registry+"),
                     "unrecorded external dependency")
-        observed.append({"target": event["target"]["name"], "package": event["package_id"],
+        name = event["target"]["name"]
+        observed.append({"target": name, "package": event["package_id"],
                          "manifest": str(path.relative_to(repo)) if local else None,
                          "features": event["features"]})
-        if event["target"]["name"] in ("canonical_resource_fixtures", "canonical_resource_probe"):
+        if name in BUILD_EXAMPLES:
             profile = event["profile"]
             require(profile["opt_level"] == "3" and profile["debug_assertions"] is False
                     and profile["overflow_checks"] is False and profile["test"] is False,
                     "unexpected example release profile")
-            name = event["target"]["name"]
             executable = root.resolve() / "target/release/examples" / name
             require(name not in binaries and event["fresh"] is False and event["target"]["kind"] == ["example"]
                     and event["target"]["src_path"] == str(path.parent / "examples" / (name + ".rs"))
                     and event["executable"] == str(executable), "stale or mismatched example")
             binaries[name] = executable
+        else:
+            require("example" not in event["target"]["kind"], "unrequested example in Cargo stream")
     check_features(mode, observed)
     return observed, binaries
 
 
 def current_executables(evidence: Evidence) -> dict:
-    """Both workers were built from exactly the files in this checkout, in the two reviewed ways."""
+    """Both modes retain their original probe, fixture generator and registration worker."""
     facts = {}
     for mode in evidence.modes:
-        for name in ("build-record.json", "source.sha256", "features.json",
-                     "canonical_resource_probe", "canonical_resource_fixtures"):
+        for name in ("build-record.json", "source.sha256", "features.json", *BUILD_EXAMPLES):
             path = mode.directory / name
-            require(path.resolve() == path and path.is_file() and path.stat().st_size,
-                    f"{mode.name}: missing, empty or linked build member: {name}")
+            evidence_member(path, f"{mode.name}: missing, empty or linked build member: {name}", nonempty=True)
         record = mode.json("build-record.json")
         command = build_commands(mode.name)[f"build-{mode.name}"]
         require(record.keys() == {"mode", "build", "profile", "compiler", "target", "qualification",
-                                  "worker_sha256", "generator_sha256", "source_manifest_sha256",
+                                  *BUILD_EXAMPLES.values(), "source_manifest_sha256",
                                   "features_sha256", "cargo_output_sha256", "build_inputs_sha256"}
                 and record["mode"] == mode.name and record["build"] == command and record["profile"] == "release",
                 f"{mode.name}: unexpected build")
@@ -472,17 +509,18 @@ def current_executables(evidence: Evidence) -> dict:
                 and record["compiler"] == outputs["rustc"].decode(),
                 f"{mode.name}: wrong compiler or target")
         packages = tree_packages(evidence.repo, outputs[f"tree-{mode.name}"].decode())
-        require(probe.digest((mode.directory / "canonical_resource_fixtures").read_bytes()) == record["generator_sha256"],
-                f"{mode.name}: generator changed")
+        digests = {field: probe.digest((mode.directory / name).read_bytes())
+                   for name, field in BUILD_EXAMPLES.items()}
+        for field, digest in digests.items():
+            require(digest == record[field], f"{mode.name}: {field.removesuffix('_sha256')} changed")
         log = outputs[f"build-{mode.name}"]
         require(probe.digest(log) == record["cargo_output_sha256"], f"{mode.name}: changed Cargo log")
         observed, _ = build_artifacts(log, evidence.root, evidence.repo, mode.name, packages)
         require(counts.canonical(observed) == counts.canonical(probe.strict_json(features.decode())),
                 f"{mode.name}: feature evidence differs from Cargo")
         listed = checked_manifest(raw, evidence.repo, exhaustive=False)
-        needed = {*model.SOURCE_MANIFESTS, *cold.REQUIRED_SOURCES, ".cargo/config.toml", WORKER + ".rs",
-                  WORKER + "/site_counter.c", WORKER + "/site_counter_test.c",
-                  "crates/iroha_parliament_ballot/examples/canonical_resource_fixtures.rs"}
+        needed = {*model.SOURCE_MANIFESTS, *cold.REQUIRED_SOURCES, ".cargo/config.toml", *EXAMPLE_SOURCES,
+                  WORKER + "/site_counter.c", WORKER + "/site_counter_test.c"}
         for package in packages:
             needed.add(str((package / "Cargo.toml").relative_to(evidence.repo)))
             if (package / "build.rs").is_file():
@@ -496,11 +534,19 @@ def current_executables(evidence: Evidence) -> dict:
                           "crates/iroha_data_model/src", "crates/norito/src"):
             needed |= {str(path.relative_to(evidence.repo)) for path in (evidence.repo / directory).rglob("*.rs")}
         require(needed <= listed.keys(), f"{mode.name}: build record omits {sorted(needed - listed.keys())[:3]}")
-        facts[mode.name] = {"worker_sha256": mode.image.sha256, "source_files": len(listed)}
+        require(mode.image.sha256 == digests["worker_sha256"], f"{mode.name}: worker changed during replay")
+        facts[mode.name] = {**digests, "source_files": len(listed)}
     require(len({(mode.directory / "source.sha256").read_bytes() for mode in evidence.modes}) == 1,
             "workers have different source inventories")
-    require(len({row["worker_sha256"] for row in facts.values()}) == 2, "both modes name the same executable")
+    check_example_identities(facts)
     return facts
+
+
+def check_example_identities(facts: dict[str, dict]) -> None:
+    """Reject copies of a different role or mode even when a build record was rehashed."""
+    require(facts.keys() == set(MODES), "incomplete build modes")
+    hashes = [facts[mode][field] for mode in MODES for field in BUILD_EXAMPLES.values()]
+    require(len(set(hashes)) == len(hashes), "repeated executable across build modes or roles")
 
 
 def kernel_inventory(evidence: Evidence) -> dict:
@@ -539,7 +585,7 @@ def counter_transcript(root: Path, repo: Path) -> dict[str, str]:
         parts = {}
         for suffix in ("command.json", "exit", "out", "err"):
             path = root / f"{stage}.{suffix}"
-            require(path.resolve() == path and path.is_file(), f"missing or linked counter record: {path.name}")
+            evidence_member(path, f"missing or linked counter record: {path.name}")
             parts[suffix] = path.read_bytes()
             hashes[path.name] = probe.digest(parts[suffix])
         recorded = probe.strict_json(parts["command.json"].decode())
@@ -562,8 +608,7 @@ def checked_counter(root: Path, repo: Path) -> str:
     hashes = counter_transcript(root, repo)
     for name in ("site_counter.dylib", "site_counter_test", "counter.json", "counter-test.bin", "counter-branch.bin"):
         path = root / name
-        require(path.resolve() == path and path.is_file() and path.stat().st_size,
-                f"missing, linked or empty counter member: {name}")
+        evidence_member(path, f"missing, linked or empty counter member: {name}", nonempty=True)
     start = int((root / "test-address.out").read_text(), 16)
     require(0 < start < 1 << 64 and start % 4 == 0, "invalid test address")
     addresses = [start + 4 * i for i in range(counts.SLOTS)]
@@ -591,33 +636,38 @@ def fixture_permutations(case: probe.Case, seats: int, upper: dict[str, int],
     if stage is None:
         require(case.name == "empty_arena", "no exact kernel schedule for a partial allocation failure")
         return upper
+    checked = case
+    skipped = 0
     if stage == "context_check":
-        # derive_checked stops at the list digest. The wider context_check
-        # ceiling also pays for the policy and scope. No other failure at
-        # this stage has been given an exact schedule.
-        require(original is not None and case.name == "bad_list_digest"
-                and case in refusals.semantic_cases(original), "unrecognized list digest refusal")
-        require(worker_shapes.Context.read(original.context).shape[0] == seats,
-                "counted context has another roster size")
+        # Reconstruct the exact mutation before using the original shape.
+        # A context_check label alone does not identify a hash prefix.
+        field = case.name.removeprefix("bad_")
+        require(original is not None and field in refusals.DIGEST_FIELDS
+                and case in refusals.semantic_cases(original), "unrecognized derived digest refusal")
+        checked = original
+        require(worker_shapes.Context.read(checked.context).shape[0] == seats, "counted context has another roster size")
         frames, _, _ = schedule._canonical("vote", seats)
-        require([f["tag"] for f in frames[4:7]] == ["PARL/LIST/v1", "PARL/POLICY/v1", "PARL/SCOPE/v1"],
-                "list refusal hash order changed")
-        skipped = sum(model.sponge_permutations(frame["frame_bytes"], 64, 72) for frame in frames[5:7])
-        require(0 < skipped < upper[stage], "inconsistent list refusal schedule")
-        return {**upper, stage: upper[stage] - skipped}
+        require([f["tag"] for f in frames[3:7]] ==
+                ["PARL/BODY/v1", "PARL/LIST/v1", "PARL/POLICY/v1", "PARL/SCOPE/v1"],
+                "context refusal hash order changed")
+        end = {"body_digest": 4, "list_digest": 5, "policy_hash": 6}[field]
+        skipped = sum(model.sponge_permutations(frame["frame_bytes"], 64, 72) for frame in frames[end:7])
+        require(0 < skipped < upper[stage], "inconsistent context refusal schedule")
+        if field != "policy_hash":
+            return {**upper, stage: upper[stage] - skipped}
     if upper[stage] == 0:
         return upper
     # The primary campaign has a complete context by this point. In
     # particular a malformed envelope still follows the whole context check.
     stamped = stage in ("stamp", "proof", "complete")
-    require(stamped or stage in ("envelope_decode", *allocations.BEFORE_STAMP),
+    require(stamped or stage in ("context_check", "envelope_decode", *allocations.BEFORE_STAMP),
             f"no exact kernel schedule for {stage}")
-    context = worker_shapes.Context.read(case.context)
+    context = worker_shapes.Context.read(checked.context)
     roster, bodies, bond, _ = context.shape
     require(roster == seats, "counted context has another roster size")
     policy = worker_shapes.frame("FrozenBallotPolicyV1", worker_shapes.join(list(context.policy)))
     require(len(policy) == allocations.policy_bytes(bodies, bond)
-            and len(case.context) == allocations.wire.context_bytes(seats, bodies, bond),
+            and len(checked.context) == allocations.wire.context_bytes(seats, bodies, bond),
             "counted context or policy width differs from its shape")
 
     def variable_work(body_count: int, bond_width: int) -> int:
@@ -632,8 +682,8 @@ def fixture_permutations(case: probe.Case, seats: int, upper: dict[str, int],
 
     widest = variable_work(allocations.BODIES[-1], allocations.BOND[-1])
     actual = variable_work(bodies, bond)
-    require(0 < actual <= widest <= upper[stage], "inconsistent canonical hash schedule")
-    return {**upper, stage: upper[stage] - widest + actual}
+    require(0 < actual <= widest <= upper[stage] - skipped, "inconsistent canonical hash schedule")
+    return {**upper, stage: upper[stage] - skipped - widest + actual}
 
 
 def kernel_counts(evidence: Evidence) -> dict:
@@ -683,22 +733,35 @@ def kernel_counts(evidence: Evidence) -> dict:
             except ValueError as error:
                 raise ValueError(f"{mode.name}: {'/'.join(key)}: {error}") from error
         facts[mode.name] = seen
-    # The canonical executable accepts vote envelopes only. The standalone
-    # worker runs the same registration backend with TEST_RECORD framing.
+    return registration_counts(evidence, facts)
+
+
+def registration_counts(evidence: Evidence, votes: dict) -> dict:
+    """Require matching signed inputs as well as both standalone campaigns."""
+    facts = dict(votes)
     if __package__:
         from . import parliament_ballot_registration_sites as registration
     else:
         import parliament_ballot_registration_sites as registration
     if not all((evidence.root / mode / "registration/SHA256SUMS").is_file() for mode in MODES):
-        raise Unproven("Compiled registration and portable scalar work lack correspondence evidence.", facts)
-    require(evidence.repo == ROOT, "registration sources must match this checkout")
+        raise Unproven("Compiled registration lacks correspondence evidence.", facts)
+    require(evidence.repo == ROOT and votes.keys() == set(MODES),
+            "registration requires both vote builds from this checkout")
     facts["registration_test_record"] = {
         mode: registration.campaign(evidence.root, mode) for mode in MODES
     }
-    # Zero PMULL instructions is consistent with any amount of scalar work.
-    # TEST_RECORD does not establish the canonical transaction adapter either.
-    raise Unproven("Portable scalar work and canonical registration framing still require "
-                   "independent compiled evidence.", facts)
+    # A TEST_RECORD has different statement widths and no signed transaction.
+    if not all((evidence.root / mode / "signed-registration/SHA256SUMS").is_file() for mode in MODES):
+        raise Unproven("Canonical signed registration framing lacks compiled evidence.", facts)
+    if __package__:
+        from . import parliament_ballot_signed_sites as signed
+    else:
+        import parliament_ballot_signed_sites as signed
+    typed = {mode: signed.campaign(evidence.root, mode) for mode in MODES}
+    require(len({row["inputs"] for row in typed.values()}) == 1,
+            "signed registration inputs differ between modes")
+    facts["signed_registration"] = typed
+    return facts
 
 
 def kernel_maximum(evidence: Evidence) -> dict:
@@ -998,22 +1061,21 @@ def allocation_sequence(evidence: Evidence) -> dict:
     facts = {}
     for mode in evidence.modes:
         complete, prefixes = {}, {}
-        # A deliberately damaged list digest cannot be decoded as a
-        # self-consistent Context. Its fixed-width mutation was reconstructed
-        # by boundaries from the same checked original, so use that shape.
+        # The deliberately damaged derived fields are fixed-width mutations
+        # reconstructed by boundaries from the same checked original.
         originals = {r["fixture"]: worker_shapes.Context.read(r["case"].context).shape
                      for r in mode.campaign if r["case"].name == "original"}
         require(originals.keys() == FIXTURES.keys(), "missing original fixture for allocation replay")
         for row in (*mode.campaign, *mode.boundaries):
             case = row["case"]
-            stage = "list_digest" if case.name == "bad_list_digest" else case.stage
+            stage = case.name.removeprefix("bad_") if case.stage == "context_check" else case.stage
             if stage not in allocations.STAGES:
                 continue
             name = f"{row['fixture']}/{case.name}"
             require(row["journal"] is not None, f"{mode.name}: {name}: missing typed journal")
             shape = originals[row["fixture"]]
             require(shape[0] == FIXTURES[row["fixture"]], f"{mode.name}: {name}: wrong roster size")
-            if stage != "list_digest":
+            if stage not in refusals.DIGEST_FIELDS:
                 require(worker_shapes.Context.read(case.context).shape == shape,
                         f"{mode.name}: {name}: context shape differs")
             wanted = allocations.requests(*shape, stage)

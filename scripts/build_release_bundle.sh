@@ -227,6 +227,7 @@ daemon_bin="iroha3d"
 governance_dag_bin="sorafs_governance_dag"
 cli_bin="iroha"
 utility_bin="kagami"
+compiler_bin="koto"
 sanitizer_bin="attachment_sanitizer"
 signer_bin="sorafs_external_software_signer"
 if [[ "$os_tag" == "win" ]]; then
@@ -234,6 +235,7 @@ if [[ "$os_tag" == "win" ]]; then
   governance_dag_bin="${governance_dag_bin}.exe"
   cli_bin="${cli_bin}.exe"
   utility_bin="${utility_bin}.exe"
+  compiler_bin="${compiler_bin}.exe"
   sanitizer_bin="${sanitizer_bin}.exe"
   signer_support="absent"
 fi
@@ -316,6 +318,7 @@ provenance_binaries=(
   --binary "$governance_dag_bin=irohad"
   --binary "$cli_bin=iroha_cli"
   --binary "$utility_bin=iroha_kagami"
+  --binary "$compiler_bin=kotodama_toolchain"
   --binary "$sanitizer_bin=iroha_torii"
 )
 if [[ "$os_tag" != "win" ]]; then
@@ -348,6 +351,7 @@ fixed_files=(
   "bin/$governance_dag_bin"
   "bin/$cli_bin"
   "bin/$utility_bin"
+  "bin/$compiler_bin"
   "bin/$sanitizer_bin"
 )
 executables=(
@@ -355,6 +359,7 @@ executables=(
   "bin/$governance_dag_bin"
   "bin/$cli_bin"
   "bin/$utility_bin"
+  "bin/$compiler_bin"
   "bin/$sanitizer_bin"
 )
 stage_release_file() {
@@ -369,6 +374,7 @@ stage_release_file "$binary_root/$daemon_bin" "bin/$daemon_bin" 0755 1
 stage_release_file "$binary_root/$governance_dag_bin" "bin/$governance_dag_bin" 0755 1
 stage_release_file "$binary_root/$cli_bin" "bin/$cli_bin" 0755 1
 stage_release_file "$binary_root/$utility_bin" "bin/$utility_bin" 0755 1
+stage_release_file "$binary_root/$compiler_bin" "bin/$compiler_bin" 0755 1
 stage_release_file "$binary_root/$sanitizer_bin" "bin/$sanitizer_bin" 0755 1
 stage_release_file "$repo_root/LICENSE" LICENSE 0644
 

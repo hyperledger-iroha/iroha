@@ -132,7 +132,7 @@ fn counted_indices_and_entry_checks_have_the_same_rules_in_tests() {
         p.run(&["test", &format!("{source}.test.ko")], false, code);
     }
     p.run(&["verify", "minter.ko"], false, "E_SPEC_IMPURE");
-    p.edit("visits.ko", "if visits == 2 { i = 0; }", "");
+    p.edit("visits.ko", "i = 0;", "");
     p.edit("visits.test.ko", "expected: 4", "expected: 3");
     p.run(&["test", "visits.test.ko"], true, "1 passed");
     p.edit(
@@ -202,8 +202,15 @@ fn savings_rejects_deleted_updates_only_when_their_effect_is_specified() {
         text.replace_range(offset..stop, "");
         text
     };
-    let deltas = remove(frame, "        ensures(forall(AccountId other:", "    {");
-    let weak = remove(&deltas, "        ensures(implies(source !=", "    {");
+    // Drop the whole clause, regardless of the formatter's line wrapping.
+    let drop_clauses_from = |source: &str, expression: &str| {
+        let at = source.find(expression).unwrap();
+        let start = source[..at].rfind("        ensures(").unwrap();
+        let body = at + source[at..].find("    {").unwrap();
+        format!("{}{}", &source[..start], &source[body..])
+    };
+    let deltas = drop_clauses_from(frame, "forall(AccountId other:");
+    let weak = drop_clauses_from(&deltas, "source != destination");
     let noop = |source: &str| remove(source, "        balances[source] =", "    }");
     for (name, source, ok) in [
         ("savings", weak.clone(), true),

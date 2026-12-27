@@ -1,5 +1,6 @@
 [package]
 name = "mochi-ui"
+repository.workspace = true
 version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
@@ -15,17 +16,31 @@ default = []
 gui = ["dep:eframe", "dep:egui", "dep:tokio-stream", "dep:winit"]
 
 [dependencies]
-iroha_data_model = { workspace = true, default-features = false, features = ["application-model"] }
+iroha_data_model = { workspace = true, default-features = false, features = [
+  "application-model",
+] }
 mochi-core = { path = "../mochi-core" }
-eframe = { version = "0.37.0", default-features = false, features = ["accesskit", "default_fonts", "glow", "wayland", "x11"], optional = true }
+eframe = { version = "0.37.0", default-features = false, features = [
+  "accesskit",
+  "default_fonts",
+  "glow",
+  "wayland",
+  "x11",
+], optional = true }
 # Keep the bundled navigation glyphs: egui 0.37 makes its emoji fonts opt-in.
-egui = { version = "0.37.0", default-features = false, features = ["monochrome_emoji_fonts"], optional = true }
+egui = { version = "0.37.0", default-features = false, features = [
+  "monochrome_emoji_fonts",
+], optional = true }
 # Keep native Wayland title-bar text through the platform font backend. The
 # default ab_glyph backend brings the retired ttf-parser implementation.
-winit = { version = "0.30.13", default-features = false, features = ["wayland-csd-adwaita-crossfont"], optional = true }
+winit = { version = "0.30.13", default-features = false, features = [
+  "wayland-csd-adwaita-crossfont",
+], optional = true }
 tokio = { workspace = true, features = ["signal"] }
 tokio-stream = { version = "0.1", features = ["sync"], optional = true }
-norito = { workspace = true, default-features = false, features = ["node-codec"] }
+norito = { workspace = true, default-features = false, features = [
+  "node-codec",
+] }
 
 [dev-dependencies]
 iroha_deploy = { workspace = true, features = ["test-fixtures"] }

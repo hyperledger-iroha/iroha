@@ -2,6 +2,7 @@
 
 use crate::{BlockMode, ReleaseGuard, ReleaseNotification, ReleaseWait};
 use concread::bptree::{AllocationDemand, PlanningError};
+use iroha_allocation::release::DeferredReleaseBatch;
 use iroha_allocation::shared::Shared;
 use iroha_allocation::{AllocationCharge, AllocationReservation};
 use std::sync::{Mutex, TryLockError};
@@ -58,6 +59,74 @@ pub type PublicationPreparationResult<Prepared, Journal, E, Installation> = Resu
     ),
 >;
 
+/// Physical writers are ready only after both stages and the identity check
+/// finish. A failed attempt still owns any acquired guards until cleanup.
+#[derive(PartialEq, Eq)]
+pub(crate) enum WriterState {
+    Fresh,
+    Preparing,
+    Ready,
+    Released,
+}
+
+impl WriterState {
+    pub(crate) fn begin(&mut self) {
+        assert!(*self == Self::Fresh, "original pair prepares once");
+        *self = Self::Preparing;
+    }
+}
+
+/// What the caller can do with a detached cell or map. This is distinct from
+/// the physical phase: even a fully acquired pair can fail its final checks.
+#[derive(PartialEq, Eq)]
+pub(crate) enum DetachedState {
+    Fresh,
+    Preparing,
+    Refused,
+    Ready,
+    Transferred,
+    Released,
+}
+
+impl DetachedState {
+    pub(crate) fn begin(&mut self) {
+        assert!(*self == Self::Fresh, "original preparation is one-shot");
+        *self = Self::Preparing;
+    }
+
+    // Only a normal return permits recovery. An unwind leaves the slot
+    // Preparing so that the caller can only release the original writers.
+    pub(crate) fn finish(&mut self, ready: bool) {
+        *self = if ready { Self::Ready } else { Self::Refused };
+    }
+
+    pub(crate) fn can_recover(&self) -> bool {
+        matches!(self, Self::Fresh | Self::Refused | Self::Ready)
+    }
+
+    pub(crate) fn recover(&mut self) {
+        assert!(
+            self.can_recover(),
+            "unwound/released preparation grants no journal"
+        );
+        *self = Self::Transferred;
+    }
+
+    pub(crate) fn take_prepared(&mut self) {
+        assert!(*self == Self::Ready, "complete original pair required");
+        *self = Self::Transferred;
+    }
+
+    /// Mark terminal before releasing either writer, including during unwind.
+    pub(crate) fn begin_release(&mut self) -> bool {
+        if matches!(self, Self::Transferred | Self::Released) {
+            return false;
+        }
+        *self = Self::Released;
+        true
+    }
+}
+
 /// Original notifications and admission retained after a refused or aborted pair.
 /// This owns no physical lock. The aggregate must keep it until all enclosing
 /// participants have released, including on an error return. No source is
@@ -66,7 +135,7 @@ pub type PublicationPreparationResult<Prepared, Journal, E, Installation> = Resu
 pub struct PublicationCleanup<Installation> {
     pub(crate) _readers: [Option<iroha_allocation::release::DeferredRelease>; 2],
     pub(crate) _writers: [Option<iroha_allocation::release::DeferredRelease>; 2],
-    pub(crate) writer_batches: [Option<iroha_allocation::release::DeferredReleaseBatch>; 2],
+    pub(crate) writer_batches: Option<[DeferredReleaseBatch; 2]>,
     pub(crate) identities: [Option<IdentityRetirement>; 2],
     pub(crate) installation: Option<Installation>,
 }
@@ -76,10 +145,24 @@ impl<I> PublicationCleanup<I> {
         Self {
             _readers: [None, None],
             _writers: [None, None],
-            writer_batches: [None, None],
+            writer_batches: None,
             identities: [None, None],
             installation: None,
         }
+    }
+
+    pub(crate) fn for_writers(current: &ReleaseNotification, undo: &ReleaseNotification) -> Self {
+        Self {
+            writer_batches: Some([current.deferred_batch(), undo.deferred_batch()]),
+            ..Self::empty()
+        }
+    }
+
+    /// The current and undo batches are always installed and retired together.
+    pub(crate) fn writer_batches(&mut self) -> &mut [DeferredReleaseBatch; 2] {
+        self.writer_batches
+            .as_mut()
+            .expect("original writer release batches")
     }
 }
 

@@ -34226,12 +34226,13 @@
           ]
         },
         {
-          "reason": "Minimum useful input count for optional account projection. Smaller blocks compute the same immutable values on demand.",
+          "reason": "Eight inputs enable optional account projections. Eight distinct projected accounts enable an optional index in the same payment scratch budget. A hit requires full account equality. Missing scratch or a collision retains the ordered search, and missing projections use the same on-demand computation.",
           "files": [
             {
               "path": "crates/iroha_core/src/fastpq/transfer_digest_plan/accounts.rs",
               "sites": {
-                "count < 8": 1
+                "count < 8": 1,
+                "rows.len() < 8": 1
               }
             }
           ]
@@ -35474,6 +35475,28 @@
               "path": "crates/iroha_torii/src/vpn.rs",
               "sites": {
                 "VPN_QUOTE_CLOCK_ALLOWANCE_MS.min(lease_duration_ms / 10)": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "Private sponsorship cleanup inspects up to three existing ordered counters for one program and asset. The iterator bounds the cleanup scan to the capacity of its local array and does not reject a transaction.",
+          "files": [
+            {
+              "path": "crates/iroha_core/src/executor.rs",
+              "sites": {
+                ".take(3)": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "Retiring a drained table requires evidence of at least one copy stage and one drain stage across the cutover. This minimum checks migration progress on a restored root. It does not cap the resources consumed by a stage.",
+          "files": [
+            {
+              "path": "crates/iroha_core/src/runtime/layout_upgrade/definitions.rs",
+              "sites": {
+                "record.stages >= 2": 1
               }
             }
           ]

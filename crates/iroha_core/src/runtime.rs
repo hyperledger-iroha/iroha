@@ -133,7 +133,8 @@ pub fn activate_additions_for_testing(
         iroha_crypto::HashOf::from_untyped_unchecked(iroha_crypto::Hash::prehashed([0; 32])),
     );
     let mut block = world.block();
-    let additions = if through == catalog::additions::SORAFS_AUTHORITY.module
+    let additions = if through == catalog::additions::ACCOUNT_SIGNING_KEYS.module
+        || through == catalog::additions::SORAFS_AUTHORITY.module
         || through == catalog::additions::RESTRICTED_DATASPACE_READ.module
         || through == catalog::additions::PARLIAMENT_ANONYMOUS.module
         || through == catalog::additions::RUNTIME_LIFECYCLE.module
@@ -171,6 +172,10 @@ pub fn activate_additions_for_testing(
             continue;
         }
         if current.active.contains(&addition.implementation)
+            || (addition.module == catalog::additions::ACCOUNT_SIGNING_KEYS.module
+                && current.bindings.iter().any(|binding| {
+                    catalog.native_module(&binding.implementation) == Some(addition.module)
+                }))
             || (addition.module == catalog::additions::PARLIAMENT_ANONYMOUS.module
                 && parliament_anonymous_installed(&current)?)
             || (addition.module == catalog::additions::IVM_C10.module

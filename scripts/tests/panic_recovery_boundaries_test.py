@@ -197,6 +197,7 @@ def test_read_index_folds_reject_raw_thread_workers(relative: str) -> None:
         "crates/iroha_core/src/executor_opaque_sccp_record_tests.rs",
         "crates/iroha_core/src/executor/fee_sponsor_multisig.rs",
         "crates/iroha_core/src/executor/fee_sponsor_multisig_tests.rs",
+        "crates/iroha_core/src/executor/private_sponsor_tests.rs",
     ),
 )
 def test_core_recovery_support_seals_exact_permission_include(
@@ -2028,6 +2029,7 @@ def test_token_issuance_policy_reads_cannot_be_reordered_or_move_outside_worker(
     "crates/iroha_core/src/executor_stream_token_gateway_check_permission_tests.rs",
     "crates/iroha_core/src/executor/root_fees.rs",
     "crates/iroha_core/src/executor/kotodama_settlement.rs",
+    "crates/iroha_core/src/executor/private_sponsor_tests.rs",
 ])
 def test_current_core_recovery_children_are_explicit_finite_support_paths(tmp_path: Path, relative: str) -> None:
     module = load_guard_module()

@@ -16,6 +16,31 @@ fn fail(reason: &str) -> CatalogError {
     }
 }
 
+// One cutover fixes both table IDs. Native services share access lists across
+// profiles and often across reads, writes and scans. Sort each distinct input
+// once during compilation, before publication validates the descriptor.
+fn stock_access_projection(
+    source: DefinitionId,
+    target: DefinitionId,
+) -> impl FnMut(&DefinitionIds) -> DefinitionIds {
+    let mut projected = BTreeMap::<DefinitionIds, DefinitionIds>::new();
+    move |ids: &DefinitionIds| {
+        projected
+            .entry(ids.clone())
+            .or_insert_with_key(|original| {
+                sorted(
+                    original
+                        .iter()
+                        .copied()
+                        .filter(|id| *id != source)
+                        .chain([target])
+                        .collect(),
+                )
+            })
+            .clone()
+    }
+}
+
 impl ReleaseCatalog {
     /// Compile after the other families. Their original closures and IDs stay fixed.
     pub(super) fn compile_stock_replay(&mut self) -> Result<(), CatalogError> {
@@ -58,6 +83,7 @@ impl ReleaseCatalog {
                 .then_some(*id)
             })
             .collect();
+        let mut project = stock_access_projection(source, target);
         for id in candidates {
             let DefinitionDescriptorV1::Implementation(mut implementation) =
                 self.definitions[&id].clone()
@@ -69,10 +95,9 @@ impl ReleaseCatalog {
                 &mut implementation.writes,
                 &mut implementation.scans,
             ] {
-                if let Ok(i) = ids.binary_search(&source) {
-                    ids[i] = target;
-                    ids.sort_unstable();
-                    ids.dedup();
+                // A replacement preserves lists that did not access the old table.
+                if ids.binary_search(&source).is_ok() {
+                    *ids = project(ids);
                 }
             }
             let replacement =
@@ -118,14 +143,9 @@ impl ReleaseCatalog {
                 (&mut implementation.writes, &family.writes),
                 (&mut implementation.scans, &family.scans),
             ] {
-                *ids = sorted(
-                    inherited
-                        .iter()
-                        .copied()
-                        .filter(|id| *id != source)
-                        .chain([target])
-                        .collect(),
-                );
+                // The new replay owner always needs the target, even when it
+                // inherits a list without the source table.
+                *ids = project(inherited);
             }
             implementation.permissions.clone_from(&family.permissions);
             implementation.parameters.clone_from(&family.parameters);
@@ -261,6 +281,22 @@ impl ReleaseCatalog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stock_access_projection_shares_only_equal_lists_within_one_cutover() {
+        let id = |tag| DefinitionId([tag; 32]);
+        let mut project = stock_access_projection(id(2), id(4));
+        let original: DefinitionIds = vec![id(1), id(2), id(3)].into();
+        let first = project(&original);
+        assert_eq!(first, vec![id(1), id(3), id(4)]);
+        assert_eq!(original, vec![id(1), id(2), id(3)]);
+        assert!(first.shares_storage_with(&project(&original.to_vec().into())));
+        assert_eq!(project(&vec![id(2), id(4)].into()), vec![id(4)]);
+        assert_eq!(project(&DefinitionIds::default()), vec![id(4)]);
+        assert_eq!(project(&vec![id(5)].into()), vec![id(4), id(5)]);
+        let mut other = stock_access_projection(id(2), id(0));
+        assert_eq!(other(&original), vec![id(0), id(1), id(3)]);
+    }
 
     #[test]
     fn stock_replay_and_governed_services_converge_without_reopening_the_old_table() {

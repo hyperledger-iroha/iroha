@@ -67,6 +67,11 @@ impl<'view> InstalledSource<'view> {
         })
     }
 
+    // Retained rows must be checked against the same source as their storage ID.
+    pub(in crate::runtime) fn network(&self) -> &NetworkId {
+        &self.network
+    }
+
     /// Check the exact framed source payload under its original wire and
     /// interface identities. This produces no executable or signature.
     ///

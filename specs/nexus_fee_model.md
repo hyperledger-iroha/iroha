@@ -20,7 +20,15 @@ projection beside the original canonical parameter. Each block and quote view
 captures that exact version; same-block `SetParameter` instructions cannot change
 that block's admission, charge, output receipt or execution-policy commitment.
 Restore rebuilds the projection from the original parameter bytes. Missing policy
-is permitted only before H1; ordinary execution and quoting reject absence.
+is permitted in the empty State before H1. Ordinary execution and quotes require
+the committed policy.
+
+During authenticated global genesis with AXT source receipts, an intermediate
+receipt projects the actual State around each original transaction. With an
+empty block history, the fee policy remains absent until its signed instruction
+executes. That projection grants no spending or fee authority. Sealing H1,
+publishing or restoring committed State, and validating subsequent blocks still
+require the authored policy.
 
 A fresh `GenesisBuilder` authors the recipe's fee declaration when the caller
 does not supply one. Editing an unsigned manifest preserves its existing
@@ -352,6 +360,23 @@ and usage checks.
 Reservations are released on every queue exit: routing or push failure,
 rejection, expiry/culling, proposal removal, queue clearing, and commit.
 Rechecks subtract existing reservations before admitting another transaction.
+
+When a direct authority call lacks the quoted XOR maximum, the active
+`dlmm_router::dlmm.universal` instance can supply XOR within the same
+transaction. Admission checks the reviewed router code hash, lifecycle,
+unpaused state, network XOR definition, input balance and permissions.
+Only `route_swap` with `input_is_base = 0` and `route_exact_in_quote` qualify.
+All fee components must resolve to one global network XOR balance. The
+signed limits and actual opening balance remain unchanged. A new router
+image requires review and a matching runtime pin.
+
+For such a call the queue holds the signed input once and permits one
+pending sale relying on proceeds per authority. After the router credits
+the trader, normal fee settlement must succeed and leave at least the
+opening XOR balance. A shortfall rejects the business overlay. The usual
+rejection fee attempt can use only pre-swap funds and may itself fail
+if those funds are insufficient. The queue limit bounds concurrent
+requests locally and does not guarantee payment for rejected work.
 
 Execution is ordered as reserve, execute the business payload, then settle:
 

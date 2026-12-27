@@ -1337,11 +1337,18 @@ python3 scripts/qualify_kotodama.py ../kotodama-evidence \
   --bin-target ../kotodama-daemons --test-target ../kotodama-tests
 ```
 
-The script builds the daemon with ordinary features. A separate test build
-enables Core fixtures. It checks Lean certificates for the [driver](../integration_tests/tests/threshold_escrow/drain.ko)
+The script builds `iroha3d`, `kagami` and `koto` with ordinary features and
+the native bundle profile (`--locked --profile deploy`). It checks Cargo's
+reported optimization level and debug assertions for each executable.
+It recomputes the proof report's source hash and toolchain fingerprint from
+the exact `drain.ko` and `koto` files used in the run.
+A separate test build enables Core fixtures.
+It checks Lean certificates for the [driver](../integration_tests/tests/threshold_escrow/drain.ko)
 and its [conditional liveness theorem](kotodama_liveness.md), compares the
 deployed image with the proof, and requires a prepared normal-return bound
-within the signed 10,000,000 gas budget. The independently checked receipt
+within the signed 10,000,000 gas budget. Both entries must have a reachable
+success case. The script reconciles the reported totals with the individual
+source, bytecode and progress certificates. The independently checked receipt
 reports whole-transaction gas. Do not compare that number directly to the
 prepared-call bound.
 
@@ -1354,6 +1361,7 @@ Replay from genesis checks the exact deposit against the World views on both
 sides of its block. Other scenarios exercise restarts and leader replacement.
 
 Read `qualification.json` together with the proof and transcripts. A passing
-run identifies the tested inputs and binaries on that machine. It does not
-certify release packaging, other host profiles or hardware, or service under
-arbitrary network faults. Treat raw test logs as local diagnostic data.
+run identifies the tested inputs and binaries on that machine. Its scope is
+`local_kotodama_acceptance` and `signatures_verified` is false. Production
+signing, release packaging, other host profiles and hardware, and service under
+network faults require separate evidence. Treat raw test logs as local diagnostic data.

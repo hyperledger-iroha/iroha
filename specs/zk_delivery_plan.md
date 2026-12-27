@@ -138,8 +138,12 @@ semantic verification, SoraCloud key/BFV checks, X509 MAIN/CA, private notes,
 PQ-MASP, settlement, ZK-ACE and ZK-AMS qPCS if that PCS uses FASTPQ. Distinct Halo2,
 Bulletproofs, lattice PCS and Spartan/Nova families retain their mathematical roles.
 VOLE-in-the-head is a further distinct mathematical family with exactly one reusable
-owner crate, `crates/iroha_zkp_vole`. It is experimental and unqualified, and only the
-Parliament ballot relations use it.
+owner crate, `crates/iroha_zkp_vole`. Its experimental consumers are the
+Parliament ballot relations, [RAM-LFE affine execution](ram_lfe_execution_proof.md#private-affine-projections)
+and [single-key decryption and identifier derivation](ram_lfe_execution_proof.md#experimental-affine-identifier-derivation).
+The four affine relations exceed the reviewed hash ranges. The full stream
+requires over 10 TB before framing. Backend qualification and practical
+end-to-end verification remain open.
 
 Shared checked derivations include work-security, FRI and commitment error, including
 missing fold/rate checks. Algebraic error sums do not establish Fiat–Shamir or hiding.

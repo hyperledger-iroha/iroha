@@ -273,7 +273,8 @@
     "crates/iroha_core/src/governance/parliament_anonymous/world_pass/runtime_upgrade.rs::pub(super) fn apply(": "24b99595fd246c36a938cb2637356632febd9fbfd5413209b8e2dc7c1b12cbcd",
     "crates/iroha_core/src/governance/parliament_anonymous/world_pass/runtime_upgrade/sccp.rs::pub(super) fn authenticate<": "700bfaf4641679c5717a07b747528c77587c238a015d3951b916a6922f506ea3",
     "crates/iroha_core/src/governance/parliament_anonymous/world_pass/runtime_upgrade/sccp.rs::pub(super) fn enact(": "63f1926c7be050a39f69b7069f398457219f2b5579e8500ec9e5d89b0beac9ea",
-    "crates/iroha_core/src/governance/parliament_anonymous/world_pass/runtime_upgrade/sccp.rs::pub(super) fn policy_opening(": "df58e1946565d88fb1395bbc6c4bedb86c206a8bde17b1b8d3baa529ab192da5"
+    "crates/iroha_core/src/governance/parliament_anonymous/world_pass/runtime_upgrade/sccp.rs::pub(super) fn policy_opening(": "df58e1946565d88fb1395bbc6c4bedb86c206a8bde17b1b8d3baa529ab192da5",
+    "crates/mv/src/storage/deferred_transaction.rs::pub fn apply_in_place(": "360b0c2854b12fc4c5a6809610f7c2260f195e422d7cd602411455b4f0eab7cb"
   },
   "ParliamentUpgrade.G3RustProgram": {
     "crates/iroha_core/src/governance/parliament_anonymous.rs::fn certificate_for_execution(": "bb970803144bef0e680e29e23ef35a3fc0e9873ef503cae3c396e6abfd13a4b9",
@@ -299,7 +300,7 @@
     "crates/iroha_core/src/runtime/change_set/anonymous.rs::pub(crate) fn require_global(": "c031d8be0127c78386c23450ccf585adfa495097f14621ba711d98d86d608633",
     "crates/iroha_core/src/state.rs::fn apply_prepared(self)": "6782679958aea29c910a681666e699c044b78569f6501fa310a0529b6224fe68",
     "crates/iroha_core/src/state.rs::fn prepare_apply(": "e397c5fa4ecc515aed8e206d486558f17efd4a16b44efdc12e3747928601137e",
-    "crates/iroha_core/src/state.rs::pub fn apply(mut self: Box<Self>)": "54ea57d7b33b8f3fecbcbaef9cd280f0cfecf42ad92c17c3f1a21e1ae5af9014",
+    "crates/iroha_core/src/state.rs::pub fn apply(mut self: Box<Self>)": "1c7d99857ebfa80fbcc2a8260cd5499a4a286786570ceac79cc3e27190a5160b",
     "crates/iroha_core/src/state/governance_start.rs::pub(crate) fn publish_parliament_enactment(": "fc7d6db373d16995fa4dbb648103a5bfe2edab3a7cd2b22e0d66d3766aee339d",
     "crates/iroha_core/src/state/parliament_anonymous_tables.rs::pub(crate) fn sccp_proposal<": "7ac0f7b2df55949617ebc8b3f23e25cedb76c74ace4cc560473f55837e4f4d6d",
     "crates/iroha_core/src/state/parliament_anonymous_tables.rs::pub(crate) fn store_attempt(": "6749169f4e6166d20149fa3814b8579cc48b0d672f4ba24e6632ae3ff33cecbf",

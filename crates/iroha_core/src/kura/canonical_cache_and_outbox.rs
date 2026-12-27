@@ -387,7 +387,9 @@ type KaigiSignalCandidatesByCall = BTreeMap<KaigiId, KaigiSignalCandidatesByHeig
 
 #[derive(Debug, Default)]
 struct TransactionEntrypointHeightInventory {
-    entrypoint_hashes: BTreeSet<HashOf<TransactionEntrypoint>>,
+    // One undo key per new reverse membership, in first-occurrence order.
+    // Removal only drains this list. The reverse index owns deduplication.
+    entrypoint_hashes: Vec<HashOf<TransactionEntrypoint>>,
     authorities: BTreeSet<AccountId>,
     timestamps_ms: BTreeSet<u64>,
     result_statuses: BTreeSet<bool>,

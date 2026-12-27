@@ -22,6 +22,10 @@ import { CurveId } from "./curveRegistry.js";
 import { computeIvmArtifactHashes } from "./ivmArtifact.js";
 import { verifyCompiledContractArtifact } from "./kotodamaCompiler/normalize.js";
 import { networkIdBytes } from "./networkId.js";
+import {
+  EXPECTED_DATA_MODEL_VERSION,
+  validateSignedTransactionSchemaHash,
+} from "./toriiCompatibility.js";
 
 const TEXT_DEPLOYMENT_OPTIONS = "deployment options.";
 const TEXT_CHAIN_DISCRIMINANT = "chainDiscriminant";
@@ -40,9 +44,6 @@ const CONTRACT_ADDRESS_DOMAIN = Buffer.from(
 const CONTRACT_ADDRESS_HASH_BYTES = 20;
 const HASH_LITERAL_PATTERN = /^hash:([0-9A-F]{64})#[0-9A-F]{4}$/u;
 const CURRENT_IVM_ABI_VERSION = 1;
-const CURRENT_DATA_MODEL_VERSION = 5;
-const CURRENT_SIGNED_TRANSACTION_SCHEMA_HASH_HEX =
-  "7ab5ff9c572efb316deac478f19209c5";
 const BROWSER_DEPLOYMENT_OPTION_KEYS = Object.freeze([
   "artifactBytes",
   "manifest",
@@ -145,25 +146,17 @@ function validateNodeCapabilities(value) {
       `node capabilities abi_version must be ${CURRENT_IVM_ABI_VERSION}`,
     );
   }
-  if (capabilities.data_model_version !== CURRENT_DATA_MODEL_VERSION) {
+  if (capabilities.data_model_version !== EXPECTED_DATA_MODEL_VERSION) {
     throw new Error(
-      `node capabilities data_model_version must be ${CURRENT_DATA_MODEL_VERSION}`,
-    );
-  }
-  const signedSchema = capabilities.signed_transaction_schema_hash_hex;
-  if (
-    typeof signedSchema !== "string" ||
-    !/^[0-9a-f]{32}$/u.test(signedSchema) ||
-    signedSchema !== CURRENT_SIGNED_TRANSACTION_SCHEMA_HASH_HEX
-  ) {
-    throw new Error(
-      "node capabilities signed_transaction_schema_hash_hex does not match this client",
+      `node capabilities data_model_version must be ${EXPECTED_DATA_MODEL_VERSION}`,
     );
   }
   return Object.freeze({
     abiVersion: capabilities.abi_version,
     dataModelVersion: capabilities.data_model_version,
-    signedTransactionSchemaHashHex: signedSchema,
+    signedTransactionSchemaHashHex: validateSignedTransactionSchemaHash(
+      capabilities.signed_transaction_schema_hash_hex,
+    ),
   });
 }
 

@@ -1,3 +1,4 @@
+import { signedTransactionSchemaHashHex } from "./fixtures/signedTransactionSchema.js";
 import { accountQrResponse } from "./fixtures/explorerAccountQr.js";
 import { computeDaIngestSigningDigest } from "../src/dataAvailability.js";
 import { ISO_SUBMISSION_FIELDS } from "./fixtures/isoNativePayment.js";
@@ -8133,6 +8134,7 @@ test("submitTransaction posts norito payload and decodes receipt response", asyn
         jsonData: {
           abi_version: 1,
           data_model_version: 5,
+          signed_transaction_schema_hash_hex: signedTransactionSchemaHashHex,
           crypto: {
             sm: {
               enabled: false,
@@ -8253,6 +8255,7 @@ test("submitTransactionBatch posts a Norito transaction payload vector", async (
         jsonData: {
           abi_version: 1,
           data_model_version: 5,
+          signed_transaction_schema_hash_hex: signedTransactionSchemaHashHex,
           crypto: {
             sm: {
               enabled: false,
@@ -8347,6 +8350,7 @@ test("submitTransactionBatch uses native framed Norito batch encoder when availa
         jsonData: {
           abi_version: 1,
           data_model_version: 5,
+          signed_transaction_schema_hash_hex: signedTransactionSchemaHashHex,
           crypto: {
             sm: {
               enabled: false,
@@ -8470,6 +8474,7 @@ test("submitTransactionBatch rejects native batch encoder failures without posti
         jsonData: {
           abi_version: 1,
           data_model_version: 5,
+          signed_transaction_schema_hash_hex: signedTransactionSchemaHashHex,
           crypto: {
             sm: {
               enabled: false,
@@ -8520,6 +8525,7 @@ test("submitTransactionBatch rejects malformed accepted-count admission headers"
         jsonData: {
           abi_version: 1,
           data_model_version: 5,
+          signed_transaction_schema_hash_hex: signedTransactionSchemaHashHex,
           crypto: {
             sm: {
               enabled: false,
@@ -8863,6 +8869,7 @@ test("submitTransaction rejects unavailable pipeline submit", async () => {
         jsonData: {
           abi_version: 1,
           data_model_version: 5,
+          signed_transaction_schema_hash_hex: signedTransactionSchemaHashHex,
           crypto: {
             sm: {
               enabled: false,
@@ -8922,6 +8929,7 @@ test("submitTransaction posts unchanged canonical VersionedSignedTransaction V1 
         jsonData: {
           abi_version: 1,
           data_model_version: 5,
+          signed_transaction_schema_hash_hex: signedTransactionSchemaHashHex,
           crypto: {
             sm: {
               enabled: false,
@@ -9026,6 +9034,7 @@ test("submitTransaction validates canonical versioned transaction payload exactl
         jsonData: {
           abi_version: 1,
           data_model_version: 5,
+          signed_transaction_schema_hash_hex: signedTransactionSchemaHashHex,
           crypto: {
             sm: {
               enabled: false,
@@ -9108,6 +9117,7 @@ test("submitTransaction does not fall back to removed public submit route", asyn
         jsonData: {
           abi_version: 1,
           data_model_version: 5,
+          signed_transaction_schema_hash_hex: signedTransactionSchemaHashHex,
           crypto: {
             sm: {
               enabled: false,
@@ -11701,6 +11711,7 @@ test("getNodeCapabilities normalizes runtime advert", async () => {
       jsonData: {
         abi_version: 1,
         data_model_version: 5,
+        signed_transaction_schema_hash_hex: signedTransactionSchemaHashHex,
         crypto: {
           sm: {
             enabled: true,
@@ -11729,6 +11740,7 @@ test("getNodeCapabilities normalizes runtime advert", async () => {
   assert.deepEqual(result, {
     abiVersion: 1,
     dataModelVersion: 5,
+    signedTransactionSchemaHashHex,
     crypto: {
       sm: {
         enabled: true,
@@ -11759,6 +11771,7 @@ test("getNodeCapabilities rejects non-integer ABI version", async () => {
       jsonData: {
         abi_version: 1.5,
         data_model_version: 5,
+        signed_transaction_schema_hash_hex: signedTransactionSchemaHashHex,
         crypto: {
           sm: {
             enabled: true,
@@ -15730,58 +15743,87 @@ test("getConnectStatus returns null when disabled", async () => {
   assert.equal(status, null);
 });
 
+function connectStatusClient({ policy, ...overrides }) {
+  const jsonData = {
+    enabled: true,
+    sessions_total: 1,
+    sessions_active: 1,
+    per_ip_sessions: [],
+    buffered_sessions: 0,
+    total_buffer_bytes: 0,
+    dedupe_size: 0,
+    policy: {
+      ws_max_sessions: 64,
+      ws_per_ip_max_sessions: 4,
+      ws_rate_per_ip_per_min: 60,
+      session_ttl_ms: 1000,
+      frame_max_bytes: 1024,
+      session_buffer_max_bytes: 2048,
+      relay_enabled: true,
+      relay_strategy: "broadcast",
+      relay_effective_strategy: "local_only",
+      relay_p2p_attached: false,
+      p2p_ttl_hops: 0,
+      heartbeat_interval_ms: 5000,
+      heartbeat_miss_tolerance: 2,
+      heartbeat_min_interval_ms: 1000,
+      ...policy,
+    },
+    frames_in_total: 0,
+    frames_out_total: 0,
+    ciphertext_total: 0,
+    dedupe_drops_total: 0,
+    buffer_drops_total: 0,
+    plaintext_control_drops_total: 0,
+    monotonic_drops_total: 0,
+    sequence_violation_closes_total: 0,
+    role_direction_mismatch_total: 0,
+    ping_miss_total: 0,
+    p2p_rebroadcasts_total: 0,
+    p2p_rebroadcast_skipped_total: 0,
+    p2p_auth_failures_total: 0,
+    p2p_ttl_drops_total: 0,
+    p2p_unknown_session_drops_total: 0,
+    p2p_session_claims_in_total: 0,
+    p2p_session_claims_installed_total: 0,
+    p2p_session_claim_conflicts_total: 0,
+    p2p_role_consumed_total: 0,
+    p2p_session_terminated_total: 0,
+    ...overrides,
+  };
+  return new ToriiClient(BASE_URL, {
+    fetchImpl: async () => createResponse({ status: 200, jsonData }),
+  });
+}
+
 test("getConnectStatus normalizes payload", async () => {
-  const client = new ToriiClient(BASE_URL, {
-    fetchImpl: async () =>
-      createResponse({
-        status: 200,
-        jsonData: {
-          enabled: true,
-          sessions_total: 4,
-          sessions_active: 2,
-          per_ip_sessions: [{ ip: "127.0.0.1", sessions: 2 }],
-          buffered_sessions: 1,
-          total_buffer_bytes: 256,
-          dedupe_size: 3,
-          policy: {
-            ws_max_sessions: 64,
-            ws_per_ip_max_sessions: 4,
-            ws_rate_per_ip_per_min: 60,
-            session_ttl_ms: 1000,
-            frame_max_bytes: 1024,
-            session_buffer_max_bytes: 2048,
-            relay_enabled: true,
-            relay_strategy: "broadcast",
-            relay_effective_strategy: "local_only",
-            relay_p2p_attached: false,
-            p2p_ttl_hops: 3,
-            heartbeat_interval_ms: 5000,
-            heartbeat_miss_tolerance: 2,
-            heartbeat_min_interval_ms: 1000,
-          },
-          frames_in_total: 10,
-          frames_out_total: 20,
-          ciphertext_total: 30,
-          dedupe_drops_total: 0,
-          buffer_drops_total: 1,
-          plaintext_control_drops_total: 2,
-          monotonic_drops_total: 3,
-          sequence_violation_closes_total: 4,
-          role_direction_mismatch_total: 5,
-          ping_miss_total: 4,
-          p2p_rebroadcasts_total: 6,
-          p2p_rebroadcast_skipped_total: 7,
-          p2p_auth_failures_total: 8,
-          p2p_ttl_drops_total: 9,
-          p2p_unknown_session_drops_total: 10,
-          p2p_session_claims_in_total: 11,
-          p2p_session_claims_installed_total: 12,
-          p2p_session_claim_conflicts_total: 13,
-          p2p_role_consumed_total: 14,
-          p2p_session_terminated_total: 15,
-        },
-        headers: { "content-type": "application/json" },
-      }),
+  const client = connectStatusClient({
+    sessions_total: 4,
+    sessions_active: 2,
+    per_ip_sessions: [{ ip: "127.0.0.1", sessions: 2 }],
+    buffered_sessions: 1,
+    total_buffer_bytes: 256,
+    dedupe_size: 3,
+    policy: { p2p_ttl_hops: 3 },
+    frames_in_total: 10,
+    frames_out_total: 20,
+    ciphertext_total: 30,
+    buffer_drops_total: 1,
+    plaintext_control_drops_total: 2,
+    monotonic_drops_total: 3,
+    sequence_violation_closes_total: 4,
+    role_direction_mismatch_total: 5,
+    ping_miss_total: 4,
+    p2p_rebroadcasts_total: 6,
+    p2p_rebroadcast_skipped_total: 7,
+    p2p_auth_failures_total: 8,
+    p2p_ttl_drops_total: 9,
+    p2p_unknown_session_drops_total: 10,
+    p2p_session_claims_in_total: 11,
+    p2p_session_claims_installed_total: 12,
+    p2p_session_claim_conflicts_total: 13,
+    p2p_role_consumed_total: 14,
+    p2p_session_terminated_total: 15,
   });
   const status = await client.getConnectStatus();
   assert.ok(status);
@@ -15808,57 +15850,15 @@ test("getConnectStatus normalizes payload", async () => {
 });
 
 test("getConnectStatus preserves relay-disabled effective local-only fields", async () => {
-  const client = new ToriiClient(BASE_URL, {
-    fetchImpl: async () =>
-      createResponse({
-        status: 200,
-        jsonData: {
-          enabled: true,
-          sessions_total: 1,
-          sessions_active: 1,
-          per_ip_sessions: [{ ip: "127.0.0.1", sessions: 1 }],
-          buffered_sessions: 0,
-          total_buffer_bytes: 0,
-          dedupe_size: 0,
-          policy: {
-            ws_max_sessions: 64,
-            ws_per_ip_max_sessions: 4,
-            ws_rate_per_ip_per_min: 60,
-            session_ttl_ms: 1000,
-            frame_max_bytes: 1024,
-            session_buffer_max_bytes: 2048,
-            relay_enabled: false,
-            relay_strategy: "broadcast",
-            relay_effective_strategy: "local_only",
-            relay_p2p_attached: true,
-            p2p_ttl_hops: 0,
-            heartbeat_interval_ms: 5000,
-            heartbeat_miss_tolerance: 2,
-            heartbeat_min_interval_ms: 1000,
-          },
-          frames_in_total: 1,
-          frames_out_total: 1,
-          ciphertext_total: 1,
-          dedupe_drops_total: 0,
-          buffer_drops_total: 0,
-          plaintext_control_drops_total: 0,
-          monotonic_drops_total: 0,
-          sequence_violation_closes_total: 0,
-          role_direction_mismatch_total: 0,
-          ping_miss_total: 0,
-          p2p_rebroadcasts_total: 0,
-          p2p_rebroadcast_skipped_total: 0,
-          p2p_auth_failures_total: 0,
-          p2p_ttl_drops_total: 0,
-          p2p_unknown_session_drops_total: 0,
-          p2p_session_claims_in_total: 0,
-          p2p_session_claims_installed_total: 0,
-          p2p_session_claim_conflicts_total: 0,
-          p2p_role_consumed_total: 0,
-          p2p_session_terminated_total: 0,
-        },
-        headers: { "content-type": "application/json" },
-      }),
+  const client = connectStatusClient({
+    per_ip_sessions: [{ ip: "127.0.0.1", sessions: 1 }],
+    policy: {
+      relay_enabled: false,
+      relay_p2p_attached: true,
+    },
+    frames_in_total: 1,
+    frames_out_total: 1,
+    ciphertext_total: 1,
   });
   const status = await client.getConnectStatus();
   assert.ok(status);
@@ -15880,58 +15880,7 @@ test("getConnectStatus preserves relay-disabled effective local-only fields", as
 });
 
 test("getConnectStatus rejects non-integer policy values", async () => {
-  const client = new ToriiClient(BASE_URL, {
-    fetchImpl: async () =>
-      createResponse({
-        status: 200,
-        jsonData: {
-          enabled: true,
-          sessions_total: 1,
-          sessions_active: 1,
-          per_ip_sessions: [],
-          buffered_sessions: 0,
-          total_buffer_bytes: 0,
-          dedupe_size: 0,
-          policy: {
-            ws_max_sessions: 64,
-            ws_per_ip_max_sessions: 4,
-            ws_rate_per_ip_per_min: 60,
-            session_ttl_ms: 1000.5,
-            frame_max_bytes: 1024,
-            session_buffer_max_bytes: 2048,
-            relay_enabled: true,
-            relay_strategy: "broadcast",
-            relay_effective_strategy: "local_only",
-            relay_p2p_attached: false,
-            p2p_ttl_hops: 0,
-            heartbeat_interval_ms: 5000,
-            heartbeat_miss_tolerance: 2,
-            heartbeat_min_interval_ms: 1000,
-          },
-          frames_in_total: 0,
-          frames_out_total: 0,
-          ciphertext_total: 0,
-          dedupe_drops_total: 0,
-          buffer_drops_total: 0,
-          plaintext_control_drops_total: 0,
-          monotonic_drops_total: 0,
-          sequence_violation_closes_total: 0,
-          role_direction_mismatch_total: 0,
-          ping_miss_total: 0,
-          p2p_rebroadcasts_total: 0,
-          p2p_rebroadcast_skipped_total: 0,
-          p2p_auth_failures_total: 0,
-          p2p_ttl_drops_total: 0,
-          p2p_unknown_session_drops_total: 0,
-          p2p_session_claims_in_total: 0,
-          p2p_session_claims_installed_total: 0,
-          p2p_session_claim_conflicts_total: 0,
-          p2p_role_consumed_total: 0,
-          p2p_session_terminated_total: 0,
-        },
-        headers: { "content-type": "application/json" },
-      }),
-  });
+  const client = connectStatusClient({ policy: { session_ttl_ms: 1000.5 } });
   await assert.rejects(
     () => client.getConnectStatus(),
     (error) => {
@@ -21506,6 +21455,7 @@ test("http errors surface reject header codes", async () => {
         jsonData: {
           abi_version: 1,
           data_model_version: 5,
+          signed_transaction_schema_hash_hex: signedTransactionSchemaHashHex,
           crypto: {
             sm: {
               enabled: false,
@@ -21582,6 +21532,7 @@ function validNodeCapabilitiesPayload() {
   return {
     abi_version: 1,
     data_model_version: 5,
+    signed_transaction_schema_hash_hex: signedTransactionSchemaHashHex,
     crypto: {
       sm: {
         enabled: false,

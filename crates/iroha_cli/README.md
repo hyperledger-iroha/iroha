@@ -1525,7 +1525,16 @@ echo '{"iterable": {"type": "FindAccountIds", "params": {"limit": 10}}}' | iroha
 ```bash
 iroha -o jsonl ledger events transaction --timeout 30s
 iroha -o jsonl ledger blocks 1 --timeout 1m
+iroha -o jsonl ledger blocks 1 --transaction-hashes
 ```
+
+By default, `ledger blocks` prints each signed block directly. Add
+`--transaction-hashes` to wrap each record in an object with `block` and
+`transaction_hashes`. The hashes follow network input order and use the
+hex format accepted by `iroha tx status --hash`. Sealed reveals use the
+inner signed transaction hash. Sealed commitments and anonymous ballots
+have a `null` slot because they carry no signed transaction.
+
 ## Rendering Markdown Help
 
 Ensure the CLI builds, then run:

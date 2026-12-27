@@ -11,6 +11,7 @@
 
 use std::{borrow::Borrow, num::NonZeroUsize, time::Duration};
 
+#[cfg(test)]
 use iroha_primitives::time::TimeSource;
 
 use super::lanes::routing::{GLOBAL_LANE, RoutingInputs, read_routing_root_scope};
@@ -583,7 +584,6 @@ fn build_at(
     #[cfg(test)]
     work_tests::record_build_at();
     let height = assembly.parent.header().height().get().saturating_add(1);
-    let (_, time_source) = TimeSource::new_mock(time);
     let nexus = state.nexus_snapshot();
     let view = state.view();
     let npos = view
@@ -640,21 +640,17 @@ fn build_at(
         Some((records, pins)) => (Some(records), Some(pins)),
         None => (None, None),
     };
-    // Transfer an owned input graph only at the block boundary. The FIFO selection,
-    // routing and final time checks all borrowed the original funded Queue shells.
-    let accepted = transactions.iter().map(|tx| tx.borrow().clone()).collect();
-    let builder = BlockBuilder::new_with_time_source(accepted, time_source)
-        .chain(assembly.view, Some(assembly.parent))
-        .with_da_commitments(da_commitments)
-        .with_da_pin_intents(da_pins)
-        .with_da_proof_policies(Some(crate::da::active_proof_policy_bundle_at_height(
-            &nexus, height,
-        )))
-        .with_confidential_features((!confidential.is_empty()).then_some(confidential))
-        .with_execution_context((!execution_context.is_empty()).then_some(execution_context))
-        .with_network_input_time_floor(time)
-        .ok_or(PayloadError::TimeOverflow)?;
-    let mut proposal = builder.into_unsigned_proposal();
+    let mut proposal =
+        BlockBuilder::network_proposal(transactions, assembly.view, assembly.parent, time)
+            .ok_or(PayloadError::TimeOverflow)?
+            .with_da_commitments(da_commitments)
+            .with_da_pin_intents(da_pins)
+            .with_da_proof_policies(Some(crate::da::active_proof_policy_bundle_at_height(
+                &nexus, height,
+            )))
+            .with_confidential_features((!confidential.is_empty()).then_some(confidential))
+            .with_execution_context((!execution_context.is_empty()).then_some(execution_context))
+            .into_network_proposal();
     let mut effects = if npos {
         let header = proposal.header();
         Some(

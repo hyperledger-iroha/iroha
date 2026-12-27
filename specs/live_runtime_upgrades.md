@@ -206,14 +206,25 @@ The release compiles each closed recipe from the baseline and these additions al
 | `runtime_npos_election_foundation_v1` | `iroha.npos.election.v1` | one candidate registration binding selects [weighted elections](npos_election.md) | `npos_election_genesis_parameter_v1` |
 | `runtime_commission_only_foundation_v1` | `iroha.staking.commission.v1` | one validator registration binding permits commission-only terms | `commission_only_genesis_parameter` |
 | `runtime_axt_source_receipts_foundation_v1` | `iroha.runtime.lifecycle.v1`, `iroha.runtime.native_amx_capture.v1`, `iroha.runtime.axt.source_receipts.v1` | keyed State with lifecycle and native AMX capture projected onto the receipt service | `axt_source_receipts_genesis_parameter_v1` |
+| `runtime_local_time_ironwood_foundation_v1` | `iroha.ironwood.v1`, `trigger_lifecycle` | disposable global root with keyed State, Ironwood and trigger lifecycle outputs | `local_time_ironwood_genesis_v1` |
 
-A recipe grants no child administrator authority. Only the AXT recipe adopts keyed
-State and changes the services profile. The receipt service itself adds no instruction
+A recipe grants no child administrator authority. The AXT and local Time and Ironwood
+recipes adopt keyed State and change the services profile. The receipt service adds no instruction
 or storage table. Its marker requires original publication of both projected native
 owners. The catalog rejects duplicate names, selections or owner sets and verifies
 that the owners published by each recipe match its declaration, including intermediate
 publications. A strict subset remains valid for compositions such as SCCP with
 citizen referenda.
+
+The local Time and Ironwood recipe requires the disposable all-zero UUID chain label.
+`kagami sora-network generate --runtime-foundation local-time-ironwood` additionally
+requires four Nexus validators, `--ed25519-faucet` and both hosts on `127.0.0.1`.
+The original signed genesis emits V1 outputs. Trigger lifecycle output starts at
+height 2, authenticated by the founding selection and signed genesis. A subsequent
+governed reactivation uses its actual change-set identity and height. The generator
+writes `ironwood-state-schema.nrt` and `ironwood-local.json` alongside `client.toml`.
+These pin the canonical keyed schema and compiled wallet profile. The operator
+still registers the asset and reserve and submits the ordinary governed pool bootstrap.
 
 Omitting every recipe preserves ordinary global genesis. A published recipe is
 frozen, since every replay of a founded network recompiles it. Another composition
@@ -283,7 +294,8 @@ running release does not implement yet is rejected; there is no interim path.
   Its closed publication set excludes the LtHash commitment. The first parent is the
   empty tree of the selected schema. Production founding still requires the signed
   genesis to bind this selection and the policies used in its first execution.
-- The universal root can adopt `iroha.keyed-state.radix-blake3.v1` through two
+- The universal root and independently founded child roots can adopt
+  `iroha.keyed-state.radix-blake3.v1` through two
   governed change sets. The first selects the kernel whose descriptor names the
   complete set of existing State storage owners. The second installs those owners
   from the original execution journals and selects the keyed commitment. Each step
@@ -295,6 +307,19 @@ running release does not implement yet is rejected; there is no interim path.
   startup floor passes its last use (§7.4). The adoption starts from the baseline
   kernel, or from exactly the selection Taira's certified Time and Ironwood activation
   left on its repair kernel (section 13).
+- On a running keyed root, draft `iroha.runtime.axt.source_receipts.v1` through
+  the same upgrade API. The change publishes the missing implementations for the
+  new services profile. It preserves the kernel, commitment, installed storage,
+  wire interfaces and other selected services. Replacing implementations requires
+  the disable notice. Native AMX capture (`iroha.runtime.native_amx_capture.v1`)
+  and source receipts have independent approvals. Both orders reach the same
+  combined selection. A baseline universal root that also selects
+  `iroha.runtime.lifecycle.v1` reaches the selection of the signed AXT recipe.
+  The activated change sets remain its authority and history.
+  Each change needs the root's own approval and every validator's support (§6).
+  Open decisions and Yes custody must drain before a change that would strand
+  their completion. Receipt writes start with successful Network inputs in
+  the actual activation block. No earlier block gains a receipt.
 - The commitment covers the storage installed in the selection: every canonical field is a storage
   definition, cells stay explicit at their initial value, and storage not installed leaves every
   root unchanged.

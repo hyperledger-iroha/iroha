@@ -358,7 +358,13 @@ def test_standalone_build_uses_three_serial_profiles_and_rechecks_artifacts(tmp_
                 selected = ["hardware", "zeroize"] if mode == "accel" else ["zeroize"]
             if name == "iroha_zkp_vole":
                 selected = flags
-            entries.append({"reason": "compiler-artifact", "target": {"name": name}, "manifest_path": str(manifest),
+            source = manifest.parent / ("examples/" + name + ".rs" if name in names else "src/lib.rs")
+            entries.append({"reason": "compiler-artifact", "manifest_path": str(manifest),
+                            "package_id": "path+" + manifest.parent.as_uri() + "#1.2.3",
+                            "profile": {"opt_level": "3", "debug_assertions": False,
+                                        "overflow_checks": False, "test": False},
+                            "target": {"name": name, "kind": ["example" if name in names else "lib"],
+                                       "src_path": str(source)},
                             "executable": str(folder / name), "fresh": False, "features": selected})
             if name in names:
                 (folder / name).write_text(mode + profile + name)
@@ -371,6 +377,51 @@ def test_standalone_build_uses_three_serial_profiles_and_rechecks_artifacts(tmp_
     monkeypatch.setattr(timing.ledger, "checked_compiler", lambda *args: None)
     timing.build(root)
     assert len(calls) == 3 and timing.bound(root) == timing.hash_file(root / "sources.json")
+    for name in ("sources.json", "build.json", "build-deploy-accel.err", "build-release-portable.out",
+                 "release-accel-resource_contract", "deploy-accel-parliament_ballot_qualify"):
+        member, alias = root / name, tmp_path / "alias"
+        alias.hardlink_to(member)
+        with pytest.raises(ValueError, match="linked"):
+            timing.bound(root)
+        alias.unlink()
+        member.symlink_to(member.rename(alias))
+        with pytest.raises(ValueError, match="linked"):
+            timing.bound(root, historical=True)
+        member.unlink()
+        alias.rename(member)
+    # Even if the modified log is rehashed in the receipt, replay must
+    # derive the selected provider and release profile independently.
+    log = root / "build-release-portable.out"
+    receipt = root / "build.json"
+    saved, before = log.read_bytes(), receipt.read_bytes()
+    for change, reason in (("provider", "features"), ("duplicate", "duplicate"), ("missing", "missing"),
+                           ("profile", "profile"), ("fresh", "stale"), ("source", "stale"),
+                           ("owner", "dependency"), ("finish", "ambiguous")):
+        rows = [json.loads(line) for line in saved.splitlines()]
+        if change == "provider":
+            rows[-2]["features"].insert(0, "hardware")
+        elif change == "duplicate":
+            rows.insert(0, rows[0])
+        elif change == "missing":
+            del rows[-2]
+        elif change == "profile":
+            rows[0]["profile"]["test"] = True
+        elif change == "fresh":
+            rows[0]["fresh"] = True
+        elif change == "source":
+            rows[0]["target"]["src_path"] = rows[1]["target"]["src_path"]
+        elif change == "owner":
+            rows[0]["package_id"] = "registry+other"
+        else:
+            rows.insert(0, rows[-1])
+        write(log, rows)
+        altered = json.loads(before)
+        altered["artifacts"][log.name] = timing.hash_file(log)
+        receipt.write_text(json.dumps(altered))
+        with pytest.raises(ValueError, match=reason):
+            timing.bound(root, historical=True)
+    log.write_bytes(saved)
+    receipt.write_bytes(before)
     for name in ("build-deploy-accel.exit", "build-release-portable.command.json", "rustc.out"):
         path = root / name
         original = path.read_bytes()
@@ -523,6 +574,11 @@ def test_cold_transcript_keeps_misses_and_refuses_mismatched_evidence(tmp_path, 
                 timing.cold_transcript(tmp_path, host)
             path.write_bytes(original)
     log = tmp_path / "cold-portable.out"
+    alias = tmp_path / "also-output"
+    alias.hardlink_to(log)
+    with pytest.raises(ValueError, match="linked cold transcript"):
+        timing.cold_transcript(tmp_path, host)
+    alias.unlink()
     log.symlink_to(log.rename(tmp_path / "alias"))
     with pytest.raises(ValueError, match="linked cold transcript"):
         timing.cold_transcript(tmp_path, host)

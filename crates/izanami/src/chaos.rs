@@ -7503,8 +7503,20 @@ mod tests {
         config: &ChaosConfig,
     ) -> Result<Option<(Network, AccountRecord)>> {
         let PreparedChaos { state, genesis, .. } = test_prepared_chaos(config)?;
-        match make_network_builder(config, genesis)?.start().await {
-            Ok(network) => Ok(Some((network, state.first_user().clone()))),
+        let user = state.first_user().clone();
+        let mut builder = make_network_builder(config, genesis)?;
+        if config.nexus.is_none() {
+            // Only NPoS preparation funds generated users. In permissioned
+            // fixtures the network builder creates the fee asset at bootstrap.
+            // Fund the signer in genesis so the first submission makes block 2.
+            let fee_asset =
+                iroha_config::parameters::defaults::nexus::fees::fee_asset_id().parse()?;
+            builder = builder.with_genesis_post_bootstrap_isi(vec![
+                Mint::asset_quantity(1_u32, AssetId::new(fee_asset, user.id.clone())).into(),
+            ]);
+        }
+        match builder.start().await {
+            Ok(network) => Ok(Some((network, user))),
             Err(err) => skip_refused_network(err).map(|()| None),
         }
     }
@@ -7516,7 +7528,9 @@ mod tests {
     async fn commit_blocks(network: &Network, user: &AccountRecord, blocks: u64) -> Result<()> {
         let peer = network.peer().clone();
         let user = user.clone();
-        tokio::task::spawn_blocking(move || {
+        // Tokio's blocking pool still enters the runtime. The synchronous SDK
+        // needs a dedicated thread for fee quotes, submission and confirmation.
+        iroha_test_network::read_on_dedicated_thread(move || {
             let client = peer.client_for(&user.id, user.key_pair.private_key().clone());
             for index in 1..=blocks {
                 client
@@ -7531,7 +7545,7 @@ mod tests {
             }
             Ok(())
         })
-        .await?
+        .await
     }
     fn build_test_prepared_network(config: &ChaosConfig) -> Result<Option<Network>> {
         let builder = test_prepared_network_builder(config)?;

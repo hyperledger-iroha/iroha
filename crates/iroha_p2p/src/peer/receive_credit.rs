@@ -386,8 +386,6 @@ impl BoundSource {
             scratch,
             retention: GrantRetention {
                 class,
-                _credits: self.credits.clone(), // strong registry owner survives all tenures
-                _partition: Arc::clone(&self.partition),
                 _credit: credit,
                 _count: count,
                 class_bytes,
@@ -404,8 +402,8 @@ impl BoundSource {
 #[derive(Debug)]
 pub(super) struct GrantRetention {
     pub(super) class: Class,
-    _credits: AuthenticatedSourceCredits,
-    _partition: Arc<SourcePartition>,
+    // try_receive_count keeps the registry owner alive. That owner retains
+    // the installed partition across tenures, including its control cells.
     _credit: AuthenticatedSourceCreditGuard,
     _count: SharedByteLease,
     #[cfg_attr(
@@ -708,6 +706,17 @@ impl Ledger {
         }
         Ok(None)
     }
+    /// Only a real, equally funded Low successor can take storage after decode.
+    fn low_storage_successor(&mut self, plaintext: u64) -> Option<&mut Reservation> {
+        let next = self.requests[Class::Low.index()].front_mut()?;
+        if next.advance {
+            return None;
+        }
+        next.reservation
+            .as_mut()
+            .filter(|grant| grant.plaintext as u64 == plaintext)
+    }
+
     fn consume(&mut self, data: &Header) -> Result<Reservation, Error> {
         let i = data.class()?.index();
         let queue = &mut self.requests[i];

@@ -41,8 +41,11 @@ TARGETS = {
     "x86_64-pc-windows-msvc": ("win", "x86_64"),
 }
 CONFIGS = ["config/client.toml", "config/config.toml"]
-PROGRAMS = ("iroha3d", "iroha", "kagami", "sorafs_governance_dag", "attachment_sanitizer")
-PROBES = {"iroha3d": "--version", "iroha": "--help", "kagami": "--help"}
+PROGRAMS = ("iroha3d", "iroha", "kagami", "koto", "sorafs_governance_dag", "attachment_sanitizer")
+PROBES = {"iroha3d": "--version", "iroha": "--help", "kagami": "--help", "koto": "--version"}
+# The bundle checker also runs outside the checkout. Its ABI pin is tested
+# against the node's compiled release identity in build_release_bundle_test.py.
+IVM_ABI_V1 = "53704f53d8ca5eef21077f3f678b89dcd3d248a7ad25eb5e33514743dcd72ca5"
 SIGNER = "bin/sorafs_external_software_signer"
 BROKER = "libexec/iroha-runtime-provider-broker-v1"
 
@@ -116,6 +119,17 @@ def describe(path: Path, relative: str) -> dict:
     return {"path": relative, "size": path.stat().st_size, "sha256": digest}
 
 
+def check_koto_probe(lines: list[str], version: str) -> None:
+    """Require the native compiler to report the bundle version and Core's ABI."""
+    if lines != [
+        f"koto {version}",
+        f"compiler: kotodama_lang/{version}",
+        "target: IVM 1.1 bytecode (.to), ABI v1",
+        f"abi_hash: {IVM_ABI_V1}",
+    ]:
+        raise ValueError("koto --version disagrees with the bundle version, compiler or IVM ABI")
+
+
 def inspect(bundle: Path, directory: Path, *, zstd: str, version: str | None, smoke: bool) -> dict:
     modes = unpack(bundle, directory, zstd)
     with (directory / "PROFILE.toml").open("rb") as stream:
@@ -170,8 +184,13 @@ def inspect(bundle: Path, directory: Path, *, zstd: str, version: str | None, sm
                     [str(path), option], text=True, capture_output=True, check=True, timeout=15
                 )
                 info["command"] = f"{path.name} {option}"
-                output = process.stdout.strip() or process.stderr.strip()
-                info["command_output"] = output.splitlines()[:3]
+                if path.stem == "koto":
+                    lines = process.stdout.splitlines()
+                    check_koto_probe(lines, meta["version"])
+                    info["command_output"] = lines
+                else:
+                    output = process.stdout.strip() or process.stderr.strip()
+                    info["command_output"] = output.splitlines()[:3]
 
     return {
         "bundle": str(bundle),

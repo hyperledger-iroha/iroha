@@ -36,6 +36,8 @@ impl OrderedDigest {
 pub(super) struct PreparedProposal<'wire> {
     digest: OrderedDigest,
     compared: Option<(&'wire [u8], ComparedBlockPayload<'wire>)>,
+    #[cfg(all(test, feature = "transparent_api"))]
+    hashed_compared_entries: bool,
 }
 
 impl<'wire> PreparedProposal<'wire> {
@@ -46,6 +48,57 @@ impl<'wire> PreparedProposal<'wire> {
             && !norito::core::prepaid_validation_active()
             && norito::core::default_encode_flags() == norito::core::header_flags::COMPACT_LEN)
             .then_some(ComparedBlockPayload(payload.0))
+    }
+}
+
+impl ComparedBlockPayload<'_> {
+    // The full proposal comparison already checked every field against the
+    // immutable block. The second BlockPayload field is Vec<TransactionEntrypoint>.
+    // Its compact element prefixes surround the same bare V1 bytes as the
+    // typed AXT writer. Replace each prefix with the versioned wire length
+    // and version byte, retaining every signed byte in its original order.
+    fn ordered_transfer_digest(&self, expected_count: usize, mut remaining: u64) -> Option<Hash> {
+        use crate::isi::read_aos_field;
+        use std::io::ErrorKind::InvalidData;
+
+        let flags = norito::core::header_flags::COMPACT_LEN;
+        if !OrderedDigest::at_root()
+            || norito::core::prepaid_validation_active()
+            || norito::core::default_encode_flags() != flags
+        {
+            return None;
+        }
+        let mut offset = 0;
+        read_aos_field(self.0, &mut offset, flags).ok()?;
+        let entries = read_aos_field(self.0, &mut offset, flags).ok()?;
+        let (count, mut at) = norito::core::read_seq_len_slice(entries).ok()?;
+        let count_wire = u64::try_from(count).ok()?;
+        if count != expected_count || count_wire > remaining {
+            return None;
+        }
+        Hash::new_from_writer(|writer| {
+            writer.write_all(crate::nexus::AXT_ORDERED_TRANSACTION_SET_DOMAIN_V1)?;
+            writer.write_all(&count_wire.to_le_bytes())?;
+            for _ in 0..count {
+                let entry = read_aos_field(entries, &mut at, flags).map_err(|_| InvalidData)?;
+                if entry.is_empty() {
+                    return Err(InvalidData.into());
+                }
+                let len = u64::try_from(entry.len())
+                    .ok()
+                    .and_then(|bytes| bytes.checked_add(1))
+                    .ok_or(InvalidData)?;
+                remaining = remaining.checked_sub(len).ok_or(InvalidData)?;
+                writer.write_all(&len.to_le_bytes())?;
+                writer.write_all(&[1])?;
+                writer.write_all(entry)?;
+            }
+            if at != entries.len() {
+                return Err(InvalidData.into());
+            }
+            Ok(())
+        })
+        .ok()
     }
 }
 
@@ -139,33 +192,38 @@ impl<'block> OutputProposal<'block> {
                 }
                 let _profile = ChainDiscriminantGuard::enter(chain);
                 let registry = installed_instruction_registry();
-                if let Some(hash) = crate::nexus::try_axt_transfer_digest(
-                    entries,
-                    crate::nexus::MAX_AXT_FINALIZED_TRANSACTION_WIRE_BYTES_V1,
-                ) {
+                let compared = proposal_wire
+                    .filter(|_| {
+                        !norito::core::prepaid_validation_active()
+                            && norito::core::default_encode_flags()
+                                == norito::core::header_flags::COMPACT_LEN
+                            && entries
+                                .iter()
+                                .all(prepared_signatures::payload_comparison::closed_transfer)
+                    })
+                    .and_then(|wire| {
+                        block
+                            .compared_proposal_payload(wire)
+                            .map(|payload| (wire, payload))
+                    });
+                let limit = crate::nexus::MAX_AXT_FINALIZED_TRANSACTION_WIRE_BYTES_V1;
+                let compared_hash = compared
+                    .as_ref()
+                    .and_then(|(_, payload)| payload.ordered_transfer_digest(entries.len(), limit));
+                if let Some(hash) =
+                    compared_hash.or_else(|| crate::nexus::try_axt_transfer_digest(entries, limit))
+                {
                     let candidate = OrderedDigest {
                         registry,
                         chain,
                         hash,
                     };
-                    let compared = proposal_wire
-                        .filter(|_| {
-                            !norito::core::prepaid_validation_active()
-                                && norito::core::default_encode_flags()
-                                    == norito::core::header_flags::COMPACT_LEN
-                                && entries
-                                    .iter()
-                                    .all(prepared_signatures::payload_comparison::closed_transfer)
-                        })
-                        .and_then(|wire| {
-                            block
-                                .compared_proposal_payload(wire)
-                                .map(|payload| (wire, payload))
-                        });
                     if candidate.current() {
                         prepared = Some(PreparedProposal {
                             digest: candidate,
                             compared,
+                            #[cfg(all(test, feature = "transparent_api"))]
+                            hashed_compared_entries: compared_hash.is_some(),
                         });
                     }
                 }
@@ -266,8 +324,7 @@ mod tests {
     use super::*;
     use norito::core::{EncodeWorkLimits, with_bounded_encode_work};
 
-    #[test]
-    fn ordered_digest_stays_bound_to_the_checked_transfer_slice() {
+    fn signed_transfer(amount: u64) -> TransactionEntrypoint {
         use crate::{
             AccountId, AssetId,
             asset::AssetDefinitionId,
@@ -289,7 +346,7 @@ mod tests {
         );
         let transfer = Transfer::asset_quantity(
             AssetId::of(asset, authority.clone()),
-            7_u32,
+            amount,
             AccountId::new(recipient.public_key().clone()),
         );
         let signed = TransactionBuilder::new(
@@ -299,9 +356,70 @@ mod tests {
         )
         .with_instructions([transfer])
         .sign(key.private_key());
+        TransactionEntrypoint::External(signed)
+    }
+
+    #[test]
+    fn compared_transfer_digest_checks_exact_wire_budget_count_and_exhaustion() {
+        let mut block = output_test_support::proposal(1);
+        let first = signed_transfer(127);
+        block.payload.external_entrypoints = vec![
+            first.clone(),
+            signed_transfer(128),
+            signed_transfer(u64::MAX),
+            first,
+        ];
+        SignedBlock::refresh_entrypoint_roots(&mut block.payload);
+        let wire = block.encode_wire().unwrap();
+        let payload = block.compared_proposal_payload(&wire).unwrap();
+        let entries = block.external_entrypoints_slice();
+        let budget = entries
+            .iter()
+            .map(|entry| entry.encode_wire_v1().unwrap().len() as u64)
+            .sum::<u64>();
+        let expected = crate::nexus::axt_ordered_transaction_set_digest_v1(entries).unwrap();
+        let count = entries.len();
+        assert_eq!(
+            payload.ordered_transfer_digest(count, budget),
+            Some(expected)
+        );
+        assert!(payload.ordered_transfer_digest(count, budget - 1).is_none());
+        assert!(payload.ordered_transfer_digest(count + 1, budget).is_none());
+        let flags = norito::core::header_flags::COMPACT_LEN;
+        let mut at = 0;
+        crate::isi::read_aos_field(payload.0, &mut at, flags).unwrap();
+        let sequence = crate::isi::read_aos_field(payload.0, &mut at, flags).unwrap();
+        let start = at - sequence.len();
+        assert!(
+            ComparedBlockPayload(&payload.0[..at - 1])
+                .ordered_transfer_digest(count, budget)
+                .is_none()
+        );
+        // Even a matching count cannot make a missing or trailing element valid.
+        for wrong in [count - 1, count + 1] {
+            let mut bytes = payload.0.to_vec();
+            bytes[start..start + 8].copy_from_slice(&(wrong as u64).to_le_bytes());
+            assert!(
+                ComparedBlockPayload(&bytes)
+                    .ordered_transfer_digest(wrong, budget)
+                    .is_none()
+            );
+        }
+        for layout in [
+            norito::core::WireLayout::Dense,
+            norito::core::WireLayout::Fixed,
+        ] {
+            let _layout = norito::core::WireLayoutGuard::enter(layout);
+            assert!(payload.ordered_transfer_digest(count, budget).is_none());
+        }
+    }
+
+    #[test]
+    fn ordered_digest_stays_bound_to_the_checked_transfer_slice() {
         let mut block = output_test_support::proposal(1);
         let log = block.payload.external_entrypoints.pop().unwrap();
-        block.payload.external_entrypoints = vec![TransactionEntrypoint::External(signed); 256];
+        block.payload.external_entrypoints = vec![signed_transfer(7); 256];
+        block.payload.external_entrypoints[31] = signed_transfer(128);
         SignedBlock::refresh_entrypoint_roots(&mut block.payload);
         let expected =
             crate::nexus::axt_ordered_transaction_set_digest_v1(block.external_entrypoints_slice())
@@ -330,6 +448,7 @@ mod tests {
             });
             assert_eq!(result, Err("caller refused"));
             let ready = owner.prepared.as_ref().unwrap();
+            assert!(ready.hashed_compared_entries);
             assert_eq!(ready.digest.hash, expected);
             let original = ready.compared_payload(&wire).unwrap();
             assert_eq!(
@@ -342,7 +461,14 @@ mod tests {
                 assert!(ready.compared_payload(&wire).is_none());
             });
             owner.prepare_ordered_digest_during(Some(&changed), |_, job| job.unwrap()());
-            assert!(owner.prepared.as_ref().unwrap().compared.is_none());
+            let ordinary = owner.prepared.as_ref().unwrap();
+            assert!(!ordinary.hashed_compared_entries);
+            assert!(ordinary.compared.is_none());
+            assert_eq!(ordinary.digest.hash, expected);
+            owner.prepare_ordered_digest_during(None, |_, job| job.unwrap()());
+            let ordinary = owner.prepared.as_ref().unwrap();
+            assert!(!ordinary.hashed_compared_entries);
+            assert_eq!(ordinary.digest.hash, expected);
             owner.prepare_ordered_digest_during(Some(&wire), |_, job| job.unwrap()());
             assert_eq!(owner.ordered_transaction_digest().unwrap(), expected);
             let mut stale = OrderedDigest {

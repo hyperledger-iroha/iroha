@@ -260,6 +260,7 @@ CORE_RECOVERY_SUPPORT_PATHS = tuple(
         "executor_opaque_sccp_record_tests.rs",
         "executor/fee_sponsor_multisig.rs",
         "executor/fee_sponsor_multisig_tests.rs",
+        "executor/private_sponsor_tests.rs",
         "executor/generic_carrier.rs",
         "executor/generic_carrier/tests.rs",
         "executor/generic_carrier/integration_tests.rs",

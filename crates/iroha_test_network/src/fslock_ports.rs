@@ -16,9 +16,16 @@ use std::{
 #[cfg(unix)]
 const TARGET_NOFILE_LIMIT: u64 = 4_096;
 const PORT_RANGE_START: u16 = 30_000;
-const PORT_RANGE_PREFERRED_END: u16 = 49_151;
+// The file lease survives peer restarts, but the probe socket does not.
+// Keep the first search below the default Linux ip_local_port_range so
+// outbound connections are less likely to claim a restarting listener.
+const PORT_RANGE_PREFERRED_END: u16 = if cfg!(target_os = "linux") {
+    32_767
+} else {
+    49_151
+};
 const PORT_RANGE_FALLBACK_END: u16 = 65_535;
-const PORT_RANGE_EPHEMERAL_START: u16 = 49_152;
+const PORT_RANGE_FALLBACK_START: u16 = PORT_RANGE_PREFERRED_END + 1;
 
 fn randomized_port_start() -> u16 {
     let range = u128::from(PORT_RANGE_PREFERRED_END - PORT_RANGE_START + 1);
@@ -43,8 +50,8 @@ fn allocate(count: u16) -> Vec<PortLease> {
         Some(leases) => Ok(Some(leases)),
         None => pool.allocate(
             count,
-            PORT_RANGE_EPHEMERAL_START..=PORT_RANGE_FALLBACK_END,
-            PORT_RANGE_EPHEMERAL_START,
+            PORT_RANGE_FALLBACK_START..=PORT_RANGE_FALLBACK_END,
+            PORT_RANGE_FALLBACK_START,
         ),
     })
     .expect("test port allocation requires local socket and OS file-lock access")
@@ -189,6 +196,21 @@ mod tests {
             assert!(pool.try_port(port).unwrap().is_none());
         }
     }
+    #[test]
+    fn preferred_listener_ports_stop_before_the_default_ephemeral_range() {
+        let preferred = PORT_RANGE_START..=PORT_RANGE_PREFERRED_END;
+        let fallback = PORT_RANGE_FALLBACK_START..=PORT_RANGE_FALLBACK_END;
+        let first_ephemeral = if cfg!(target_os = "linux") {
+            32_768
+        } else {
+            49_152
+        };
+        assert!(preferred.contains(&(first_ephemeral - 1)));
+        assert!(!preferred.contains(&first_ephemeral));
+        assert_eq!(*fallback.start(), first_ephemeral);
+        assert!(fallback.contains(&u16::MAX));
+    }
+
     #[test]
     fn randomized_port_start_is_within_preferred_range() {
         assert!((PORT_RANGE_START..=PORT_RANGE_PREFERRED_END).contains(&randomized_port_start()));

@@ -239,7 +239,7 @@ pub(super) fn cases(
         "text-upgrade",
         vec![(
             0,
-            vec![iroha_data_model::isi::Upgrade::new(malformed).into()],
+            vec![iroha_data_model::isi::Upgrade::executor(malformed).into()],
         )],
         &[190],
     )

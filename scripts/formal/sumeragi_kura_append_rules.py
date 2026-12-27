@@ -14,6 +14,8 @@ WRITE = f"{NODE}/block_store/publication.rs"
 EXECUTION = f"{NODE}/block_store/execution.rs"
 WITNESSED = f"{NODE}/executor/witnessed_block.rs"
 SEAL = "crates/iroha_core/src/state/output_seal.rs"
+PRODUCER = "crates/iroha_core/src/state/output_producer.rs"
+MEMBERSHIP = "crates/iroha_core/src/state/carrier_source_admission.rs"
 LIFECYCLE_SUPPORT = "crates/iroha_core/src/runtime/lifecycle_support.rs"
 VALID = "crates/iroha_core/src/block.rs"
 RESULT = "crates/iroha_data_model/src/sumeragi_finality/certified_result.rs"
@@ -119,6 +121,7 @@ WIRING = {
     "kuraProposalNew": (PROPOSAL_OWNER, "impl <'block> OutputProposal<'block>", "pub fn new(block: &'block mut SignedBlock)"),
     "kuraProposalChecked": (PROPOSAL_OWNER, "impl <'block> OutputProposal<'block>", "pub fn checked(&self)"),
     "kuraProposalDigestSchedule": (PROPOSAL_OWNER, "impl <'block> OutputProposal<'block>", "pub fn prepare_ordered_digest_during<T>("),
+    "kuraComparedTransferDigest": (PROPOSAL_OWNER, "ComparedBlockPayload<'_>", "fn ordered_transfer_digest("),
     "kuraProposalDigest": (PROPOSAL_OWNER, "impl <'block> OutputProposal<'block>", "pub fn ordered_transaction_digest("),
     "kuraPreparedPayload": (PROPOSAL_OWNER, "impl <'wire> PreparedProposal<'wire>", "pub(super) fn compared_payload("),
     "kuraPayloadComparison": (BLOCK, "SignedBlock", "fn compared_proposal_payload<'a>("),
@@ -136,6 +139,12 @@ WIRING = {
     "kuraOutputFields": (OUTPUT_STAGING, None, "struct Fields<'a, M: SerializePayload> {"),
     "kuraIndexedTree": ("crates/iroha_crypto/src/merkle.rs", "impl <T> MerkleTree<T>", "pub fn try_from_indexed_leaves("),
     "kuraMintSeal": (SEAL, "StateBlock<'_>", "fn attach_execution_outputs<'block, E>("),
+    # The keyed membership step was extracted from the seal mint. Its earlier
+    # call for AXT receipts and the repeated check must use the same funded source.
+    "kuraReceiptSelection": ("crates/iroha_core/src/state/output_network.rs", "StateBlock<'_>", "pub(super) fn axt_source_receipts_selected("),
+    "kuraStageKeyedMembership": (SEAL, "StateBlock<'_>", "fn stage_keyed_output_membership<E>("),
+    "kuraPrepaidMembership": (MEMBERSHIP, "StateBlock<'_>", "pub(crate) fn stage_prepaid_ordinary_carrier_membership("),
+    "kuraMembershipSource": (MEMBERSHIP, "PrepaidOrdinaryCarrierMembership", "fn matches("),
     "kuraFinalizeSources": ("crates/iroha_core/src/state/fastpq_source_inventory.rs", "StateBlock<'_>", "pub(super) fn finalize_owned_fastpq_source_inventory_with_pending("),
     "kuraRecountDuringInventory": (SEAL, None, "pub(super) fn recount_during_inventory<T, E>("),
     "kuraRetainedRowBytes": (SEAL, None, "pub(super) fn retained_row_bytes("),
@@ -177,6 +186,10 @@ ATTRIBUTES.update({
 BINDING_TOKENS = {
     "kuraStateModule": ("crates/iroha_core/src/lib.rs", "#[cfg_attr(test, deny(clippy::large_stack_arrays))] pub mod state;"),
     "kuraOutputCapacityModule": ("crates/iroha_core/src/state.rs", "mod output_capacity;"),
+    "kuraCarrierSourceModule": ("crates/iroha_core/src/state.rs", "mod carrier_source_admission;"),
+    "kuraProducerModule": ("crates/iroha_core/src/state/output_capacity.rs", '#[path = "output_producer.rs"] mod producer;'),
+    "kuraSealModule": (PRODUCER, '#[path = "output_seal.rs"] mod seal;'),
+    "kuraNetworkModule": (PRODUCER, '#[path = "output_network.rs"] mod network;'),
     "kuraRuntimeModule": ("crates/iroha_core/src/lib.rs", "#[cfg_attr(test, deny(clippy::large_stack_arrays))] pub mod runtime;"),
     "kuraLifecycleSupportModule": ("crates/iroha_core/src/runtime.rs", "pub(crate) mod lifecycle_support;"),
     "kuraProposalOwnerModule": (BLOCK, '#[cfg(any(test, feature = "transparent_api"))] mod output_proposal;'),

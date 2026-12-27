@@ -17,7 +17,9 @@ export const NODE_CAPABILITIES_JSON_MAX_BYTES = 1024 * 1024;
 /** Identify the integer version fields even when JSON decoding fails before normalization. */
 export const NODE_CAPABILITIES_JSON_CONTEXT = "node capabilities response (abi_version and data_model_version)";
 
-const EXPECTED_DATA_MODEL_VERSION = 5;
+export const EXPECTED_DATA_MODEL_VERSION = 5;
+// Rust frame_hash::<SignedTransaction>(), checked against fixtures/norito_rpc/schema_hashes.json.
+const EXPECTED_SIGNED_TRANSACTION_SCHEMA_HASH_HEX = "7ab5ff9c572efb316deac478f19209c5";
 const MAX_SAFE_INTEGER = Number.MAX_SAFE_INTEGER;
 const MAX_SAFE_INTEGER_BIGINT = BigInt(MAX_SAFE_INTEGER);
 
@@ -90,6 +92,7 @@ async function runCapabilityProbe(state, probe, fetchCapabilities) {
     if (actual !== EXPECTED_DATA_MODEL_VERSION) {
       throw new ToriiDataModelMismatchError(EXPECTED_DATA_MODEL_VERSION, actual);
     }
+    validateSignedTransactionSchemaHash(capabilities.signedTransactionSchemaHashHex);
     state.matched = true;
     for (const waiter of probe.waiters) waiter.resolve();
   } catch (error) {
@@ -101,6 +104,16 @@ async function runCapabilityProbe(state, probe, fetchCapabilities) {
     if (state.probe === probe) state.probe = null;
     for (const waiter of probe.waiters) waiter.unsubscribe?.();
   }
+}
+
+/** Require an exact match to the canonical lowercase hex advertised by Torii. */
+export function validateSignedTransactionSchemaHash(value) {
+  if (value !== EXPECTED_SIGNED_TRANSACTION_SCHEMA_HASH_HEX) {
+    throw new Error(
+      "node capabilities signed_transaction_schema_hash_hex does not match this client",
+    );
+  }
+  return value;
 }
 
 /** Check the two positive integer fields of Torii's NodeCapabilitiesResponse before use. */
@@ -128,6 +141,10 @@ export function normalizeNodeCapabilitiesResponse(payload) {
   return {
     abiVersion: record.abi_version,
     dataModelVersion: record.data_model_version,
+    signedTransactionSchemaHashHex: optionalString(
+      record.signed_transaction_schema_hash_hex,
+      "node capabilities response.signed_transaction_schema_hash_hex",
+    ),
     crypto: {
       sm: normalizeNodeSmCapabilities(cryptoRecord.sm, "node capabilities response.crypto.sm"),
       curves: normalizeNodeCurveCapabilities(

@@ -8168,6 +8168,9 @@ fn validate_config_static_io(emitter: &mut Emitter<ConfigError>, config: &Config
     }
 }
 fn validate_config_runtime(emitter: &mut Emitter<ConfigError>, config: &Config) {
+    for warning in config.queue_warnings() {
+        iroha_logger::warn!("{warning}");
+    }
     let sorafs_storage_enabled = config.torii.sorafs_storage.enabled;
     let sorafs_gateway_compliance_enabled = config.torii.sorafs_gateway.compliance.is_some();
     if sorafs_storage_enabled && !sorafs_gateway_compliance_enabled {

@@ -37,7 +37,7 @@ use quote::quote;
 /// names as well as `std::option::Option`, `core::option::Option`, and
 /// `iroha_config_base::WithOrigin`.
 pub fn derive_read_config_impl(input: TokenStream) -> TokenStream {
-    let mut emitter = Emitter::new();
+    let mut emitter = Emitter::with_prefix("[derive(ReadConfig)]: ");
     let Some(input): Option<syn::DeriveInput> = emitter.handle(syn::parse2(input)) else {
         return emitter.finish_token_stream();
     };
@@ -58,28 +58,16 @@ pub fn derive_read_config_impl(input: TokenStream) -> TokenStream {
         }
     }
     if let Some(parameter) = generics.params.first() {
-        emit!(
-            emitter,
-            parameter,
-            "[derive(ReadConfig)]: generics are not supported"
-        );
+        emit!(emitter, parameter, "generics are not supported");
     } else if let Some(where_clause) = generics.where_clause {
-        emit!(
-            emitter,
-            where_clause,
-            "[derive(ReadConfig)]: generics are not supported"
-        );
+        emit!(emitter, where_clause, "generics are not supported");
     }
     let syn::Data::Struct(syn::DataStruct {
         fields: syn::Fields::Named(fields),
         ..
     }) = data
     else {
-        emit!(
-            emitter,
-            ident,
-            "[derive(ReadConfig)]: expected a struct with named fields"
-        );
+        emit!(emitter, ident, "expected a struct with named fields");
         return emitter.finish_token_stream();
     };
 
@@ -140,11 +128,7 @@ mod field {
         emitter: &mut Emitter,
     ) -> Option<(TokenStream, TokenStream)> {
         let Some(ident) = &field.ident else {
-            emit!(
-                emitter,
-                field,
-                "[derive(ReadConfig)]: expected a named field"
-            );
+            emit!(emitter, field, "expected a named field");
             return None;
         };
         let attrs = emitter.handle(parse_config_attrs(&field.attrs))?;
@@ -216,6 +200,9 @@ mod field {
                 })
             }
 
+            if input.is_empty() {
+                return Err(input.error("expected `default`, `env`, or `nested`"));
+            }
             let mut attrs = Self::default();
             while !input.is_empty() {
                 const EXPECTED: &str = "unexpected token; expected `default`, `env`, or `nested`";
@@ -362,6 +349,7 @@ mod field {
         #[test]
         fn rejects_conflicts_duplicates_and_unknown_attributes() {
             for tokens in [
+                quote::quote!(),
                 quote::quote!(nested, default),
                 quote::quote!(default, default),
                 quote::quote!(env),
@@ -464,6 +452,7 @@ mod field {
             })
             .to_string();
             assert_eq!(output.matches("compile_error").count(), 3);
+            assert_eq!(output.matches("[derive(ReadConfig)]: ").count(), 3);
             assert_eq!(
                 output.matches("only one #[config(...)] is allowed").count(),
                 2

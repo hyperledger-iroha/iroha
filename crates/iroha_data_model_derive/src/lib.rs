@@ -61,14 +61,10 @@ pub fn instruction(attr: TokenStream, input: TokenStream) -> Result<TokenStream>
     struct Args {
         id: String,
     }
-    let metas = NestedMeta::parse_meta_list(attr.clone())?;
+    let metas = NestedMeta::parse_meta_list(attr)?;
     let args = Args::from_list(&metas).map_err(darling_error)?;
-    let item: Item = syn::parse2(input.clone())?;
-    let (ident, generics) = match &item {
-        Item::Struct(s) => (s.ident.clone(), s.generics.clone()),
-        Item::Enum(e) => (e.ident.clone(), e.generics.clone()),
-        _ => return Ok(quote! { #item }),
-    };
+    let item: Item = syn::parse2(input)?;
+    let (ident, generics) = instruction_target(&item)?;
     let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
     let wire_id_lit = syn::LitStr::new(&args.id, proc_macro2::Span::call_site());
     let expanded = quote! {
@@ -80,8 +76,20 @@ pub fn instruction(attr: TokenStream, input: TokenStream) -> Result<TokenStream>
     };
     Ok(expanded)
 }
+
+fn instruction_target(item: &Item) -> syn::Result<(&syn::Ident, &syn::Generics)> {
+    match item {
+        Item::Struct(s) => Ok((&s.ident, &s.generics)),
+        Item::Enum(e) => Ok((&e.ident, &e.generics)),
+        _ => Err(syn::Error::new_spanned(
+            item,
+            "#[instruction] requires a struct or enum",
+        )),
+    }
+}
+
 #[doc = include_str!("lib_docs/id_eq_ord_hash.md")]
-#[proc_macro_derive(IdEqOrdHash, attributes(id, opaque))]
+#[proc_macro_derive(IdEqOrdHash, attributes(id))]
 pub fn id_eq_ord_hash(input: MacroTokenStream) -> MacroTokenStream {
     let mut emitter = Emitter::new();
     let Some(input) = emitter.handle(syn::parse(input)) else {
@@ -123,4 +131,25 @@ pub fn registrable_builder(input: TokenStream) -> Result<TokenStream> {
     let mut emitter = Emitter::new();
     let result = registrable_builder::impl_registrable_builder(&mut emitter, &input);
     Ok(emitter.finish_token_stream_with(result))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn instruction_rejects_unsupported_items() {
+        for source in [
+            "fn misplaced() {}",
+            "type Amount = u64;",
+            "union Word { value: u64 }",
+        ] {
+            let item = syn::parse_str(source).expect("valid Rust item");
+            let error = instruction_target(&item).expect_err("invalid instruction target");
+            assert_eq!(
+                error.to_string(),
+                "#[instruction] requires a struct or enum"
+            );
+        }
+    }
 }

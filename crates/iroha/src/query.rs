@@ -767,26 +767,6 @@ impl Client {
     {
         QueryBuilder::new(self, query)
     }
-    /// Make a request to continue an iterable query with the provided raw [`ForwardCursor`]
-    ///
-    /// You probably do not want to use this function, but rather use the [`Self::query`] method to make a query and iterate over its results.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the query execution fails.
-    pub fn raw_continue_iterable_query(
-        &self,
-        cursor: ForwardCursor,
-    ) -> Result<QueryResponse, QueryError> {
-        self.ensure_data_model_compatibility()
-            .map_err(QueryError::from)?;
-        let request_head = self.get_query_request_head();
-        let request = QueryRequest::Continue(cursor);
-        let body = request_head.sign_and_encode(request)?;
-        let make_request = || Ok(request_head.assemble_body(body.clone()));
-        let response = send_once_and_decode(make_request, decode_query_response)?;
-        Ok(response)
-    }
 }
 #[cfg(test)]
 pub(crate) mod query_errors_handling {

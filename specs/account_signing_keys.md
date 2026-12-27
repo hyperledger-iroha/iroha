@@ -47,6 +47,29 @@ Verifiers read the key from `GET /v1/accounts/{account_id}/signing-key` (Torii,
 `crates/iroha_torii/src/account_signing_keys.rs`): `{ "public_key": "ed0120…", "generation": n }`,
 or `404 account_signing_key_not_found`.
 
+## Activation on a native root
+
+The [release catalog](../crates/iroha_core/src/runtime/catalog.rs) compiles a standalone
+implementation for the baseline services and storage. It uses the baseline interfaces and
+storage plus the signing-key interface and its two tables. It does not require the endorsed
+proposal instruction or any game-partition instruction or table. The existing implementation
+for roots that activated the ordered additions stays available under its original identity.
+
+For the baseline with anonymous Parliament installed, the catalog selects the same
+implementation that Parliament would produce by replacing the standalone owner. Each
+implementation names its exact services profile. The signing-key change leaves existing
+bindings, restrictions and services intact. The native schema inventory includes both
+standalone paths, the intermediate Parliament state and the SoraFS authority successor of
+the standalone baseline. A single signing-key table cannot stand in for the pair.
+
+On [Taira 2536](runtime/taira_parliament_bootstrap_v1.md) the owner decision pins the
+baseline predecessor and covers only anonymous Parliament. Activate Parliament first.
+Draft `iroha.account.signing_key.v1` separately against the resulting selection. Check that
+the change adds only the two tables, the interface and its implementation, publishing only
+missing definitions. Follow the [governed upgrade procedure](runtime_upgrades.md) for
+proposal, approval, notice, validator support and activation. Verify the active instruction
+binding before submitting a wallet registration. A fee quote does not verify that binding.
+
 ## The off-chain envelope
 
 Each signature made with a registered signing key covers (`iroha_data_model::account::signing_key`):

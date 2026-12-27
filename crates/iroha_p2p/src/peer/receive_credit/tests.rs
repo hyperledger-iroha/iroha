@@ -547,6 +547,9 @@ fn dropping_tenure_reclaims_only_unspent_grants_not_delivered_owners() {
     assert_eq!(used(&p.frames.high_decode_scratch), 200 + ENVELOPE_BYTES);
     drop(ledger);
     assert_eq!(used(&p.frames.high_decode_scratch), 0);
+    // The delivered count guard retains the registry owner and therefore
+    // exactly one strong reference to the installed partition.
+    assert_eq!(partition.strong_count(), 1);
     let replacement = p.bind(sender.id()).unwrap();
     assert!(Arc::ptr_eq(
         &replacement.partition,
@@ -559,6 +562,8 @@ fn dropping_tenure_reclaims_only_unspent_grants_not_delivered_owners() {
     assert!(replacement.reserve(Class::Payload, 200).is_none());
     drop(guard);
     assert!(replacement.reserve(Class::Payload, 200).is_some());
+    drop(replacement);
+    assert!(partition.upgrade().is_none());
 }
 
 #[test]
@@ -1048,6 +1053,7 @@ fn data_encoding_and_sealing_share_the_reserved_wire_buffer() {
         let total = body_start + record::encrypted_len::<Cipher>(canonical.len()).unwrap();
         let prepared = record::PreparedRecord::new::<Cipher>(
             &header,
+            &Header::layout().unwrap(),
             canonical.len(),
             Vec::new(),
             |out, prefix| {
@@ -1078,12 +1084,17 @@ fn prepared_record_rejects_short_and_long_payloads_after_encoding() {
         .unwrap()
         .with_kind(Kind::Data);
     for actual in [2, 4] {
-        let result =
-            record::PreparedRecord::new::<Cipher>(&header, 3, Vec::new(), |out, prefix| {
+        let result = record::PreparedRecord::new::<Cipher>(
+            &header,
+            &Header::layout().unwrap(),
+            3,
+            Vec::new(),
+            |out, prefix| {
                 out.extend_from_slice(prefix);
                 out.resize(prefix.len() + actual, 0);
                 Ok(())
-            });
+            },
+        );
         assert!(matches!(result, Err(Error::Format)));
     }
 }

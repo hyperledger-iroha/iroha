@@ -148,3 +148,74 @@ fn genesis_fee_defaults_do_not_consume_input_decode_quota() {
         ));
     });
 }
+
+#[test]
+fn transfer_equivalent_prices_the_metered_reference_at_one_tenth_xor() {
+    use iroha_crypto::{Hash, HashOf};
+    use iroha_data_model::{
+        NetworkId,
+        asset::AssetId,
+        block::consensus::RootFeePolicy,
+        isi::Transfer,
+        transaction::{
+            FeeChargeKind, FeeChargeLimit, FeePaymentIntent, TransactionBuilder, fee_metered_bytes,
+        },
+    };
+    use iroha_primitives::numeric::Numeric;
+
+    let policy = fees::genesis_policy();
+    let signer = KeyPair::try_from_seed(b"fee-reference".to_vec(), Algorithm::Ed25519).unwrap();
+    let sender = AccountId::new(signer.public_key().clone());
+    let limit = FeeChargeLimit {
+        kind: FeeChargeKind::Nexus,
+        asset_definition_id: policy.fee_asset_id.clone(),
+        max_amount: fees::transfer_equivalent_unit_fee(),
+    };
+    let mut builder = TransactionBuilder::new(
+        NetworkId::from_genesis_hash(HashOf::from_untyped_unchecked(Hash::new(b"fee-reference"))),
+        sender.clone(),
+        FeePaymentIntent::authority(vec![limit], None),
+    )
+    .with_instructions([Transfer::asset_quantity(
+        AssetId::new(policy.fee_asset_id.clone(), sender),
+        1_000_u32,
+        policy.fee_sink_account_id.clone(),
+    )]);
+    builder.set_ttl(std::time::Duration::from_secs(120));
+    let tx = builder.sign(signer.private_key());
+    let bytes = u64::try_from(fee_metered_bytes(&tx).unwrap()).unwrap();
+    assert_eq!(bytes, fees::TRANSFER_EQUIVALENT_BYTES);
+    let work = policy
+        .per_gas_unit_fee
+        .try_mul_decimal(&Numeric::from(RootFeePolicy::NATIVE_TRANSFER_GAS))
+        .unwrap();
+    let storage = policy
+        .per_byte_fee
+        .try_mul_decimal(&Numeric::from(bytes))
+        .unwrap();
+    assert!(!work.is_zero() && !storage.is_zero());
+    assert!(policy.base_fee.is_zero() && policy.per_instruction_fee.is_zero());
+    assert_eq!(
+        work.checked_add(&storage).unwrap(),
+        fees::transfer_equivalent_unit_fee()
+    );
+    assert_eq!(fees::transfer_equivalent_unit_fee().to_string(), "0.1");
+}
+
+#[test]
+fn transfer_equivalent_rates_match_all_compiled_genesis_profiles() {
+    use crate::profile::{Profile, ProfileId};
+
+    let expected = fees::genesis_policy();
+    for id in ProfileId::ALL {
+        let profile = Profile::compiled(id).unwrap();
+        let authored = &profile.genesis_recipe().root_fees;
+        assert_eq!(authored.base_fee, expected.base_fee, "{id}");
+        assert_eq!(
+            authored.per_instruction_fee, expected.per_instruction_fee,
+            "{id}"
+        );
+        assert_eq!(authored.per_byte_fee, expected.per_byte_fee, "{id}");
+        assert_eq!(authored.per_gas_unit_fee, expected.per_gas_unit_fee, "{id}");
+    }
+}

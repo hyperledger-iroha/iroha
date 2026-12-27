@@ -23,7 +23,7 @@ mod definitions;
 mod evidence;
 mod preflight;
 mod tables;
-pub use definitions::draft;
+pub use definitions::{SuccessorReplay, draft};
 
 /// Refusals before a migration can emit any mutation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]

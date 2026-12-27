@@ -210,6 +210,15 @@ pub const VM_ERROR_PRODUCER_EXCLUSIONS: &[&str] = &["crates/ivm/src/proof_covera
 /// directions. Origins are reviewed, not derived: a shared helper lists every
 /// origin through which its construction sites are reachable, never fewer.
 pub const VM_ERROR_PRODUCERS: &[ProducerFile] = &[
+    // The ledger host checks staged AXT claims during a syscall. Core also
+    // checks them outside the invocation during block validation and source
+    // transfer. Failure to reserve the claim vector is always node-local.
+    producer!(
+        "crates/iroha_core/src/block/valid/axt_spend.rs",
+        SyscallTrap: [PermissionDenied],
+        LocalDeferral: [ExecutionDeferred],
+        OutsideInvocation: [PermissionDenied],
+    ),
     producer!(
         "crates/iroha_core/src/execution_attempt.rs",
         LocalDeferral: [AllocationDeferred, AllocatorDeferred, DecodeDeferred, ExecutionDeferred, VerificationDeferred],
@@ -640,6 +649,11 @@ pub const VM_ERROR_PRODUCERS: &[ProducerFile] = &[
         "crates/ivm/src/memory/write_log/storage.rs",
         LocalDeferral: [AllocationDeferred],
     ),
+    // Reserving the returned sibling buffer can fail before the tracked append.
+    producer!(
+        "crates/ivm/src/merkle_utils.rs",
+        LocalDeferral: [ExecutionDeferred],
+    ),
     producer!(
         "crates/ivm/src/mock_wsv.rs",
         SyscallTrap: [
@@ -810,10 +824,13 @@ pub const VM_ERROR_PRODUCERS: &[ProducerFile] = &[
         PrepareRejection: [DecodeError, NoritoInvalid],
         LocalDeferral: [DecodeDeferred],
     ),
+    // Core also decodes AXT proofs and checks handles and intents when
+    // reconciling executed spends outside the original invocation.
     producer!(
         "crates/ivm_abi/src/axt.rs",
         SyscallTrap: [NoritoInvalid, PermissionDenied],
         LocalDeferral: [ExecutionDeferred],
+        OutsideInvocation: [NoritoInvalid, PermissionDenied],
     ),
     producer!(
         "crates/ivm_abi/src/codec.rs",
@@ -821,6 +838,7 @@ pub const VM_ERROR_PRODUCERS: &[ProducerFile] = &[
         InitializationTrap: [NoritoInvalid],
         SyscallTrap: [NoritoInvalid],
         LocalDeferral: [DecodeDeferred],
+        OutsideInvocation: [NoritoInvalid],
     ),
     producer!(
         "crates/ivm_abi/src/entrypoint.rs",

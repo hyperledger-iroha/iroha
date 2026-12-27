@@ -55,7 +55,7 @@ fn default_registry_roundtrip_more_instructions() {
         ExecuteTrigger::new(trig_id.clone())
             .with_args(norito::json!({"a": 1u32}))
             .into(),
-        Upgrade::new(exec).into(),
+        Upgrade::executor(exec).into(),
         // Use an explicit empty JSON payload since `Json` does not implement
         // `From<()>`.
         CustomInstruction::new(Json::new(())).into(),

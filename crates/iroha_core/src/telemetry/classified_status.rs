@@ -25,16 +25,55 @@ pub struct OwnedStatus {
 pub(super) struct StatusSample {
     status: iroha_torii_shared::status::Status,
     classified_height: u64,
+    // Only the primary build's compact JSON, never a later observation.
+    json: std::sync::OnceLock<std::sync::Arc<[u8]>>,
 }
 
 #[cfg(feature = "telemetry")]
 impl OwnedStatus {
+    /// Borrow this batch's document, materializing a private copy only for
+    /// a caller with a different build identity.
+    pub fn as_parts(
+        &self,
+    ) -> (
+        std::borrow::Cow<'_, iroha_torii_shared::status::Status>,
+        u64,
+    ) {
+        let mut status = std::borrow::Cow::Borrowed(&self.sample.status);
+        if status.build != self.build {
+            status.to_mut().build.clone_from(&self.build);
+        }
+        (status, self.sample.classified_height)
+    }
+
+    /// Compact Norito JSON shared only within this admission batch and build.
+    ///
+    /// # Errors
+    /// Returns the original serialization error without publishing failed bytes.
+    pub fn json_bytes(&self) -> Result<std::sync::Arc<[u8]>, norito::json::Error> {
+        use std::sync::Arc;
+        let (status, _) = self.as_parts();
+        let shared = matches!(status, std::borrow::Cow::Borrowed(_));
+        if shared && let Some(bytes) = self.sample.json.get() {
+            return Ok(Arc::clone(bytes));
+        }
+        // Encode outside the cell. A preempted renderer cannot stall the
+        // other HTTP tasks, even when they race on the first request.
+        let encoded = norito::json::to_json(status.as_ref())?;
+        let bytes = Arc::from(encoded.as_bytes());
+        if shared {
+            return Ok(Arc::clone(self.sample.json.get_or_init(|| bytes)));
+        }
+        Ok(bytes)
+    }
+
     /// Consume the immutable response together with its classified State height.
     /// Runtime gauges are sampled observables; block counters and Nexus share the target.
     pub fn into_parts(self) -> (iroha_torii_shared::status::Status, u64) {
         let StatusSample {
             mut status,
             classified_height,
+            ..
         } = std::sync::Arc::unwrap_or_clone(self.sample);
         status.build = self.build;
         (status, classified_height)
@@ -193,23 +232,18 @@ impl Actor {
         &mut self,
         target: &TelemetryStatusTarget,
     ) -> Result<(), StatusSnapshotError> {
+        // A freshly captured tip is itself the checkpoint for an empty
+        // suffix. Reopening the journal and hashing an empty range provides no
+        // additional witness. Retain both checkpoint and counter checks.
+        if target.height == self.last_sync_block {
+            return self.check_status_checkpoint(target.tip);
+        }
         loop {
             let chunk = self
                 .state
                 .telemetry_journal_chunk(target, self.last_sync_block)
                 .map_err(StatusSnapshotError::from)?;
-            if chunk.checkpoint != self.last_sync_hash {
-                return Err(StatusSnapshotError::CheckpointChanged);
-            }
-            if self.metrics.block_height.get()
-                != u64::try_from(self.last_sync_block)
-                    .map_err(|_| StatusSnapshotError::CounterOverflow)?
-            {
-                return Err(StatusSnapshotError::CounterMismatch);
-            }
-            if chunk.start == chunk.end {
-                return Ok(());
-            }
+            self.check_status_checkpoint(chunk.checkpoint)?;
             // Copy and release the report lock before any Kura access.
             let reported = *self.last_reported_block.read().await;
             let mut delta = ClassifiedDelta::default();
@@ -369,16 +403,31 @@ impl Actor {
         }
     }
 
+    fn check_status_checkpoint(
+        &self,
+        checkpoint: Option<super::HashOf<super::BlockHeader>>,
+    ) -> Result<(), StatusSnapshotError> {
+        if checkpoint != self.last_sync_hash {
+            return Err(StatusSnapshotError::CheckpointChanged);
+        }
+        if self.metrics.block_height.get()
+            != u64::try_from(self.last_sync_block)
+                .map_err(|_| StatusSnapshotError::CounterOverflow)?
+        {
+            return Err(StatusSnapshotError::CounterMismatch);
+        }
+        Ok(())
+    }
+
     #[cfg(feature = "telemetry")]
     pub(super) fn sample_status(
         &self,
         target: &TelemetryStatusTarget,
+        build: &iroha_torii_shared::status::BuildStatus,
     ) -> Result<std::sync::Arc<StatusSample>, StatusSnapshotError> {
         let height =
             u64::try_from(target.height).map_err(|_| StatusSnapshotError::CounterOverflow)?;
-        let mut status = self
-            .metrics
-            .status_snapshot(&iroha_torii_shared::status::BuildStatus::default());
+        let mut status = self.metrics.status_snapshot(build);
         if self.last_sync_block != target.height
             || self.last_sync_hash != target.tip
             || status.blocks != height
@@ -391,6 +440,7 @@ impl Actor {
         Ok(std::sync::Arc::new(StatusSample {
             status,
             classified_height: height,
+            json: std::sync::OnceLock::new(),
         }))
     }
 }

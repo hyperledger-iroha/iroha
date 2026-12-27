@@ -271,15 +271,20 @@ impl FastpqSourceCaptureAccumulator {
         let CaptureStatus::Sealed(verified) = &self.status else {
             unreachable!("sealed_sources checked the capture state")
         };
-        if verified
-            .get()
-            .is_some_and(|original| original.as_ptr() == Arc::as_ptr(inventory))
-            && tx_set_hash == Some(inventory.tx_set_hash())
+        // A single ordered comparison binds every captured data space even
+        // on the first read. On a miss retain the individual lookups below
+        // so an earlier error in execution order still takes precedence.
+        let matching_spaces = tx_set_hash == Some(inventory.tx_set_hash())
             && dataspaces.len() == inventory.entries().len()
+            && captures.len() == dataspaces.len()
             && captures
                 .iter()
                 .map(|(key, entry)| (key, &entry.dataspace_id))
-                .eq(dataspaces)
+                .eq(dataspaces);
+        if matching_spaces
+            && verified
+                .get()
+                .is_some_and(|original| original.as_ptr() == Arc::as_ptr(inventory))
         {
             return Ok(());
         }
@@ -299,20 +304,26 @@ impl FastpqSourceCaptureAccumulator {
         }
         let mut dense = captures.len() == inventory.entries().len();
         for entry in inventory.entries() {
-            if dataspaces.get(&entry.entry_hash) != Some(&entry.dataspace_id) {
+            let captured = captures.get(&entry.entry_hash);
+            let space = if matching_spaces {
+                captured.map(|row| &row.dataspace_id)
+            } else {
+                dataspaces.get(&entry.entry_hash)
+            };
+            if space != Some(&entry.dataspace_id) {
                 return Err(
                     "FASTPQ witness capture dataspace cache differs from the owned inventory"
                         .into(),
                 );
             }
-            let Some(captured) = captures.get(&entry.entry_hash) else {
+            let Some(captured) = captured else {
                 dense = false;
                 continue;
             };
             if captured.source() != inventory.source()
                 || captured.entry_hash() != entry.entry_hash
                 || captured.route() != entry.route
-                || captured.dataspace_id() != entry.dataspace_id
+                || (!matching_spaces && captured.dataspace_id() != entry.dataspace_id)
                 || captured.execution_kind() != entry.execution_kind
             {
                 return Err(

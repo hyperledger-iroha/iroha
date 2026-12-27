@@ -83,9 +83,9 @@ slash_sink_account_id = "test2FANｻｶ3Dﾓﾚﾘﾂﾅ4cBzﾏ4ｾヱQﾍﾏﾀ
 [genesis_recipe.root_fees]
 fee_asset_id = "6TEAJqbb8oEPmLncoNiMRbLEK6tw"
 base_fee = "0"
-per_byte_fee = "0"
-per_instruction_fee = "0.001"
-per_gas_unit_fee = "0.00005"
+per_byte_fee = "0.000182465"
+per_instruction_fee = "0"
+per_gas_unit_fee = "0.000000051"
 fee_sink_account_id = "test2FANｻｶ3Dﾓﾚﾘﾂﾅ4cBzﾏ4ｾヱQﾍﾏﾀﾀcgﾀrwGﾊ6ｱﾊsEｱpｺPｲUsﾔｷﾆｷdﾐuTｼﾚMﾎKﾏﾏY1VV2X"
 sponsor_vault_custody_account_id = "test2FANｻｶ3Dﾓﾚﾘﾂﾅ4cBzﾏ4ｾヱQﾍﾏﾀﾀcgﾀrwGﾊ6ｱﾊsEｱpｺPｲUsﾔｷﾆｷdﾐuTｼﾚMﾎKﾏﾏY1VV2X"
 successful_claim_fee_exempt_authorities = []

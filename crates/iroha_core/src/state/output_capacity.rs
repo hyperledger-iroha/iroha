@@ -184,9 +184,12 @@ impl StateBlock<'_> {
             {
                 return Err("trigger registry exceeds agreed execution capacity".into());
             }
+            // A signed foundation selects its services for the first ordinary block.
+            // Original genesis itself always emits V1 network outputs.
             let lifecycle =
                 crate::runtime::trigger_lifecycle_enabled(self.world.runtime_selection.get())
-                    .map_err(|error| error.to_string())?;
+                    .map_err(|error| error.to_string())?
+                    && self.genesis_runtime_foundation.is_none();
             let c10_outputs = crate::runtime::lifecycle_support::c10_outputs_required(&self.world);
             Ok(FrozenExecutionOutputCapacity {
                 policy,

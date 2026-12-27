@@ -12,9 +12,26 @@ IMAGE = "c1" * 32
 
 
 def proof():
+    def unit(kind, name, *goals):
+        return {"kind": kind, "name": name, "obligations": [
+            {"id": f"Drain::{name}/{goal}/{index}", "kind": goal,
+             "status": "proved", "certificate": {"nodes": 3}}
+            for index, goal in enumerate(goals)
+        ]}
+
     return {
-        "subject": {"name": "Drain", "image_hash": IMAGE, "require_coverage": True},
-        "proved": True,
+        "schema": "iroha.proof_report.v1", "specified": True, "proved": True,
+        "subject": {"name": "Drain", "image_hash": IMAGE, "require_coverage": True,
+                    "host_profile": "iroha.ivm.c10.v1"},
+        "totals": {"proved": 6, "refuted": 0, "unknown": 0, "unsupported": 0},
+        "entries": [{"kind": kind, "name": name, "source_obligations": 1,
+                     "bytecode_obligations": 1, "success": "model", "nontrivial_ensures": 1}
+                    for kind, name in [("hajimari", "hajimari"), ("kotoage", "tick")]],
+        "units": [
+            unit("progress", "finishes", "driver-return", "progress"),
+            unit("hajimari", "hajimari", "ensures"), unit("kotoage", "tick", "ensures"),
+            unit("bytecode", "hajimari", "bytecode"), unit("bytecode", "tick", "bytecode"),
+        ],
         "checkers": [
             {"name": "lean", "status": "checked"},
             {"name": "kotodama-kernel", "status": "checked"},
@@ -30,20 +47,91 @@ def proof():
     }
 
 
+def summary(*names):
+    listed = "\n".join(f"    {name}" for name in names)
+    return (f"\nsuccesses:\n{listed}\n\ntest result: ok. {len(names)} passed; 0 failed; "
+            "0 ignored; 0 measured; 5 filtered out; finished in 0.01s\n")
+
+
 def transcript():
     rows = [f"test {gate.PAID} ... ok", f"KOTODAMA_DRIVER image_hash={IMAGE} gas_limit={gate.GAS_LIMIT}"]
     for height, (method, status) in enumerate(gate.CHARGES, 2):
         rows.append(f"KOTODAMA_SETTLED method={method} tx={height:064x} height={height} "
                     f"status={status} validators=4 fee=1.005 gas=100")
     rows.append(f"KOTODAMA_REPLAYED method=deposit tx={7:064x} height=7 tip=9 principal=10 fee=1.005")
-    return "\n".join(rows)
+    return "\n".join(rows) + summary(gate.PAID)
 
 
 class Qualification(unittest.TestCase):
+    def test_proof_must_identify_the_actual_compiler_and_driver_source(self):
+        with TemporaryDirectory() as temp, patch.object(gate.subprocess, "run"):
+            root = Path(temp)
+            compiler = root / "koto"
+            compiler.write_bytes(b"koto")
+            source = root / "integration_tests/tests/threshold_escrow/drain.ko"
+            source.parent.mkdir(parents=True)
+            source.write_bytes(b"Drain")
+            report = proof()
+            # Fixed Iroha hashes. The compiler vector also requires the low-bit marker.
+            report["subject"].update(
+                source="drain.ko",
+                source_hash="2f17ea49209008884f7fc33389de312aaa28907f16fccc064440190632cd99f5",
+                compiler="503235fbe578ffe811de38931c23472ff4bf86cf11731db61439ab8797a9b8f3",
+            )
+            with patch.object(gate, "ROOT", root):
+                for field in [None, "compiler", "source", "source_hash"]:
+                    with self.subTest(field=field):
+                        output = root / str(field)
+                        output.mkdir()
+                        candidate = {**report, "subject": report["subject"].copy()}
+                        if field:
+                            candidate["subject"][field] = "other.ko" if field == "source" else "ab" * 32
+                        (output / "driver.proof.json").write_text(json.dumps(candidate))
+                        if field:
+                            with self.assertRaisesRegex(ValueError, "proof inputs"):
+                                gate.prove(compiler, output, {})
+                        else:
+                            self.assertEqual(gate.prove(compiler, output, {}), IMAGE)
+
+    def test_acceptance_binaries_require_the_bundle_deploy_profile(self):
+        with TemporaryDirectory() as temp:
+            target = Path(temp).resolve()
+            binary = target / "deploy" / "koto"
+            binary.parent.mkdir()
+            binary.write_bytes(b"koto")
+            profile = {"opt_level": "3", "debug_assertions": False, "test": False}
+            message = {"reason": "compiler-artifact", "executable": str(binary),
+                       "target": {"name": "koto", "kind": ["bin"]}, "profile": profile}
+            with patch.object(gate.subprocess, "check_output") as cargo:
+                cargo.return_value = json.dumps(message).encode()
+                self.assertEqual(gate.programs(["cargo"], gate.BIN_ARGS, target, {"koto"}),
+                                 {"koto": binary})
+                command = cargo.call_args.args[0]
+                self.assertEqual(command[command.index("--profile") + 1], "deploy")
+                for key, value in [("opt_level", "0"), ("opt_level", "1"),
+                                   ("debug_assertions", True), ("test", True)]:
+                    with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                        cargo.return_value = json.dumps({
+                            **message, "profile": {**profile, key: value},
+                        }).encode()
+                        gate.programs(["cargo"], gate.BIN_ARGS, target, {"koto"})
+                other = target / "release" / "koto"
+                other.parent.mkdir()
+                other.write_bytes(binary.read_bytes())
+                for change in [{"target": {"name": "koto", "kind": ["example"]}},
+                               {"executable": str(other)}]:
+                    with self.subTest(change=change), self.assertRaises(ValueError):
+                        cargo.return_value = json.dumps({**message, **change}).encode()
+                        gate.programs(["cargo"], gate.BIN_ARGS, target, {"koto"})
+
     def test_scoped_proof_needs_all_checkers_and_both_entries(self):
         self.assertEqual(gate.driver_proof(proof()), IMAGE)
         for change in [
             lambda doc: doc.update(proved=False),
+            lambda doc: doc["units"].clear(),
+            lambda doc: doc["units"][0]["obligations"].pop(),
+            lambda doc: doc["units"][0]["obligations"][0].update(certificate=None),
+            lambda doc: doc["units"][0]["obligations"][1].update(status="unknown"),
             lambda doc: doc["subject"].update(require_coverage=False),
             lambda doc: doc["checkers"][0].update(status="not_run"),
             lambda doc: doc["checkers"][2]["functions"].update(validated=1),
@@ -55,6 +143,25 @@ class Qualification(unittest.TestCase):
             candidate = proof()
             change(candidate)
             with self.assertRaises(ValueError):
+                gate.driver_proof(candidate)
+
+    def test_progress_alone_cannot_replace_complete_driver_coverage(self):
+        for change in [
+            lambda doc: doc.update(specified=False),
+            lambda doc: doc["subject"].update(host_profile="other"),
+            lambda doc: doc["totals"].update(unknown=1),
+            lambda doc: doc["units"].pop(),
+            lambda doc: doc["entries"].pop(),
+            lambda doc: doc["entries"][0].update(success="unreachable"),
+            lambda doc: doc["entries"][1].update(bytecode_obligations=2),
+            lambda doc: doc["units"][1]["obligations"][0].update(status="refuted"),
+            lambda doc: doc["units"][-1]["obligations"][0].update(certificate=None),
+            lambda doc: doc["units"][-1]["obligations"][0].update(id="Drain::tick/ensures/0"),
+            lambda doc: doc["checkers"][-1]["entries"][0].update(upper_bound=True),
+        ]:
+            candidate = proof()
+            change(candidate)
+            with self.subTest(change=change), self.assertRaises(ValueError):
                 gate.driver_proof(candidate)
 
     def test_admits_only_distinct_ordered_certified_transactions_and_exact_replay(self):
@@ -73,11 +180,15 @@ class Qualification(unittest.TestCase):
                 gate.validate("core_api", {gate.PAID}, log.replace(before, after), IMAGE)
 
     def test_missing_or_ignored_processes_do_not_qualify(self):
-        lines = "test first ... ok\ntest second ... ok\n"
+        lines = "test first ... WARN peer startup\nok\ntest second ... ok\nsuccesses:\n"
+        closing = summary("first", "second")
         exits = "SUMERAGI_CLEAN_EXITS 4\n" * 2 + "SUMERAGI_CLEAN_EXITS 9\n"
-        gate.validate("sumeragi", {"first", "second"}, lines + exits)
-        for invalid in [lines, lines + exits * 2, lines.replace("ok", "ignored") + exits,
-                        lines * 2 + exits, lines + exits + "skipping network startup"]:
+        gate.validate("sumeragi", {"first", "second"}, lines + exits + closing)
+        for invalid in [lines + exits, lines + closing, lines + exits * 2 + closing,
+                        lines + exits + closing.replace("0 ignored", "1 ignored"),
+                        lines + exits + closing.replace("2 passed", "1 passed"),
+                        lines + exits + summary("first", "first"),
+                        lines + exits + "skipping network startup" + closing]:
             with self.assertRaises(ValueError):
                 gate.validate("sumeragi", {"first", "second"}, invalid)
         with patch.object(gate.subprocess, "check_output", return_value="only_one: test\n"):

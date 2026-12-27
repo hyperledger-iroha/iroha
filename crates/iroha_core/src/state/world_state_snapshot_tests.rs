@@ -54,9 +54,10 @@ fn with_asset_snapshot<T>(
 
 #[test]
 fn snapshot_visit_moves_the_response_once_and_releases_before_retry() {
-    let (chain, _) = asset_chain();
-    // Keep unrelated generation retirement out of the exact refund assertions.
+    // Pin before the fixture commits retire generations. A later pin cannot
+    // prevent an already retired generation from refunding the measured pool.
     let _epoch = crossbeam_epoch::pin();
+    let (chain, _) = asset_chain();
     let state = chain.state();
     let tip = chain.committed(chain.height());
     let execution = state.ivm_execution_budget();
@@ -625,8 +626,8 @@ fn asset_chain_founded_with(
 
 #[test]
 fn snapshot_separates_original_world_pool_from_request_and_response_capacity() {
-    let (chain, asset) = asset_chain();
     let _epoch = crossbeam_epoch::pin();
+    let (chain, asset) = asset_chain();
     let state = chain.state();
     let tip = chain.committed(chain.height());
     let execution = state.ivm_execution_budget();
@@ -696,9 +697,9 @@ fn snapshot_preserves_original_world_capacity_release_and_exact_retry() {
     use mv::storage::AdmittedStorageError;
     use std::task::{Context, Waker};
 
-    let (chain, asset) = asset_chain();
     // Keep EBR retirement from changing the actual occupied source during this probe.
     let _epoch = crossbeam_epoch::pin();
+    let (chain, asset) = asset_chain();
     let state = chain.state();
     let tip = chain.committed(chain.height());
     let expected_root = state.verify_world_state_accumulator().unwrap();
@@ -2083,7 +2084,9 @@ fn scoped_escrow_zero_requires_native_initialization_at_the_same_certified_world
 
 #[test]
 fn native_schema_family_follows_exact_catalog_paths_and_keeps_foreign_anchors_exact() {
-    use crate::runtime::catalog::additions::{ACCOUNT_SIGNING_KEYS, SORAFS_AUTHORITY};
+    use crate::runtime::catalog::additions::{
+        ACCOUNT_SIGNING_KEYS, PARLIAMENT_ANONYMOUS, SORAFS_AUTHORITY,
+    };
     use iroha_data_model::sumeragi_finality::WorldStateSchemaPolicyV1 as _;
     let catalog = crate::runtime::release_catalog().unwrap();
     let selections = native_world_schema_selections_v1().unwrap();
@@ -2107,10 +2110,11 @@ fn native_schema_family_follows_exact_catalog_paths_and_keeps_foreign_anchors_ex
             .into_iter()
             .map(str::to_owned)
             .chain(paths.map(|path| format!("{path}+R")))
+            .chain(["B+K", "B+K+A", "B+P", "B+P+K"].map(str::to_owned))
             .collect::<Vec<_>>()
     );
     let family = State::native_world_schema_hashes_v1().unwrap();
-    assert_eq!(family.len(), 20);
+    assert_eq!(family.len(), 24);
     assert!(family.windows(2).all(|pair| pair[0] < pair[1]));
     for (_, selection) in &selections {
         selection.check_closure(&catalog.definitions).unwrap();
@@ -2160,17 +2164,43 @@ fn native_schema_family_follows_exact_catalog_paths_and_keeps_foreign_anchors_ex
     let network = iroha_data_model::NetworkId::from_genesis_hash(
         iroha_crypto::HashOf::from_untyped_unchecked(Hash::prehashed([0; 32])),
     );
-    assert!(
-        catalog
-            .activation(
-                ACCOUNT_SIGNING_KEYS.module,
-                &catalog.baseline,
-                &published,
-                network,
-                1,
-                [0; 32]
-            )
-            .is_err()
+    // Neither signing-key table is sufficient on its own, before or after Parliament.
+    let keys = catalog
+        .additions
+        .iter()
+        .find(|addition| addition.module == ACCOUNT_SIGNING_KEYS.module)
+        .unwrap();
+    assert_eq!(keys.storage.len(), 2);
+    let selection = |path: &str| &selections.iter().find(|(name, _)| name == path).unwrap().1;
+    for path in ["B", "B+P"] {
+        for table in keys.storage.values() {
+            let mut partial = selection(path).clone();
+            partial.installed_storage.push(*table);
+            partial.installed_storage.sort_unstable();
+            assert!(
+                family
+                    .as_slice()
+                    .select_schema(selection_schema(&partial).unwrap())
+                    .is_err()
+            );
+        }
+    }
+    // The opposite order uses the very same storage commitments.
+    let reverse = catalog
+        .activation(
+            PARLIAMENT_ANONYMOUS.module,
+            selection("B+K"),
+            &catalog.definitions,
+            network,
+            2,
+            [0; 32],
+        )
+        .unwrap()
+        .apply(selection("B+K"), &catalog.definitions)
+        .unwrap();
+    assert_eq!(
+        selection_schema(&reverse.selection).unwrap(),
+        selection_schema(selection("B+P+K")).unwrap()
     );
     for unsupported in [
         &catalog.lifecycle,
@@ -2192,8 +2222,13 @@ fn native_schema_family_follows_exact_catalog_paths_and_keeps_foreign_anchors_ex
     // For each supported prefix the repair's actual kernel/interface change retains S,
     // and its exact authority successor has the same S as the unrepaired counterpart.
     // Publish only the selected prefix's needed definitions, not the future repair kernel.
-    for (plain, with_authority) in [(0, 1), (2, 3), (4, 5)] {
-        let current = &selections[plain].1;
+    for (plain, with_authority) in [
+        ("B", "B+A"),
+        ("B+G", "B+G+A"),
+        ("B+G+K", "B+G+K+A"),
+        ("B+K", "B+K+A"),
+    ] {
+        let current = selection(plain);
         let mut definitions = published.clone();
         for id in current.active.iter().chain(&current.installed_storage) {
             definitions.insert(*id, catalog.definitions[id].clone());
@@ -2225,7 +2260,7 @@ fn native_schema_family_follows_exact_catalog_paths_and_keeps_foreign_anchors_ex
         after.selection.check_closure(&definitions).unwrap();
         assert_eq!(
             selection_schema(&after.selection).unwrap(),
-            selection_schema(&selections[with_authority].1).unwrap()
+            selection_schema(selection(with_authority)).unwrap()
         );
     }
 }
@@ -2236,7 +2271,7 @@ fn native_schema_family_follows_exact_catalog_paths_and_keeps_foreign_anchors_ex
 #[ignore = "native generator for portable schema literals"]
 fn print_qualified_native_world_schema_family_v1() {
     let family = State::native_world_schema_hashes_v1().unwrap();
-    assert_eq!(family.len(), 20);
+    assert_eq!(family.len(), 24);
     println!("pub fn native_world_schema_family_v1() -> Vec<Hash> {{");
     println!("    vec![");
     for schema in family {
@@ -2251,7 +2286,7 @@ fn print_qualified_native_world_schema_family_v1() {
 fn native_schema_family_verifies_original_certified_cuts_for_each_supported_prefix() {
     use crate::runtime::catalog::additions::{
         ACCOUNT_SIGNING_KEYS, CITIZEN_REFERENDA, ENDORSED_RUNTIME_UPGRADE_PROPOSAL,
-        GAME_PARTITIONS, SORAFS_AUTHORITY,
+        GAME_PARTITIONS, PARLIAMENT_ANONYMOUS, SORAFS_AUTHORITY,
     };
     use iroha_data_model::sumeragi_finality::{
         FinalityValidator, SumeragiFinalityVerifier, WorldStateSchemaPolicyV1 as _,
@@ -2297,6 +2332,22 @@ fn native_schema_family_verifies_original_certified_cuts_for_each_supported_pref
             SORAFS_AUTHORITY.module,
             "B",
             "B+A",
+        ),
+        (None, vec![], ACCOUNT_SIGNING_KEYS.module, "B", "B+K"),
+        (
+            None,
+            vec![ACCOUNT_SIGNING_KEYS.module],
+            SORAFS_AUTHORITY.module,
+            "B+K",
+            "B+K+A",
+        ),
+        (None, vec![], PARLIAMENT_ANONYMOUS.module, "B", "B+P"),
+        (
+            None,
+            vec![PARLIAMENT_ANONYMOUS.module],
+            ACCOUNT_SIGNING_KEYS.module,
+            "B+P",
+            "B+P+K",
         ),
         (
             None,

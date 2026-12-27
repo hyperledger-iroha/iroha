@@ -436,9 +436,8 @@ mod lifecycle_witness_tests {
     }
 }
 
-// Current committed governed activation lineage. Certified runtime witnesses remain
-// the authority for output semantics; the unchanged JSON field names let clients
-// pin the original activation height and stable governed-lineage fingerprint.
+// Certified runtime witnesses remain the authority for output semantics. Clients
+// pin the activation height and fingerprint of the committed founding or governed lineage.
 async fn handler_trigger_lifecycle_activation(
     State(app): State<SharedAppState>,
     headers: axum::http::HeaderMap,
@@ -459,7 +458,7 @@ async fn handler_trigger_lifecycle_activation(
             let policy = view.lifecycle_activation_policy()?;
             let fingerprint = view.lifecycle_consensus_config_fingerprint()?;
             let active = policy.active;
-            let activation = policy.activation.map(|(_, height)| height.get());
+            let activation = policy.activation_height();
             let network = view.network_id();
             let height = view.height();
             norito::json::to_json(&norito::json!({

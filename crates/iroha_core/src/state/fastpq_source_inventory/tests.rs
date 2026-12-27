@@ -157,6 +157,57 @@ fn canonical_transcript_bytes(transcripts: &BTreeMap<Hash, Vec<TransferTranscrip
 }
 
 #[test]
+fn owned_inventory_reuses_only_complete_call_sets_and_preserves_execution_order() {
+    use super::native_capture_fixture::{seal_native_source, with_native_capture_sources};
+
+    for counts in [[1, 2, 1], [1, 0, 2]] {
+        with_native_capture_sources(&counts, |_, mut block, _recording, mut source, calls| {
+            let keys = calls
+                .iter()
+                .copied()
+                .zip(counts)
+                .filter_map(|(call, count)| (count != 0).then_some(call))
+                .collect::<BTreeSet<_>>();
+            seal_native_source(&mut block, &mut source).unwrap();
+            let original = block
+                .verified_fastpq_source_inventory_for_capture()
+                .unwrap();
+            assert!(original.entries().iter().map(|e| e.entry_hash).eq(calls));
+            assert_eq!(original.transcript_entry_hashes(), &keys);
+            let captures = &block.fastpq_source_captures;
+            assert!(captures.sealed_sources().unwrap().keys().eq(keys.iter()));
+            let spaces = &block.fastpq_entry_dataspaces;
+            let tx = Some(original.tx_set_hash());
+
+            // Recheck an independent allocation against unchanged, aligned maps.
+            // The first source has both wrong metadata and a wrong data space.
+            let mut changed = (*original).clone();
+            changed.entries[0].route = FastpqSourceRouteV1::Unrouted;
+            changed.entries[0].dataspace_id = DataSpaceId::new(29);
+            assert_eq!(
+                captures
+                    .verify_projection(&Arc::new(changed), tx, spaces)
+                    .unwrap_err(),
+                "FASTPQ witness capture dataspace cache differs from the owned inventory"
+            );
+
+            // An earlier route error precedes a later mutable cache error.
+            let mut changed = (*original).clone();
+            assert_ne!(changed.entries[0].route, FastpqSourceRouteV1::Unrouted);
+            changed.entries[0].route = FastpqSourceRouteV1::Unrouted;
+            let mut changed_spaces = spaces.clone();
+            changed_spaces.insert(changed.entries[2].entry_hash, DataSpaceId::new(31));
+            assert_eq!(
+                captures
+                    .verify_projection(&Arc::new(changed), tx, &changed_spaces)
+                    .unwrap_err(),
+                "FASTPQ witness capture execution source differs from the owned inventory"
+            );
+        });
+    }
+}
+
+#[test]
 fn sealed_projection_rechecks_mutable_bindings_and_foreign_inventory_in_order() {
     use crate::fastpq::FastpqSourceCaptureAccumulator;
 

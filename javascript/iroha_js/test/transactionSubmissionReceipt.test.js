@@ -1,4 +1,5 @@
 //! Single-submit admission against a signed transaction and matching receipt.
+import { signedTransactionSchemaHashHex } from "./fixtures/signedTransactionSchema.js";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
@@ -46,6 +47,7 @@ function transport(reply, overrides = {}, timeoutMs) {
         return Response.json({
           abi_version: 1,
           data_model_version: 5,
+          signed_transaction_schema_hash_hex: signedTransactionSchemaHashHex,
           crypto: {
             sm: { enabled: false, allowed_signing: ["ed25519"], acceleration: { policy: "scalar" } },
             curves: { registry_version: 1, allowed_curve_ids: [1] },

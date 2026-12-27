@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import sys
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -270,11 +272,11 @@ def test_reports_change_only_when_a_reference_does(tmp_path, monkeypatch) -> Non
 
     def reports(source: str) -> tuple[bytes, bytes]:
         path.write_text(source)
-        refs = MODULE.collect_inventory(source_root)
+        report = MODULE.build_report(MODULE.collect_inventory(source_root))
         json_path = tmp_path / "inventory.json"
         md_path = tmp_path / "inventory.md"
-        MODULE.write_json(json_path, refs)
-        MODULE.write_markdown(md_path, refs)
+        MODULE.write_json(json_path, report)
+        MODULE.write_markdown(md_path, report)
         return json_path.read_bytes(), md_path.read_bytes()
 
     original = reports(reference)
@@ -296,3 +298,31 @@ def test_sources_without_literal_reads_need_no_scope_scan(tmp_path, monkeypatch,
 
     monkeypatch.setattr(MODULE, "compute_cfg_masks", unexpected_scan)
     assert MODULE.extract_references(path) == []
+
+
+def test_literal_hits_keep_pattern_order_and_duplicate_locations(tmp_path, monkeypatch):
+    monkeypatch.setattr(MODULE, "REPO_ROOT", tmp_path)
+    path = tmp_path / "item.rs"
+    line = 'option_env!("A"); env!("B"); std::env::var("C"); env!("B");'
+    path.write_text(f"#[cfg(all(test, debug_assertions))]\nfn f() {{\n  {line}\n}}\n")
+    assert MODULE.extract_references(path) == [
+        MODULE.EnvReference(name, Path("item.rs"), 3, "test", line)
+        for name in ("C", "B", "B", "A")
+    ]
+
+
+@pytest.mark.parametrize("source", ["", 'fn f() { env!("VALUE"); env!("VALUE"); }'])
+def test_combined_reports_group_references_once(tmp_path, monkeypatch, source):
+    monkeypatch.setattr(MODULE, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(MODULE, "SKIP_DIRS", set())
+    (tmp_path / "item.rs").write_text(source)
+    data, report = tmp_path / "refs.json", tmp_path / "refs.md"
+    with patch.object(MODULE, "build_report", wraps=MODULE.build_report) as group:
+        assert MODULE.main(["--json", str(data), "--md", str(report)]) == 0
+        group.assert_called_once()
+    payload = json.loads(data.read_text(encoding="utf-8"))
+    text = report.read_text(encoding="utf-8")
+    assert payload["unique_vars"] == len(payload["variables"]) == int(bool(source))
+    assert payload["total_refs"] == (2 if source else 0)
+    assert payload["command"] in text
+    assert text.count("- prod: item.rs") == payload["total_refs"]
