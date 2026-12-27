@@ -88,7 +88,8 @@ def test_branch_coverage_uses_matching_llvm_tools_and_exports_every_shard():
     assert 'test -s "coverage-$SHARD.info"' in coverage
 
 
-def test_lcov_preserves_branch_only_regions_and_named_functions():
+@pytest.mark.parametrize("branches", [[], [[5]]])
+def test_lcov_preserves_native_records_for_functions_without_regions(branches):
     source = "SF:src/lib.rs\n"
     counts = (
         "FNF:2\nFNH:1\nDA:4,2\nDA:9,0\n"
@@ -98,7 +99,7 @@ def test_lcov_preserves_branch_only_regions_and_named_functions():
         [
             {"filenames": ["ignored.rs"], "regions": [[1]], "name": "ignored", "count": 4},
             {"filenames": ["src/lib.rs"], "regions": [[4]], "name": "lookup", "count": 2},
-            {"filenames": ["src/lib.rs"], "regions": [], "branches": [[5]], "count": 0},
+            {"filenames": ["src/lib.rs"], "regions": [], "branches": branches, "count": 0},
             {"filenames": ["src/lib.rs"], "regions": [[9]], "name": "unused", "count": 0},
         ]
     )
@@ -116,6 +117,9 @@ def test_inconsistent_lcov_inputs_are_rejected(trace):
 
 
 def test_partial_function_export_fails_before_aggregation():
-    functions = [{"filenames": ["lib.rs"], "regions": [[1]], "name": "only", "count": 1}]
+    functions = [
+        {"filenames": ["lib.rs"], "regions": [[1]], "name": "only", "count": 1},
+        {"filenames": ["lib.rs"], "regions": [], "branches": [], "name": "empty", "count": 0},
+    ]
     with pytest.raises(ValueError, match="missing function data"):
         write_lcov(StringIO("SF:lib.rs\nFNF:2\n"), functions, StringIO())

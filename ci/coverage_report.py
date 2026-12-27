@@ -14,13 +14,13 @@ def write_lcov(trace, functions, output):
     if not entries:
         raise ValueError("empty LCOV input")
     for function in functions:
+        regions = function["regions"]
+        if not regions:
+            # Both branch-only and empty mappings lack a function start.
+            # Keep the native BRDA records and check FNF against real starts below.
+            continue
         filename = function["filenames"][0]
         if filename not in entries:
-            continue
-        regions = function["regions"]
-        if not regions and function["branches"]:
-            # A generated branch has no function start or entry counter.
-            # Its BRDA records are already present in the native trace.
             continue
         entries[filename].append((regions[0][0], function["name"], function["count"]))
 
