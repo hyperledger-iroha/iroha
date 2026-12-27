@@ -662,8 +662,8 @@ class PrivacySwiftNativeContractTests(unittest.TestCase):
             'chmod -R a-w "$GITHUB_WORKSPACE"',
             "      - name: Rebuild exact-ABI XCFramework under full Xcode\n"
             "        env:\n"
-            "          MOBILE_SDK_WALLET_RUNTIME_AUTHORITY: ${{ vars.MOBILE_SDK_WALLET_RUNTIME_AUTHORITY }}\n"
-            "          MOBILE_SDK_WALLET_RUNTIME_TRUST_ED25519_HEX: ${{ vars.MOBILE_SDK_WALLET_RUNTIME_TRUST_ED25519_HEX }}\n"
+            "          MOBILE_SDK_WALLET_RUNTIME_AUTHORITY: ${{ vars[github.event_name == 'pull_request' && 'MOBILE_SDK_TESTNET_WALLET_RUNTIME_AUTHORITY' || 'MOBILE_SDK_WALLET_RUNTIME_AUTHORITY'] }}\n"
+            "          MOBILE_SDK_WALLET_RUNTIME_TRUST_ED25519_HEX: ${{ vars[github.event_name == 'pull_request' && 'MOBILE_SDK_TESTNET_WALLET_RUNTIME_TRUST_ED25519_HEX' || 'MOBILE_SDK_WALLET_RUNTIME_TRUST_ED25519_HEX'] }}\n"
             '        run: scripts/build_norito_xcframework.sh --lockfile-path "$IROHA_PRIVACY_RELEASE_CARGO_LOCKFILE_PATH"',
             'scripts/check_mobile_sdk_artifacts.sh --apple-only --lockfile-path "$IROHA_PRIVACY_RELEASE_CARGO_LOCKFILE_PATH"',
             "python3 -I -B scripts/tests/check_privacy_swift_native_contract_test.py",

@@ -71,6 +71,14 @@ selected, nonzero lowercase 32-byte public signer key. The same pair is embedded
 in every slice and bound into its build evidence; retired authority identifiers
 are rejected.
 
+Pull request builds use the independent testnet repository variables
+`MOBILE_SDK_TESTNET_WALLET_RUNTIME_AUTHORITY` and
+`MOBILE_SDK_TESTNET_WALLET_RUNTIME_TRUST_ED25519_HEX`. The workflows select
+both variable names by event before reading their values. A missing input
+fails that build. Tags, scheduled builds and manual dispatches still require
+the release owner’s pair. Only a tag can publish the packaged mobile assets.
+Testnet artifacts do not qualify a release or authorize live wallet installation.
+
 ## Versioning model
 
 1. Select the canonical Swift package/archive SemVer in `IrohaSwift/VERSION`.
