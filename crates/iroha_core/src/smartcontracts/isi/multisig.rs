@@ -6015,6 +6015,11 @@ seiyaku TriggerDispatch {
         let mut seeded_value = proposal_value(&state_transaction, &multisig_id, &instructions_hash)
             .expect("proposal value");
         seeded_value.approvals = signatories.keys().cloned().collect();
+        assert_eq!(
+            approved_weight_by_subject(&spec, &seeded_value.approvals),
+            u32::from(u16::MAX) + u32::from(weight),
+            "the full signer set must exceed the maximum representable quorum"
+        );
         store_multisig_proposal_state(
             &mut state_transaction,
             &MultisigProposalState::new(

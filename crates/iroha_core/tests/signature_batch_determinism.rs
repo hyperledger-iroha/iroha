@@ -14,7 +14,11 @@ use iroha_core::{
     tx::AcceptTransactionFail as AF,
 };
 use iroha_crypto::{Algorithm, HashOf, KeyPair, SignatureOf};
-use iroha_data_model::{block::builder::BlockBuilder, prelude::*};
+use iroha_data_model::{
+    block::{BlockExecutionContextBundle, ExternalExecutionContext, builder::BlockBuilder},
+    nexus::{DataSpaceId, LaneId},
+    prelude::*,
+};
 use nonzero_ext::nonzero;
 
 fn setup_world_with_account(algo: Algorithm) -> (State, AccountId, ChainId, KeyPair) {
@@ -94,9 +98,16 @@ fn mk_block_with_permuted_txs(
     let header = BlockHeader::new(height, prev_block_hash, None, None, ct_ms + 1, 0);
     let mut builder = BlockBuilder::new(header);
     builder.set_da_proof_policies(Some(proof_policy_bundle.clone()));
+    let mut contexts = Vec::with_capacity(txs.len());
     for tx in txs {
+        contexts.push(ExternalExecutionContext::new(
+            tx.hash_as_entrypoint(),
+            LaneId::SINGLE,
+            DataSpaceId::UNIVERSAL,
+        ));
         builder.push_transaction(tx);
     }
+    builder.set_execution_context(Some(BlockExecutionContextBundle::new(contexts)));
     builder.build_with_signature(0, leader.private_key())
 }
 

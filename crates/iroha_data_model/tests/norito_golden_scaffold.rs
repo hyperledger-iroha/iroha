@@ -20,8 +20,9 @@ fn block_header_roundtrip() {
 fn block_header_golden_bytes() {
     let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 12345, 0);
     let bytes = header.encode();
+    // The last length-prefixed option is the absent execution context hash.
     let expected: &[u8] = &hex!(
-        "080100000000000000010001000100010001000100010001000839300000000000000800000000000000000f010d01000100010006010401000000"
+        "080100000000000000010001000100010001000100010001000839300000000000000800000000000000000f010d010001000100060104010000000100"
     );
     assert_eq!(bytes.as_slice(), expected);
 }

@@ -1,3 +1,5 @@
+//! Exercise Kotodama CLI artifacts in Cargo’s integration test directory.
+
 use std::{fs, path::PathBuf, process::Command};
 
 #[test]
@@ -10,10 +12,7 @@ fn koto_compile_meta_header_smoke() {
         .join("examples")
         .join("10_meta_header.ko");
 
-    // Output into a temporary file under target dir to avoid permissions issues.
-    let out = PathBuf::from(manifest_dir)
-        .join("target")
-        .join("cli_smoke_meta.to");
+    let out = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("cli_smoke_meta.to");
     let status = Command::new(bin)
         .arg(input.as_os_str())
         .arg("--out")
@@ -67,12 +66,8 @@ fn koto_compile_manifest_out_smoke() {
         .join("10_meta_header.ko");
 
     // Output paths
-    let out_to = PathBuf::from(manifest_dir)
-        .join("target")
-        .join("cli_smoke_manifest.to");
-    let out_manifest = PathBuf::from(manifest_dir)
-        .join("target")
-        .join("cli_smoke_manifest.json");
+    let out_to = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("cli_smoke_manifest.to");
+    let out_manifest = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("cli_smoke_manifest.json");
 
     let status = std::process::Command::new(bin)
         .arg(input.as_os_str())
@@ -102,9 +97,7 @@ fn koto_compile_manifest_out_stdout_smoke() {
         .join("examples")
         .join("10_meta_header.ko");
 
-    let out_to = PathBuf::from(manifest_dir)
-        .join("target")
-        .join("cli_smoke_manifest_stdout.to");
+    let out_to = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("cli_smoke_manifest_stdout.to");
 
     let output = std::process::Command::new(bin)
         .arg(input.as_os_str())

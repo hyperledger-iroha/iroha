@@ -12,3 +12,8 @@ fail-fast = false
 failure-output = "immediate-final"
 slow-timeout = { period = "30s", terminate-after = 4 }
 
+# This case creates 258 signatories and their roles, then exercises a real
+# approval and proposal pruning above u16::MAX under branch instrumentation.
+[[profile.ci.overrides]]
+filter = "package(=iroha_core) & test(=smartcontracts::isi::multisig::tests::multisig_approval_weight_sum_does_not_overflow)"
+slow-timeout = { period = "60s", terminate-after = 15 }

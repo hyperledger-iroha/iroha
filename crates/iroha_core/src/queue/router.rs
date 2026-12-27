@@ -3160,6 +3160,16 @@ mod tests {
         crate::state::State::new(world, kura, query)
     }
 
+    fn state_with_router_catalogs(router: &ConfigLaneRouter) -> crate::state::State {
+        let state = blank_state();
+        {
+            let mut nexus = state.nexus.write();
+            nexus.dataspace_catalog = router.dataspace_catalog.as_ref().clone();
+            nexus.lane_catalog = router.lane_catalog.as_ref().clone();
+        }
+        state
+    }
+
     fn dataspace_catalog(entries: &[(DataSpaceId, &str)]) -> DataSpaceCatalog {
         let mut metadata = vec![iroha_data_model::nexus::DataSpaceMetadata::default()];
         metadata.extend(entries.iter().map(|(id, alias)| {
@@ -4676,17 +4686,27 @@ mod tests {
             ))]),
         );
 
+        // Permission holders can have directory bindings, so the queue defers even
+        // when a literal account rule can resolve the destination directly.
         assert_eq!(
             router
                 .try_route_without_state(&tx)
-                .expect("proved account permission route should be state-free"),
-            Some(RoutingDecision::new(LaneId::new(2), DataSpaceId::new(2)))
+                .expect("the proved permission must defer to the holder's state"),
+            None
         );
+        let expected = RoutingDecision::new(LaneId::new(2), DataSpaceId::new(2));
         assert_eq!(
             router
                 .try_route(&tx)
                 .expect("proved account permission route must resolve"),
-            RoutingDecision::new(LaneId::new(2), DataSpaceId::new(2))
+            expected
+        );
+        let state = state_with_router_catalogs(&router);
+        assert_eq!(
+            router
+                .try_route_with_state(&tx, &state)
+                .expect("the proved overlay must route to the destination account"),
+            expected
         );
     }
 
@@ -7815,11 +7835,26 @@ mod tests {
             ))],
         );
 
+        // The named domain requires a catalog lookup before its scope is known.
         assert_eq!(
             router
                 .try_route_without_state(&tx)
-                .expect("domain alias permission should route without world state"),
-            Some(RoutingDecision::new(lane_id, dataspace_id))
+                .expect("domain alias permission should defer to live state"),
+            None
+        );
+        let expected = RoutingDecision::new(lane_id, dataspace_id);
+        assert_eq!(
+            router
+                .try_route(&tx)
+                .expect("the configured catalog must resolve the domain scope"),
+            expected
+        );
+        let state = state_with_router_catalogs(&router);
+        assert_eq!(
+            router
+                .try_route_with_state(&tx, &state)
+                .expect("the live catalogs must resolve the domain scope"),
+            expected
         );
     }
 
@@ -7870,6 +7905,7 @@ mod tests {
             AccountAliasDomain::from("hbl".parse::<Name>().expect("domain label")),
         );
         let state = state_with_account_scope_entries(&[(holder_id.clone(), scope_entry)], catalog);
+        state.nexus.write().lane_catalog = router.lane_catalog.as_ref().clone();
         let state_view = state.view();
         assert_eq!(
             state_view
@@ -7887,9 +7923,13 @@ mod tests {
             &state_view
         ));
 
+        let expected = RoutingDecision::new(LaneId::new(1), dataspace_id);
+        assert_eq!(router.route_with_view(&tx, &state_view), expected);
         assert_eq!(
-            router.route_with_view(&tx, &state_view),
-            RoutingDecision::new(LaneId::new(1), dataspace_id)
+            router
+                .try_route_with_view(&tx, &state_view)
+                .expect("the scope route must agree with the live lane catalog"),
+            expected
         );
     }
 

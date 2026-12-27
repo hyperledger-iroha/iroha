@@ -1037,6 +1037,15 @@ mod tests {
         evidence: &Evidence,
         expected_error: EvidenceValidationError,
     ) {
+        assert_invalid_evidence_rejected_in_state(&test_state(), context, evidence, expected_error);
+    }
+
+    fn assert_invalid_evidence_rejected_in_state(
+        state: &State,
+        context: &EvidenceValidationContext<'_>,
+        evidence: &Evidence,
+        expected_error: EvidenceValidationError,
+    ) {
         let encoded = evidence.encode();
         let mut slice = encoded.as_slice();
         let decoded = Evidence::decode(&mut slice).expect("invalid evidence payload must decode");
@@ -1055,9 +1064,8 @@ mod tests {
         );
         assert!(store.entries.is_empty());
 
-        let state = test_state();
         assert!(
-            !persist_record(&state, &evidence, context),
+            !persist_record(state, &evidence, context),
             "persist_record must reject {expected_error:?}"
         );
         let view = state.world.consensus_evidence.view();
@@ -2168,8 +2176,11 @@ mod tests {
             ),
         ];
 
-        for _ in 0..32 {
-            for (mutate, expected) in cases {
+        // Each mutation yields the same signed pair in all 32 rounds. Prepare
+        // it once, then vary the encoded payload without repeating key work.
+        let samples: Vec<_> = cases
+            .iter()
+            .map(|(mutate, expected)| {
                 let (mut v1, mut v2) = sample_double_vote_pair(&ctx);
                 mutate(&mut v1, &mut v2);
                 if !matches!(
@@ -2180,6 +2191,13 @@ mod tests {
                     ctx.sign_vote(&mut v1);
                     ctx.sign_vote(&mut v2);
                 }
+                (v1, v2, *expected)
+            })
+            .collect();
+        // Rejections must leave the same ledger empty after every attempt.
+        let state = test_state();
+        for _ in 0..32 {
+            for (mut v1, mut v2, expected) in samples.iter().cloned() {
                 // jitter signatures to ensure encode/decode paths see varied payloads
                 let noise: u8 = rng.random();
                 v1.bls_sig.push(noise);
@@ -2189,7 +2207,7 @@ mod tests {
                     kind: EvidenceKind::DoublePrepare,
                     payload: EvidencePayload::DoubleVote { v1, v2 },
                 };
-                assert_invalid_evidence_rejected(&context, &evidence, *expected);
+                assert_invalid_evidence_rejected_in_state(&state, &context, &evidence, expected);
             }
         }
 
