@@ -5,10 +5,13 @@ adapters. The canonical compiler is `kotodama_lang`; signed deployment, fees and
 belong to `iroha_contract_deploy`.
 
 `musubi wallet fund` allows 90 seconds to prepare a new testnet claim, including
-the faucet's proof of work. On slower machines use `--timeout-secs 300` (range
-1–300). The binding lifetime is at least 120 seconds and reserves 30 seconds
-after the preparation budget. This option applies only to fresh claims. If a
-journal exists, use the printed `--submit` or `--resume` command for that journal.
+the faucet's proof of work. Use `--timeout-secs` to set this budget to 1–300
+seconds. For longer puzzles, `musubi wallet fund --work-timeout-secs 7200`
+gives puzzle acquisition and local work a separate 1–7200 second budget.
+The preparation clock and signed lifetime then start after work completes.
+The binding lasts at least 120 seconds and reserves 30 seconds after the
+preparation budget. Both options apply only to fresh claims. If a journal
+exists, use its printed `--submit` or `--resume` command.
 
 `deployment_runtime::DeploymentRuntime::new(config, journal_root, cache_root)` requires an
 already resolved SDK configuration and explicit private journal/cache roots; deployment selects

@@ -521,7 +521,11 @@ pub(crate) struct QueuedInstructionGas {
 ///
 /// The arms must stay an upper bound of [`meter_instruction`] for the instructions that the
 /// contract host builds: the VM treats a charge above its reserve as a local fault, not as an
-/// exhausted limit. `ledger_effect_gas_tests` runs every arm.
+/// exhausted limit. The oracle registry test checks which syscalls have a price.
+///
+/// TODO: Before enabling the oracle profile, compare each reserve with the actual
+/// queued instruction charges, including document sizes and conditional transfers.
+/// Bind these prices and per-byte rates to the profile's gas schedule identity.
 pub(crate) fn queued_instruction_gas(number: u32) -> Option<QueuedInstructionGas> {
     use ivm::{gas::CONSERVATIVE_SYSCALL_INPUT_MULTIPLIER as FLAT, syscalls as sys};
     let (price, document) = match number {

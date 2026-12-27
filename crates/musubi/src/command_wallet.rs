@@ -98,16 +98,19 @@ struct OperationArgs {
 struct FundArgs {
     #[command(flatten)]
     operation: OperationArgs,
-    /// Seconds for a new faucet claim, including proof of work (1–300, default 90).
+    /// Seconds for preparation, including work unless budgeted separately (1–300, default 90).
     #[arg(long, value_parser = clap::value_parser!(u64).range(1..=300), conflicts_with_all = ["submit", "resume"])]
     timeout_secs: Option<u64>,
+    /// Separate budget for fetching and solving the puzzle before preparation (1–7200).
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..=7200), conflicts_with_all = ["submit", "resume"])]
+    work_timeout_secs: Option<u64>,
 }
 
 impl FundArgs {
     fn preparation(&self) -> PreparationOptions {
         let defaults = PreparationOptions::default();
         let timeout_secs = self.timeout_secs.unwrap_or(90);
-        // The binding starts before proof of work. Leave time for the normal submission.
+        // Allow time for submission after preparation. Separate work uses no binding time.
         PreparationOptions {
             timeout_secs,
             expires_in_secs: defaults.expires_in_secs.max(timeout_secs + 30),
@@ -445,9 +448,14 @@ fn run_fund(
         amount: policy.amount,
         fee_payment: FeePaymentIntent::authority(Vec::new(), None),
     };
-    let prepared = service
-        .prepare_faucet(&request, &fund.preparation(), &journal)
-        .map_err(wallet_error)?;
+    let preparation = fund.preparation();
+    let prepared = match fund.work_timeout_secs {
+        Some(seconds) => {
+            service.prepare_faucet_with_work_timeout(&request, &preparation, &journal, seconds)
+        }
+        None => service.prepare_faucet(&request, &preparation, &journal),
+    }
+    .map_err(wallet_error)?;
     progress(&render_operation(&prepared, &journal));
     if args.prepare {
         return operation_output(prepared, &journal, true, "fund", name, store.root());
