@@ -660,7 +660,11 @@ class PrivacySwiftNativeContractTests(unittest.TestCase):
             "NORITO_BRIDGE_OUT_DIR",
             "NORITO_BRIDGE_BUILD_DIR",
             'chmod -R a-w "$GITHUB_WORKSPACE"',
-            'scripts/build_norito_xcframework.sh --lockfile-path "$IROHA_PRIVACY_RELEASE_CARGO_LOCKFILE_PATH"',
+            "      - name: Rebuild exact-ABI XCFramework under full Xcode\n"
+            "        env:\n"
+            "          MOBILE_SDK_WALLET_RUNTIME_AUTHORITY: ${{ vars.MOBILE_SDK_WALLET_RUNTIME_AUTHORITY }}\n"
+            "          MOBILE_SDK_WALLET_RUNTIME_TRUST_ED25519_HEX: ${{ vars.MOBILE_SDK_WALLET_RUNTIME_TRUST_ED25519_HEX }}\n"
+            '        run: scripts/build_norito_xcframework.sh --lockfile-path "$IROHA_PRIVACY_RELEASE_CARGO_LOCKFILE_PATH"',
             'scripts/check_mobile_sdk_artifacts.sh --apple-only --lockfile-path "$IROHA_PRIVACY_RELEASE_CARGO_LOCKFILE_PATH"',
             "python3 -I -B scripts/tests/check_privacy_swift_native_contract_test.py",
             "run: ci/check_privacy_swift_sdk.sh",

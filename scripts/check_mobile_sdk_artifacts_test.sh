@@ -11,24 +11,42 @@ fail() {
   exit 1
 }
 
+# setup-python may install outside the system paths. The fixtures must use
+# the same isolated interpreter as the checker, including on hosted Linux.
+override="${MOBILE_SDK_PYTHON_BINARY:-}"
+if [[ -n "$override" ]]; then
+  [[ "$override" == /* && -f "$override" && ! -L "$override" && -x "$override" ]] \
+    || fail "MOBILE_SDK_PYTHON_BINARY must be an absolute canonical regular executable"
+  candidates=("$override")
+else
+  candidates=(
+    /opt/homebrew/bin/python3.12
+    /opt/homebrew/opt/python@3.12/bin/python3.12
+    /usr/local/bin/python3.12
+    /usr/local/opt/python@3.12/bin/python3.12
+    /usr/bin/python3.12
+    /usr/bin/python3
+  )
+fi
+
 TEST_PYTHON_BINARY=""
-for trusted_python in \
-  /opt/homebrew/bin/python3.12 \
-  /opt/homebrew/opt/python@3.12/bin/python3.12 \
-  /usr/local/bin/python3.12 \
-  /usr/local/opt/python@3.12/bin/python3.12 \
-  /usr/bin/python3.12 \
-  /usr/bin/python3; do
-  if [[ -x "$trusted_python" ]] \
-    && [[ "$("$trusted_python" -I -S -B -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")' 2>/dev/null)" == "3.12" ]]; then
-    TEST_PYTHON_BINARY="$trusted_python"
+for candidate in "${candidates[@]}"; do
+  [[ -f "$candidate" && -x "$candidate" ]] || continue
+  if canonical="$(env -i PATH=/usr/bin:/bin HOME=/tmp TMPDIR=/tmp \
+    "$candidate" -I -S -B -c '
+import pathlib, sys
+if sys.version_info[:2] != (3, 12) or not sys.flags.isolated:
+    raise SystemExit(1)
+print(pathlib.Path(sys.executable).resolve(strict=True))
+' 2>/dev/null)"; then
+    [[ "$canonical" == /* && -f "$canonical" && ! -L "$canonical" && -x "$canonical" ]] || continue
+    [[ -z "$override" || "$override" == "$canonical" ]] \
+      || fail "MOBILE_SDK_PYTHON_BINARY must already name its canonical executable"
+    TEST_PYTHON_BINARY="$canonical"
     break
   fi
 done
-[[ -n "$TEST_PYTHON_BINARY" ]] || fail "pinned Python 3.12 is required"
-TEST_PYTHON_BINARY="$("$TEST_PYTHON_BINARY" -I -S -B -c \
-  'import pathlib,sys; print(pathlib.Path(sys.argv[1]).resolve(strict=True))' \
-  "$TEST_PYTHON_BINARY")"
+[[ -n "$TEST_PYTHON_BINARY" ]] || fail "pinned Python 3.12 is required (MOBILE_SDK_PYTHON_BINARY)"
 export MOBILE_SDK_PYTHON_BINARY="$TEST_PYTHON_BINARY"
 
 TEST_RUSTUP_BINARY="$(command -v rustup)" || fail "rustup is required"

@@ -421,7 +421,7 @@ class AndroidArtifactOwnerTests(unittest.TestCase):
     def test_checker_preserves_explicit_external_root_through_isolated_environment(self):
         environment = os.environ.copy()
         environment["MOBILE_SDK_ANDROID_ARTIFACT_DIR"] = ""
-        environment.pop("MOBILE_SDK_PYTHON_BINARY", None)
+        environment["MOBILE_SDK_PYTHON_BINARY"] = str(Path(sys.executable).resolve(strict=True))
         result = subprocess.run(["/bin/bash", str(ROOT / "scripts/check_mobile_sdk_artifacts.sh"),
                                  "--android-only", "--require-built-android"],
                                 env=environment, capture_output=True, text=True)
