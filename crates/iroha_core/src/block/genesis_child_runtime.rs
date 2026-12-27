@@ -220,6 +220,38 @@ impl AuthenticatedGenesisOutputSource {
     }
 }
 
+impl super::AuthenticatedGenesisTransaction {
+    /// Only an original input of the signed global AXT foundation can observe
+    /// the interval before its fee instruction has executed.
+    pub(crate) fn owns_axt_genesis_receipt(
+        &self,
+        fields: &crate::state::StateBlockFields<'_>,
+    ) -> bool {
+        let Some(source) = fields.genesis_runtime_foundation.as_ref() else {
+            return false;
+        };
+        if fields._curr_block != self.header
+            || !self.header.is_genesis()
+            || !fields.block_hashes.is_empty()
+        {
+            return false;
+        }
+        if source.header != self.header || source.scope != SumeragiRootScope::Global {
+            return false;
+        }
+        fields.network_id == NetworkId::from_genesis_hash(self.header.hash())
+            && compiled_foundation(&source.parameter).is_ok_and(|found| {
+                fields.world.runtime_selection.get() == &found.selection
+                    && crate::runtime::release_catalog().is_ok_and(|catalog| {
+                        matches!(
+                            catalog.axt_source_receipts_enabled(&found.selection),
+                            Ok(true)
+                        )
+                    })
+            })
+    }
+}
+
 impl GenesisRuntimeFoundation {
     /// Admit only the unchanged parameter in its original authenticated genesis transaction.
     /// The installed authority and scoped transaction capability must still share this source.

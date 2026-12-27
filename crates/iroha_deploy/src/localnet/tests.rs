@@ -1141,6 +1141,10 @@ fn start_script_asserts_a_fresh_key_only_by_consuming_the_first_boot_token() {
     );
     assert!(!token.exists(), "the token is consumed");
     fs::remove_file(&argv).expect("reset argv");
+    // Model a stopped peer explicitly. Without ps or with a zombie waiting
+    // for PID 1, start.sh conservatively treats the fake daemon PID as live.
+    // This test needs the next start to reach the history and token check.
+    fs::remove_file(out_dir.join("peer0.pid")).expect("clear the fake daemon PID");
     // The daemon wrote no history: the next start must not assert freshness again.
     let second = start("0");
     assert!(!second.status.success(), "{second:?}");
