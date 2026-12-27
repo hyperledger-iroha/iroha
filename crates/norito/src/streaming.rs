@@ -5615,6 +5615,15 @@ pub mod codec {
         }
     }
 
+    /// Round Q30 sums to nearest, with ties away from zero as in f64::round.
+    #[cfg(feature = "streaming-fixed-point-dct")]
+    fn round_dct_sum(sum: i64) -> i64 {
+        const SCALE: i64 = 1 << DCT_SHIFT;
+        // Signed division truncates toward zero. The signed remainder gives
+        // the adjustment without overflowing for either saturated endpoint.
+        sum / SCALE + (sum % SCALE) / DCT_ROUND
+    }
+
     /// TODO: consider SIMD/GPU acceleration for the fixed-point DCT path.
     #[cfg(feature = "streaming-fixed-point-dct")]
     pub(crate) fn forward_dct(block: &[i16; BLOCK_PIXELS]) -> [i32; BLOCK_PIXELS] {
@@ -5632,11 +5641,7 @@ pub mod codec {
                         );
                     }
                 }
-                let rounded = if sum >= 0 {
-                    (sum + DCT_ROUND) >> DCT_SHIFT
-                } else {
-                    (sum - DCT_ROUND) >> DCT_SHIFT
-                };
+                let rounded = round_dct_sum(sum);
                 out[u * 8 + v] = rounded as i32;
             }
         }
@@ -5677,11 +5682,7 @@ pub mod codec {
                         );
                     }
                 }
-                let rounded = if sum >= 0 {
-                    (sum + DCT_ROUND) >> DCT_SHIFT
-                } else {
-                    (sum - DCT_ROUND) >> DCT_SHIFT
-                };
+                let rounded = round_dct_sum(sum);
                 out[x * 8 + y] = rounded.clamp(-32768, 32767) as i32;
             }
         }
@@ -9614,6 +9615,28 @@ pub mod codec {
                 err,
                 SegmentError::AudioTimestampMismatch(info) if info.index == 1
             ));
+        }
+
+        #[cfg(feature = "streaming-fixed-point-dct")]
+        #[test]
+        fn fixed_point_dct_rounds_signed_ties_away_from_zero() {
+            let unit = 1_i64 << DCT_SHIFT;
+            for (sum, expected) in [
+                (0, 0),
+                (DCT_ROUND - 1, 0),
+                (DCT_ROUND, 1),
+                (unit, 1),
+                (unit + DCT_ROUND, 2),
+            ] {
+                assert_eq!(round_dct_sum(sum), expected);
+                assert_eq!(round_dct_sum(-sum), -expected);
+            }
+            assert_eq!(round_dct_sum(i64::MAX), 1 << (63 - DCT_SHIFT));
+            assert_eq!(round_dct_sum(i64::MIN), -(1 << (63 - DCT_SHIFT)));
+
+            let mut negative_dc = [0; BLOCK_PIXELS];
+            negative_dc[0] = -1;
+            assert_eq!(inverse_dct(&negative_dc), [0; BLOCK_PIXELS]);
         }
 
         #[test]
