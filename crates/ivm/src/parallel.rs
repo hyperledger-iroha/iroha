@@ -27,7 +27,7 @@ use crate::vector::{SimdChoice, set_thread_forced_simd};
     not(any(target_os = "ios", target_os = "tvos", target_os = "watchos"))
 ))]
 mod htm_util {
-    use core::arch::x86_64::{_XBEGIN_STARTED, _xbegin, _xend};
+    use core::arch::asm;
     use std::{collections::HashSet, sync::LazyLock};
 
     use parking_lot::Mutex;
@@ -40,6 +40,16 @@ mod htm_util {
     where
         F: FnOnce() -> T,
     {
+        if !crate::ivm::rtm_available() {
+            return Err(());
+        }
+        let nested: u8;
+        // SAFETY: CPUID confirmed RTM support. XTEST clears ZF inside a transaction.
+        unsafe { asm!("xtest", "setnz {nested}", nested = out(reg_byte) nested, options(nostack)) };
+        if nested != 0 {
+            return Ok(f());
+        }
+
         {
             let mut active = ACTIVE_TAGS.lock();
             if !active.is_disjoint(tags) {
@@ -50,10 +60,17 @@ mod htm_util {
             }
         }
 
-        let status = unsafe { _xbegin() };
-        if status == _XBEGIN_STARTED {
+        let status: u32;
+        // SAFETY: RTM is available. On abort XBEGIN restores the CPU state,
+        // writes the abort code to EAX and resumes at label 2. Only a successful
+        // start executes the MOV. Both boundaries must act as memory barriers.
+        unsafe {
+            asm!("xbegin 2f", "mov eax, -1", "2:", out("eax") status, options(nostack));
+        }
+        if status == u32::MAX {
             let r = f();
-            unsafe { _xend() };
+            // SAFETY: Only the successful XBEGIN path can reach XEND.
+            unsafe { asm!("xend", options(nostack)) };
             let mut active = ACTIVE_TAGS.lock();
             for t in tags {
                 active.remove(t);
@@ -180,16 +197,7 @@ impl State {
             target_arch = "x86_64",
             not(any(target_os = "ios", target_os = "tvos", target_os = "watchos"))
         ))]
-        if _use_htm && crate::ivm::rtm_available() {
-            use core::arch::x86_64::_xtest;
-            unsafe {
-                if _xtest() != 0 {
-                    for upd in updates {
-                        self.0.insert(upd.key.clone(), upd.value);
-                    }
-                    return;
-                }
-            }
+        if _use_htm {
             let res = htm_util::with_transaction(tags, || {
                 for upd in updates {
                     self.0.insert(upd.key.clone(), upd.value);
@@ -1148,6 +1156,21 @@ mod tests {
         std::hint::black_box(&buf);
         if n > 0 {
             deep_recurse(n - 1);
+        }
+    }
+
+    #[test]
+    fn atomic_updates_match_mutex_with_or_without_rtm() {
+        let tags = HashSet::from([1, 2]);
+        let updates = [("first", 1), ("second", 2), ("first", 3)].map(|(key, value)| StateUpdate {
+            key: key.into(),
+            value,
+        });
+        for use_htm in [false, true] {
+            let state = State::new();
+            state.apply_atomic(&updates, &tags, use_htm);
+            assert_eq!(state.get(&updates[0].key), Some(3));
+            assert_eq!(state.get(&updates[1].key), Some(2));
         }
     }
 

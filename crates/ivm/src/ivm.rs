@@ -23,7 +23,7 @@ use std::{
 
 use likely_stable::{likely, unlikely};
 #[cfg(feature = "beep")]
-use rodio::{OutputStream, OutputStreamHandle, Sink, Source, source::SineWave};
+use rodio::{OutputStreamBuilder, Sink, Source, mixer::Mixer, source::SineWave};
 use sha2::{Digest, Sha256};
 
 use crate::{
@@ -1354,10 +1354,10 @@ impl IVM {
             }
         }
 
-        fn play_element(handle: &OutputStreamHandle, note: Note, beats: f32) {
+        fn play_element(mixer: &Mixer, note: Note, beats: f32) {
             let dur_ms = (BEAT_MS as f32 * beats) as u64;
             if let Some(f) = note.freq() {
-                let sink = Sink::try_new(handle).unwrap();
+                let sink = Sink::connect_new(mixer);
                 let src = SineWave::new(f as f32)
                     .take_duration(Duration::from_millis(dur_ms))
                     .amplify(0.20);
@@ -1369,7 +1369,7 @@ impl IVM {
         }
 
         // Japanese song, Kagome-Kagome
-        fn play_kagome(handle: &OutputStreamHandle) {
+        fn play_kagome(mixer: &Mixer) {
             let score = vec![
                 (Note::A4, 2.0),
                 (Note::A4, 1.0),
@@ -1429,12 +1429,12 @@ impl IVM {
             ];
 
             for (n, b) in score {
-                play_element(handle, n, b);
+                play_element(mixer, n, b);
             }
         }
 
-        if let Ok((_stream, handle)) = OutputStream::try_default() {
-            play_kagome(&handle);
+        if let Ok(stream) = OutputStreamBuilder::open_default_stream() {
+            play_kagome(stream.mixer());
         }
     }
 

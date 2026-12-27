@@ -80,7 +80,7 @@ unexpected_cfgs = { level = "warn", check-cfg = [
 # - `cuda`: enables CUDA PTX kernels when available. Falls back to CPU otherwise.
 default = ["halo2"]
 bench = []
-## Hardware transactional memory experiments on x86_64 (requires nightly RTM intrinsics).
+## Hardware transactional memory experiments on x86_64 with runtime RTM detection.
 htm = []
 beep = ["dep:rodio"]
 cuda = ["dep:cust"]
