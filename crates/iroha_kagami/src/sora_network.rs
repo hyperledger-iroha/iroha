@@ -1,7 +1,6 @@
 //! Generate Nexus, Taira and example data space bundles. Use `kagami localnet` for developer networks.
 use crate::{Outcome, RunArgs, genesis::RuntimeFoundationArg};
 use clap::{Args as ClapArgs, Subcommand, ValueEnum};
-use color_eyre::eyre::Result;
 use iroha_deploy::sora_network::{
     DEFAULT_BIND_HOST, DEFAULT_CHAIN_ID, DEFAULT_PUBLIC_HOST, FaucetSigner, NetworkOptions,
     SoraProfile, generate_network_with_faucet, validate_beacon_launch,
