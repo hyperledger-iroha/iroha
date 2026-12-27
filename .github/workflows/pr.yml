@@ -115,6 +115,9 @@ jobs:
     steps:
       - *rust_checkout
       - *bindings_jdk
+      - &cuda_compiler
+        name: Install the CUDA compiler for IVM kernels
+        run: bash ci/install_cuda_compiler.sh
       - name: Install Clippy for the repository toolchain
         run: rustup component add clippy
       - uses: Swatinem/rust-cache@v2
@@ -136,6 +139,7 @@ jobs:
     steps:
       - *rust_checkout
       - *bindings_jdk
+      - *cuda_compiler
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: "true"
