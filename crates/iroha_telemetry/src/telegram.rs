@@ -1,11 +1,10 @@
 //! Telegram alerts delivery (feature-gated).
 
-#![cfg(feature = "telegram")]
-
 use eyre::{Result, eyre};
 use iroha_config::parameters::actual::Telemetry as Config;
 use iroha_logger::telemetry::Event as Telemetry;
-use reqwest::Client;
+use norito::json::{JsonSerialize, Value};
+use reqwest::{Client, RequestBuilder, header::CONTENT_TYPE};
 use tokio::{sync::broadcast, task::JoinHandle};
 use tokio_stream::wrappers::BroadcastStream;
 use url::Url;
@@ -96,17 +95,16 @@ impl AlertSettings {
     }
 }
 
-fn parse_level(event: &Telemetry) -> Option<Level> {
-    let level_val = event
+fn string_field<'a>(event: &'a Telemetry, name: &str) -> Option<&'a str> {
+    event
         .fields
-        .0
         .iter()
-        .find(|(k, _)| *k == &"level")
-        .map(|(_, v)| v);
-    match level_val
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_ascii_uppercase())
-    {
+        .find(|(key, _)| *key == name)
+        .and_then(|(_, value)| value.as_str())
+}
+
+fn parse_level(event: &Telemetry) -> Option<Level> {
+    match string_field(event, "level").map(str::to_ascii_uppercase) {
         Some(s) if s == "TRACE" => Some(Level::TRACE),
         Some(s) if s == "DEBUG" => Some(Level::DEBUG),
         Some(s) if s == "INFO" => Some(Level::INFO),
@@ -195,13 +193,7 @@ async fn run(
             }
         }
         // Allow/deny lists by message kind
-        let kind = event
-            .fields
-            .0
-            .iter()
-            .find(|(k, _)| *k == &"msg")
-            .and_then(|(_, v)| v.as_str());
-        if let Some(k) = kind {
+        if let Some(k) = string_field(&event, "msg") {
             if let Some(deny) = &settings.deny_kinds {
                 if deny.iter().any(|d| d == k) {
                     continue;
@@ -230,6 +222,12 @@ async fn run(
     }
 }
 
+fn render_json(value: &Value) -> String {
+    let mut output = String::new();
+    value.json_serialize(&mut output);
+    output
+}
+
 fn format_alert(
     node_name: &str,
     chain: Option<&str>,
@@ -245,13 +243,13 @@ fn format_alert(
             "msg" => kind = v.as_str(),
             "error" | "text" | "warning" => {
                 text = Some(match v {
-                    norito::json::Value::String(s) => s.clone(),
-                    _ => v.to_string(),
+                    Value::String(s) => s.clone(),
+                    _ => render_json(v),
                 })
             }
             // include small snapshot fields when present
             "connected_peers" | "peers" | "queue_size" => {
-                extra.push(((*k).to_string(), v.to_string()));
+                extra.push(((*k).to_string(), render_json(v)));
             }
             _ => {}
         }
@@ -342,14 +340,28 @@ async fn fetch_metrics(client: &Client, url: Url) -> Result<Snapshot> {
     Ok(snap)
 }
 
-async fn send_message(client: &Client, bot_key: &str, chat_id: &str, text: &str) -> Result<()> {
+fn message_request(
+    client: &Client,
+    bot_key: &str,
+    chat_id: &str,
+    text: &str,
+) -> Result<RequestBuilder> {
     let url = format!("https://api.telegram.org/bot{}/sendMessage", bot_key);
     let body = norito::json!({
         "chat_id": chat_id,
         "text": text,
         "disable_web_page_preview": true,
     });
-    let res = client.post(url).json(&body).send().await?;
+    Ok(client
+        .post(url)
+        .header(CONTENT_TYPE, "application/json")
+        .body(norito::json::to_vec(&body)?))
+}
+
+async fn send_message(client: &Client, bot_key: &str, chat_id: &str, text: &str) -> Result<()> {
+    let res = message_request(client, bot_key, chat_id, text)?
+        .send()
+        .await?;
     if !res.status().is_success() {
         return Err(eyre!("telegram send failed: {}", res.status()));
     }
@@ -357,3 +369,53 @@ async fn send_message(client: &Client, bot_key: &str, chat_id: &str, text: &str)
 }
 
 use futures::StreamExt;
+
+#[cfg(test)]
+mod tests {
+    use iroha_logger::telemetry::Fields;
+
+    use super::*;
+
+    #[test]
+    fn alert_uses_string_fields_and_compact_json_for_structured_values() {
+        let mut event = Telemetry {
+            target: "test",
+            fields: Fields(vec![
+                ("level", "warning".into()),
+                ("msg", "queue".into()),
+                ("peers", 4_u64.into()),
+                ("error", norito::json!(["full", "retry"])),
+            ]),
+        };
+        assert_eq!(parse_level(&event), Some(Level::WARN));
+        assert_eq!(string_field(&event, "msg"), Some("queue"));
+        assert_eq!(string_field(&event, "peers"), None);
+        assert_eq!(
+            format_alert("one", None, None, &event).as_deref(),
+            Some(r#"[queue] [node:one] [peers=4] ["full","retry"]"#)
+        );
+        event.fields.0.push(("text", "plain text".into()));
+        assert_eq!(
+            format_alert("one", None, None, &event).as_deref(),
+            Some("[queue] [node:one] [peers=4] plain text")
+        );
+    }
+
+    #[test]
+    fn message_request_uses_norito_json_without_sending() {
+        let text = "line 1\n\"quoted\" ✓";
+        let request = message_request(&Client::new(), "test", "-42", text)
+            .expect("encode payload")
+            .build()
+            .expect("build request");
+        assert_eq!(request.headers()[CONTENT_TYPE], "application/json");
+        let bytes = request
+            .body()
+            .and_then(reqwest::Body::as_bytes)
+            .expect("JSON body");
+        let body = norito::json::from_slice_value(bytes).expect("decode payload");
+        assert_eq!(body["chat_id"].as_str(), Some("-42"));
+        assert_eq!(body["text"].as_str(), Some(text));
+        assert_eq!(body["disable_web_page_preview"].as_bool(), Some(true));
+    }
+}
