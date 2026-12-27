@@ -8221,8 +8221,12 @@ fn apply_extra_headers(out: &mut HeaderMap, value: Option<&Value>) -> Result<(),
             .map_err(|err| format!("invalid header name `{raw_name}`: {err}"))?;
         let header_value = value_to_string(raw_value)
             .ok_or_else(|| format!("invalid header value for `{raw_name}`"))?;
-        let header_value = HeaderValue::from_str(&header_value)
-            .map_err(|err| format!("invalid header value for `{raw_name}`: {err}"))?;
+        let header_value = if header_name == HEADER_X_IROHA_ACCOUNT {
+            HeaderValue::from_bytes(header_value.as_bytes())
+        } else {
+            HeaderValue::from_str(&header_value)
+        }
+        .map_err(|err| format!("invalid header value for `{raw_name}`: {err}"))?;
         out.insert(header_name, header_value);
     }
     Ok(())
@@ -13916,6 +13920,20 @@ mod tests {
         assert!(body.contains_key("id"));
         assert!(body.contains_key("name"));
         assert!(!body.contains_key("extra"));
+    }
+
+    #[test]
+    fn apply_extra_headers_preserves_i105_account_bytes() {
+        let mut out = HeaderMap::new();
+        let headers = norito::json!({"X-Iroha-Account": TEST_ACCOUNT_I105});
+        apply_extra_headers(&mut out, Some(&headers)).expect("I105 account");
+        assert_eq!(
+            out[HEADER_X_IROHA_ACCOUNT].as_bytes(),
+            TEST_ACCOUNT_I105.as_bytes()
+        );
+
+        let invalid = norito::json!({"X-Iroha-Account": "bad\r\nvalue"});
+        assert!(apply_extra_headers(&mut out, Some(&invalid)).is_err());
     }
 
     #[test]

@@ -829,7 +829,7 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert(
             HEADER_ACCOUNT,
-            axum::http::HeaderValue::from_str(&account_literal).unwrap(),
+            axum::http::HeaderValue::from_bytes(account_literal.as_bytes()).unwrap(),
         );
         headers.insert(
             HEADER_SIGNATURE,
@@ -914,7 +914,7 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert(
             HEADER_ACCOUNT,
-            axum::http::HeaderValue::from_str(&account_literal).unwrap(),
+            axum::http::HeaderValue::from_bytes(account_literal.as_bytes()).unwrap(),
         );
         headers.insert(
             HEADER_SIGNATURE,
@@ -954,7 +954,7 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert(
             HEADER_ACCOUNT,
-            axum::http::HeaderValue::from_str(&account_literal).unwrap(),
+            axum::http::HeaderValue::from_bytes(account_literal.as_bytes()).unwrap(),
         );
         headers.insert(
             HEADER_SIGNATURE,
@@ -992,7 +992,7 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert(
             HEADER_ACCOUNT,
-            axum::http::HeaderValue::from_str(&account_literal).unwrap(),
+            axum::http::HeaderValue::from_bytes(account_literal.as_bytes()).unwrap(),
         );
         headers.insert(
             HEADER_SIGNATURE,
@@ -1027,7 +1027,7 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert(
             HEADER_ACCOUNT,
-            axum::http::HeaderValue::from_str(&account_literal).unwrap(),
+            axum::http::HeaderValue::from_bytes(account_literal.as_bytes()).unwrap(),
         );
         headers.insert(
             HEADER_SIGNATURE,
@@ -1069,7 +1069,7 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert(
             HEADER_ACCOUNT,
-            axum::http::HeaderValue::from_str(&account_literal).unwrap(),
+            axum::http::HeaderValue::from_bytes(account_literal.as_bytes()).unwrap(),
         );
         headers.insert(
             HEADER_SIGNATURE,
@@ -1122,7 +1122,7 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert(
             HEADER_ACCOUNT,
-            axum::http::HeaderValue::from_str(&account_literal).unwrap(),
+            axum::http::HeaderValue::from_bytes(account_literal.as_bytes()).unwrap(),
         );
         headers.insert(
             HEADER_SIGNATURE,
@@ -1172,7 +1172,7 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert(
             HEADER_ACCOUNT,
-            axum::http::HeaderValue::from_str(&account_literal).unwrap(),
+            axum::http::HeaderValue::from_bytes(account_literal.as_bytes()).unwrap(),
         );
         headers.insert(
             HEADER_SIGNATURE,
@@ -1227,8 +1227,10 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert(
             HEADER_ACCOUNT,
-            axum::http::HeaderValue::from_str(&account.canonical_i105().expect("i105 account"))
-                .expect("valid account header"),
+            axum::http::HeaderValue::from_bytes(
+                account.canonical_i105().expect("i105 account").as_bytes(),
+            )
+            .expect("valid account header"),
         );
         headers.insert(
             HEADER_WITNESS,

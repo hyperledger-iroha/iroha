@@ -38255,7 +38255,8 @@ pub(crate) mod tests_runtime_handlers {
         let mut headers = HeaderMap::new();
         headers.insert(
             crate::HEADER_ACCOUNT,
-            account.to_string().parse().expect("account header"),
+            axum::http::HeaderValue::from_bytes(account.to_string().as_bytes())
+                .expect("account header"),
         );
         headers.insert(
             crate::HEADER_SIGNATURE,

@@ -24,6 +24,18 @@ fn header_name_from_str(str: &str) -> Result<HeaderName> {
         .wrap_err_with(|| format!("Failed to parse header name {str}"))
 }
 
+fn request_header(name: &str, value: &str) -> Result<(HeaderName, HeaderValue)> {
+    let name = header_name_from_str(name)?;
+    // I105 includes non-ASCII characters. Torii decodes this field as UTF-8.
+    let value = if name == crate::client::HEADER_ACCOUNT {
+        HeaderValue::from_bytes(value.as_bytes())
+    } else {
+        HeaderValue::from_str(value)
+    }
+    .wrap_err_with(|| format!("Failed to parse header value for {name}"))?;
+    Ok((name, value))
+}
+
 #[derive(Debug)]
 struct PendingRequest {
     method: Method,
@@ -151,7 +163,9 @@ impl DefaultRequest {
             .map(|(name, value)| {
                 (
                     name.to_string(),
-                    value.to_str().unwrap_or_default().to_string(),
+                    std::str::from_utf8(value.as_bytes())
+                        .expect("UTF-8 request header")
+                        .to_owned(),
                 )
             })
             .collect();
@@ -241,10 +255,9 @@ impl RequestBuilder for DefaultRequestBuilder {
 
     fn header<K: AsRef<str>, V: ToString + ?Sized>(self, key: K, value: &V) -> Self {
         self.and_then(|mut pending| {
-            let name = header_name_from_str(key.as_ref())?;
-            let header_value = HeaderValue::from_str(&value.to_string())
-                .wrap_err_with(|| format!("Failed to parse header value for {name}"))?;
-            pending.headers.push((name, header_value));
+            pending
+                .headers
+                .push(request_header(key.as_ref(), &value.to_string())?);
             Ok(pending)
         })
     }
@@ -325,7 +338,10 @@ impl RequestBuilder for DefaultWebSocketRequestBuilder {
     }
 
     fn header<N: AsRef<str>, V: ToString + ?Sized>(self, name: N, value: &V) -> Self {
-        self.and_then(|b| Ok(b.header(header_name_from_str(name.as_ref())?, value.to_string())))
+        self.and_then(|b| {
+            let (name, value) = request_header(name.as_ref(), &value.to_string())?;
+            Ok(b.header(name, value))
+        })
     }
 
     fn body(self, data: Vec<u8>) -> Self {
@@ -389,6 +405,35 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
+
+    #[test]
+    fn account_headers_preserve_i105_bytes() {
+        let account = "sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE";
+        let request =
+            DefaultRequestBuilder::new(Method::GET, Url::parse("http://localhost/").unwrap())
+                .header("X-Iroha-Account", account)
+                .build()
+                .unwrap();
+        assert_eq!(request.prepared.headers[0].1.as_bytes(), account.as_bytes());
+        assert_eq!(request.snapshot().headers[0].1, account);
+        let websocket = DefaultWebSocketRequestBuilder::new(
+            Method::GET,
+            Url::parse("ws://localhost/").unwrap(),
+        )
+        .header("X-Iroha-Account", account)
+        .build()
+        .unwrap();
+        assert_eq!(
+            websocket.0.headers()[crate::client::HEADER_ACCOUNT].as_bytes(),
+            account.as_bytes()
+        );
+    }
+
+    #[test]
+    fn header_validation_rejects_line_breaks_and_non_ascii_text_fields() {
+        assert!(request_header("X-Iroha-Account", "bad\r\nvalue").is_err());
+        assert!(request_header("X-Iroha-Nonce", "あ").is_err());
+    }
 
     #[test]
     fn send_is_safe_inside_tokio_runtime_multi_thread() {

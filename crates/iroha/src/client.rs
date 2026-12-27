@@ -110,7 +110,7 @@ use crate::{
 const APPLICATION_JSON: &str = "application/json";
 const SORAFS_STORAGE_PIN_REQUEST_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const HEADER_API_VERSION: &str = iroha_torii_shared::HEADER_API_VERSION;
-const HEADER_ACCOUNT: &str = "x-iroha-account";
+pub(crate) const HEADER_ACCOUNT: &str = "x-iroha-account";
 const HEADER_SIGNATURE: &str = "x-iroha-signature";
 const HEADER_TIMESTAMP_MS: &str = "x-iroha-timestamp-ms";
 const HEADER_NONCE: &str = "x-iroha-nonce";
