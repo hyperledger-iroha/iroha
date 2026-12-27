@@ -5,7 +5,8 @@ import Amx.DecisionContext
 Global heights and epoch handoffs. Amounts use the ledger after maintenance charges
 and before the principal and any reserved payment fee are released. On a private
 root, sponsor backing must be disjoint from payer, beneficiary, AMX custody and
-any payment treasury for that currency. Prepare checks disjointness before Yes.
+any payment treasury for that currency. Prepare checks disjointness before Yes,
+including while a selected guard reserves the account ahead of program activation.
 Selection must preserve already opened escrows. These are premises on the Rust
 instantiation of the kernel, outside the history proof. -/
 
@@ -13,6 +14,7 @@ instantiation of the kernel, outside the history proof. -/
 -- Rust: crates/iroha_core/src/smartcontracts/isi/asset.rs::fn precheck_numeric_asset_transfer_delta_exact_with_control_policy(
 -- Rust: crates/iroha_core/src/smartcontracts/isi/asset.rs::fn ensure_resolved_numeric_asset_transfer_policies(
 -- Rust: crates/iroha_core/src/smartcontracts/isi/asset.rs::fn ensure_not_private_fee_custody(
+-- Rust: crates/iroha_core/src/runtime/catalog/private_sponsorship.rs::pub(crate) fn custody_protected(
 -- Rust: crates/iroha_core/src/runtime/catalog/private_sponsorship.rs::pub(crate) fn check_transition(
 -- Rust: crates/iroha_data_model/src/sumeragi_amx/participant.rs::fn settle<E: AmxEscrow>(
 -- Rust: crates/iroha_data_model/src/sumeragi_amx/participant.rs::fn settle_prepared<E: AmxEscrow>(

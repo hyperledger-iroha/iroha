@@ -3,9 +3,7 @@
 use super::*;
 use iroha_data_model::{
     asset::AssetValue,
-    block::SignedBlock,
     isi::sumeragi_amx::PrepareAmxV1,
-    query::CommittedTransaction,
     sumeragi_amx::{
         AmxForeignInstanceV1, AmxRecordV1, approval_proof::MAX_AMX_DEBIT_APPROVAL_PROOF_BYTES_V1,
     },
@@ -622,18 +620,21 @@ impl Observer {
                     let carrier = evidence(block.block(), index.try_into()?)?;
                     block.verify_transaction_execution(&root.network.network_id(), &carrier)?;
                     if carrier.output.result().is_ok() {
+                        let expected = if outcome.is_some() {
+                            account(&recovery(root.index))
+                        } else {
+                            account(&relay(root.index))
+                        };
                         ensure!(
-                            signed.authority() == &account(&relay(root.index)),
-                            "the actual funded service account must deliver each record"
+                            signed.authority() == &expected,
+                            "Prepare and Settle must use their own funded bank signers"
                         );
                         let fee = carrier.output.result().nexus_fee_receipt().ok_or_else(|| {
                             eyre!("successful service carrier has no authenticated fee receipt")
                         })?;
                         ensure!(
                             fee.debit_source
-                                == iroha_data_model::nexus::FeeDebitSource::Account(account(
-                                    &relay(root.index)
-                                ))
+                                == iroha_data_model::nexus::FeeDebitSource::Account(expected)
                         );
                         ensure!(fee.fee_asset_id == fee_asset() && !fee.fee_amount.is_zero());
                         ensure!(
@@ -721,29 +722,9 @@ impl Observer {
     }
 }
 
-pub fn evidence(block: &SignedBlock, index: u32) -> Result<CommittedTransaction> {
-    let entrypoint = block
-        .network_entrypoint_at(index as usize)
-        .ok_or_else(|| eyre!("input absent"))?
-        .clone();
-    let (output_index, _) = block
-        .network_output_at(index)
-        .ok_or_else(|| eyre!("output absent"))?;
-    let output = block.execution_outputs()[output_index as usize].clone();
-    Ok(CommittedTransaction {
-        block_hash: block.hash(),
-        entrypoint_hash: entrypoint.hash(),
-        entrypoint,
-        entrypoint_proof: block
-            .network_input_proof(index)
-            .ok_or_else(|| eyre!("input proof absent"))?,
-        output_hash: iroha_crypto::HashOf::new(&output),
-        output,
-        output_proof: block
-            .output_proof(output_index)
-            .ok_or_else(|| eyre!("output proof absent"))?,
-    })
-}
+#[path = "../support/paid_execution.rs"]
+mod paid_execution;
+pub use paid_execution::evidence;
 
 pub async fn assert_privileged_bank_approval(
     root: &Root,

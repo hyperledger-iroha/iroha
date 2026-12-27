@@ -885,6 +885,20 @@ pub fn generate_network_with_faucet<T: Write>(
         resolve_localnet_chain_discriminant(&chain_id, configured_discriminant)?;
     let taira = chain_id == PUBLIC_TAIRA_CHAIN_ID;
     let hosts = validate_localnet_options(opts)?;
+    if runtime_foundation.as_ref().is_some_and(|parameter| {
+        parameter.id().name().as_ref()
+            == iroha_core::runtime::catalog::LOCAL_TIME_IRONWOOD_PARAMETER
+    }) {
+        ensure!(
+            chain_id == DEFAULT_CHAIN_ID
+                && opts.sora_profile == SoraProfile::Nexus
+                && faucet_signer == FaucetSigner::Ed25519
+                && opts.peers.get() == 4
+                && opts.bind_host == "127.0.0.1"
+                && opts.public_host == "127.0.0.1",
+            "local-time-ironwood requires the disposable chain ID, four Nexus validators, --ed25519-faucet and both hosts set to 127.0.0.1"
+        );
+    }
     validate_port_ranges(opts.peers, opts.base_api_port, opts.base_p2p_port)?;
     if taira && (opts.peers.get() != TAIRA_TESTNET_PEERS || opts.sora_profile != SoraProfile::Nexus)
     {

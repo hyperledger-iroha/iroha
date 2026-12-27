@@ -496,7 +496,38 @@ fn child_model_boundary_preserves_resource_owner_and_still_rejects_invalid_shape
     ChildRuntimeFoundationV1::from_custom_parameter(&parameter).unwrap();
 }
 
-/// Every optional universal foundation, by the marker its release tool signs.
+#[test]
+fn signed_local_time_ironwood_rejects_a_nonlocal_chain_before_publication() {
+    let (marker, _) = crate::runtime::catalog::local_time_ironwood_genesis_v1().unwrap();
+    let block = signed_source(SumeragiRootScope::Global, &[marker]);
+    let original = authenticate_genesis_block_intents(&block, &SAMPLE_GENESIS_ACCOUNT_ID).unwrap();
+    let selected = original
+        .initial_runtime_foundation(&block)
+        .unwrap()
+        .unwrap();
+    let state = state(&block);
+    let generation = state.state_view_generation();
+    let mut checked = false;
+    let result = state.block_with_recorded_pristine_carrier_stage(
+        &block,
+        |overlay| {
+            let Err(error) = selected.prepare_installation(&block, overlay, &state, generation) else {
+                panic!("a disposable foundation cannot select a nonlocal chain");
+            };
+            assert!(matches!(
+                &error, BlockValidationError::InvalidGenesis(InvalidGenesisError::CryptoPolicy(reason))
+                if reason.contains("disposable chain identifier")
+            ));
+            assert_eq!(*overlay.world.runtime_selection.get(), crate::runtime::release_catalog().unwrap().baseline);
+            checked = true;
+            Err::<(), BlockValidationError>(error)
+        },
+        invalid,
+    );
+    assert!(checked && result.is_err());
+}
+
+/// The unrestricted universal foundations, by the marker each release tool signs.
 fn markers() -> [CustomParameter; 8] {
     [
         crate::runtime::catalog::private_swap_genesis_parameter_v1().unwrap(),

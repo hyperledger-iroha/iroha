@@ -1,0 +1,90 @@
+--- a/src/recursive/packed/mod.rs
++++ b/src/recursive/packed/mod.rs
+@@ -166,7 +166,9 @@
+     let z = c.get_extension_challenge::<2>();
+     let panels = [fixed, &wire, &product, &quotient];
+     let k = linear::Coins::native(z, &betas, &gammas, &alphas);
+-    let (claims, coeffs) = opening::prove(&mut c, common, k, &pi, panels)?;
++    let send =
++        active && expected[crate::relation::OP] == F::from_canonical_u32(crate::relation::SEND);
++    let (claims, coeffs) = opening::prove(&mut c, common, k, &pi, panels, send)?;
+     eprintln!("packed_phase_ms={}", now.elapsed().as_millis());
+     let (tail, indices) = fri::prove(coeffs, &mut c)?;
+     let queries: Result<Vec<_>> = indices
+--- a/src/recursive/packed/opening.rs
++++ b/src/recursive/packed/opening.rs
+@@ -176,6 +176,7 @@
+     k: Coins<E>,
+     pi: &Digest,
+     tables: [&Panel; 4],
++    send: bool,
+ ) -> Result<(Vec<E>, Vec<E>)> {
+     validate(k)?;
+     let polys: Vec<&[F]> = tables
+@@ -232,7 +233,15 @@
+     let t = endpoint::bind(c, &f, &y)?;
+     let [_, wire, products, quotient_panel] = tables;
+     let roots = [wire.root(), products.root(), quotient_panel.root()];
+-    line::audit(c, k, &t, &polys, [wire, products, quotient_panel], roots)?;
++    line::audit(
++        c,
++        k,
++        &t,
++        &polys,
++        [wire, products, quotient_panel],
++        roots,
++        send,
++    )?;
+     let source = transpose(&t.coeff, E::ZERO);
+     let (residue, q) = quotient(&polys[12..], [k.z, k.next], &source);
+     y.extend_from_slice(&residue[..3]);
+--- a/src/recursive/packed/line.rs
++++ b/src/recursive/packed/line.rs
+@@ -234,6 +234,7 @@
+     polys: &[&[F]],
+     private: [&Panel; 3],
+     roots: [Digest; 3],
++    send: bool,
+ ) -> Result<()> {
+     let start = Instant::now();
+     let high = message(polys, t, k)?;
+@@ -244,7 +245,7 @@
+         "line_reduction=ok slots=207 coefficients=6782976 axes=23 raw_bytes=240 authentication_pending=true elapsed_us={}",
+         start.elapsed().as_micros()
+     );
+-    anchor::check(&branch, private, roots, &q, polys, phases)
++    anchor::check(&branch, private, roots, &q, polys, phases, send)
+ }
+ #[cfg(test)]
+ mod tests;
+--- a/src/recursive/packed/line/anchor.rs
++++ b/src/recursive/packed/line/anchor.rs
+@@ -200,12 +200,14 @@
+     q: &Obligation<E>,
+     polys: &[&[F]],
+     expected: [E; 3],
++    send: bool,
+ ) -> Result<()> {
+     let bound = std::array::from_fn(|i| E::from(roots[i / 4].elements[i % 4]));
+     let cols = equality(&q.point[BITS_ROW..]);
+     let (trace, pads) = fold::witness(polys, q)?;
+     let tape = fold::prover(c, &bound, q, &trace, &pads)?;
+-    let claim = fold::reduce(&mut c.clone(), &bound, q, &tape)?;
++    let mut branch = c.clone();
++    let claim = fold::reduce(&mut branch, &bound, q, &tape)?;
+     let mut stream = Stream::new();
+     for b in 0..BLOCKS {
+         let w = dual(b, &q.point[..BITS_ROW], &claim.degree)?;
+@@ -237,8 +239,12 @@
+         fold::ROUNDS,
+         fold::SENT * 16
+     );
++    if send {
++        power::audit(&branch, private, roots, &q.point[..BITS_ROW], &claim)?;
++    }
+     Ok(())
+ }
+
++mod power;
+ #[cfg(test)]
+ mod tests;

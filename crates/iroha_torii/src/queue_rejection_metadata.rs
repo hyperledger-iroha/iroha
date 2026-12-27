@@ -155,7 +155,7 @@ impl Error {
             | queue::Error::NexusFeeAdmissionConfigInvalid { code, .. } => Some(FeeErrorDetails {
                 code: code.as_str().to_owned(),
                 retryable: fee_quote_rejection_retryable(*code),
-                remediation: Some(fee_quote_remediation(*code).to_owned()),
+                remediation: Some(fee_admission_remediation(*code).to_owned()),
                 ..FeeErrorDetails::default()
             }),
             _ => None,

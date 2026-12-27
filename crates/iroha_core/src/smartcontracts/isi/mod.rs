@@ -1017,7 +1017,7 @@ fn dispatch_restricted_dataspace_read_successor(
         .and_then(|native| (native.handler)(instruction, authority, state_transaction))
 }
 
-/// SoraFS reliability and private sponsorship share their predecessors' typed handlers.
+/// SoraFS reliability, private sponsorship and fee custody use their predecessors' typed handlers.
 /// Each instruction's owner checks the governed binding group before applying its rules.
 fn dispatch_shared_native_handler(
     instruction: &InstructionBox,
@@ -1182,6 +1182,14 @@ static ADDITION_HANDLERS: std::sync::LazyLock<
                 .collect(),
         ),
         (
+            crate::runtime::catalog::additions::PRIVATE_FEE_CUSTODY.module,
+            crate::runtime::catalog::additions::PRIVATE_FEE_CUSTODY
+                .rebinds
+                .iter()
+                .map(|wire| (*wire, shared_native))
+                .collect(),
+        ),
+        (
             crate::runtime::catalog::additions::NPOS_ELECTION.module,
             std::collections::BTreeMap::from([(
                 crate::runtime::catalog::additions::NPOS_ELECTION.rebinds[0],
@@ -1315,6 +1323,9 @@ pub(crate) fn execute_borrowed_instruction(
         state_transaction,
     )
     .map_err(|error| Error::from(error.to_string()))?;
+    // Only the first admitted native invocation can be the signed bootstrap.
+    // Drop its scope before the handler can dispatch any additional work.
+    state_transaction.private_sponsor_registration = None;
     iroha_logger::debug!(isi=%instruction, "Executing");
     if let Some(result) = native_handler(implementation, instruction)
         .and_then(|handler| handler(instruction, authority, state_transaction))

@@ -902,7 +902,9 @@ The concrete storage backend, complete three-provider publication and physical
 Queue allocation qualification remain required before activating this path.
 
 The supervised native AMX relay uses explicitly funded account routes and the
-existing durable workflow journal. Its configuration, trust pins and current
+existing durable workflow journal. Private destinations require a dedicated
+`recovery_authority` and `recovery_account_config` for Settle and Global
+handoffs, independently funded from the Prepare signer. Configuration, trust pins and the
 Prepared delivery boundary are specified in [native AMX relay](../../specs/native_amx_relay.md).
 
 For disposable network tests, `iroha_test_amx_crash` shares the

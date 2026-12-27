@@ -1163,14 +1163,13 @@ fn ensure_account_not_retained_by_private_sponsorship(
         && transaction
             .world
             .fee_sponsor_programs
-            .iter()
-            .any(|(id, program)| {
-                program.lifecycle != iroha_data_model::nexus::FeeSponsorProgramLifecycle::Closed
-                    && &id.sponsor == account
-            })
+            .range::<dyn crate::state::range_bounds::AsPairIndex<AccountId, iroha_model_base::name::Name>>(
+                crate::state::range_bounds::PairIndexBounds::new(account),
+            )
+            .any(|(_, program)| program.lifecycle != iroha_data_model::nexus::FeeSponsorProgramLifecycle::Closed)
     {
         return Err(InstructionExecutionError::InvariantViolation(
-            "cannot rekey a private fee sponsor before program closure".into(),
+            "cannot rekey or unregister a private fee sponsor before program closure".into(),
         ));
     }
     Ok(())
@@ -1666,16 +1665,17 @@ impl Execute for Unregister<Account> {
                     .into(),
                 ));
         }
-        if let Some((program_id, _)) =
-            state_transaction
-                .world
-                .fee_sponsor_programs
-                .iter()
-                .find(|(_, program)| {
-                    program.payout_account == account_id
-                        && program.lifecycle
-                            != iroha_data_model::nexus::FeeSponsorProgramLifecycle::Closed
-                })
+        if crate::executor::root_fees::private_sponsorship_enabled(&state_transaction.world) {
+            ensure_account_not_retained_by_private_sponsorship(state_transaction, &account_id)?;
+        } else if let Some((program_id, _)) = state_transaction
+            .world
+            .fee_sponsor_programs
+            .iter()
+            .find(|(_, program)| {
+                program.payout_account == account_id
+                    && program.lifecycle
+                        != iroha_data_model::nexus::FeeSponsorProgramLifecycle::Closed
+            })
         {
             return Err(InstructionExecutionError::InvariantViolation(
                     format!(

@@ -7,7 +7,10 @@ replay and joins the node supervisor. Emergency Fast inspection never starts it.
 
 ## Custody and routing
 
-The file-only `[amx_relay]` table has these local settings:
+The file-only `[amx_relay]` table belongs in a flat node configuration.
+Compiled profiles exclude relay routes and settings from their
+[per-node allowlist](references/configuration.md). The local settings are
+listed below.
 
 | Field | Default | Meaning |
 | --- | --- | --- |
@@ -41,13 +44,12 @@ root's sponsor vault custody account. The relay never draws on a customer
 sponsor program for private delivery. Global routes retain their configured
 fee intent.
 
-For independent recovery funding, provision both `recovery_authority` and
-`recovery_account_config` on the private route before its first start. These
-select a second funded account and SDK file on the same destination. The
-primary account signs Prepare. The recovery account signs only Settle and
-Global handoffs, using the same explicit fee limits. With both fields absent,
-one account pays for all three operations. A partial pair, a repeated account
-or file, or recovery settings on a Global destination fail activation.
+Every private route requires `recovery_authority` and `recovery_account_config`
+before its first start. They select a second funded account and SDK file on
+the same destination. The primary account signs Prepare. The recovery account
+signs only Settle and Global handoffs, using the same explicit fee limits.
+Startup rejects either missing field, recovery settings on Global and reuse
+of a recovery identity or SDK file in any other role across configured routes.
 Only the Prepare signer needs the owner's exact debit consent. Paying for
 settlement confers no permission to prepare the customer's debit.
 
@@ -55,8 +57,10 @@ Each account needs funds in its own restricted fee balance. Allow for multiple
 paid attempts, including rejected executions and any required handoffs. Startup
 checks the immutable currency and custody pins. The destination checks the
 current rates and available funds. The relay isolates recovery spending from
-Prepare traffic when the second account is configured. It cannot reserve funds
-against other uses of that account or guarantee that future rates fit its cap.
+Prepare traffic. The provisioning authority must keep the recovery key dedicated
+to this role across processes and replenish its finite balance. The account
+remains an ordinary account on the ledger. Other holders of its key can spend
+its funds, and future rates may exceed the authorized cap.
 
 For complete delivery, provision these routes across the participating nodes.
 Each row describes the source ledger observed by the relay and the destination
@@ -126,8 +130,7 @@ coordinates, the exact instruction digest and any signed expiry wake coordinate;
 endpoint, fee-cap and observation-cadence changes do not create a
 new plan. Account authority remains the workflow's immutable binding; operators
 must retain that authority and journal while its carriers remain unresolved.
-Before scanning, the relay pins the original private signing accounts, including
-whether a recovery account was provisioned, under
+Before scanning, the relay pins both original private signing accounts under
 `<journal_dir>.finality/accounts/<network-hex>`. Changing the assignment at
 restart is refused because another signer would select a different workflow
 identity. Retain this binding with the journal and native finality records.
@@ -207,7 +210,7 @@ plus a 64 KiB envelope. Alongside the configured ordinary slots, the route reser
 two slots for one handoff group, one live approval slot and one atomic staging slot,
 with fixed zero-length locks. The maximum payload reservation is therefore
 `(max_pending_finality_walks + 4) * MAX_PENDING_RECORD_BYTES` per account.
-An optional recovery signer doubles this bound for that destination. It shares
+Private destinations reserve twice this bound. The recovery signer shares
 the source scan and authenticated handoff order with the Prepare signer, with
 a separate fresh-admission cursor and quota so a full Prepare queue cannot
 consume the slots needed to settle existing escrows. Ordinary exhaustion
@@ -433,6 +436,10 @@ unfinished effect scan even across restart and continued destination growth.
 The two-bank acceptance cases run one four-validator Global root and two
 independent four-validator bank roots. Run the [network checks](../integration_tests/README.md#autonomous-two-bank-amx-acceptance)
 on the same source as the daemons and their audited fee policy.
+In the paid commit case one bank starts with exactly one Prepare fee on the
+primary account. The audit verifies the original Settle signed and paid by
+the recovery account, an empty primary fee balance, the remaining recovery
+balance and the total burned supply at the original cut and after restart.
 Consensus deadline progress must be carried by real committed obligation work;
 local polling is never permission to release escrow or produce empty blocks.
 

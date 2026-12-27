@@ -116,10 +116,24 @@ pub(super) fn from_selection(
 pub struct CommittedLifecyclePolicy {
     /// The currently selected immutable runtime identity.
     pub selection: SelectionId,
-    /// Whether the committed services profile selects lifecycle output.
+    /// Whether lifecycle output applies at the committed height.
     pub active: bool,
     /// The governed boundary that enabled the current uninterrupted lifecycle interval.
     pub activation: Option<(ChangeSetId, std::num::NonZeroU64)>,
+    /// The signed founding selection if the current interval began at the first ordinary block.
+    pub foundation: Option<SelectionId>,
+}
+
+const FIRST_ORDINARY_HEIGHT: u64 = 2;
+
+impl CommittedLifecyclePolicy {
+    /// First block whose outputs have lifecycle coverage under this uninterrupted interval.
+    #[must_use]
+    pub fn activation_height(&self) -> Option<u64> {
+        self.activation
+            .map(|(_, height)| height.get())
+            .or_else(|| self.foundation.map(|_| FIRST_ORDINARY_HEIGHT))
+    }
 }
 
 struct FoundedLineage {
@@ -239,11 +253,15 @@ fn founded_lineage(
         {
             return Err(invalid("inconsistent global runtime foundation"));
         }
+        let lifecycle_enabled = trigger_lifecycle_enabled(&found.selection)
+            .map_err(|error| invalid(&error.to_string()))?;
+        if lifecycle_enabled != found.local_time_ironwood() {
+            return Err(invalid("unexpected global founding lifecycle service"));
+        }
         return Ok(FoundedLineage {
             selection: found.identity,
             root: RootScopeV1::Universal,
-            lifecycle_enabled: trigger_lifecycle_enabled(&found.selection)
-                .map_err(|error| invalid(&error.to_string()))?,
+            lifecycle_enabled,
         });
     }
     let Some(SumeragiRootScope::Dataspace {
@@ -282,7 +300,7 @@ fn founded_lineage(
         ));
     }
     let (selection, definitions) = catalog
-        .child_foundation()
+        .signed_child_foundation(recipe.selection)
         .map_err(|error| invalid(&error.to_string()))?;
     let bytes = norito::core::classify_decode_attempt(|| norito::encode_canonical(&selection))
         .map_err(|original| canonical_decode_attempt_error(original, |error| error.to_string()))?;
@@ -444,8 +462,10 @@ pub fn committed_policy(
     if migration.is_some() != crossed_migration || crossed_repair != crossed_migration {
         return Err("unrelated Taira migration receipt".into());
     }
-    // The reviewed original universal foundation predates lifecycle output.
+    // A fresh signed lifecycle foundation is a separate origin from any live
+    // governed activation. No change-set ID exists for original publication.
     let mut enabled = migration.is_none() && foundation.lifecycle_enabled;
+    let mut original = enabled.then_some(foundation.selection);
     let mut activation = None;
     let mut previous_order = None;
     for (id, activated_height, change) in lineage.into_iter().rev() {
@@ -478,25 +498,27 @@ pub fn committed_policy(
                     ));
                 } else if !next {
                     activation = None;
+                    original = None;
                 }
                 enabled = next;
             }
         }
     }
-    if enabled != active || active != activation.is_some() {
+    if enabled != active || active != (activation.is_some() || original.is_some()) {
         return Err(
             "selected lifecycle profile disagrees with committed activation provenance".into(),
         );
     }
     Ok(CommittedLifecyclePolicy {
         selection,
-        active,
+        active: active && (original.is_none() || height >= FIRST_ORDINARY_HEIGHT),
         activation,
+        foundation: original,
     })
 }
 
 /// Bind readiness to signed genesis, the selected runtime, and its original
-/// governed activation. Ordinary committed tip advancement does not change it.
+/// governed activation or signed founding identity. Tip advancement does not change it.
 #[must_use]
 pub fn configuration_fingerprint(
     signed_genesis: iroha_crypto::Hash,
@@ -505,14 +527,22 @@ pub fn configuration_fingerprint(
     let mut bytes = b"iroha:governed:lifecycle-activation:v1\0".to_vec();
     bytes.extend_from_slice(signed_genesis.as_ref());
     bytes.extend_from_slice(&policy.selection.0);
-    bytes.push(u8::from(policy.active));
+    bytes.push(u8::from(policy.active || policy.foundation.is_some()));
     match policy.activation {
         Some((id, height)) => {
             bytes.push(1);
             bytes.extend_from_slice(&id.0);
             bytes.extend_from_slice(&height.get().to_le_bytes());
         }
-        None => bytes.push(0),
+        None => {
+            if let Some(foundation) = policy.foundation {
+                bytes.push(2);
+                bytes.extend_from_slice(&foundation.0);
+                bytes.extend_from_slice(&FIRST_ORDINARY_HEIGHT.to_le_bytes());
+            } else {
+                bytes.push(0);
+            }
+        }
     }
     iroha_crypto::Hash::new(bytes)
 }

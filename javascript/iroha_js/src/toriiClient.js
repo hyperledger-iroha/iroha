@@ -10392,7 +10392,7 @@ export class ToriiClient {
         cancelReadableBodyBestEffort(body, `${context} was aborted`);
         throw bodyReadAbortError(signal, context);
       }
-      const payload = plainObjects ? JSON.parse(text) : parsed;
+      const payload = plainObjects ? structuredClone(parsed) : parsed;
       return includeSourceBytes
         ? objectFreeze({ payload, sourceBytes: new Uint8Array(bytes) })
         : payload;
@@ -20721,8 +20721,13 @@ function requireExactFeeQuoteObject(value, expectedFields, context) {
 function normalizeFeePaymentIntentValue(
   intent,
   context,
-  { requireGasLimit = false } = {},
+  { requireGasLimit = false, exactU64 = false } = {},
 ) {
+  // The quote transport carries raw integer tokens. Other callers build
+  // ordinary JSON bodies and need the safe-number check before serialization.
+  const positiveInteger = exactU64
+    ? normalizeFeeSponsorPositiveU64
+    : ToriiClient._normalizeUnsignedInteger;
   const record = requireExactFeeQuoteObject(
     intent,
     new Set(["payer", "value"]),
@@ -20761,10 +20766,9 @@ function normalizeFeePaymentIntentValue(
       `${context}.value.program_id.name`,
     );
     normalizedValue.program_id = { sponsor, name };
-    normalizedValue.program_revision = ToriiClient._normalizeUnsignedInteger(
+    normalizedValue.program_revision = positiveInteger(
       value.program_revision,
       `${context}.value.program_revision`,
-      { allowZero: false },
     );
   }
   let previousKind = -1;
@@ -20815,10 +20819,9 @@ function normalizeFeePaymentIntentValue(
     };
   });
   if (value.gas_limit !== null) {
-    normalizedValue.gas_limit = ToriiClient._normalizeUnsignedInteger(
+    normalizedValue.gas_limit = positiveInteger(
       value.gas_limit,
       `${context}.value.gas_limit`,
-      { allowZero: false },
     );
   } else {
     normalizedValue.gas_limit = null;
@@ -20885,6 +20888,7 @@ function normalizeFeeQuoteDraft(payload, context) {
     intent: normalizeFeePaymentIntentValue(
       record.fee_payment,
       `${context}.fee_payment`,
+      { exactU64: true },
     ),
   };
 }
@@ -21115,9 +21119,10 @@ function validateFeeQuoteForSelection(draft, quote, context) {
     FEE_QUOTE_RESPONSE_KEYS,
     context,
   );
-  const intent = normalizeFeePaymentIntentResponse(
+  const intent = normalizeFeePaymentIntentValue(
     record.intent,
     `${context}.intent`,
+    { exactU64: true },
   );
   if (!feeQuoteSelectionsMatch(intent, draft.intent)) {
     rejectType(`${context}.intent changed the draft payer, sponsor revision, or gas bound`);
@@ -21127,21 +21132,13 @@ function validateFeeQuoteForSelection(draft, quote, context) {
     new Set(["ledger_time_ms", "next_block_height", "route_dataspace_id"]),
     `${context}.observation`,
   );
-  ToriiClient._normalizeUnsignedInteger(
-    observation.ledger_time_ms,
-    `${context}.observation.ledger_time_ms`,
-    { allowZero: true },
+  // Private root IDs use the full u64 range. Preserve exact integer tokens
+  // from the lossless parser and reject an already rounded Number.
+  normalizeKaigiU64(observation.ledger_time_ms, `${context}.observation.ledger_time_ms`);
+  normalizeFeeSponsorPositiveU64(
+    observation.next_block_height, `${context}.observation.next_block_height`,
   );
-  ToriiClient._normalizeUnsignedInteger(
-    observation.next_block_height,
-    `${context}.observation.next_block_height`,
-    { allowZero: false },
-  );
-  ToriiClient._normalizeUnsignedInteger(
-    observation.route_dataspace_id,
-    `${context}.observation.route_dataspace_id`,
-    { allowZero: true },
-  );
+  normalizeKaigiU64(observation.route_dataspace_id, `${context}.observation.route_dataspace_id`);
   const components = requireDenseArray(
     record.components,
     `${context}.components`,
@@ -21203,10 +21200,9 @@ function validateFeeQuoteForSelection(draft, quote, context) {
     decisionProgramId.name,
     `${context}.decision.value.debit_source.value.name`,
   );
-  const decisionRevision = ToriiClient._normalizeUnsignedInteger(
+  const decisionRevision = normalizeFeeSponsorPositiveU64(
     decision.programRevision,
     `${context}.decision.value.program_revision`,
-    { allowZero: false },
   );
   if (
     decisionSponsor !== decisionProgramId.sponsor

@@ -595,12 +595,25 @@ fn alias_openapi_documents_optional_public_and_exact_restricted_auth() {
         assert_alias_auth_required_response(operation, path);
         assert!(operation_responses(operation).contains_key("409"));
     }
-    for (path, reject, forbidden) in contract_rows! { "/v1/retail/recipients/lookup", "recipient_lookup_signature_required", true; "/v1/retail/recipients/route", "recipient_lookup_signature_required", true; "/v1/fee-sponsor-programs/by-id", "fee_sponsor_program_signature_required", false; "/v1/fees/quote", "fee_quote_signature_required", false; } {
+    for (path, reject) in contract_rows! {
+        "/v1/retail/recipients/lookup", "recipient_lookup_signature_required";
+        "/v1/retail/recipients/route", "recipient_lookup_signature_required";
+        "/v1/fee-sponsor-programs/by-id", "fee_sponsor_program_signature_required";
+        "/v1/fee-sponsor-programs/effective", "fee_sponsor_program_signature_required";
+        "/v1/fees/quote", "fee_quote_signature_required";
+    } {
         let operation = openapi_operation(&document, path, "post");
         assert_eq!(operation_header_requirements(operation), canonical_account_header_requirements(false));
         assert_canonical_auth_required_response(operation, path, reject);
-        assert_eq!(operation_responses(operation).contains_key("403"), forbidden);
+        assert!(operation_responses(operation).contains_key("403"));
+        if path.starts_with("/v1/fee") {
+            assert!(operation_responses(operation).contains_key("429"));
+            assert!(operation_responses(operation).contains_key("503"));
+        }
     }
+    let effective = openapi_operation(&document, "/v1/fee-sponsor-programs/effective", "post");
+    assert!(operation_responses(effective).contains_key("422"));
+    assert!(!operation_responses(effective).contains_key("404"));
 }
 #[test]
 fn protected_contract_identity_openapi_is_signed_and_exact() {

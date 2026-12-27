@@ -33126,10 +33126,18 @@ async fn handler_retail_recipient_route(
     alias_json_response(StatusCode::OK, &(response))
 }
 #[cfg(feature = "app_api")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FeeSponsorProgramRead {
+    Lifecycle,
+    Effective,
+}
+
+#[cfg(feature = "app_api")]
 fn can_read_private_fee_sponsor_program(
     world: &impl WorldReadOnly,
     caller: &AccountId,
     program_id: &FeeSponsorProgramId,
+    read: FeeSponsorProgramRead,
 ) -> Result<bool, Error> {
     use iroha_data_model::nexus::FeeSponsorEnrollmentKey;
 
@@ -33140,12 +33148,17 @@ fn can_read_private_fee_sponsor_program(
         program_id: program_id.clone(),
         beneficiary: caller.clone(),
     };
-    if caller == &program_id.sponsor
-        || world
-            .fee_sponsor_enrollments()
-            .get(&key)
-            .is_some_and(|row| row.key == key)
+    if world
+        .fee_sponsor_enrollments()
+        .get(&key)
+        .is_some_and(|row| row.key == key)
     {
+        return Ok(true);
+    }
+    if read == FeeSponsorProgramRead::Effective {
+        return Ok(false);
+    }
+    if caller == &program_id.sponsor {
         return Ok(true);
     }
     let permission = torii_permission_target(&CanManageFeeSponsorProgram {
@@ -33162,13 +33175,57 @@ async fn handler_fee_sponsor_program_by_id(
     headers: axum::http::HeaderMap,
     body: axum::body::Bytes,
 ) -> Result<AxResponse, Error> {
+    read_fee_sponsor_program(
+        app,
+        method,
+        uri,
+        headers,
+        body,
+        FeeSponsorProgramRead::Lifecycle,
+    )
+    .await
+}
+
+#[cfg(feature = "app_api")]
+async fn handler_fee_sponsor_program_effective(
+    State(app): State<SharedAppState>,
+    method: axum::http::Method,
+    uri: axum::http::Uri,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Bytes,
+) -> Result<AxResponse, Error> {
+    read_fee_sponsor_program(
+        app,
+        method,
+        uri,
+        headers,
+        body,
+        FeeSponsorProgramRead::Effective,
+    )
+    .await
+}
+
+#[cfg(feature = "app_api")]
+async fn read_fee_sponsor_program(
+    app: SharedAppState,
+    method: axum::http::Method,
+    uri: axum::http::Uri,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Bytes,
+    read: FeeSponsorProgramRead,
+) -> Result<AxResponse, Error> {
+    use iroha_data_model::block::consensus::SumeragiRootScope;
+
     let visibility = torii_visibility_account_from_headers(
         &app,
         &headers,
         &method,
         &uri,
         body.as_ref(),
-        "v1/fee-sponsor-programs/by-id",
+        match read {
+            FeeSponsorProgramRead::Lifecycle => "v1/fee-sponsor-programs/by-id",
+            FeeSponsorProgramRead::Effective => "v1/fee-sponsor-programs/effective",
+        },
     )
     .await?;
     let Some(caller) = visibility.caller() else {
@@ -33208,34 +33265,55 @@ async fn handler_fee_sponsor_program_by_id(
             "program_id must use the exact canonical sponsor/program encoding",
         ));
     }
-    let program = {
-        use iroha_data_model::block::consensus::SumeragiRootScope;
-
-        // Check access before revealing program existence or lifecycle. Read
-        // enrollment and the program from the same committed snapshot.
-        let world = app.state.world_view();
-        match iroha_core::sumeragi::lanes::routing::read_routing_root_scope(&world) {
-            Ok(Some(SumeragiRootScope::Global)) => {}
-            Ok(Some(SumeragiRootScope::Dataspace { .. })) => {
-                if !can_read_private_fee_sponsor_program(&world, caller, &program_id)? {
-                    return Ok(torii_proxy_error_response(
-                        StatusCode::FORBIDDEN,
-                        "fee_sponsor_program_not_authorized",
-                        "private program reads require the sponsor, a sponsor manager or explicit beneficiary enrollment",
-                    ));
-                }
-            }
-            Ok(None) => {
+    // Check access before revealing existence or lifecycle. Enrollment, scope,
+    // activation and the candidate height must refer to one committed snapshot.
+    let view = app.state.query_view();
+    let world = view.world();
+    match iroha_core::sumeragi::lanes::routing::read_routing_root_scope(world) {
+        Ok(Some(SumeragiRootScope::Global)) => {
+            if read == FeeSponsorProgramRead::Effective {
                 return Ok(torii_proxy_error_response(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "fee_sponsor_program_scope_unavailable",
-                    "the executing root scope could not be verified",
+                    StatusCode::FORBIDDEN,
+                    "fee_sponsor_program_not_authorized",
+                    "effective private sponsor selection requires an enrolled account on a private root",
                 ));
             }
-            Err(_) => return Err(crate::app_auth::canonical_request_capacity_error()),
         }
-        world.fee_sponsor_programs().get(&program_id).cloned()
-    };
+        Ok(Some(SumeragiRootScope::Dataspace { dataspace_id, .. })) => {
+            if !can_read_private_fee_sponsor_program(world, caller, &program_id, read)? {
+                let message = match read {
+                    FeeSponsorProgramRead::Lifecycle => {
+                        "private program reads require the sponsor, a sponsor manager or explicit beneficiary enrollment"
+                    }
+                    FeeSponsorProgramRead::Effective => {
+                        "effective private sponsor selection requires explicit beneficiary enrollment"
+                    }
+                };
+                return Ok(torii_proxy_error_response(
+                    StatusCode::FORBIDDEN,
+                    "fee_sponsor_program_not_authorized",
+                    message,
+                ));
+            }
+            if read == FeeSponsorProgramRead::Effective {
+                return effective_private_fee_sponsor_response(
+                    world,
+                    view.height(),
+                    dataspace_id,
+                    program_id,
+                );
+            }
+        }
+        Ok(None) => {
+            return Ok(torii_proxy_error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "fee_sponsor_program_scope_unavailable",
+                "the executing root scope could not be verified",
+            ));
+        }
+        Err(_) => return Err(crate::app_auth::canonical_request_capacity_error()),
+    }
+    let program = world.fee_sponsor_programs().get(&program_id);
     let Some(program) = program else {
         return Ok(torii_proxy_error_response(
             StatusCode::NOT_FOUND,
@@ -33243,7 +33321,65 @@ async fn handler_fee_sponsor_program_by_id(
             "the exact on-chain fee sponsor program was not found",
         ));
     };
-    alias_json_response(StatusCode::OK, &(program))
+    alias_json_response(StatusCode::OK, program)
+}
+
+#[cfg(feature = "app_api")]
+fn effective_private_fee_sponsor_response(
+    world: &impl WorldReadOnly,
+    committed_height: usize,
+    dataspace_id: iroha_model_base::topology::DataSpaceId,
+    program_id: FeeSponsorProgramId,
+) -> Result<AxResponse, Error> {
+    use iroha_torii_shared::EffectiveFeeSponsorProgram;
+
+    let Some(next_block_height) = u64::try_from(committed_height)
+        .ok()
+        .and_then(|height| height.checked_add(1))
+        .filter(|height| *height > 1)
+    else {
+        return Ok(torii_proxy_error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "fee_sponsor_program_scope_unavailable",
+            "the next private block height could not be verified",
+        ));
+    };
+    let program_revision = match iroha_core::executor::effective_private_fee_sponsor_revision(
+        world,
+        &program_id,
+        next_block_height,
+    ) {
+        Ok(revision) => revision,
+        Err(error) => {
+            let status = if error.code() == FeeRejectionCode::InvalidProgramConfiguration {
+                StatusCode::SERVICE_UNAVAILABLE
+            } else {
+                StatusCode::UNPROCESSABLE_ENTITY
+            };
+            return Ok(torii_proxy_error_response(
+                status,
+                "fee_sponsor_program_unavailable",
+                "no usable private revision for the next block. Check program activation and the private root's sponsorship policy",
+            ));
+        }
+    };
+    let selection = EffectiveFeeSponsorProgram {
+        dataspace_id,
+        program_id,
+        program_revision,
+        next_block_height,
+    };
+    if selection
+        .validate_for(dataspace_id, &selection.program_id)
+        .is_err()
+    {
+        return Ok(torii_proxy_error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "fee_sponsor_program_unavailable",
+            "the private program observation is invalid",
+        ));
+    }
+    alias_json_response(StatusCode::OK, &selection)
 }
 
 #[cfg(feature = "app_api")]
@@ -33401,6 +33537,30 @@ fn fee_quote_remediation(code: FeeRejectionCode) -> &'static str {
         }
     }
 }
+
+/// Queue errors carry no root scope. Keep their advice valid for private
+/// programs even when a Global deployment permits a route default.
+fn fee_admission_remediation(code: FeeRejectionCode) -> &'static str {
+    match code {
+        FeeRejectionCode::InvalidFeeIntent => {
+            "check the executing root's fee policy and rebuild the unsigned payload with a canonical fee payment intent"
+        }
+        FeeRejectionCode::RevisionNotFound | FeeRejectionCode::RevisionNotActive => {
+            "confirm the effective sponsor revision for the next block and request a fresh quote"
+        }
+        FeeRejectionCode::BeneficiaryNotEligible => {
+            "request explicit enrollment for the authority in the selected program on the executing root"
+        }
+        FeeRejectionCode::ProgramTransactionLimitExceeded => {
+            "the program cannot cover this draft. Request a fresh quote or contact the sponsor"
+        }
+        FeeRejectionCode::AuthorityPayerInsufficient => {
+            "fund the authority fee asset balance or select an eligible sponsor only where sponsorship is active"
+        }
+        _ => fee_quote_remediation(code),
+    }
+}
+
 /// The executing root determines which balances and remediation may be
 /// disclosed. A Global transaction may also route to a data space.
 #[cfg(feature = "app_api")]
@@ -33418,6 +33578,18 @@ fn fee_quote_rejection_response(
     observation_height: u64,
     audience: FeeQuoteAudience,
 ) -> Response {
+    // Keep the public code, retry flag and remediation identical across all
+    // private capacity failures. Distinct failure classes reveal shared state.
+    let code = match (audience, code) {
+        (
+            FeeQuoteAudience::PrivateBeneficiary { .. },
+            FeeRejectionCode::ProgramBlockBudgetExhausted
+            | FeeRejectionCode::ProgramEpochBudgetExhausted
+            | FeeRejectionCode::BeneficiaryEpochBudgetExhausted
+            | FeeRejectionCode::VaultInsufficient,
+        ) => FeeRejectionCode::ProgramTransactionLimitExceeded,
+        _ => code,
+    };
     let (program_id, program_revision) = payload
         .fee_payment
         .sponsor_program()
@@ -33443,7 +33615,8 @@ fn fee_quote_rejection_response(
         (FeeQuoteAudience::PrivateBeneficiary { .. }, FeeRejectionCode::BeneficiaryNotEligible) => {
             "Request explicit enrollment in this private data space's sponsor program. Route defaults do not grant eligibility"
         }
-        _ => fee_quote_remediation(code),
+        (FeeQuoteAudience::Standard, _) => fee_quote_remediation(code),
+        _ => fee_admission_remediation(code),
     };
     let fee = FeeErrorDetails {
         code: code.as_str().to_owned(),
@@ -38933,6 +39106,7 @@ impl Torii {
         mount_catalog_route_rows!(
             builder, fees;
             SPONSOR_PROGRAM_BY_ID => limited_canonical_signature_post(handler_fee_sponsor_program_by_id, EXACT_ALIAS_READ_MAX_BODY_BYTES);
+            SPONSOR_PROGRAM_EFFECTIVE => limited_canonical_signature_post(handler_fee_sponsor_program_effective, EXACT_ALIAS_READ_MAX_BODY_BYTES);
             SPONSOR_ENROLLMENT_BY_ID => limited_canonical_signature_post(handler_fee_sponsor_enrollment_by_id, EXACT_ALIAS_READ_MAX_BODY_BYTES);
         );
     }

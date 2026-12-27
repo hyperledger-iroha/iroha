@@ -528,7 +528,7 @@ pub mod isi {
             id: &AssetId,
             amount: &Quantity,
         ) -> Result<Quantity, Error> {
-            ensure_not_private_fee_custody(self, id)?;
+            ensure_not_private_fee_custody(self, id, true)?;
             if self.game_custody_by_account.get(id.account()).is_some() {
                 return Err(InstructionExecutionError::InvariantViolation(
                     "native game custody accepts only exact native entry funding".into(),
@@ -2236,15 +2236,34 @@ pub mod isi {
     fn ensure_not_private_fee_custody(
         world: &WorldTransaction<'_, '_>,
         id: &AssetId,
+        credit: bool,
     ) -> Result<(), Error> {
         // Most transfers never touch this account. Avoid resolving the complete
         // runtime family for every unrelated debit and credit.
+        // The signed H1 policy is authored during genesis. All later
+        // blocks consistently use their predecessor's monetary policy.
         let policy = world.parameters.get_before_block().root_fees();
+        let policy = if policy.is_none()
+            && credit
+            && !crate::executor::root_fees::private_sponsorship_enabled(world)
+        {
+            // A guarded genesis may author the first fee policy after
+            // ordinary issuance. Its final custody cut is checked at H1.
+            let Some(initial) = world.parameters.get().root_fees() else {
+                return Ok(());
+            };
+            Some(initial)
+        } else {
+            policy
+        };
         if policy.is_some_and(|p| {
             id.account() != &p.sponsor_vault_custody_account_id
                 || id.definition() != &p.fee_asset_id
-        }) || !crate::executor::root_fees::private_sponsorship_enabled(world)
-        {
+        }) || !(if credit {
+            crate::runtime::catalog::private_sponsorship::custody_protected(world)
+        } else {
+            crate::executor::root_fees::private_sponsorship_enabled(world)
+        }) {
             return Ok(());
         }
         Err(InstructionExecutionError::InvariantViolation(
@@ -2262,7 +2281,7 @@ pub mod isi {
         authority: &AccountId,
         source_id: &AssetId,
     ) -> Result<(), Error> {
-        ensure_not_private_fee_custody(&state_transaction.world, source_id)?;
+        ensure_not_private_fee_custody(&state_transaction.world, source_id, false)?;
         if source_id.account() == authority {
             return Ok(());
         }
@@ -4087,7 +4106,7 @@ pub mod isi {
             source_policy,
             NumericAssetBurnSourcePolicy::FeeSponsorCustody
         ) {
-            ensure_not_private_fee_custody(&state_transaction.world, &source_id)?;
+            ensure_not_private_fee_custody(&state_transaction.world, &source_id, false)?;
         }
         reject_uncovered_retail_asset_mutation(state_transaction, &source_id, "burn")?;
         crate::retail_fee::settle_balance(&mut state_transaction.world, &source_id)?;
@@ -8201,7 +8220,11 @@ pub mod isi {
                 .world
                 .resolve_asset_id_for_scope_hint(&event_source_id, source_dataspace)?;
             if source_policy != NumericAssetTransferSourcePolicy::FeeSponsorCustody {
-                ensure_not_private_fee_custody(&state_transaction.world, &resolved_source_id)?;
+                ensure_not_private_fee_custody(
+                    &state_transaction.world,
+                    &resolved_source_id,
+                    false,
+                )?;
             }
             ensure_privacy_public_reserve_source_policy(
                 state_transaction,
@@ -9798,10 +9821,10 @@ pub mod isi {
         source_policy: NumericAssetTransferSourcePolicy,
     ) -> Result<(), Error> {
         if source_policy != NumericAssetTransferSourcePolicy::FeeSponsorCustody {
-            ensure_not_private_fee_custody(&state_transaction.world, source_id)?;
+            ensure_not_private_fee_custody(&state_transaction.world, source_id, false)?;
         }
         if source_policy != NumericAssetTransferSourcePolicy::FeeSponsorFunding {
-            ensure_not_private_fee_custody(&state_transaction.world, destination_id)?;
+            ensure_not_private_fee_custody(&state_transaction.world, destination_id, true)?;
         }
         if source_id.definition() != destination_id.definition() {
             return Err(InstructionExecutionError::InvariantViolation(
@@ -10677,7 +10700,7 @@ pub mod isi {
             let resolved_asset_id = state_transaction
                 .world
                 .resolve_asset_id_for_current_scope(&asset_id)?;
-            ensure_not_private_fee_custody(&state_transaction.world, &resolved_asset_id)?;
+            ensure_not_private_fee_custody(&state_transaction.world, &resolved_asset_id, false)?;
             reject_uncovered_retail_asset_mutation(state_transaction, &resolved_asset_id, "burn")?;
             let quantity = self.object;
             crate::validation_fee_rewards::ensure_reward_custody_debit(
@@ -10880,7 +10903,7 @@ pub mod isi {
         }
         let authorized_policy =
             exact_retail_reserve_policy(state_transaction, authority, &asset_id)?;
-        ensure_not_private_fee_custody(&state_transaction.world, &asset_id)?;
+        ensure_not_private_fee_custody(&state_transaction.world, &asset_id, false)?;
         installed_retail_policy_for_source(state_transaction, &asset_id)?;
         ensure_global_asset_write_on_authoritative_route(
             state_transaction,

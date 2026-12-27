@@ -57,7 +57,7 @@ impl PrivateRootSpec {
             return Ok(None);
         };
         let recipe = ChildRuntimeFoundationV1 {
-            selection: iroha_core::runtime::child_foundation_selection_id()?,
+            selection: iroha_core::runtime::guarded_child_foundation_selection_id()?,
             policy: policy.clone(),
         };
         Ok(Some(recipe.to_custom_parameter()?))
@@ -1140,7 +1140,7 @@ mod tests {
         assert_eq!(recipe.policy, policy);
         assert_eq!(
             recipe.selection,
-            iroha_core::runtime::child_foundation_selection_id().unwrap()
+            iroha_core::runtime::guarded_child_foundation_selection_id().unwrap()
         );
         let fees = RootFeePolicy::from_parameters(&parameters)
             .expect("valid signed fee policy")

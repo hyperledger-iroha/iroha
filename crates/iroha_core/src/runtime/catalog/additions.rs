@@ -123,7 +123,17 @@ pub const ADDITIONS: &[Addition] = &[
     CITIZEN_REFERENDA,
     STAKING_COMMISSION,
     PRIVATE_SPONSORSHIP,
+    PRIVATE_FEE_CUSTODY,
 ];
+
+/// Reserve custody before activation or keep it isolated after final retirement.
+/// Rebinding all wires together prevents a partial program family from running.
+pub const PRIVATE_FEE_CUSTODY: Addition = Addition {
+    module: "iroha.dataspace.fee_custody.v1",
+    instructions: &[],
+    rebinds: PRIVATE_SPONSORSHIP.rebinds,
+    storage: &[],
+};
 
 /// Root-local fee vaults. Only a governed child can select this complete program family.
 /// Each World already owns one immutable scope and one immutable fee currency.

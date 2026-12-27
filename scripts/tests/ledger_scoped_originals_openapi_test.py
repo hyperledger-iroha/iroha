@@ -316,12 +316,21 @@ def test_fee_budget_windows_keep_exact_tagged_payload(document, shape_data, kind
         assert not check.is_valid(invalid)
 
 
-@pytest.mark.parametrize('kind', ['native_instruction', 'multisig', 'contract_call', 'ivm', 'ivm_proved', 'enrolled_multisig_contract_call'])
+@pytest.mark.parametrize('kind', ['native_instruction', 'multisig', 'contract_call', 'ivm', 'ivm_proved', 'enrolled_multisig_contract_call', 'private_payment', 'beneficiary_limit'])
 def test_native_fee_rule_selectors_preserve_all_actual_families(document, shape_data, kind):
     if kind == 'native_instruction':
         payload = {'wire_id': 'public_shape_instruction'}
     elif kind == 'multisig':
         payload = {'operations': [{'operation': 'approve', 'value': None}], 'account_ids': [shape_data['wallet']]}
+    elif kind == 'private_payment':
+        payload = {
+            'wire_id': 'public_payment_shape',
+            'asset_definition_id': shape_data['asset_definition']['id'],
+            'recipient': shape_data['wallet'],
+            'max_amount': '10',
+        }
+    elif kind == 'beneficiary_limit':
+        payload = {'beneficiary': shape_data['wallet'], 'per_epoch': '5'}
     elif kind in ('contract_call', 'enrolled_multisig_contract_call'):
         # A shape string, not a native contract-admission or checksum fixture.
         payload = {'contract_address': 'public_contract_shape', 'code_hash': shape_data['network_id'], 'entrypoints': ['main']}
@@ -536,6 +545,21 @@ def test_native_shapes_reject_unknown_nested_members_and_missing_fields(document
             missing = copy.deepcopy(original)
             del descend(missing, path)[field]
             assert not check.is_valid(missing), (root, path, field)
+
+
+def test_effective_private_sponsor_read_enforces_uint64_bounds(document, shape_data):
+    operation = document['paths']['/v1/fee-sponsor-programs/effective']['post']
+    assert operation['security'] == SECURITY
+    response = operation['responses']['200']['content']['application/json']['schema']
+    assert response == {'$ref': '#/components/schemas/EffectiveFeeSponsorProgram'}
+    check = validator(document, 'EffectiveFeeSponsorProgram')
+    minimums = {'dataspace_id': 1, 'next_block_height': 2, 'program_revision': 1}
+    observation = {'program_id': {'sponsor': shape_data['signatory'], 'name': 'fees'}, **minimums}
+    check.validate(observation)
+    for field, minimum in minimums.items():
+        check.validate({**observation, field: (1 << 64) - 1})
+        for invalid in (minimum - 1, 1 << 64, '2', True, None):
+            assert not check.is_valid({**observation, field: invalid}), (field, invalid)
 
 
 def test_exact_enrollment_read_has_signed_scoped_absence_contract(document, shape_data):

@@ -294,9 +294,10 @@ pub use iroha_torii_shared::validation_fee_api::{
 };
 use iroha_torii_shared::{
     AccountOnboardingCurrentStateRequestV1, AccountOnboardingCurrentStateResponseV1,
-    AccountReadResponse, ErrorEnvelope, FeeQuoteRequest as FeeQuoteWireRequest, FeeQuoteResponse,
-    FeeSponsorProgramByIdRequest, NORITO_V1_WEBSOCKET_SUBPROTOCOL,
-    PipelineTransactionStatusResponse, route_catalog as torii_routes,
+    AccountReadResponse, EffectiveFeeSponsorProgram, ErrorEnvelope,
+    FeeQuoteRequest as FeeQuoteWireRequest, FeeQuoteResponse, FeeSponsorProgramByIdRequest,
+    NORITO_V1_WEBSOCKET_SUBPROTOCOL, PipelineTransactionStatusResponse,
+    route_catalog as torii_routes,
 };
 use iroha_version::codec::{DecodeVersioned as _, EncodeVersioned};
 use norito::{
@@ -15285,7 +15286,10 @@ impl AccountClient {
         })
     }
 
-    /// Select the observed active revision of a caller-pinned program for a new draft.
+    /// Select the committed active pointer of a caller-pinned program for a new draft.
+    ///
+    /// This excludes pending activations. Enrolled private wallets should use
+    /// [`Self::effective_private_fee_sponsor_program`] for next-block eligibility.
     ///
     /// This signs one lookup request using this account's configured Torii endpoint.
     /// Private roots limit lookup to the sponsor, its managers and enrolled beneficiaries.
@@ -15304,7 +15308,12 @@ impl AccountClient {
     ) -> Result<FeePaymentIntent> {
         self.ensure_direct_signing_capability()?;
         let client = self.client();
-        let request = client.fee_sponsor_program_request(program_id)?.build()?;
+        let request = client
+            .fee_sponsor_program_request(
+                program_id,
+                torii_routes::fees::SPONSOR_PROGRAM_BY_ID_PATH,
+            )?
+            .build()?;
         let response = client.dispatch_request(request).await?;
         Client::check_fee_sponsor_program_response_size(&response)?;
         let program = Client::decode_fee_sponsor_program(program_id, &response)?
@@ -15321,6 +15330,52 @@ impl AccountClient {
             Vec::new(),
             gas_limit,
         ))
+    }
+
+    /// Observe one private sponsor revision at the next candidate block height.
+    ///
+    /// Signs one lookup as the enrolled account. Pin the data space and program
+    /// from wallet configuration, review the observation and call
+    /// [`EffectiveFeeSponsorProgram::confirmed_intent`] with an independently
+    /// approved revision. Quote the resulting draft before signing. This read
+    /// cannot prove finality or reserve a budget and never changes the payer.
+    ///
+    /// # Errors
+    /// Fails closed on unavailable direct signing, refused access, invalid
+    /// responses, wrong root or program, and transport or admission failures.
+    pub async fn effective_private_fee_sponsor_program(
+        &self,
+        program_id: &FeeSponsorProgramId,
+        expected_dataspace_id: iroha_model_base::topology::DataSpaceId,
+    ) -> Result<EffectiveFeeSponsorProgram> {
+        self.ensure_direct_signing_capability()?;
+        if expected_dataspace_id == iroha_model_base::topology::DataSpaceId::UNIVERSAL {
+            return Err(eyre!("expected a private data space"));
+        }
+        let client = self.client();
+        let request = client
+            .fee_sponsor_program_request(
+                program_id,
+                torii_routes::fees::SPONSOR_PROGRAM_EFFECTIVE_PATH,
+            )?
+            .build()?;
+        let response = client.dispatch_request(request).await?;
+        Client::check_fee_sponsor_program_response_size(&response)?;
+        if response.status() != StatusCode::OK {
+            return Err(ResponseReport::with_msg(
+                "failed to observe effective private sponsor program",
+                &response,
+            )
+            .unwrap_or_else(core::convert::identity)
+            .into());
+        }
+        Client::check_fee_sponsor_program_content_type(&response)?;
+        let observation: EffectiveFeeSponsorProgram = norito::json::from_slice(response.body())
+            .wrap_err("failed to decode effective private sponsor program")?;
+        observation
+            .validate_for(expected_dataspace_id, program_id)
+            .map_err(|error| eyre!(error))?;
+        Ok(observation)
     }
 
     /// Quote the exact fee intent for one unsigned transaction payload.
@@ -17909,11 +17964,9 @@ impl Client {
     fn fee_sponsor_program_request(
         &self,
         program_id: &FeeSponsorProgramId,
+        path: &str,
     ) -> Result<DefaultRequestBuilder> {
-        let url = join_torii_url(
-            &self.torii_url,
-            torii_routes::fees::SPONSOR_PROGRAM_BY_ID_PATH.trim_start_matches('/'),
-        );
+        let url = join_torii_url(&self.torii_url, path.trim_start_matches('/'));
         let body = norito::json::to_vec(&FeeSponsorProgramByIdRequest::new(program_id))?;
         Ok(self
             .account_signed_request(HttpMethod::POST, url, body)?
@@ -17931,7 +17984,10 @@ impl Client {
         &self,
         program_id: &FeeSponsorProgramId,
     ) -> Result<Response<Vec<u8>>> {
-        let response = self.send_builder(self.fee_sponsor_program_request(program_id)?)?;
+        let response = self.send_builder(self.fee_sponsor_program_request(
+            program_id,
+            torii_routes::fees::SPONSOR_PROGRAM_BY_ID_PATH,
+        )?)?;
         Self::check_fee_sponsor_program_response_size(&response)?;
         Ok(response)
     }
@@ -17961,6 +18017,17 @@ impl Client {
         Self::decode_fee_sponsor_program(program_id, &response)
     }
 
+    fn check_fee_sponsor_program_content_type(response: &Response<Vec<u8>>) -> Result<()> {
+        let content_type = exact_single_response_header_bytes(response, "content-type")
+            .wrap_err("fee sponsor program response has ambiguous content-type")?;
+        if !Self::is_exact_json_content_type_bytes(content_type) {
+            return Err(eyre!(
+                "fee sponsor program response has invalid content-type (expected {APPLICATION_JSON})"
+            ));
+        }
+        Ok(())
+    }
+
     fn decode_fee_sponsor_program(
         program_id: &FeeSponsorProgramId,
         response: &Response<Vec<u8>>,
@@ -17968,13 +18035,7 @@ impl Client {
         match response.status() {
             StatusCode::NOT_FOUND => Ok(None),
             StatusCode::OK => {
-                let content_type = exact_single_response_header_bytes(response, "content-type")
-                    .wrap_err("fee sponsor program response has ambiguous content-type")?;
-                if !Self::is_exact_json_content_type_bytes(content_type) {
-                    return Err(eyre!(
-                        "fee sponsor program response has invalid content-type (expected {APPLICATION_JSON})"
-                    ));
-                }
+                Self::check_fee_sponsor_program_content_type(response)?;
                 reject_explicit_null_fee_sponsor_program_optionals(response.body())?;
                 let program: FeeSponsorProgram = norito::json::from_slice(response.body())
                     .wrap_err("failed to decode typed fee sponsor program response")?;
@@ -28409,6 +28470,74 @@ mod tests {
         assert_eq!(snapshots.len(), 1);
         assert_eq!(snapshots[0].url.path(), "/v1/fee-sponsor-programs/by-id");
         assert_canonical_account_signed_json_request(&client, &snapshots[0]);
+    }
+
+    #[test]
+    fn private_sponsor_observation_is_signed_and_needs_independent_confirmation() {
+        use iroha_model_base::topology::DataSpaceId;
+        let client = client_with_base_url(base_url());
+        let program_id = FeeSponsorProgramId::new(client.account.clone(), "bank".parse().unwrap());
+        let observed = iroha_torii_shared::EffectiveFeeSponsorProgram {
+            dataspace_id: DataSpaceId::new(u64::MAX - 1),
+            program_id: program_id.clone(),
+            program_revision: 4,
+            next_block_height: 77,
+        };
+        let store: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
+        let response = json_response(StatusCode::OK, &norito::json::to_json(&observed).unwrap());
+        let transport = DefaultHttpTransport::mock(Arc::new(respond_with(&store, response)));
+        let blocking = crate::blocking::Client::from_client(
+            client.clone().with_test_http_transport(transport),
+        )
+        .unwrap();
+        let selection = blocking
+            .effective_private_fee_sponsor_program(&program_id, observed.dataspace_id)
+            .unwrap();
+        assert_eq!(selection, observed);
+        assert!(selection.confirmed_intent(3, None).is_err());
+        assert_eq!(
+            selection.confirmed_intent(4, None).unwrap(),
+            FeePaymentIntent::sponsor(program_id, 4, vec![], None)
+        );
+        let snapshots = store.lock().unwrap();
+        assert_eq!(snapshots.len(), 1);
+        assert_eq!(
+            snapshots[0].url.path(),
+            "/v1/fee-sponsor-programs/effective"
+        );
+        assert_canonical_account_signed_json_request(&client, &snapshots[0]);
+    }
+
+    #[tokio::test]
+    async fn private_sponsor_observation_rejects_foreign_roots_and_never_falls_back() {
+        use iroha_model_base::topology::DataSpaceId;
+        let client = client_with_base_url(base_url());
+        let program_id = FeeSponsorProgramId::new(client.account.clone(), "bank".parse().unwrap());
+        let observed = iroha_torii_shared::EffectiveFeeSponsorProgram {
+            dataspace_id: DataSpaceId::new(8),
+            program_id: program_id.clone(),
+            program_revision: 4,
+            next_block_height: 77,
+        };
+        for (status, scope, requests) in [
+            (StatusCode::OK, DataSpaceId::UNIVERSAL, 0),
+            (StatusCode::OK, DataSpaceId::new(7), 1),
+            (StatusCode::FORBIDDEN, observed.dataspace_id, 1),
+            (StatusCode::NOT_FOUND, observed.dataspace_id, 1),
+            (StatusCode::UNPROCESSABLE_ENTITY, observed.dataspace_id, 1),
+        ] {
+            let store: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
+            let response = json_response(status, &norito::json::to_json(&observed).unwrap());
+            let transport = DefaultHttpTransport::mock(Arc::new(respond_with(&store, response)));
+            let account = account_context(&client.clone().with_test_http_transport(transport));
+            assert!(
+                account
+                    .effective_private_fee_sponsor_program(&program_id, scope)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(store.lock().unwrap().len(), requests);
+        }
     }
 
     #[tokio::test]

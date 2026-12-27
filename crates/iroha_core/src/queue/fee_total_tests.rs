@@ -123,8 +123,19 @@ pub(crate) fn check_private_sponsor_reservation(
     store.reserve(first, hold.clone()).unwrap();
     assert!(
         matches!(store.reserve(second,hold.clone()), Err(Error::NexusFeeAdmissionRejected {
-        code: FeeRejectionCode::VaultInsufficient, reason
-    }) if reason == "private sponsor capacity is reserved")
+        code: FeeRejectionCode::ProgramTransactionLimitExceeded, reason
+    }) if reason == "private sponsor cannot cover this draft")
+    );
+    store.release(&first);
+    hold.asset_remaining
+        .values_mut()
+        .for_each(|value| *value = 500u32.into());
+    hold.window_remaining.clone_from(&hold.window_charges);
+    store.reserve(first, hold.clone()).unwrap();
+    assert!(
+        matches!(store.reserve(second, hold.clone()), Err(Error::NexusFeeAdmissionRejected {
+        code: FeeRejectionCode::ProgramTransactionLimitExceeded, reason
+    }) if reason == "private sponsor cannot cover this draft")
     );
     store.release(&first);
     store.reserve(second, hold).unwrap();
