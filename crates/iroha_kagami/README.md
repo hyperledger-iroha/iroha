@@ -383,14 +383,15 @@ into the output directory.
 - Defaults to `permissioned` unless a perf preset requires `npos`
 
 `kagami sora-network generate`
-- Bare-metal Sora network generator: `--profile nexus` enforces
-  public-dataspace rules, `--profile dataspace` selects dataspace defaults, and
-  every Sora network runs `npos`
+- Every Sora network runs `npos`. For a disposable network, `--profile nexus`
+  generates the universal and Nexus service data spaces. The optional
+  `--profile dataspace` generates a restricted example with a Parliament lane
+  manifest. Neither profile configures a private institution or account routes.
 - For a disposable Nexus network whose client verifies Ed25519 faucet
   envelopes, run `kagami sora-network generate --profile nexus --ed25519-faucet
   --out-dir ./local-nexus`. The funded ledger client signs faucet claims, so
   both use the same Ed25519 identity. Other identities keep their default
-  algorithms. Public chain identities and data space presets reject this flag.
+  algorithms. Public chain identities and the restricted example reject this flag.
 - The public Taira chain identity (`--chain-id
   fc56984b-2be7-431d-840e-21514d1883f0`) selects the Taira layout. Taira start
   scripts emit only exact mode-`0600` process records and reject legacy
