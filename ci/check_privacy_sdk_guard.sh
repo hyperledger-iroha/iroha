@@ -3355,8 +3355,11 @@ def check(overrides: dict[str, str] | None = None) -> None:
         and "loader_state" in python_conftest_source
         and 'env.get("IROHA_PYTHON_TEST_INSTALLED_PACKAGE") != "1"'
         in python_import_fallback_source
-        and 'PYTHONPATH="${ROOT_DIR}/python/norito_py/src:${ROOT_DIR}/python"'
-        in python_sdk_guard_source,
+        and re.search(r"\bPYTHONPATH\s*=", python_sdk_guard_source) is None
+        and (
+            '--force-reinstall --no-build-isolation "${ROOT_DIR}/python/norito_py" '
+            '"${ROOT_DIR}/python/iroha_torii_client" "${WHEEL_PATH}" "${SDK_WHEEL_PATH}"'
+        ) in " ".join(python_sdk_guard_source.replace("\\\n", "").split()),
         "privacy Python SDK tests must import the installed wheel from private venv site-packages without checkout source fallback",
         errors,
     )

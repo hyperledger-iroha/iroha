@@ -380,7 +380,6 @@ def test_privacy_gate_enforces_the_ci_lock_and_native_build_policy() -> None:
         "path.name.casefold().endswith(native_endings)",
         "native artifact suffix must be lowercase",
         "IROHA_PYTHON_TEST_INSTALLED_PACKAGE=1",
-        'PYTHONPATH="${ROOT_DIR}/python/norito_py/src:${ROOT_DIR}/python"',
         "assert_privacy_sdk_inputs_unchanged",
         "PRIVACY_PYTHON_SDK_VENV is forbidden",
         "Python/root overrides require explicit test mode",
@@ -461,6 +460,13 @@ def test_privacy_gate_enforces_the_ci_lock_and_native_build_policy() -> None:
     ):
         assert marker in wheel_verifier
     assert "-m maturin develop" not in gate
+    assert not re.search(r"\bPYTHONPATH\s*=", gate)
+    install = " ".join(gate.replace("\\\n", "").split())
+    assert (
+        'install --no-compile --no-deps --no-index --force-reinstall --no-build-isolation '
+        '"${ROOT_DIR}/python/norito_py" "${ROOT_DIR}/python/iroha_torii_client" '
+        '"${WHEEL_PATH}" "${SDK_WHEEL_PATH}"'
+    ) in install
     for rejected_environment_name in (
         "CARGO_BUILD_TARGET",
         "CARGO_BUILD_RUSTC",

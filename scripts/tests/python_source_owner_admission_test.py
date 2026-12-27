@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import runpy
 import shutil
 import subprocess
 import sys
@@ -14,6 +15,20 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 CONFTEST = ROOT / "python/iroha_python/tests/conftest.py"
 NATIVE = ROOT / "python/iroha_native/src/iroha_native"
+
+
+@pytest.mark.parametrize("installed", [False, True])
+def test_torii_collection_adds_checkout_only_in_source_mode(monkeypatch, installed):
+    conftest = ROOT / "python/iroha_torii_client/tests/conftest.py"
+    checkout = str(conftest.resolve().parents[2])
+    monkeypatch.setattr(sys, "path", [path for path in sys.path if path != checkout])
+    if installed:
+        monkeypatch.setenv("IROHA_PYTHON_TEST_INSTALLED_PACKAGE", "1")
+    else:
+        monkeypatch.delenv("IROHA_PYTHON_TEST_INSTALLED_PACKAGE", raising=False)
+    runpy.run_path(str(conftest))
+    assert str(conftest.resolve().parent) in sys.path
+    assert (checkout in sys.path) == (not installed)
 
 
 @pytest.fixture

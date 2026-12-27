@@ -1117,11 +1117,15 @@ def test_python_native_lane_requires_installed_packages_in_pytest_child(
         '#!/bin/sh\n'
         '[ "${IROHA_PYTHON_TEST_INSTALLED_PACKAGE:-}" = 1 ] || exit 73\n'
         '[ "$1" = -m ] && [ "$2" = pytest ] || exit 74\n'
+        '[ -z "${PYTHONPATH+x}" ] || exit 75\n'
         'printf "%s\\n" "$@" > "${SDK_SESSION}/observed-arguments"\n',
         encoding="utf-8",
     )
     child.chmod(0o700)
     environment = dict(os.environ, SDK_SESSION=str(tmp_path), VENV_PYTHON=str(child))
+    environment["PYTHONPATH"] = os.pathsep.join(
+        [str(tmp_path / "python/norito_py/src"), str(tmp_path / "python")]
+    )
     if inherited_mode is None:
         environment.pop("IROHA_PYTHON_TEST_INSTALLED_PACKAGE", None)
     else:
