@@ -120,14 +120,18 @@ async fn fee_enrollment_point_read_observes_native_revocation_and_exact_registra
         // registrar grant alone permits enrollment reads, not program reads.
         {
             let world = app.state.world_view();
-            assert_eq!(
-                can_read_private_fee_sponsor_program(&world, &beneficiary, &program).unwrap(),
-                enrolled
-            );
-            assert!(
-                !can_read_private_fee_sponsor_program(&world, &beneficiary, &unrelated).unwrap()
-            );
-            assert!(!can_read_private_fee_sponsor_program(&world, &registrar, &program).unwrap());
+            let can_read_lifecycle = |caller, id| {
+                can_read_private_fee_sponsor_program(
+                    &world,
+                    caller,
+                    id,
+                    FeeSponsorProgramRead::Lifecycle,
+                )
+                .unwrap()
+            };
+            assert_eq!(can_read_lifecycle(&beneficiary, &program), enrolled);
+            assert!(!can_read_lifecycle(&beneficiary, &unrelated));
+            assert!(!can_read_lifecycle(&registrar, &program));
         }
         for (caller, keypair) in [(&sponsor, &sponsor_key), (&registrar, &registrar_key)] {
             let headers = signed_app_headers(caller, keypair, &method, &uri, &body);

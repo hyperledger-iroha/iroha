@@ -593,6 +593,18 @@ fn private_fee_sponsor_bootstrap_is_an_exact_once_only_self_registration() {
 #[test]
 fn private_fee_sponsor_registration_survives_both_scope_reviews_and_is_consumed() {
     let (state, ds, _) = root_fees::private_sponsor_fixture();
+    // Registration also checks the ordinary signing policy on the predecessor.
+    // The fee-only fixture does not author that policy.
+    let mut parameters = crate::state::parameter_cell_block_for_testing(&state.world).unwrap();
+    crate::state::set_parameter_cell_for_testing(
+        &mut parameters,
+        crate::sumeragi::test_chain::crypto_fixture_policy()
+            .into_parameter()
+            .unwrap(),
+        state.world.sccp_committee_generations.allocation_budget(),
+    )
+    .unwrap();
+    parameters.commit();
     let pair = iroha_crypto::KeyPair::from_seed(vec![0x34; 32], iroha_crypto::Algorithm::Ed25519);
     let fresh = AccountId::new(pair.public_key().clone());
     let instruction: InstructionBox = Register::account(Account::new(fresh.clone())).into();

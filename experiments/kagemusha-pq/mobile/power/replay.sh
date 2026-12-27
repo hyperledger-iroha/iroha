@@ -28,7 +28,7 @@ else
 fi
 cd "$work"
 export LEAN_PATH="$work:$deps" LEAN_NUM_THREADS=1
-for module in LeafPads LeafQuery LeafKernel LeafStream FourPowers PowerFold PowerCount PowerCost GramFold GramPacket ProjectionAddress PhaseOrder PowerTape ClassicalTable SaltedPower PowerInput JointQuery PowerGame; do
+for module in LeafPads LeafQuery LeafKernel LeafStream FourPowers PowerFold PowerCount PowerCost GramFold GramPacket ProjectionAddress PhaseOrder PowerTape ClassicalTable SaltedPower PowerInput JointQuery PowerGame AffinePull ScratchPull PowerPull EdgePull MergedPull PageLayout PageRank PageCross ProbePull RouteIndex RoutePull PageFactors RankFold RankCount RankHiding RankMatrix RankWeights FoldCost RankWidth RankView RankGame LoopFold LoopWeights LoopMasks LoopRow TightProjection; do
   cp "$here/$module.lean" ./
   nice -n 6 "$bin/lean" -j1 -DwarningAsError=true -o "$module.olean" "$module.lean" | tee "$module.log"
   if grep -q 'sorryAx' "$module.log"; then exit 1; fi

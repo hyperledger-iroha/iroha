@@ -53,10 +53,11 @@ PLONK identities and all ten tensor evaluations per parent. It retains
 the sealed wallet's source authentication through a new FRI composition.
 
 The [power study](power/README.md) uses `--power-study` to check a masked
-sum over every Poseidon2 substitution in all three Send trees. The 33
-rounds leave one linear query on a private trace. The experiment streams
-six passes over the trees. It sends no trace data and still requires FRI
-for both parents and the offline recipient.
+sum over every Poseidon2 substitution in all three Send trees. After
+33 rounds the prover expresses the linear query as 14 matrix products.
+Four more rounds reduce these to one private bilinear evaluation. Seven
+passes check the arithmetic without sending the trace. Both parents and
+the offline recipient still require FRI.
 
 The [line study](line/README.md) uses `--line-study` to reduce both
 points to one 23-variable evaluation of the original coefficient table.
