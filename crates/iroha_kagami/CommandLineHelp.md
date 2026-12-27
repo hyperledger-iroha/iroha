@@ -445,6 +445,7 @@ Create, fund, register, and select four private validators without supplying con
 * `--account-alias <ACCOUNT_ALIAS>` — Canonical owner label leased on the parent as LABEL@ALIAS; retained across retries
 
   Default value: `admin`
+* `--child-admin-policy <FILE>` — Sign an explicit revision-1 ChildRuntimeAdminPolicyV1 JSON file into a new data space and register separate sponsor custody. Administrators must still activate sponsorship. Omit on restart or supply the same original policy
 * `--name <NAME>` — Store-local context name (defaults to the dataspace alias)
 * `--timeout <TIMEOUT>` — Complete parent authentication, local startup, and attachment budget in seconds
 
@@ -1420,3 +1421,4 @@ Generate the schema used for code generation in Iroha SDKs
 ###### **Options:**
 
 * `--genesis-out <GENESIS_OUT>` — Optional path to output genesis schema
+* `--permissions-out <PERMISSIONS_OUT>` — Optional path to output the SDK permission token schema and its dependencies

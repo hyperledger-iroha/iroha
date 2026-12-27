@@ -1,5 +1,7 @@
 [package]
 name = "iroha_telemetry_derive"
+description = "Procedural macros for Iroha metrics instrumentation"
+repository.workspace = true
 
 edition.workspace = true
 version.workspace = true

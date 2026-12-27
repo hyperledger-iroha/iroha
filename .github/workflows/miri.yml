@@ -1,0 +1,40 @@
+name: Miri native memory checks
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/miri.yml"
+      - "crates/iroha_process_bridge/**"
+      - "crates/iroha_allocation/**"
+  schedule:
+    - cron: "18 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  miri:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      # Keep the interpreter and its Rust standard library on the same nightly.
+      RUSTUP_TOOLCHAIN: nightly-2026-10-23
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Install Miri and prepare its sysroot
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component miri,rust-src
+          cargo miri setup
+      - name: Exercise the native C boundary without starting subprocesses
+        run: |
+          cargo miri test --locked -p iroha_process_bridge --lib -- --exact \
+            tests::malformed_and_excessive_requests_never_allocate_process_owners \
+            token_boundary_tests::process_tokens_never_enter_observer_namespace_or_wrap
+      # Two panic-injection tests deliberately retain the entire charge ledger
+      # after an unwind. Keep leak detection on for ordinary ownership paths.
+      - name: Check ownership across moves, reclamation and thread transfers
+        run: |
+          cargo miri test --locked -p iroha_allocation --lib -- \
+            --skip retained_payload::tests::canonical_payload_move_retains_the_same_allocation_and_ledger_through_unwind \
+            --skip retained_payload::tests::payload_destructor_observes_retained_credit_and_unwind_cannot_refund_it

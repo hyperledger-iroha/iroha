@@ -1,5 +1,7 @@
 [package]
 name = "iroha_schema"
+description = "Rust type descriptions and references for Iroha schema generation"
+repository.workspace = true
 autotests = false
 
 edition.workspace = true
@@ -15,7 +17,9 @@ workspace = true
 iroha_schema_derive = { path = "../iroha_schema_derive" }
 
 [dev-dependencies]
-norito = { workspace = true, default-features = false, features = ["base-codec"] }
+norito = { workspace = true, default-features = false, features = [
+  "base-codec",
+] }
 
 [features]
 default = []

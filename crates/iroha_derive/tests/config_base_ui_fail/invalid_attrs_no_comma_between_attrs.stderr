@@ -1,4 +1,4 @@
-error: expected `,`
+error: [derive(ReadConfig)]: expected `,`
  --> tests/config_base_ui_fail/invalid_attrs_no_comma_between_attrs.rs:4:22
   |
 4 |     #[config(default env = "1234")]

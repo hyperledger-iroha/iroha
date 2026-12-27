@@ -14,8 +14,40 @@ Choose the input by what you are deploying:
 - **A whole network:** use the network definitions in `networks/` and the
   [deployment design](../network_deployment.md).
 
-The exhaustive `specs/references/peer.template.toml` is a parameter reference,
-not a dataspace setup checklist.
+The [peer template](peer.template.toml) and [SDK client template](client.template.toml)
+show selected parameters and their defaults. Fill the empty assignments with
+deployment values before use.
+
+## Duration and byte units
+
+For settings typed as `DurationMs` or `Bytes`, enter an unsigned integer in
+milliseconds or bytes, or a quoted sum of integer terms with case-sensitive
+suffixes. Each term needs its own unit. The reader rejects unknown units,
+fractions, negative values and totals above the corresponding unsigned 64-bit
+limit. Plain integer fields retain their declared units.
+
+```toml
+[network]
+idle_timeout_ms = "4min 60s" # 300_000 ms
+
+[torii]
+max_content_len = "64MB" # 64_000_000 bytes
+
+[kura]
+max_disk_usage_bytes = "10GiB 512MiB" # 11_274_289_152 bytes
+```
+
+Durations accept `ns` or `nsec`, `us` or `usec`, `ms` or `msec`, `s` or `sec`,
+`m` or `min`, `h` or `hr`, `d`, `w`, `M` and `y`. Seconds through years also
+accept full singular and plural names. A month is exactly 30.44 days and a
+year is 365.25 days. The parser sums spans at nanosecond precision. Use whole
+milliseconds for settings that are serialized or passed to a millisecond
+timer, since those operations discard any finer remainder.
+
+Sizes accept `B` for bytes, `KB`, `MB`, `GB`, `TB` and `PB` for powers of
+1,000, and `KiB`, `MiB`, `GiB`, `TiB` and `PiB` for powers of 1,024.
+
+## Peer settings
 
 Defaults first: configuration values are curated for typical Iroha blockchain deployments. In most cases, you can run with the defaults unchanged. Only adjust settings when you have a specific operational need (e.g., custom ports, strict rate limits, or known network constraints).
 
@@ -280,6 +312,10 @@ Defaults first: configuration values are curated for typical Iroha blockchain de
 - `[kura]`: Block storage path (`store_dir`), startup validation policy (`init_mode`), on-disk bound (`max_disk_usage_bytes`, 0 = unlimited), in-memory block window (`blocks_in_memory`), the native context archive bound (`native_context_archive_max_bytes`), the State hash-history and transaction-membership allocation limits (`block_hash_history_bytes`, `transaction_history_bytes`), `membership_storage` and `fastpq_artifacts` bounds, and the fsync policy (`fsync_mode`, `fsync_interval_ms`). Retired lane-history, body-replica advertisement and eviction settings are rejected.
 - `[logger]`: Log level and format.
 - `[queue]`: Transaction queue limits and TTL. `transaction_time_to_live_ms` bounds how long queued transactions live before expiring; `expired_cull_interval_ms` controls how frequently the node sweeps expired entries; `expired_cull_batch` caps how many entries are scanned per sweep to keep maintenance work from stalling consensus ticks. `[queue.anonymous_ballots]` bounds the separate partition of signerless anonymous ballots (`pending_limit`, default 1,024 verified ballots; `max_retained_bytes`, default 320 MiB; `verifier_concurrency`, default 2; `verification_rate_per_sec`, default 8, and `verification_burst`, default 16, over every local source). The partition never consumes `capacity` or `max_retained_bytes`, its residents never raise ordinary queue pressure, and its bounds are local back-pressure that never decides whether a ballot is valid.
+  Normal startup warns when `capacity_per_user` exceeds `capacity`, the queue
+  TTL is shorter than a full gossip resend interval, or a positive
+  `expired_cull_interval_ms` rounds down to zero. A zero interval runs a
+  bounded sweep on every call. These warnings leave your chosen limits intact.
 - `[nexus]`: Multi-lane routing catalog, manifest registry, and governance modules. Lane entries accept optional `visibility`, `lane_type`, `governance`, `settlement`, `proof_scheme` (`sorafs_por_blake3` is the only V1 value; KZG is not part of the V1 model and requires a separately reviewed future protocol version), `manifest_policy` (`strict` or `audit`), a typed inline `confidential_compute = { mechanism = "encryption", key_version = 1, allowed_audiences = [] }` descriptor, positive scheduling overrides such as `scheduler = { teu_capacity = 2048, starvation_bound_slots = 6 }`, an all-or-none `settlement_buffer = { account_id = "<canonical-i105>", asset_definition_id = "<canonical-address>", capacity = "1500" }`, and free-form operator `metadata = { key = "value" }`. Confidential lanes must use `commitment_only` or `split_replica` storage. Raw `da_manifest_policy`, `confidential_*`, `scheduler.*`, and `settlement.buffer_*` metadata keys are configuration errors. Ordinary operator metadata is excluded from consensus projections; only reserved autoscale metadata and typed functional fields are committed. The `registry` block controls `manifest_directory`, `cache_directory`, and `poll_interval_ms` (default 60s). The `governance` block provides a `default_module` and `modules` mapping, where each module exposes `module_type` plus `params` key/value overrides for downstream hosts.
   - `nexus.staking.public_validator_mode` / `nexus.staking.restricted_validator_mode` select the validator lifecycle per lane: `stake_elected` (default for public lanes) keeps the staking/NPoS path enabled, while `admin_managed` (default for restricted lanes) bypasses staking and expects peer admission via governance/admin flows. Lane `0` is global consensus: admission requires a registered peer with a live, unbounded `Validator` key in the current commit topology. Non-zero participant lanes require a live, unbounded `Committee` key; their peers need not widen the global commit topology. Stake-elected registrations activate at the next epoch boundary (derived from `epoch_length_blocks`); admin-managed lanes keep their governed peer roster alive so permissioned deployments can progress without staking.
   - `[nexus.axt]`: Timing/expiry guardrails. `slot_length_ms` must be within `1..=600_000` (default `1`); hosts derive `current_slot = block.creation_time_ms / slot_length_ms`. `max_clock_skew_ms` defaults to `0`, is capped at `60_000`, and must not exceed `slot_length_ms`; expiry checks for proofs/handles include this allowance. `proof_cache_ttl_slots` (default `1`, validated `1..=64`) bounds how many slots accepted/rejected proofs stay in the host cache for reuse/replay rejection. `replay_retention_slots` (default `128`, validated `1..=4_096`) controls how long handle-usage/replay ledgers are retained across peers/restarts; raise it only when handles remain valid for many slots and you need replay protection to span those windows. See `crates/iroha_config/tests/fixtures/nexus_axt_full.toml` for a 1s/250ms/TTL=8 sample.

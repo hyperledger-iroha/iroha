@@ -2291,7 +2291,7 @@
   "crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for Unregister<Domain> {": "dea62e5b07eb90de4ef4ab0eeb6df5bb63c142d5b8202338a1bb3c3e86f8adaa",
   "crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for Unregister<Peer>": "73c61ccbb7c1f990f9de23d05eb0983515ce5b867d7094415acb3295c0a7ec4a",
   "crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for Unregister<Role>": "ad1e998ee0ffa4d292b2ff0c0c5d6bb058aaf915112a636e0d382d7187dfb2f3",
-  "crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for Upgrade {": "ade8b4802536667c9be4cd322df8a42f76bc5149dd88b8bbabd13e3381307528",
+  "crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for Upgrade {": "4ac40d26410b90abbfec277df32b7aafbeefac997d26b0584942c2c17efb6c08",
   "crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for bridge::RecordBridgeReceipt": "13ed07f8903c27591cc71e13408e52e1e4228a44677feb98214b7e574a9d1b27",
   "crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for bridge::SubmitBridgeProof": "b046bbc1a763e974e25979de0206ff4d5c7547fd805467fc01001ae06c01f5ae",
   "crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for confidential::PublishPedersenParams {": "1b82c5a65914e888c829ded80aff64a0a208132b45105abfa56c2f9417143b18",

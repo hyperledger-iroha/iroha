@@ -273,7 +273,7 @@ fn seated_citizen_instructions(
         .collect::<Vec<_>>();
     let mut instructions: Vec<iroha_data_model::isi::InstructionBox> = vec![
         Register::domain(Domain::new(
-            DomainId::parse_fully_qualified("sora.universal").unwrap(),
+            DomainId::parse_fully_qualified("universal.universal").unwrap(),
         ))
         .into(),
         Register::asset_definition(AssetDefinition::new(
@@ -696,6 +696,10 @@ fn seated_governance_uses_taira_xor_and_a_fresh_citizenship_escrow() {
     let seated = seated_governance();
     let default = iroha_config::parameters::actual::Governance::default();
     assert_eq!(seated.citizenship_asset_id, seated.voting_asset_id);
+    assert_eq!(
+        seated.citizenship_asset_id,
+        fixture_staking_policy().stake_asset_id
+    );
     assert_eq!(
         seated.voting_asset_id.to_string(),
         crate::taira::DEFAULT_GAS_ASSET_ID

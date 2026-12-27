@@ -132,7 +132,7 @@ fn build_test_and_transient_state() -> State {
         let executor = Executor::new(IvmBytecode::from_compiled(bytecode));
         let (authority, _authority_keypair) = gen_account_in("genesis");
         // Ignore upgrade failure and keep the default executor when bytecode is invalid
-        let _ = Upgrade::new(executor).execute(&authority, &mut state_transaction);
+        let _ = Upgrade::executor(executor).execute(&authority, &mut state_transaction);
         state_transaction.apply();
         // Mark the transaction as recorded in this block before commit
         {

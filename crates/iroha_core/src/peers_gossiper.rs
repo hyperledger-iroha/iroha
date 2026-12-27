@@ -86,7 +86,8 @@ impl TrustBook {
             return 0;
         }
         let elapsed = now.saturating_duration_since(entry.last_updated);
-        let steps = elapsed.as_millis() / decay_half_life.as_millis();
+        let period_ns = decay_half_life.as_nanos();
+        let steps = elapsed.as_nanos() / period_ns;
         if steps == 0 {
             return 0;
         }
@@ -96,10 +97,9 @@ impl TrustBook {
             entry.score /= 2;
             remaining_steps -= 1;
         }
-        entry.last_updated = entry
-            .last_updated
-            .checked_add(decay_half_life * u32::try_from(steps_u64).unwrap_or(u32::MAX))
-            .unwrap_or(now);
+        // Keep the partial period even when more than u32::MAX periods elapsed.
+        let remainder = Duration::from_nanos_u128(elapsed.as_nanos() % period_ns);
+        entry.last_updated = now.checked_sub(remainder).unwrap_or(now);
         steps_u64
     }
     fn with_entry<R, F>(&mut self, peer: &PeerId, now: std::time::Instant, mut f: F) -> R
@@ -1635,6 +1635,57 @@ mod tests {
             gossiper.trust.entries.is_empty(),
             "foreign-network trust gossip must be rejected before trust-book mutation"
         );
+    }
+    #[test]
+    fn trust_decay_respects_fractional_millisecond_boundaries() {
+        let start = Instant::now();
+        for period in [Duration::from_micros(500), Duration::from_micros(1_500)] {
+            let mut entry = TrustEntry {
+                score: -8,
+                last_updated: start,
+            };
+            let boundary = start + period;
+            let before = boundary - Duration::from_nanos(1);
+            assert_eq!(TrustBook::decay_entry(&mut entry, period, before), 0);
+            assert_eq!(entry.score, -8);
+            assert_eq!(entry.last_updated, start);
+            assert_eq!(TrustBook::decay_entry(&mut entry, period, boundary), 1);
+            assert_eq!(entry.score, -4);
+            assert_eq!(entry.last_updated, boundary);
+        }
+    }
+    #[test]
+    fn trust_decay_consumes_all_elapsed_periods_before_a_new_penalty() {
+        let start = Instant::now();
+        let period = Duration::from_nanos(2);
+        let steps = u64::from(u32::MAX) + 2;
+        let now = start + Duration::from_nanos(2 * steps + 1);
+        let mut entry = TrustEntry {
+            score: -8,
+            last_updated: start,
+        };
+        assert_eq!(TrustBook::decay_entry(&mut entry, period, now), steps);
+        assert_eq!(entry.score, 0);
+        assert_eq!(entry.last_updated, now - Duration::from_nanos(1));
+        entry.score = -8;
+        assert_eq!(TrustBook::decay_entry(&mut entry, period, now), 0);
+        assert_eq!(entry.score, -8);
+        let next = now + Duration::from_nanos(1);
+        assert_eq!(TrustBook::decay_entry(&mut entry, period, next), 1);
+        assert_eq!(entry.score, -4);
+        assert_eq!(entry.last_updated, next);
+    }
+    #[test]
+    fn trust_decay_zero_half_life_disables_decay() {
+        let start = Instant::now();
+        let mut entry = TrustEntry {
+            score: -8,
+            last_updated: start,
+        };
+        let now = start + Duration::from_secs(1);
+        assert_eq!(TrustBook::decay_entry(&mut entry, Duration::ZERO, now), 0);
+        assert_eq!(entry.score, -8);
+        assert_eq!(entry.last_updated, now);
     }
     #[test]
     fn trust_book_penalty_and_decay() {

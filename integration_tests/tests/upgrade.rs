@@ -18,7 +18,7 @@ fn canonical_guest_executor_upgrade_works() -> Result<()> {
     };
     let client = network.client();
     let initial_data_model = client.client().query_single(FindExecutorDataModel)?;
-    let upgrade = Upgrade::new(Executor::new(IvmBytecode::from_compiled(
+    let upgrade = Upgrade::executor(Executor::new(IvmBytecode::from_compiled(
         CANONICAL_EXECUTOR.to_vec(),
     )));
     client.submit(upgrade, FeePaymentIntent::authority(Vec::new(), None))?;

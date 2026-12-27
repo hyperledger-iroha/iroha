@@ -1,5 +1,7 @@
 [package]
 name = "iroha_data_model_derive"
+description = "Procedural macros for the Iroha data model"
+repository.workspace = true
 autotests = false
 
 edition.workspace = true
@@ -19,7 +21,12 @@ transparent_api = []
 proc-macro = true
 
 [dependencies]
-syn = { workspace = true, features = ["default", "full", "extra-traits", "visit-mut"] }
+syn = { workspace = true, features = [
+  "default",
+  "full",
+  "extra-traits",
+  "visit-mut",
+] }
 quote = { workspace = true }
 darling = { workspace = true }
 proc-macro2 = { workspace = true }
@@ -29,9 +36,13 @@ trybuild = { workspace = true, optional = true }
 
 [dev-dependencies]
 criterion = { workspace = true }
-norito = { workspace = true, default-features = false, features = ["base-codec"] }
+norito = { workspace = true, default-features = false, features = [
+  "base-codec",
+] }
 iroha_schema = { workspace = true }
-iroha_data_model = { workspace = true, default-features = false, features = ["application-model"] }
+iroha_data_model = { workspace = true, default-features = false, features = [
+  "application-model",
+] }
 
 [[bench]]
 name = "expansion"

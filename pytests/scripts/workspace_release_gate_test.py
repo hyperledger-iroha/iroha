@@ -964,7 +964,13 @@ def _validate_pr_parity(workflow: str) -> list[str]:
             'printf \'TEST_NETWORK_BIN_SORAFS_CLI=%s/sorafs_cli\\n\' "$binaries"',
             'RUST_TEST_THREADS: "1"',
             'IROHA_TEST_REQUIRE_NETWORK: "1"',
-            'python3 scripts/rust_ci.py run --packages "${{ matrix.packages }}" --checks clippy,build,test,doc',
+            "timeout-minutes: ${{ matrix.integration_slice && 360 || 240 }}",
+            'python3 scripts/rust_ci.py run --packages "${{ matrix.packages }}" --checks clippy,build,test,doc '
+            '--integration-slice "${{ matrix.integration_slice }}"',
+            "if: matrix.lane == 'integration'",
+            'cargo test --locked -p integration_tests --test core_api -- --ignored --exact "$case_name" --list',
+            'grep -Fx "$case_name: test" cargo test --locked -p integration_tests --test core_api '
+            '-- --ignored --exact "$case_name"',
         ),
         **{
             name: (
@@ -1699,6 +1705,10 @@ def test_release_workflow_guard_rejects_weakening(
                 "python3 -m pytest -q pytests/scripts/check_kotodama_docs_test.py",
             ),
             "PR workflow must execute the workspace release semantics guard",
+        ),
+        (
+            lambda workflow: _replace_once(workflow, '--integration-slice "${{ matrix.integration_slice }}"', ""),
+            "PR rust_network is missing selected-binary behavior",
         ),
         (
             lambda workflow: _replace_once(

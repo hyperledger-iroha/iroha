@@ -95,14 +95,24 @@ async fn register_new_peer() -> Result<()> {
     assert_consensus_roles(&network, true, network.sync_timeout()).await?;
     Ok(())
 }
-/// Exercise registry and transport churn without changing authenticated voters.
-#[allow(clippy::too_many_lines)]
 async fn connected_peers_with_f(context: &'static str, faults: usize) -> Result<()> {
     let n_voters = 3 * faults + 1;
     let builder = connected_peer_builder(n_voters)?;
-    let Some(network) = sandbox::start_network_async_or_skip(builder, context).await? else {
+    // The observer restart needs its own poll frame after genesis validation.
+    let Some(network) = Box::pin(sandbox::start_network_async_or_skip(builder, context)).await?
+    else {
         return Ok(());
     };
+    Box::pin(exercise_peer_churn(network, context, n_voters)).await
+}
+
+/// Exercise registry and transport churn without changing authenticated voters.
+#[allow(clippy::too_many_lines)]
+async fn exercise_peer_churn(
+    network: sandbox::SerializedNetwork,
+    context: &'static str,
+    n_voters: usize,
+) -> Result<()> {
     let voters = authenticated_genesis_voters(&network, n_voters)?;
     let observer = &network.observers()[0];
     let mut registered = voters.clone();

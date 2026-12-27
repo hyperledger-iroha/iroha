@@ -1,5 +1,7 @@
 [package]
 name = "iroha_primitives_derive"
+description = "Derive macros for Iroha primitives"
+repository.workspace = true
 
 edition.workspace = true
 version.workspace = true

@@ -10,7 +10,80 @@ use std::{
 };
 const U64_BYTES: usize = core::mem::size_of::<u64>();
 const DURATION_OVERFLOW: &str = "duration does not fit into u64 milliseconds";
-/// Serialize [`Duration`] as a number of milliseconds.
+/// Parse an unsigned quantity with optional whitespace between complete terms.
+/// Each suffix applies to one number. Only a standalone scalar can omit it.
+fn quantity(mut text: &str, scale: fn(&str) -> Option<u128>) -> Option<u128> {
+    let mut total = 0_u128;
+    text = text.trim_ascii();
+    if text.is_empty() {
+        return None;
+    }
+    if text.bytes().all(|c| c.is_ascii_digit()) {
+        return text.parse::<u128>().ok()?.checked_mul(scale("")?);
+    }
+    while !text.is_empty() {
+        let digits = text.find(|c: char| !c.is_ascii_digit())?;
+        let amount = text[..digits].parse::<u128>().ok()?;
+        text = &text[digits..];
+        let end = text
+            .find(|c: char| !c.is_ascii_alphabetic())
+            .unwrap_or(text.len());
+        if end == 0 {
+            return None;
+        }
+        let unit = scale(&text[..end])?;
+        total = total.checked_add(amount.checked_mul(unit)?)?;
+        text = text[end..].trim_ascii_start();
+    }
+    Some(total)
+}
+
+fn duration_unit_nanos(unit: &str) -> Option<u128> {
+    const SECOND: u128 = 1_000_000_000;
+    Some(match unit {
+        "nsec" | "ns" => 1,
+        "usec" | "us" => 1_000,
+        "" | "msec" | "ms" => 1_000_000,
+        "seconds" | "second" | "sec" | "s" => SECOND,
+        "minutes" | "minute" | "min" | "m" => 60 * SECOND,
+        "hours" | "hour" | "hr" | "h" => 3_600 * SECOND,
+        "days" | "day" | "d" => 86_400 * SECOND,
+        "weeks" | "week" | "w" => 604_800 * SECOND,
+        "months" | "month" | "M" => 2_630_016 * SECOND, // 30.44 days
+        "years" | "year" | "y" => 31_557_600 * SECOND,  // 365.25 days
+        _ => return None,
+    })
+}
+
+fn byte_unit(unit: &str) -> Option<u128> {
+    Some(match unit {
+        "" | "B" => 1,
+        "KB" => 1_000,
+        "MB" => 1_000_000,
+        "GB" => 1_000_000_000,
+        "TB" => 1_000_000_000_000,
+        "PB" => 1_000_000_000_000_000,
+        "KiB" => 1 << 10,
+        "MiB" => 1 << 20,
+        "GiB" => 1 << 30,
+        "TiB" => 1 << 40,
+        "PiB" => 1 << 50,
+        _ => return None,
+    })
+}
+
+fn parse_text<T: core::str::FromStr>(text: &str) -> Result<T, json::Error>
+where
+    T::Err: fmt::Display,
+{
+    text.parse::<T>()
+        .map_err(|err| json::Error::Message(err.to_string()))
+}
+
+/// A duration in milliseconds or a sum of explicit spans such as `1h 30m`.
+///
+/// [`DurationMs::get`] preserves nanosecond precision. The canonical numeric
+/// representation stores whole milliseconds, truncating any finer remainder.
 #[derive(Debug, Copy, Clone, Ord, PartialOrd, Eq, PartialEq, norito::NoritoSchema)]
 #[norito_schema(name = "iroha_config_base::util::DurationMs")]
 #[repr(transparent)]
@@ -22,11 +95,13 @@ impl fmt::Display for DurationMs {
 }
 /// Error produced when parsing a [`DurationMs`] from a string fails.
 #[derive(Debug, Copy, Clone, thiserror::Error)]
-#[error("failed to parse duration in milliseconds")]
+#[error(
+    "expected unsigned milliseconds or duration spans such as 1h 30m within the u64 millisecond range"
+)]
 pub struct ParseDurationMsError;
 /// Error produced when parsing a [`Bytes`] value from a string fails.
 #[derive(Debug, Copy, Clone, thiserror::Error)]
-#[error("failed to parse byte count")]
+#[error("expected an unsigned byte count or sizes such as 1GB 5MiB within the u64 byte range")]
 pub struct ParseBytesError;
 impl DurationMs {
     /// Access the wrapped [`Duration`].
@@ -83,21 +158,32 @@ impl JsonSerialize for DurationMs {
 }
 impl JsonDeserialize for DurationMs {
     fn json_deserialize(parser: &mut json::Parser<'_>) -> Result<Self, json::Error> {
+        parser.skip_ws();
+        if parser.peek() == Some(b'"') {
+            return parse_text(&parser.parse_string()?);
+        }
         let millis = parser.parse_u64()?;
         Ok(Self(Duration::from_millis(millis)))
     }
     fn json_from_value(value: &json::Value) -> Result<Self, json::Error> {
+        if let json::Value::String(text) = value {
+            return parse_text(text);
+        }
         u64::json_from_value(value).map(|millis| Self(Duration::from_millis(millis)))
     }
 }
 impl core::str::FromStr for DurationMs {
     type Err = ParseDurationMsError;
     fn from_str(s: &str) -> core::result::Result<Self, Self::Err> {
-        let millis = s.parse::<u64>().map_err(|_| ParseDurationMsError)?;
-        Ok(Self(Duration::from_millis(millis)))
+        let nanos = quantity(s, duration_unit_nanos).ok_or(ParseDurationMsError)?;
+        if nanos > Duration::from_millis(u64::MAX).as_nanos() {
+            return Err(ParseDurationMsError);
+        }
+        Ok(Self(Duration::from_nanos_u128(nanos)))
     }
 }
 /// A byte count represented canonically as an unsigned 64-bit integer.
+/// Input can sum decimal and binary sizes, for example `1GB 5MiB`.
 #[derive(Debug, Copy, Clone, norito::NoritoSchema)]
 #[norito_schema(name = "iroha_config_base::util::Bytes")]
 #[repr(transparent)]
@@ -117,8 +203,8 @@ impl From<u64> for Bytes {
 impl core::str::FromStr for Bytes {
     type Err = ParseBytesError;
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let value = s.parse::<u64>().map_err(|_| ParseBytesError)?;
-        Ok(Self(value))
+        let count = quantity(s, byte_unit).ok_or(ParseBytesError)?;
+        u64::try_from(count).map(Self).map_err(|_| ParseBytesError)
     }
 }
 
@@ -153,10 +239,17 @@ impl JsonSerialize for Bytes {
 }
 impl JsonDeserialize for Bytes {
     fn json_deserialize(parser: &mut json::Parser<'_>) -> Result<Self, json::Error> {
+        parser.skip_ws();
+        if parser.peek() == Some(b'"') {
+            return parse_text(&parser.parse_string()?);
+        }
         let value = parser.parse_u64()?;
         Ok(Self(value))
     }
     fn json_from_value(value: &json::Value) -> Result<Self, json::Error> {
+        if let json::Value::String(text) = value {
+            return parse_text(text);
+        }
         u64::json_from_value(value).map(Self)
     }
 }

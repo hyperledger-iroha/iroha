@@ -693,7 +693,7 @@ impl<'source> ExecutionOutputProducer<'_, '_, 'source> {
             return Err("Network source changed its captured native route".into());
         }
         let receipt = if admitted.is_ok() && quarantine != QuarantineAdmission::Overflow {
-            axt::SourceReceipt::begin(self.state, input_index, input)?
+            axt::SourceReceipt::begin(self.state, input_index, input, genesis)?
         } else {
             None
         };

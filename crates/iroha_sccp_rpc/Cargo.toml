@@ -1,5 +1,6 @@
 [package]
 name = "iroha_sccp_rpc"
+repository.workspace = true
 edition.workspace = true
 version.workspace = true
 authors.workspace = true
@@ -14,7 +15,9 @@ iroha_sccp = { workspace = true }
 iroha_data_model = { workspace = true, default-features = false }
 iroha_config = { workspace = true }
 iroha_fs = { workspace = true }
-norito = { workspace = true, default-features = false, features = ["base-codec"] }
+norito = { workspace = true, default-features = false, features = [
+  "base-codec",
+] }
 # Blocking HTTP over rustls only; JSON is parsed with `norito::json`, never reqwest's `json`.
 # Apply the workspace key-exchange preference to reqwest.
 rustls = { workspace = true }
@@ -23,9 +26,17 @@ sha2 = { version = "0.11.1", default-features = false, features = ["alloc"] }
 hex = { workspace = true, features = ["std"] }
 zeroize = { workspace = true }
 # TON ADNL-TCP handshake: x25519 key agreement, Ed25519 identities and AES-256-CTR framing.
-x25519-dalek = { version = "3.0.0", default-features = false, features = ["static_secrets", "zeroize"] }
-ed25519-dalek = { version = "3.0.0", default-features = false, features = ["zeroize"] }
-curve25519-dalek = { version = "5.0.0", default-features = false, features = ["alloc", "zeroize"] }
+x25519-dalek = { version = "3.0.0", default-features = false, features = [
+  "static_secrets",
+  "zeroize",
+] }
+ed25519-dalek = { version = "3.0.0", default-features = false, features = [
+  "zeroize",
+] }
+curve25519-dalek = { version = "5.0.0", default-features = false, features = [
+  "alloc",
+  "zeroize",
+] }
 # `zeroize` wipes the session key schedules and counters when a session drops.
 aes = { version = "0.9.3", features = ["zeroize"] }
 ctr = { version = "0.10.1", features = ["zeroize"] }

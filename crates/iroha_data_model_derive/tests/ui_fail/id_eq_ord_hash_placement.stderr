@@ -1,0 +1,17 @@
+error: IdEqOrdHash expects the identifier attribute on a field
+ --> tests/ui_fail/id_eq_ord_hash_placement.rs:5:1
+  |
+5 | #[id]
+  | ^^^^^
+
+error: IdEqOrdHash permits only one explicit identifier field
+  --> tests/ui_fail/id_eq_ord_hash_placement.rs:14:5
+   |
+14 |     #[id(transparent)]
+   |     ^^^^^^^^^^^^^^^^^^
+
+error: IdEqOrdHash permits only one explicit identifier field
+  --> tests/ui_fail/id_eq_ord_hash_placement.rs:19:47
+   |
+19 | struct AmbiguousTuple(#[id(transparent)] u64, #[id] u32);
+   |                                               ^^^^^
