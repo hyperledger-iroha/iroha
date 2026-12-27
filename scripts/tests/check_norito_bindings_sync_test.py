@@ -106,3 +106,49 @@ def test_main_requires_kotlin_binding_updates_for_norito_changes(
 
     stderr = capsys.readouterr().err
     assert "kotlin/core-jvm" in stderr
+
+
+def test_kotlin_parity_uses_one_compiler_and_both_suites(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Serialize competing Cargo invocations without losing failures or tests."""
+    import os
+    import subprocess
+
+    wrapper = tmp_path / "kotlin" / ("gradlew.bat" if os.name == "nt" else "gradlew")
+    wrapper.parent.mkdir()
+    wrapper.touch()
+    monkeypatch.setattr(MODULE, "REPO_ROOT", tmp_path)
+    monkeypatch.delenv("NORITO_KOTLIN_SKIP_TESTS", raising=False)
+    monkeypatch.setattr(MODULE, "ensure_java_tool", lambda name: name)
+    calls = []
+
+    def check_invocation(args, *, cwd):
+        calls.append(args)
+        assert cwd == wrapper.parent
+        assert args[:2] == [wrapper, ":core-jvm:test"]
+        assert "--no-daemon" in args
+        assert "--max-workers=1" in args
+        assert "-Dorg.gradle.jvmargs=-Xmx2g" in args
+        assert "-Pkotlin.compiler.execution.strategy=in-process" in args
+        assert [args[i + 1] for i, arg in enumerate(args) if arg == "--tests"] == [
+            "org.hyperledger.iroha.sdk.tx.norito.NoritoJavaCodecAdapterParityTest",
+            "org.hyperledger.iroha.sdk.tx.norito.TransactionFixtureParityTest",
+        ]
+        if os.name == "posix":
+            import fcntl
+
+            with wrapper.open("rb") as competing:
+                with pytest.raises(BlockingIOError):
+                    fcntl.flock(competing, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        raise subprocess.CalledProcessError(1, args)
+
+    monkeypatch.setattr(MODULE, "run_command", check_invocation)
+    with pytest.raises(subprocess.CalledProcessError):
+        MODULE.run_kotlin_parity_checks()
+    assert len(calls) == 1
+    if os.name == "posix":
+        import fcntl
+
+        with wrapper.open("rb") as subsequent:
+            fcntl.flock(subsequent, fcntl.LOCK_EX | fcntl.LOCK_NB)
