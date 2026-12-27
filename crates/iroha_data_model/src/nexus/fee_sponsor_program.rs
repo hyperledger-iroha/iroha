@@ -607,15 +607,14 @@ impl FeeSponsorProgramRevision {
         if self.rules.is_empty() {
             return Err(FeeSponsorProgramRevisionError::NoRules);
         }
-        if !self.rules.iter().any(|rule| {
-            rule.effect == FeeSponsorRuleEffect::Allow
-                && rule
-                    .selectors
-                    .iter()
-                    .any(|s| !matches!(s, FeeSponsorRuleSelector::BeneficiaryLimit(_)))
-        }) {
+        if !self
+            .rules
+            .iter()
+            .any(|rule| rule.effect == FeeSponsorRuleEffect::Allow)
+        {
             return Err(FeeSponsorProgramRevisionError::NoAllowRule);
         }
+        let mut allows_operation = false;
         let mut rule_ids = BTreeSet::new();
         let mut beneficiaries = BTreeSet::new();
         let mut payments = std::collections::BTreeMap::new();
@@ -638,6 +637,10 @@ impl FeeSponsorProgramRevision {
                         rule.id.clone(),
                     ));
                 }
+                // A spending limit only narrows an existing grant. Check for a
+                // grant after structural validation so an empty rule names its ID.
+                allows_operation |= rule.effect == FeeSponsorRuleEffect::Allow
+                    && !matches!(selector, FeeSponsorRuleSelector::BeneficiaryLimit(_));
                 match selector {
                     FeeSponsorRuleSelector::NativeInstruction(selector)
                         if selector.wire_id.is_empty()
@@ -750,6 +753,9 @@ impl FeeSponsorProgramRevision {
                     _ => {}
                 }
             }
+        }
+        if !allows_operation {
+            return Err(FeeSponsorProgramRevisionError::NoAllowRule);
         }
         // A broader allow on the same wire and asset would defeat a recipient cap.
         for ((effect, wire, asset, _), rule_id) in payments {
@@ -1435,9 +1441,13 @@ mod tests {
             .unwrap(),
             revision
         );
+        revision.rules[0].selectors = vec![limit.clone()];
+        assert_eq!(
+            revision.validate(),
+            Err(FeeSponsorProgramRevisionError::NoAllowRule)
+        );
         for selectors in [
             vec![payment.clone(), broad],
-            vec![limit.clone()],
             vec![payment.clone(), limit.clone(), limit.clone()],
         ] {
             revision.rules[0].selectors = selectors;
@@ -1701,9 +1711,17 @@ mod tests {
         invalid.rules[0].selectors.clear();
         assert_eq!(
             invalid.validate(),
+            Err(FeeSponsorProgramRevisionError::EmptyRuleSelectors(
+                invalid.rules[0].id.clone()
+            ))
+        );
+        invalid.rules[0].effect = FeeSponsorRuleEffect::Deny;
+        assert_eq!(
+            invalid.validate(),
             Err(FeeSponsorProgramRevisionError::NoAllowRule)
         );
-        // Keep an explicit allow so validation reaches the empty rule itself.
+        // A valid grant cannot mask an empty rule in the same revision.
+        invalid.rules[0].effect = FeeSponsorRuleEffect::Allow;
         invalid.rules[0].id = "empty_rule".parse().expect("valid rule name");
         invalid.rules.push(revision.rules[0].clone());
         assert_eq!(

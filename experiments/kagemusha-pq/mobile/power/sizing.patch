@@ -1,0 +1,663 @@
+--- old/qp-plonky2-1.6.0/src/plonk/circuit_builder.rs
++++ work/qp-plonky2-1.6.0/src/plonk/circuit_builder.rs
+@@ -1024,12 +1024,21 @@
+     }
+
+     fn finalize_degree(&mut self) {
++        #[cfg(all(feature = "std", feature = "formal-export"))]
++        let before_blinding = self.num_gates();
+         if self.config.zero_knowledge {
+             #[cfg(feature = "rand")]
+             self.blind();
+             #[cfg(not(feature = "rand"))]
+             panic!("Cannot use zero_knowledge without rand feature");
+         }
++        #[cfg(all(feature = "std", feature = "formal-export"))]
++        std::eprintln!(
++            "before_blinding={} blinding={} before_padding={}",
++            before_blinding,
++            self.num_gates() - before_blinding,
++            self.num_gates()
++        );
+         self.pad_to_power_of_two();
+     }
+
+--- old/wallet/src/recursive/packed/circuit.rs
++++ work/wallet/src/recursive/packed/circuit.rs
+@@ -147,6 +147,7 @@
+         k: linear::Coins<Ext>,
+         y: &[Ext],
+         gates: &[Ext],
++        #[cfg(test)] roots: [Hash; 3],
+     ) -> Self {
+         let _ = b.inverse(k.z.0[0]);
+         let _ = b.inverse(k.z.0[1]);
+@@ -160,6 +161,8 @@
+             .expect("symbolic functional");
+         let f = f.private(&mut a, y);
+         let t = endpoint::bind(&mut a, &f, y).expect("symbolic masked reduction");
++        #[cfg(test)]
++        line::meter::observe(&mut a, k, &t, roots);
+         let residue = endpoint::residue(&mut a, k, &t, &y[linear::SENT + endpoint::WORDS..])
+             .expect("symbolic remainder");
+         let random = c.get_n_extension_challenges(b, GROUPS - 12);
+@@ -244,7 +247,16 @@
+             public_inputs_hash: &pi,
+         },
+     );
+-    let reduction = Reduction::bind(b, &mut c, common, k, &y, &gates);
++    let reduction = Reduction::bind(
++        b,
++        &mut c,
++        common,
++        k,
++        &y,
++        &gates,
++        #[cfg(test)]
++        [wire, products, quotient],
++    );
+     let params = fri::params();
+     let mut tail = b.add_virtual_fri_proof(&[], &params);
+     for step in tail
+--- old/wallet/src/recursive/packed/line/anchor/power/matrix.rs
++++ work/wallet/src/recursive/packed/line/anchor/power/matrix.rs
+@@ -514,3 +514,211 @@
+ #[cfg(test)]
+ #[path = "matrix_tests.rs"]
+ mod tests;
++
++/// Sum the constant terms of the affine local readings. Only the first
++/// twelve substitution inputs can see the length through word eight.
++/// The later values are affine constants with the z column set to zero.
++fn affine_constants(tag: F) -> [F; BOXES] {
++    let mut state = [F::ZERO; 12];
++    state[8] = tag;
++    let mut words = [F::ZERO; BOXES];
++    tree::walk(state, |i, x| {
++        words[i] = x;
++        F::ZERO
++    });
++    words
++}
++
++/// Equality weights on at most six axes. Base and product forms share
++/// the same set of point factors. The product has no normalization.
++fn weights<A: Arithmetic>(a: &mut A, r: &[A::T], e: &[A::T]) -> Vec<[A::T; 2]> {
++    assert_eq!(r.len(), e.len());
++    let one = a.constant(F::ONE);
++    let mut table = vec![[one; 2]; 1 << r.len()];
++    for (i, (&x, &y)) in r.iter().zip(e).enumerate() {
++        let x0 = a.sub(one, x);
++        let y0 = a.sub(one, y);
++        let lo = a.mul(x0, y0);
++        let hi = a.mul(x, y);
++        for j in 0..1 << i {
++            let [u, v] = table[j];
++            let h = a.mul(v, x);
++            table[j + (1 << i)] = [a.mul(u, hi), h];
++            table[j] = [a.mul(u, lo), a.sub(v, h)];
++        }
++    }
++    table
++}
++
++fn local<A: Arithmetic>(
++    a: &mut A,
++    constants: &[F; BOXES],
++    w: &[[A::T; 2]],
++    coeff: [[A::T; 2]; 2],
++) -> [A::T; 2] {
++    let zero = a.constant(F::ZERO);
++    from_fn(|axis| {
++        let mut result = zero;
++        for parity in 0..2 {
++            let mut half = zero;
++            for i in (parity..BOXES).step_by(2) {
++                if constants[i] != F::ZERO {
++                    let c = a.constant(constants[i]);
++                    half = a.mac(c, w[i / 2][axis], half);
++                }
++            }
++            result = a.mac(half, coeff[axis][parity], result);
++        }
++        result
++    })
++}
++
++pub(super) fn offset<A: Arithmetic>(a: &mut A, q: &Query<A::T>) -> A::T {
++    let one = a.constant(F::ONE);
++    let zero = a.constant(F::ZERO);
++    let s = &q.coins.address;
++    let r = &q.point;
++    let t = q.coins.theta;
++    let t2 = a.mul(t, t);
++    let t3 = a.mul(t2, t);
++    let c = a.add(t3, t3);
++    let parity = [a.sub(one, s[0]), s[0]];
++    let coeff = [
++        from_fn(|i| {
++            let h = a.mul(q.mix[i], parity[i]);
++            a.mul(t2, h)
++        }),
++        from_fn(|i| a.mul(c, q.u[i])),
++    ];
++    let low = weights(a, &r[..6], &s[1..7]);
++    let initial = affine_constants(F::ZERO);
++    let unit = affine_constants(F::ONE);
++    let tags = from_fn(|i| unit[i] - initial[i]);
++    let terms = local(a, &initial, &low, coeff);
++    let lengths = local(a, &tags, &low, coeff);
++    let mut sum = one;
++    let mut at_zero = [one; 2];
++    for (&x, &y) in r[6..6 + BITS].iter().zip(&s[7..7 + BITS]) {
++        let x0 = a.sub(one, x);
++        let y0 = a.sub(one, y);
++        let lo = a.mul(x0, y0);
++        let layer = a.mac(x, y, lo);
++        sum = a.mul(sum, layer);
++        at_zero = [a.mul(at_zero[0], lo), a.mul(at_zero[1], x0)];
++    }
++    let class = weights(a, &r[6 + BITS..], &s[7 + BITS..]);
++    let mut offset = zero;
++    for axis in 0..2 {
++        // 0..11 are leaf classes. Heap classes 12..14 exclude address zero.
++        let scale = if axis == 0 { sum } else { one };
++        let mut full = zero;
++        let mut heap = zero;
++        for w in &class[..12] {
++            full = a.add(full, w[axis]);
++        }
++        for w in &class[12..15] {
++            heap = a.add(heap, w[axis]);
++        }
++        let upper = a.sub(scale, at_zero[axis]);
++        let lo = a.mul(scale, full);
++        let aggregate = a.mac(upper, heap, lo);
++        offset = a.mac(terms[axis], aggregate, offset);
++        let mut tags = zero;
++        for (i, &c) in tree::CLASSES.iter().enumerate() {
++            let tag = a.constant(F::from_canonical_usize(WIDTHS[i + 1] + SALT + 1));
++            tags = a.mac(tag, class[c][axis], tags);
++        }
++        let tagged = a.mul(scale, tags);
++        offset = a.mac(lengths[axis], tagged, offset);
++    }
++    offset
++}
++
++pub(super) fn shape<A: Arithmetic>(a: &mut A, start: A::T, tape: &[A::T]) -> Result<A::T> {
++    Ok(reduce(a, start, tape)?.value)
++}
++
++/// Two independent symbolic evaluations compared with the native
++/// Route constructor and independent native transcript recomputation.
++/// Values are field samples for an arithmetic differential test only.
++#[test]
++fn offset_and_replay_correspondence() -> Result<()> {
++    use crate::{B, suite};
++    use circuit::Transcript;
++    use plonky2::iop::witness::WitnessWrite;
++    let mut b = B::new(suite::config());
++    let mut pw = PartialWitness::new();
++    let mut native_out = vec![];
++    let mut symbolic_out = vec![];
++    let mut rng = ChaCha20Rng::from_seed([24; 32]);
++    for count in [11, 17] {
++        let prefix = (0..count).map(|_| F::sample(&mut rng)).collect::<Vec<_>>();
++        let mut ext = || E::sample(&mut rng);
++        let q = Query {
++            coins: Coins {
++                theta: ext(),
++                address: from_fn(|_| ext()),
++            },
++            point: from_fn(|_| ext()),
++            u: from_fn(|_| ext()),
++            mix: from_fn(|_| ext()),
++            answer: ext(),
++        };
++        let tape: [E; SENT] = from_fn(|_| ext());
++        let mut f = Fs::new();
++        f.observe_elements(&prefix);
++        let actual = Route::new(&q).offset;
++        assert_eq!(offset(&mut f, &q), actual);
++        let result = reduce(&mut f, q.answer - actual, &tape)?;
++        native_out.extend([actual, result.value]);
++        native_out.extend(result.left);
++        native_out.extend(result.right);
++        native_out.extend(f.get_n_extension_challenges::<2>(4));
++
++        let mut symbolic = Transcript::new(&mut b);
++        let pre = b.add_virtual_targets(count);
++        pw.set_target_arr(&pre, &prefix)?;
++        symbolic.observe_elements(&pre);
++        let mut alloc = |vs: &[E]| -> Result<Vec<circuit::Ext>> {
++            let t = b.add_virtual_extension_targets(vs.len());
++            pw.set_extension_targets(&t, vs)?;
++            Ok(t)
++        };
++        let t = Query {
++            coins: Coins {
++                theta: alloc(&[q.coins.theta])?[0],
++                address: alloc(&q.coins.address)?.try_into().unwrap(),
++            },
++            point: alloc(&q.point)?.try_into().unwrap(),
++            u: alloc(&q.u)?.try_into().unwrap(),
++            mix: alloc(&q.mix)?.try_into().unwrap(),
++            answer: alloc(&[q.answer])?[0],
++        };
++        let tape = alloc(&tape)?;
++        let mut a = linear::Recursive(&mut b, &mut symbolic);
++        let initial = a.0.num_gates();
++        let off = offset(&mut a, &t);
++        let start = a.sub(t.answer, off);
++        let shifted = a.0.num_gates();
++        let result = reduce(&mut a, start, &tape)?;
++        let end = a.0.num_gates();
++        eprintln!(
++            "differential slot={count} offset={} replay={}",
++            shifted - initial,
++            end - shifted
++        );
++        symbolic_out.extend([off, result.value]);
++        symbolic_out.extend(result.left);
++        symbolic_out.extend(result.right);
++        symbolic_out.extend(symbolic.get_n_extension_challenges(&mut b, 4));
++    }
++    let data = b.build_with_options::<suite::Config>(false);
++    let w = generate_partial_witness(pw, &data.prover_only, &data.common)?;
++    assert_eq!(native_out.len(), 76);
++    assert_eq!(w.get_extension_targets(&symbolic_out), native_out);
++    eprintln!(
++        "differential matched={} slots=2 authentication=false",
++        native_out.len()
++    );
++    Ok(())
++}
+--- /dev/null
++++ work/wallet/src/recursive/packed/line/anchor/power/meter.rs
+@@ -0,0 +1,186 @@
++//! Test-only gate accounting. No witness, proving, acceptance or wire encoding.
++//! FRI remains mandatory in the reference circuit in every sizing pass.
++use super::*;
++use crate::{
++    B,
++    recursive::{Common, Config, Engine, Key, TOTAL, blank, step},
++};
++use circuit::{Ext, Transcript};
++use plonky2::hash::hash_types::HashOutTarget;
++use std::cell::{Cell as Flag, RefCell};
++
++#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
++enum Stage {
++    Control,
++    Line,
++    Projection,
++    DigestLimbs,
++    Power,
++    Offset,
++    Matrix,
++}
++
++thread_local! {
++    static ACTIVE: Flag<Stage> = const { Flag::new(Stage::Control) };
++    static COUNTS: RefCell<Vec<[usize; 6]>> = const { RefCell::new(Vec::new()) };
++}
++
++/// Branch immediately after endpoint::bind. Its last transcript operation
++/// samples an extension element. Both continuations next absorb nonempty
++/// inputs (residue on FRI, line tag here), hence cannot use buffered outputs.
++pub(in crate::recursive::packed) fn observe(
++    a: &mut linear::Recursive<'_>,
++    k: CoinsForLine,
++    t: &Terminal<Ext>,
++    roots: [HashOutTarget; 3],
++) {
++    let mode = ACTIVE.get();
++    if mode == Stage::Control {
++        return;
++    }
++    let initial = a.0.num_gates();
++    let mut fork = Transcript::from_state(a.1.compact(a.0));
++    assert_eq!(a.0.num_gates(), initial);
++    let mut branch = linear::Recursive(a.0, &mut fork);
++    let delta = count(&mut branch, k, t, roots, mode).expect("valid transcript geometry");
++    COUNTS.with_borrow_mut(|v| v.push(delta));
++}
++
++type CoinsForLine = linear::Coins<Ext>;
++
++fn count(
++    a: &mut linear::Recursive<'_>,
++    k: CoinsForLine,
++    t: &Terminal<Ext>,
++    roots: [HashOutTarget; 3],
++    mode: Stage,
++) -> Result<[usize; 6]> {
++    let start = a.0.num_gates();
++    let high = a.0.add_virtual_extension_targets(HIGH);
++    let q = line::reduce(a, k, t, &high)?;
++    let line = a.0.num_gates();
++    if mode == Stage::Line {
++        return Ok([line - start, 0, 0, 0, 0, 0]);
++    }
++    let bound = std::array::from_fn(|i| a.0.convert_to_ext(roots[i / 4].elements[i % 4]));
++    let projection = a.0.add_virtual_extension_targets(fold::SENT);
++    let claim = fold::compact(a, &bound, &q, &projection)?;
++    let projected = a.0.num_gates();
++    if mode == Stage::Projection {
++        return Ok([line - start, projected - line, 0, 0, 0, 0]);
++    }
++    let digest = std::array::from_fn(|_| {
++        let limb = a.0.add_virtual_target();
++        a.0.range_check(limb, 48);
++        a.0.convert_to_ext(limb)
++    });
++    let limbs = a.0.num_gates();
++    if mode == Stage::DigestLimbs {
++        return Ok([line - start, projected - line, limbs - projected, 0, 0, 0]);
++    }
++    let tape = a.0.add_virtual_extension_targets(transcript::FIELDS);
++    let query = transcript::read(a, &bound, &q.point[..BITS_ROW], &claim, &digest, &tape)?;
++    let power = a.0.num_gates();
++    let mut costs = [
++        line - start,
++        projected - line,
++        limbs - projected,
++        power - limbs,
++        0,
++        0,
++    ];
++    if mode >= Stage::Offset {
++        let offset = matrix::offset(a, &query);
++        let start = a.sub(query.answer, offset);
++        let adjusted = a.0.num_gates();
++        costs[4] = adjusted - power;
++        if mode >= Stage::Matrix {
++            let messages = a.0.add_virtual_extension_targets(8);
++            // No terminal equality is inferred. This is a gate count only.
++            let _pending = matrix::shape(a, start, &messages)?;
++            costs[5] = a.0.num_gates() - adjusted;
++        }
++    }
++    Ok(costs)
++}
++
++fn size(mode: Stage, common: &Common, key: Option<Key>) -> (B, Vec<[usize; 6]>) {
++    assert_eq!(ACTIVE.replace(mode), Stage::Control);
++    let (b, _) = step(common, key);
++    assert_eq!(ACTIVE.replace(Stage::Control), mode);
++    let cost = COUNTS.take();
++    assert_eq!(cost.len(), if mode == Stage::Control { 0 } else { 2 });
++    (b, cost)
++}
++
++#[test]
++fn measure_paired_transcript_in_full_cycle() -> Result<()> {
++    let (control, reference) = Engine::compile_with_stats()?;
++    let pin = control
++        .key_id()
++        .iter()
++        .map(|v| format!("{v:02x}"))
++        .collect::<String>();
++    eprintln!("control_pin={pin} reference={reference:?}");
++    assert_eq!(
++        pin,
++        "0d314b0a03c84c802f695adf3cbda38139deba557e13fcbdbfb0e62218fee486"
++    );
++    assert_eq!(reference, [23551, 23929, 23929]);
++    let mut previous = 0;
++    for mode in [
++        Stage::Control,
++        Stage::Line,
++        Stage::Projection,
++        Stage::DigestLimbs,
++        Stage::Power,
++        Stage::Offset,
++        Stage::Matrix,
++    ] {
++        let mut common = blank(None, 1 << 14)
++            .build_with_options::<Config>(false)
++            .common;
++        let mut counts = vec![];
++        let mut stable = false;
++        for _ in 0..6 {
++            let (b, _) = size(mode, &common, None);
++            counts.push(b.num_gates());
++            let measured = b.build_with_options::<Config>(false).common;
++            assert_eq!(measured.degree(), 32768);
++            assert_eq!(measured.num_public_inputs, TOTAL);
++            if measured == common {
++                stable = true;
++                break;
++            }
++            common = measured;
++        }
++        // Reference fixed columns are applicable exactly when all common
++        // circuit data coincide. No new active relation is compiled or used.
++        assert!(stable);
++        assert_eq!(common, control.common);
++        assert_eq!(counts.len() + 1, reference.len());
++        let (b, cost) = size(mode, &common, Some(control.inactive.key()));
++        let pre = b.num_gates();
++        counts.push(pre);
++        let measured = b.build_with_options::<Config>(false).common;
++        assert_eq!(measured, common);
++        let delta = pre.checked_sub(*reference.last().unwrap()).unwrap();
++        eprintln!(
++            "stage={mode:?} passes={counts:?} increment={} cumulative={delta} rows={} public={} slot_line_fold_limb_replay={cost:?} fri=true authentication=false",
++            delta - previous,
++            measured.degree(),
++            measured.num_public_inputs
++        );
++        if mode == Stage::Control {
++            assert_eq!(counts, reference);
++        } else {
++            assert!(delta > previous);
++        }
++        if mode == Stage::Matrix {
++            assert_eq!(cost.len(), 2);
++            assert!(cost.iter().all(|c| c.iter().all(|&n| n > 0)));
++        }
++        previous = delta;
++    }
++    Ok(())
++}
+--- old/wallet/src/recursive/packed/line/anchor/power.rs
++++ work/wallet/src/recursive/packed/line/anchor/power.rs
+@@ -334,3 +334,6 @@
+
+ #[cfg(test)]
+ mod tests;
++
++#[cfg(test)]
++pub(in crate::recursive::packed) mod meter;
+--- old/wallet/src/recursive/packed/line/anchor.rs
++++ work/wallet/src/recursive/packed/line/anchor.rs
+@@ -248,3 +248,6 @@
+ mod power;
+ #[cfg(test)]
+ mod tests;
++
++#[cfg(test)]
++pub(in crate::recursive::packed) use power::meter;
+--- old/wallet/src/recursive/packed/line/fold.rs
++++ work/wallet/src/recursive/packed/line/fold.rs
+@@ -241,3 +241,169 @@
+     });
+     Ok((trace, pack(pads)))
+ }
++
++/// Generate χ(bits) with an optional scalar. Addresses use low bits first.
++#[cfg(test)]
++fn products<A: Arithmetic>(a: &mut A, mut out: Vec<A::T>, bits: &[A::T]) -> Vec<A::T> {
++    for &r in bits {
++        for i in 0..out.len() {
++            let high = a.mul(r, out[i]);
++            out[i] = a.sub(out[i], high);
++            out.push(high);
++        }
++    }
++    out
++}
++
++/// The two Boolean interpolation rounds send no weights on the wire.
++/// Evaluate the same affine functional on each of the 72 live groups
++/// directly after both challenge coordinates have been sampled.
++#[cfg(test)]
++fn contracted<A: Arithmetic>(
++    a: &mut A,
++    q: &Obligation<A::T>,
++    coins: &[A::T; COINS],
++    axes: &[A::T; ROUNDS],
++) -> [A::T; COUNT] {
++    let one = a.constant(F::ONE);
++    // Match endpoint::bind's exact operand order. In the full verifier,
++    // these 256 column weights are already in the arithmetic cache.
++    let cols = products(a, vec![one], &q.point[BITS_ROW..]);
++    let select = products(a, vec![one], axes);
++    let alpha = a.mul(coins[COINS - 1], select[3]);
++    // Factor the degree guard across low three and high four bits.
++    let lo = products(a, vec![one], &coins[BITS..BITS + 3]);
++    let hi = products(a, vec![alpha], &coins[BITS + 3..BITS + GROUP_BITS]);
++    std::array::from_fn(|g| {
++        let mut acc = a.mul(lo[g % 8], hi[g / 8]);
++        let ids = lanes(g + OFFSETS[1]);
++        for j in 0..3 {
++            if let Lane::Value(i) = ids[1 + j] {
++                acc = a.mac(select[j], cols[i], acc);
++            }
++        }
++        acc
++    })
++}
++
++/// Keep all original challenge guards, statement absorption and value
++/// recurrence. Only the order of arithmetic for the weights changes.
++#[cfg(test)]
++pub(super) fn compact<A: Arithmetic>(
++    a: &mut A,
++    roots: &[A::T; 12],
++    q: &Obligation<A::T>,
++    tape: &[A::T],
++) -> Result<Claim<A::T>> {
++    ensure!(tape.len() == SENT);
++    let coins = prepare(a, roots, q)?;
++    let mut value = q.value;
++    let mut axes = [value; ROUNDS];
++    for (r, &[c, d]) in axes.iter_mut().zip(tape.as_chunks::<2>().0) {
++        a.absorb(&[c, d]);
++        *r = a.sample(1)[0];
++        let twice = a.add(c, c);
++        let l = a.sub(value, twice);
++        let l = a.sub(l, d);
++        let inner = a.mac(*r, d, l);
++        value = a.mac(*r, inner, c);
++    }
++    Ok(Claim {
++        degree: std::array::from_fn(|i| coins[i]),
++        axes,
++        weights: contracted(a, q, &coins, &axes),
++        value,
++    })
++}
++
++#[test]
++fn contraction_arithmetic_and_transcript() -> Result<()> {
++    use crate::{B, suite};
++    use circuit::Transcript;
++    use plonky2::{field::types::Sample, iop::witness::WitnessWrite};
++    use rand::{SeedableRng, rngs::ChaCha20Rng};
++    let mut rng = ChaCha20Rng::from_seed([41; 32]);
++    let mut b = B::new(suite::config());
++    let mut pw = PartialWitness::new();
++    let mut native = vec![];
++    let mut symbolic = vec![];
++    for count in [0, 7, 8, 9, 15, 16, 17, 33] {
++        let prefix = (0..count).map(|_| F::sample(&mut rng)).collect::<Vec<_>>();
++        let mut next = || E::sample(&mut rng);
++        let roots = std::array::from_fn(|_| next());
++        let tape: [E; SENT] = std::array::from_fn(|_| next());
++        let mut q = Obligation {
++            point: std::array::from_fn(|_| next()),
++            value: next(),
++        };
++        if count <= 8 {
++            q.point[BITS_ROW..].fill(if count == 0 { E::ZERO } else { E::ONE });
++            if count == 7 {
++                q.point[BITS_ROW + 7] = E::ZERO;
++            }
++        }
++        let mut f = Fs::new();
++        f.observe_elements(&prefix);
++        let mut standard = f.clone();
++        let mut candidate = f.clone();
++        let x = reduce(&mut standard, &roots, &q, &tape)?;
++        let y = compact(&mut candidate, &roots, &q, &tape)?;
++        assert_eq!(x.degree, y.degree);
++        assert_eq!(x.axes, y.axes);
++        assert_eq!(x.weights, y.weights);
++        assert_eq!(x.value, y.value);
++        let suffix = standard.get_n_extension_challenges::<2>(4);
++        assert_eq!(suffix, candidate.get_n_extension_challenges::<2>(4));
++        native.extend(x.degree);
++        native.extend(x.axes);
++        native.extend(x.weights);
++        native.push(x.value);
++        native.extend(suffix);
++        let coins = prepare(&mut f, &roots, &q)?;
++        for axes in [
++            [E::ZERO, E::ZERO],
++            [E::ZERO, E::ONE],
++            [E::ONE, E::ZERO],
++            [E::ONE, E::ONE],
++            x.axes,
++        ] {
++            let mut u = weights(&mut f, &q, &coins)?;
++            for r in axes {
++                fold(&mut f, &mut u, r);
++            }
++            assert_eq!(u[0], contracted(&mut f, &q, &coins, &axes));
++        }
++        let mut transcript = Transcript::new(&mut b);
++        let pre = b.add_virtual_targets(count);
++        pw.set_target_arr(&pre, &prefix)?;
++        transcript.observe_elements(&pre);
++        let mut alloc = |values: &[E]| -> Result<Vec<circuit::Ext>> {
++            let t = b.add_virtual_extension_targets(values.len());
++            pw.set_extension_targets(&t, values)?;
++            Ok(t)
++        };
++        let roots = alloc(&roots)?.try_into().unwrap();
++        let t = Obligation {
++            point: alloc(&q.point)?.try_into().unwrap(),
++            value: alloc(&[q.value])?[0],
++        };
++        let tape = alloc(&tape)?;
++        let mut a = linear::Recursive(&mut b, &mut transcript);
++        let z = compact(&mut a, &roots, &t, &tape)?;
++        symbolic.extend(z.degree);
++        symbolic.extend(z.axes);
++        symbolic.extend(z.weights);
++        symbolic.push(z.value);
++        symbolic.extend(transcript.get_n_extension_challenges(&mut b, 4));
++    }
++    let data = b.build_with_options::<suite::Config>(false);
++    let w = generate_partial_witness(pw, &data.prover_only, &data.common)?;
++    assert_eq!(native.len(), 8 * (BITS + ROUNDS + COUNT + 1 + 4));
++    assert_eq!(w.get_extension_targets(&symbolic), native);
++    eprintln!(
++        "contraction matched={} selectors={} guards=unchanged",
++        native.len(),
++        8 * 5 * COUNT
++    );
++    Ok(())
++}
+--- old/wallet/src/recursive/packed/line.rs
++++ work/wallet/src/recursive/packed/line.rs
+@@ -249,3 +249,6 @@
+ }
+ #[cfg(test)]
+ mod tests;
++
++#[cfg(test)]
++pub(super) use anchor::meter;
