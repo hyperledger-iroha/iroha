@@ -6,8 +6,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 Run Gradle from `kotlin/`. Follow the [build instructions](README.md#build-instructions)
 to prepare the host bridge and fixture generator for JVM tests. Android packaging
-also needs the pinned native toolchain, an external artifact directory and both
-public wallet runtime inputs.
+also needs the pinned native toolchain and an external artifact directory.
+The public bridge builds without a wallet issuer.
 
 ```bash
 # Build all modules

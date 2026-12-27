@@ -12,10 +12,13 @@ ledger instruction without submitting it.
 ## Build and identity inputs
 
 Use the current canonical Kotlin and authenticated JNI packaging corridor. Never
-package host JNI or substitute a fake driver. The ordinary signed application-release
-trust selection, source custody and complete native artifact inventory still apply.
-This test does not set any runtime authority or verifier option. JDK 8 API compatibility
-and the existing JDK 21 compiler are unchanged.
+package host JNI or substitute a fake driver. For installation, the trusted Rust host must bind
+the application issuer once at startup with
+`kagemusha_wallet_ffi::bind_native_wallet_issuer`. The public bridge ships unbound
+and returns `ARTIFACTS_UNAVAILABLE` even with valid signed originals. The probe
+and JNI cannot configure the issuer. Keep the signed application release, source
+custody and complete native artifact inventory. Use the JDK 21 compiler with
+JDK 8 API compatibility.
 
 The library instrumentation build accepts an explicit developer-only Gradle property
 `-PkagemushaEnrollmentProbeApplicationId=org.hyperledger.iroha.kagemusha.enrollmentprobe.campaign_20261013.a`.
