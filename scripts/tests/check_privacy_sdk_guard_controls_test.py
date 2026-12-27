@@ -52,6 +52,21 @@ class PrivacySdkGuardControlTests(unittest.TestCase):
             controls[name] = original
         return str(raised.exception)
 
+    def test_python_install_requires_both_dependencies_and_no_source_override(self) -> None:
+        path = "ci/check_privacy_python_sdk.sh"
+        gate = (ROOT / path).read_text(encoding="utf-8")
+        for changed in (
+            gate.replace('"${ROOT_DIR}/python/norito_py"', ""),
+            gate.replace('"${ROOT_DIR}/python/iroha_torii_client"', ""),
+            gate + '\nexport PYTHONPATH="${ROOT_DIR}/python"\n',
+        ):
+            with self.subTest():
+                self.assertNotEqual(gate, changed)
+                with self.assertRaisesRegex(
+                    self.guard.GuardFailure, "must import the installed wheel"
+                ):
+                    self.guard.check({path: changed})
+
     def test_unknown_modes_are_refused_by_name(self) -> None:
         for mode in (
             "--negative-control-invented-coverage",

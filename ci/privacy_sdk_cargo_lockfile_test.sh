@@ -2236,7 +2236,7 @@ printf '%s\n' \
   '    [[ "${isolated_bytecode_disabled}" == "1" ]] || { echo "pytest must use isolated no-bytecode mode" >&2; exit 118; }' \
   '    [[ "${PYTEST_DISABLE_PLUGIN_AUTOLOAD:-}" == "1" ]] || exit 108' \
   '    [[ -z "${PYTEST_ADDOPTS:-}" && -z "${PYTEST_PLUGINS:-}" ]] || exit 109' \
-  '    case "${PYTHONPATH:-}" in *"/iroha_python/src"*) exit 103 ;; esac' \
+  '    [[ -z "${PYTHONPATH+x}" ]] || exit 103' \
   '    if [[ "${FAKE_WHEEL_MUTATE_PHASE:-}" == "pytest" ]]; then' \
   '      printf "%s\\n" "pytest mutation" >>"${IROHA_PRIVACY_AUTHENTICATED_WHEEL_PATH}"' \
   '    fi' \

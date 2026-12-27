@@ -32,7 +32,7 @@ required_runner_tokens = (
     '--native-helper "${NATIVE_HELPER}"',
     'Python native source qualification may not contain skipped tests',
     'verify_source_delivery',
-    'IROHA_PYTHON_TEST_INSTALLED_PACKAGE=1 \\\n"${VENV_PYTHON}" -m pytest',
+    'env -u PYTHONPATH \\\nIROHA_PYTHON_TEST_INSTALLED_PACKAGE=1 \\\n"${VENV_PYTHON}" -m pytest',
     'VERIFY_EVIDENCE_ARGS=()',
     'if [[ -n "${SORAFS_PYTHON_SDK_EVIDENCE_DIR:-}" ]]; then',
     '--evidence-dir "${SORAFS_PYTHON_SDK_EVIDENCE_DIR}"',

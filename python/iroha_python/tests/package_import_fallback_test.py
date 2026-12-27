@@ -75,8 +75,13 @@ def test_retired_offline_payment_surfaces_are_not_base_exports() -> None:
 def test_package_import_fails_directly_when_native_crypto_is_unavailable() -> None:
     root = Path(__file__).resolve().parents[3]
     script = """
+import os
 import sys
 import types
+
+if os.environ.get("IROHA_PYTHON_TEST_INSTALLED_PACKAGE") == "1":
+    if not sys.flags.isolated or "PYTHONPATH" in os.environ:
+        raise AssertionError("installed import must stay isolated from checkout sources")
 
 stub = types.ModuleType("iroha_python.crypto")
 
@@ -99,23 +104,24 @@ else:
     raise AssertionError("package import unexpectedly accepted missing native crypto")
 """
     env = os.environ.copy()
-    python_paths = [
-        str(root / "python" / "norito_py" / "src"),
-        str(root / "python"),
-        env.get("PYTHONPATH", ""),
-    ]
+    command = [sys.executable, "-B"]
     if env.get("IROHA_PYTHON_TEST_INSTALLED_PACKAGE") != "1":
-        python_paths[:0] = [
-            str(root / "python" / "iroha_python" / "src"),
-            str(root / "python" / "iroha_native" / "src"),
-        ]
-    pythonpath = os.pathsep.join(python_paths)
-    env["PYTHONPATH"] = pythonpath
-    env["PYTHONDONTWRITEBYTECODE"] = "1"
+        env["PYTHONPATH"] = os.pathsep.join(
+            [
+                str(root / "python" / "iroha_python" / "src"),
+                str(root / "python" / "iroha_native" / "src"),
+                str(root / "python" / "norito_py" / "src"),
+                str(root / "python"),
+                env.get("PYTHONPATH", ""),
+            ]
+        )
+    else:
+        env.pop("PYTHONPATH", None)
+        command.append("-I")
     env.pop("PYTHONOPTIMIZE", None)
 
     subprocess.run(
-        [sys.executable, "-c", script],
+        [*command, "-c", script],
         check=True,
         cwd=root,
         env=env,

@@ -192,8 +192,9 @@ verify_source_delivery() {
 verify_source_delivery
 
 JUNIT_REPORT="${SDK_SESSION}/pytest.xml"
-# Require the private wheel owners in conftest; source-tree imports would not
-# exercise the artifacts authenticated above and rechecked after the suite.
+# The later source suite needs PYTHONPATH. Exclude it from this child so
+# Norito and Torii resolve to their installed packages alongside the SDK.
+env -u PYTHONPATH \
 IROHA_PYTHON_TEST_INSTALLED_PACKAGE=1 \
 "${VENV_PYTHON}" -m pytest -q -p no:cacheprovider \
   --junitxml "${JUNIT_REPORT}" \
