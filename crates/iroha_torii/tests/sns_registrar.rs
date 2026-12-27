@@ -17,18 +17,19 @@ use iroha_core::{
     kiso::KisoHandle,
     kura::Kura,
     query::store::LiveQueryStore,
-    state::{State, World},
+    sns::{self, SnsError, SnsNamespace},
+    state::{State, StateTransaction, World},
 };
 use iroha_crypto::PublicKey;
 use iroha_data_model::{
     account::{AccountAddress, AccountId},
+    block::BlockHeader,
     metadata::Metadata,
     peer::PeerId,
     sns::{
         DOMAIN_NAME_SUFFIX_ID, FreezeNameRequestV1, GovernanceHookV1, NameControllerV1,
         NameRecordV1, NameSelectorV1, NameStatus, PaymentProofV1, RegisterNameRequestV1,
-        RegisterNameResponseV1, RenewNameRequestV1, TransferNameRequestV1,
-        UpdateControllersRequestV1, fixtures,
+        RenewNameRequestV1, TransferNameRequestV1, UpdateControllersRequestV1, fixtures,
     },
 };
 use iroha_primitives::json::Json;
@@ -44,7 +45,7 @@ type TestMetrics = Arc<iroha_telemetry::metrics::Metrics>;
 #[cfg(not(feature = "telemetry"))]
 type TestMetrics = ();
 
-fn test_router() -> Router {
+fn test_router() -> (Router, Arc<State>) {
     #[cfg(feature = "telemetry")]
     let metrics = torii_fixtures::shared_metrics();
     #[cfg(not(feature = "telemetry"))]
@@ -53,7 +54,7 @@ fn test_router() -> Router {
     test_router_with_metrics(metrics)
 }
 
-fn test_router_with_metrics(metrics: TestMetrics) -> Router {
+fn test_router_with_metrics(metrics: TestMetrics) -> (Router, Arc<State>) {
     #[cfg(not(feature = "telemetry"))]
     let _ = metrics;
 
@@ -104,7 +105,7 @@ fn test_router_with_metrics(metrics: TestMetrics) -> Router {
                 broadcast::channel(1).0,
                 LiveQueryStore::start_test(),
                 kura,
-                state,
+                state.clone(),
                 da_receipt_signer.clone(),
                 iroha_torii::OnlinePeersProvider::new(peers_rx),
                 telemetry,
@@ -121,13 +122,13 @@ fn test_router_with_metrics(metrics: TestMetrics) -> Router {
                 broadcast::channel(1).0,
                 LiveQueryStore::start_test(),
                 kura,
-                state,
+                state.clone(),
                 da_receipt_signer,
                 iroha_torii::OnlinePeersProvider::new(peers_rx),
             )
         }
     };
-    torii.api_router_for_tests()
+    (torii.api_router_for_tests(), state)
 }
 
 fn sample_owner() -> AccountId {
@@ -188,23 +189,67 @@ fn build_register_request() -> RegisterNameRequestV1 {
     build_register_request_with("makoto", &owner)
 }
 
-async fn register_name(app: &Router, payload: RegisterNameRequestV1) -> RegisterNameResponseV1 {
-    let body = norito::json::to_vec(&payload).expect("serialize register payload");
-    let resp = app
+// Only consensus transactions may write SNS state. Keep real ledger fixtures for
+// reads and lifecycle checks, and exercise the HTTP write barrier independently.
+fn apply(
+    state: &State,
+    mutation: impl FnOnce(&mut StateTransaction<'_, '_>) -> Result<NameRecordV1, SnsError>,
+) -> Result<NameRecordV1, SnsError> {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis()
+        .try_into()
+        .unwrap();
+    let mut block = state.block(BlockHeader::new(
+        1.try_into().unwrap(),
+        None,
+        None,
+        None,
+        now,
+        0,
+    ));
+    let mut tx = block.transaction();
+    let record = mutation(&mut tx)?;
+    tx.apply();
+    block.commit().expect("commit SNS test state");
+    Ok(record)
+}
+
+async fn assert_consensus_required(
+    app: &Router,
+    method: &str,
+    path: &str,
+    op: &str,
+    payload: &impl norito::json::JsonSerialize,
+) {
+    let body = norito::json::to_vec(payload).expect("serialize SNS request");
+    let response = app
         .clone()
         .oneshot(
             Request::builder()
-                .uri("/v1/sns/names")
-                .method("POST")
+                .uri(path)
+                .method(method)
                 .header("content-type", "application/json")
                 .body(Body::from(body))
                 .unwrap(),
         )
         .await
-        .expect("register response");
-    assert_eq!(resp.status(), StatusCode::CREATED);
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-    norito::json::from_slice(&bytes).expect("register response json")
+        .unwrap();
+    let status = response.status();
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let message = std::str::from_utf8(&body).unwrap();
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{message}");
+    assert_eq!(
+        message,
+        format!(
+            "SNS {op} must be submitted as a consensus transaction; direct Torii WSV mutation is disabled"
+        )
+    );
+}
+
+fn register_name(state: &State, payload: RegisterNameRequestV1) -> NameRecordV1 {
+    apply(state, |tx| sns::register_name(tx, payload)).expect("register SNS fixture")
 }
 
 fn domain_name_path(label: &str) -> String {
@@ -217,17 +262,15 @@ fn domain_literal(label: &str) -> String {
 
 #[tokio::test]
 async fn sns_register_and_fetch_round_trip() {
-    let app = test_router();
+    let (app, state) = test_router();
     let payload = build_register_request();
-    let register_response = register_name(&app, payload).await;
+    assert_consensus_required(&app, "POST", "/v1/sns/names", "register_name", &payload).await;
+    let register_response = register_name(&state, payload);
     assert_eq!(
-        register_response.name_record.selector.normalized_label(),
+        register_response.selector.normalized_label(),
         domain_literal("makoto")
     );
-    assert!(matches!(
-        register_response.name_record.status,
-        NameStatus::Active
-    ));
+    assert!(matches!(register_response.status, NameStatus::Active));
 
     let record_resp = app
         .clone()
@@ -255,7 +298,7 @@ async fn sns_register_and_fetch_round_trip() {
 
 #[tokio::test]
 async fn sns_registration_canonicalizes_noncanonical_domain_payload() {
-    let app = test_router();
+    let (_, state) = test_router();
     let owner = sample_owner();
     let payload = RegisterNameRequestV1 {
         selector: NameSelectorV1 {
@@ -272,16 +315,16 @@ async fn sns_registration_canonicalizes_noncanonical_domain_payload() {
         metadata: Metadata::default(),
     };
 
-    let register_response = register_name(&app, payload).await;
+    let register_response = register_name(&state, payload);
     assert_eq!(
-        register_response.name_record.selector.normalized_label(),
+        register_response.selector.normalized_label(),
         "mixed.universal"
     );
 }
 
 #[tokio::test]
 async fn sns_registration_rejects_bare_domain_literal() {
-    let app = test_router();
+    let (_, state) = test_router();
     let owner = sample_owner();
     let payload = RegisterNameRequestV1 {
         selector: NameSelectorV1::new(DOMAIN_NAME_SUFFIX_ID, "bare-domain").expect("selector"),
@@ -293,24 +336,13 @@ async fn sns_registration_rejects_bare_domain_literal() {
         governance: None,
         metadata: Metadata::default(),
     };
-    let body = norito::json::to_vec(&payload).expect("serialize register payload");
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .uri("/v1/sns/names")
-                .method("POST")
-                .header("content-type", "application/json")
-                .body(Body::from(body))
-                .unwrap(),
-        )
-        .await
-        .expect("register response");
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let result = apply(&state, |tx| sns::register_name(tx, payload));
+    assert!(matches!(result, Err(SnsError::BadRequest(_))), "{result:?}");
 }
 
 #[tokio::test]
 async fn sns_registration_rejects_unknown_suffix_id() {
-    let app = test_router();
+    let (_, state) = test_router();
     let owner = sample_owner();
     let payload = RegisterNameRequestV1 {
         selector: NameSelectorV1 {
@@ -326,48 +358,26 @@ async fn sns_registration_rejects_unknown_suffix_id() {
         governance: None,
         metadata: Metadata::default(),
     };
-    let body = norito::json::to_vec(&payload).expect("serialize register payload");
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .uri("/v1/sns/names")
-                .method("POST")
-                .header("content-type", "application/json")
-                .body(Body::from(body))
-                .unwrap(),
-        )
-        .await
-        .expect("register response");
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let result = apply(&state, |tx| sns::register_name(tx, payload));
+    assert!(matches!(result, Err(SnsError::BadRequest(_))), "{result:?}");
 }
 
 #[tokio::test]
 async fn sns_duplicate_registration_returns_conflict() {
-    let app = test_router();
+    let (_, state) = test_router();
     let owner = sample_owner();
-    register_name(&app, build_register_request_with("duplicate", &owner)).await;
+    register_name(&state, build_register_request_with("duplicate", &owner));
 
     let payload = build_register_request_with("duplicate", &owner);
-    let body = norito::json::to_vec(&payload).expect("serialize register payload");
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .uri("/v1/sns/names")
-                .method("POST")
-                .header("content-type", "application/json")
-                .body(Body::from(body))
-                .unwrap(),
-        )
-        .await
-        .expect("register response");
-    assert_eq!(resp.status(), StatusCode::CONFLICT);
+    let result = apply(&state, |tx| sns::register_name(tx, payload));
+    assert!(matches!(result, Err(SnsError::Conflict(_))), "{result:?}");
 }
 
 #[tokio::test]
 async fn sns_fetch_rejects_bare_domain_literal() {
-    let app = test_router();
+    let (app, state) = test_router();
     let owner = sample_owner();
-    register_name(&app, build_register_request_with("lookupcanon", &owner)).await;
+    register_name(&state, build_register_request_with("lookupcanon", &owner));
 
     let record_resp = app
         .oneshot(
@@ -383,7 +393,7 @@ async fn sns_fetch_rejects_bare_domain_literal() {
 
 #[tokio::test]
 async fn sns_fetch_missing_name_returns_not_found() {
-    let app = test_router();
+    let (app, _) = test_router();
     let record_resp = app
         .oneshot(
             Request::builder()
@@ -398,9 +408,9 @@ async fn sns_fetch_missing_name_returns_not_found() {
 
 #[tokio::test]
 async fn sns_fetch_accepts_noncanonical_domain_path_literal() {
-    let app = test_router();
+    let (app, state) = test_router();
     let owner = sample_owner();
-    register_name(&app, build_register_request_with("casepath", &owner)).await;
+    register_name(&state, build_register_request_with("casepath", &owner));
 
     let record_resp = app
         .oneshot(
@@ -420,7 +430,7 @@ async fn sns_fetch_accepts_noncanonical_domain_path_literal() {
 
 #[tokio::test]
 async fn sns_fetch_rejects_unknown_namespace() {
-    let app = test_router();
+    let (app, _) = test_router();
     let record_resp = app
         .oneshot(
             Request::builder()
@@ -435,7 +445,7 @@ async fn sns_fetch_rejects_unknown_namespace() {
 
 #[tokio::test]
 async fn sns_missing_policy_returns_not_found() {
-    let app = test_router();
+    let (app, _) = test_router();
     let policy_resp = app
         .oneshot(
             Request::builder()
@@ -450,89 +460,57 @@ async fn sns_missing_policy_returns_not_found() {
 
 #[tokio::test]
 async fn sns_update_controllers_rejects_empty_list() {
-    let app = test_router();
+    let (_, state) = test_router();
     let owner = sample_owner();
     register_name(
-        &app,
+        &state,
         build_register_request_with("emptycontrollers", &owner),
-    )
-    .await;
+    );
 
     let payload = UpdateControllersRequestV1 {
         controllers: Vec::new(),
     };
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri(format!(
-                    "{}/controllers",
-                    domain_name_path("emptycontrollers")
-                ))
-                .method("POST")
-                .header("content-type", "application/json")
-                .body(Body::from(
-                    norito::json::to_vec(&payload).expect("serialize controllers"),
-                ))
-                .unwrap(),
+    let result = apply(&state, |tx| {
+        sns::update_name_controllers(
+            tx,
+            SnsNamespace::Domain,
+            "emptycontrollers.universal",
+            payload,
         )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    });
+    assert!(matches!(result, Err(SnsError::BadRequest(_))), "{result:?}");
 }
 
 #[tokio::test]
 async fn sns_update_controllers_missing_name_returns_not_found() {
-    let app = test_router();
+    let (_, state) = test_router();
     let owner = sample_owner();
     let payload = UpdateControllersRequestV1 {
         controllers: vec![controller_for(&owner)],
     };
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/v1/sns/names/domain/missing.universal/controllers")
-                .method("POST")
-                .header("content-type", "application/json")
-                .body(Body::from(
-                    norito::json::to_vec(&payload).expect("serialize controllers"),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    let result = apply(&state, |tx| {
+        sns::update_name_controllers(tx, SnsNamespace::Domain, "missing.universal", payload)
+    });
+    assert!(matches!(result, Err(SnsError::NotFound(_))), "{result:?}");
 }
 
 #[tokio::test]
 async fn sns_renew_missing_name_returns_not_found() {
-    let app = test_router();
+    let (_, state) = test_router();
     let owner = sample_owner();
     let payload = RenewNameRequestV1 {
         term_years: 1,
         payment: build_payment_with(owner),
     };
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/v1/sns/names/domain/missing.universal/renew")
-                .method("POST")
-                .header("content-type", "application/json")
-                .body(Body::from(
-                    norito::json::to_vec(&payload).expect("serialize renew"),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    let result = apply(&state, |tx| {
+        sns::renew_name(tx, SnsNamespace::Domain, "missing.universal", payload)
+    });
+    assert!(matches!(result, Err(SnsError::NotFound(_))), "{result:?}");
 }
 
 #[tokio::test]
 async fn sns_transfer_missing_name_returns_not_found() {
-    let app = test_router();
+    let (_, state) = test_router();
     let payload = TransferNameRequestV1 {
         new_owner: secondary_owner(),
         governance: GovernanceHookV1 {
@@ -543,26 +521,15 @@ async fn sns_transfer_missing_name_returns_not_found() {
             guardian_clearance: None,
         },
     };
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/v1/sns/names/domain/missing.universal/transfer")
-                .method("POST")
-                .header("content-type", "application/json")
-                .body(Body::from(
-                    norito::json::to_vec(&payload).expect("serialize transfer"),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    let result = apply(&state, |tx| {
+        sns::transfer_name(tx, SnsNamespace::Domain, "missing.universal", payload)
+    });
+    assert!(matches!(result, Err(SnsError::NotFound(_))), "{result:?}");
 }
 
 #[tokio::test]
 async fn sns_freeze_missing_name_returns_not_found() {
-    let app = test_router();
+    let (_, state) = test_router();
     let payload = FreezeNameRequestV1 {
         reason: "missing-name".into(),
         until_ms: SystemTime::now()
@@ -574,28 +541,17 @@ async fn sns_freeze_missing_name_returns_not_found() {
             .unwrap_or(u64::MAX),
         guardian_ticket: Json::from("ticket"),
     };
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/v1/sns/names/domain/missing.universal/freeze")
-                .method("POST")
-                .header("content-type", "application/json")
-                .body(Body::from(
-                    norito::json::to_vec(&payload).expect("serialize freeze"),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    let result = apply(&state, |tx| {
+        sns::freeze_name(tx, SnsNamespace::Domain, "missing.universal", payload)
+    });
+    assert!(matches!(result, Err(SnsError::NotFound(_))), "{result:?}");
 }
 
 #[tokio::test]
 async fn sns_unfreeze_active_name_returns_conflict() {
-    let app = test_router();
+    let (_, state) = test_router();
     let owner = sample_owner();
-    register_name(&app, build_register_request_with("alreadyactive", &owner)).await;
+    register_name(&state, build_register_request_with("alreadyactive", &owner));
 
     let payload = GovernanceHookV1 {
         proposal_id: "proposal-active-unfreeze".into(),
@@ -604,26 +560,15 @@ async fn sns_unfreeze_active_name_returns_conflict() {
         steward_ack: Json::from("steward-ack"),
         guardian_clearance: Some(Json::from("guardian")),
     };
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/v1/sns/names/domain/alreadyactive.universal/freeze")
-                .method("DELETE")
-                .header("content-type", "application/json")
-                .body(Body::from(
-                    norito::json::to_vec(&payload).expect("serialize unfreeze"),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::CONFLICT);
+    let result = apply(&state, |tx| {
+        sns::unfreeze_name(tx, SnsNamespace::Domain, "alreadyactive.universal", payload)
+    });
+    assert!(matches!(result, Err(SnsError::Conflict(_))), "{result:?}");
 }
 
 #[tokio::test]
 async fn sns_unfreeze_missing_name_returns_not_found() {
-    let app = test_router();
+    let (_, state) = test_router();
     let payload = GovernanceHookV1 {
         proposal_id: "proposal-missing-unfreeze".into(),
         council_vote_hash: Json::from("council-hash"),
@@ -631,73 +576,62 @@ async fn sns_unfreeze_missing_name_returns_not_found() {
         steward_ack: Json::from("steward-ack"),
         guardian_clearance: Some(Json::from("guardian")),
     };
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/v1/sns/names/domain/missing.universal/freeze")
-                .method("DELETE")
-                .header("content-type", "application/json")
-                .body(Body::from(
-                    norito::json::to_vec(&payload).expect("serialize unfreeze"),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    let result = apply(&state, |tx| {
+        sns::unfreeze_name(tx, SnsNamespace::Domain, "missing.universal", payload)
+    });
+    assert!(matches!(result, Err(SnsError::NotFound(_))), "{result:?}");
 }
 
 #[cfg(feature = "telemetry")]
 #[tokio::test]
 async fn sns_register_emits_status_metric() {
     let metrics = Arc::new(iroha_telemetry::metrics::Metrics::default());
-    let app = test_router_with_metrics(Arc::clone(&metrics));
+    let (app, _) = test_router_with_metrics(Arc::clone(&metrics));
     let counter = metrics
         .sns_registrar_status_total
-        .with_label_values(&["ok", "domain"]);
+        .with_label_values(&["error", "domain"]);
     let before = counter.get();
 
-    let _ = register_name(&app, build_register_request()).await;
-
+    assert_consensus_required(
+        &app,
+        "POST",
+        "/v1/sns/names",
+        "register_name",
+        &build_register_request(),
+    )
+    .await;
     let after = counter.get();
     assert_eq!(
         after,
         before + 1,
-        "successful registration should increment sns_registrar_status_total{{result=\"ok\",suffix=\"domain\"}}"
+        "rejected registration should increment sns_registrar_status_total{{result=\"error\",suffix=\"domain\"}}"
     );
 }
 
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn sns_renew_transfer_and_freeze_flow() {
-    let app = test_router();
+    let (app, state) = test_router();
     let owner = sample_owner();
-    let register_response = register_name(&app, build_register_request_with("flow", &owner)).await;
-    let initial_expiry = register_response.name_record.expires_at_ms;
+    let register_response = register_name(&state, build_register_request_with("flow", &owner));
+    let initial_expiry = register_response.expires_at_ms;
 
     let renew = RenewNameRequestV1 {
         term_years: 1,
         payment: build_payment_with(owner.clone()),
     };
-    let renew_resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri(format!("{}/renew", domain_name_path("flow")))
-                .method("POST")
-                .header("content-type", "application/json")
-                .body(Body::from(
-                    norito::json::to_vec(&renew).expect("serialize renew"),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(renew_resp.status(), StatusCode::OK);
-    let renewed: NameRecordV1 =
-        norito::json::from_slice(&renew_resp.into_body().collect().await.unwrap().to_bytes())
-            .expect("decode renew");
+    assert_consensus_required(
+        &app,
+        "POST",
+        &format!("{}/renew", domain_name_path("flow")),
+        "renew_name",
+        &renew,
+    )
+    .await;
+    let renewed = apply(&state, |tx| {
+        sns::renew_name(tx, SnsNamespace::Domain, "flow.universal", renew)
+    })
+    .expect("renew_name");
     assert!(
         renewed.expires_at_ms > initial_expiry,
         "renewal must extend expiry"
@@ -714,30 +648,18 @@ async fn sns_renew_transfer_and_freeze_flow() {
             guardian_clearance: None,
         },
     };
-    let transfer_resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri(format!("{}/transfer", domain_name_path("flow")))
-                .method("POST")
-                .header("content-type", "application/json")
-                .body(Body::from(
-                    norito::json::to_vec(&transfer).expect("serialize transfer"),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(transfer_resp.status(), StatusCode::OK);
-    let transferred: NameRecordV1 = norito::json::from_slice(
-        &transfer_resp
-            .into_body()
-            .collect()
-            .await
-            .unwrap()
-            .to_bytes(),
+    assert_consensus_required(
+        &app,
+        "POST",
+        &format!("{}/transfer", domain_name_path("flow")),
+        "transfer_name",
+        &transfer,
     )
-    .expect("decode transfer");
+    .await;
+    let transferred = apply(&state, |tx| {
+        sns::transfer_name(tx, SnsNamespace::Domain, "flow.universal", transfer)
+    })
+    .expect("transfer_name");
     assert_eq!(transferred.owner, new_owner);
 
     let freeze_req = FreezeNameRequestV1 {
@@ -745,24 +667,18 @@ async fn sns_renew_transfer_and_freeze_flow() {
         until_ms: transferred.expires_at_ms + 1_000,
         guardian_ticket: Json::from("ticket"),
     };
-    let freeze_resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri(format!("{}/freeze", domain_name_path("flow")))
-                .method("POST")
-                .header("content-type", "application/json")
-                .body(Body::from(
-                    norito::json::to_vec(&freeze_req).expect("serialize freeze"),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(freeze_resp.status(), StatusCode::OK);
-    let frozen: NameRecordV1 =
-        norito::json::from_slice(&freeze_resp.into_body().collect().await.unwrap().to_bytes())
-            .expect("decode freeze");
+    assert_consensus_required(
+        &app,
+        "POST",
+        &format!("{}/freeze", domain_name_path("flow")),
+        "freeze_name",
+        &freeze_req,
+    )
+    .await;
+    let frozen = apply(&state, |tx| {
+        sns::freeze_name(tx, SnsNamespace::Domain, "flow.universal", freeze_req)
+    })
+    .expect("freeze_name");
     assert!(matches!(frozen.status, NameStatus::Frozen(_)));
 
     let unfreeze = GovernanceHookV1 {
@@ -772,39 +688,27 @@ async fn sns_renew_transfer_and_freeze_flow() {
         steward_ack: Json::from("steward-ack"),
         guardian_clearance: Some(Json::from("guardian")),
     };
-    let unfreeze_resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri(format!("{}/freeze", domain_name_path("flow")))
-                .method("DELETE")
-                .header("content-type", "application/json")
-                .body(Body::from(
-                    norito::json::to_vec(&unfreeze).expect("serialize unfreeze"),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(unfreeze_resp.status(), StatusCode::OK);
-    let unfrozen: NameRecordV1 = norito::json::from_slice(
-        &unfreeze_resp
-            .into_body()
-            .collect()
-            .await
-            .unwrap()
-            .to_bytes(),
+    assert_consensus_required(
+        &app,
+        "DELETE",
+        &format!("{}/freeze", domain_name_path("flow")),
+        "unfreeze_name",
+        &unfreeze,
     )
-    .expect("decode unfreeze");
+    .await;
+    let unfrozen = apply(&state, |tx| {
+        sns::unfreeze_name(tx, SnsNamespace::Domain, "flow.universal", unfreeze)
+    })
+    .expect("unfreeze_name");
     assert!(matches!(unfrozen.status, NameStatus::Active));
     assert_eq!(unfrozen.owner, new_owner);
 }
 
 #[tokio::test]
 async fn sns_transfer_rejected_while_frozen() {
-    let app = test_router();
+    let (app, state) = test_router();
     let owner = sample_owner();
-    register_name(&app, build_register_request_with("frozenxfer", &owner)).await;
+    register_name(&state, build_register_request_with("frozenxfer", &owner));
 
     let freeze_req = FreezeNameRequestV1 {
         reason: "audit".into(),
@@ -817,22 +721,10 @@ async fn sns_transfer_rejected_while_frozen() {
             .unwrap_or(u64::MAX),
         guardian_ticket: Json::from("ticket"),
     };
-    let freeze_resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri(format!("{}/freeze", domain_name_path("frozenxfer")))
-                .method("POST")
-                .header("content-type", "application/json")
-                .body(Body::from(
-                    norito::json::to_vec(&freeze_req).expect("serialize freeze"),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(freeze_resp.status(), StatusCode::OK);
-
+    let _frozen = apply(&state, |tx| {
+        sns::freeze_name(tx, SnsNamespace::Domain, "frozenxfer.universal", freeze_req)
+    })
+    .expect("freeze_name");
     let transfer = TransferNameRequestV1 {
         new_owner: secondary_owner(),
         governance: GovernanceHookV1 {
@@ -843,22 +735,10 @@ async fn sns_transfer_rejected_while_frozen() {
             guardian_clearance: None,
         },
     };
-    let transfer_resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri(format!("{}/transfer", domain_name_path("frozenxfer")))
-                .method("POST")
-                .header("content-type", "application/json")
-                .body(Body::from(
-                    norito::json::to_vec(&transfer).expect("serialize transfer"),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(transfer_resp.status(), StatusCode::CONFLICT);
-
+    let result = apply(&state, |tx| {
+        sns::transfer_name(tx, SnsNamespace::Domain, "frozenxfer.universal", transfer)
+    });
+    assert!(matches!(result, Err(SnsError::Conflict(_))), "{result:?}");
     let record_resp = app
         .oneshot(
             Request::builder()
@@ -880,76 +760,51 @@ async fn sns_transfer_rejected_while_frozen() {
 
 #[tokio::test]
 async fn sns_reserved_label_requires_steward() {
-    let app = test_router();
+    let (_, state) = test_router();
     let reserved_owner = sample_owner();
     let reserved_attempt = build_register_request_with("treasury", &reserved_owner);
-    let body = norito::json::to_vec(&reserved_attempt).expect("serialize reserved attempt");
-    let conflict_resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/v1/sns/names")
-                .method("POST")
-                .header("content-type", "application/json")
-                .body(Body::from(body))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(conflict_resp.status(), StatusCode::CONFLICT);
-
+    let result = apply(&state, |tx| sns::register_name(tx, reserved_attempt));
+    assert!(matches!(result, Err(SnsError::Conflict(_))), "{result:?}");
     let steward = fixtures::steward_account();
-    let success = register_name(&app, build_register_request_with("treasury", &steward)).await;
-    assert_eq!(success.name_record.owner, steward);
+    let success = register_name(&state, build_register_request_with("treasury", &steward));
+    assert_eq!(success.owner, steward);
 }
 
 #[tokio::test]
 async fn sns_update_controllers_round_trip() {
-    let app = test_router();
+    let (app, state) = test_router();
     let owner = sample_owner();
-    register_name(&app, build_register_request_with("controllers", &owner)).await;
+    register_name(&state, build_register_request_with("controllers", &owner));
     let secondary = secondary_owner();
     let payload = UpdateControllersRequestV1 {
         controllers: vec![controller_for(&owner), controller_for(&secondary)],
     };
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri(format!("{}/controllers", domain_name_path("controllers")))
-                .method("POST")
-                .header("content-type", "application/json")
-                .body(Body::from(
-                    norito::json::to_vec(&payload).expect("serialize controllers"),
-                ))
-                .unwrap(),
+    assert_consensus_required(
+        &app,
+        "POST",
+        &format!("{}/controllers", domain_name_path("controllers")),
+        "update_name_controllers",
+        &payload,
+    )
+    .await;
+    let updated = apply(&state, |tx| {
+        sns::update_name_controllers(
+            tx,
+            SnsNamespace::Domain,
+            "controllers.universal",
+            payload.clone(),
         )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let updated: NameRecordV1 =
-        norito::json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes())
-            .expect("decode controllers");
+    })
+    .expect("update_name_controllers");
     assert_eq!(updated.controllers, payload.controllers);
 }
 
 #[tokio::test]
 async fn sns_registration_rejects_insufficient_payment() {
-    let app = test_router();
+    let (_, state) = test_router();
     let owner = sample_owner();
     let mut payload = build_register_request_with("underpay", &owner);
     payload.payment = build_payment_with_amount(owner.clone(), 1);
-    let body = norito::json::to_vec(&payload).expect("serialize register payload");
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .uri("/v1/sns/names")
-                .method("POST")
-                .header("content-type", "application/json")
-                .body(Body::from(body))
-                .unwrap(),
-        )
-        .await
-        .expect("register response");
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let result = apply(&state, |tx| sns::register_name(tx, payload));
+    assert!(matches!(result, Err(SnsError::BadRequest(_))), "{result:?}");
 }

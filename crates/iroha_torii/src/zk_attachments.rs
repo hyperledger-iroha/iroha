@@ -775,7 +775,15 @@ fn run_sanitizer_subprocess(
         .saturating_add(1024)
         .max(1024)
         .to_string();
-    let mut cmd = sandboxed_sanitizer_command(&exe, &max_input_bytes);
+    let cmd = sandboxed_sanitizer_command(&exe, &max_input_bytes);
+    run_sanitizer_command(cmd, &request_bytes, timeout)
+}
+
+fn run_sanitizer_command(
+    mut cmd: Command,
+    request_bytes: &[u8],
+    timeout: Duration,
+) -> Result<SanitizerOutcome, SanitizeError> {
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
@@ -793,7 +801,7 @@ fn run_sanitizer_subprocess(
                     "attachment sanitizer stdin unavailable",
                 )
             })?;
-            stdin.write_all(&request_bytes).map_err(|err| {
+            stdin.write_all(request_bytes).map_err(|err| {
                 SanitizeError::new(
                     SanitizeRejectReason::Sandbox,
                     format!("attachment sanitizer write failed: {err}"),
@@ -2259,6 +2267,35 @@ mod tests {
         let resolved = super::sanitizer_executable_with_override(None).expect("current exe");
         let current = std::env::current_exe().expect("current exe");
         assert_eq!(resolved, current);
+    }
+
+    #[test]
+    fn sanitizer_command_reports_spawn_failure() {
+        let dir = tempfile::tempdir().expect("fixture directory");
+        let cmd = super::direct_sanitizer_command(&dir.path().join("missing-sanitizer"), "4096");
+        let error = super::run_sanitizer_command(cmd, b"", Duration::from_secs(5))
+            .expect_err("missing executable");
+        assert!(
+            error
+                .message
+                .starts_with("attachment sanitizer spawn failed:"),
+            "{error:?}"
+        );
+    }
+
+    // Run the pipe lifecycle test against the actual child. A PID namespace
+    // wrapper can reap the grandchild before the inherited stdout is observed.
+    #[cfg(unix)]
+    #[test]
+    fn sanitizer_command_times_out_after_child_exit_when_stdout_stays_open() {
+        let mut cmd = std::process::Command::new("/bin/sh");
+        cmd.args(["-c", "(sleep 2) & exit 0"]);
+        let error = super::run_sanitizer_command(cmd, b"", Duration::from_millis(500))
+            .expect_err("inherited stdout must not block indefinitely");
+        assert_eq!(
+            error.message,
+            "attachment sanitizer output timeout exceeded"
+        );
     }
 
     #[test]
