@@ -371,11 +371,8 @@ jobs:
           RUSTC_WRAPPER: ${{ github.workspace }}/candidate/scripts/kotodama_baseline_rustc.py
         run: |
           cargo bench --locked --jobs 1 -p iroha_core --features bench,iroha-core-tests --bench queries --no-run --message-format=json-render-diagnostics > "$RUNNER_TEMP/frozen-query-build.jsonl"
-          python3 -B ../candidate/scripts/kotodama_baseline_rustc.py --record-query-artifact \
+          python3 -B ../candidate/scripts/kotodama_baseline_rustc.py --measure-query-artifact \
             "$RUNNER_TEMP/frozen-query-build.jsonl" "$RUNNER_TEMP/frozen-query-artifact.json"
-          cargo bench --locked --jobs 1 --message-format=json-render-diagnostics -p iroha_core --features bench,iroha-core-tests --bench queries -- typed_core_query_ --save-baseline query-base > "$RUNNER_TEMP/frozen-query-measurement.log"
-          python3 -B ../candidate/scripts/kotodama_baseline_rustc.py --verify-measured-query \
-            "$RUNNER_TEMP/frozen-query-measurement.log" "$RUNNER_TEMP/frozen-query-artifact.json"
 
       - name: Release query workspace build artifacts
         working-directory: query-baseline
@@ -392,11 +389,8 @@ jobs:
           RUSTC_WRAPPER: ${{ github.workspace }}/candidate/scripts/kotodama_baseline_rustc.py
         run: |
           cargo bench --locked --jobs 1 -p ivm --bench bench_kotodama --no-run --message-format=json-render-diagnostics > "$RUNNER_TEMP/erasure-build.jsonl"
-          python3 -B ../candidate/scripts/kotodama_baseline_rustc.py --record-erasure-artifact \
+          python3 -B ../candidate/scripts/kotodama_baseline_rustc.py --measure-erasure-artifact \
             "$RUNNER_TEMP/erasure-build.jsonl" "$RUNNER_TEMP/erasure-artifact.json"
-          cargo bench --locked --jobs 1 -p ivm --bench bench_kotodama --message-format=json-render-diagnostics -- '^kotodama_runtime_phase_(dirty_reset|execute_prepared)$' --save-baseline erasure-base > "$RUNNER_TEMP/erasure-measurement.log"
-          python3 -B ../candidate/scripts/kotodama_baseline_rustc.py --verify-measured-erasure \
-            "$RUNNER_TEMP/erasure-measurement.log" "$RUNNER_TEMP/erasure-artifact.json"
 
       - name: Release historical erasure build artifacts
         working-directory: erasure-baseline

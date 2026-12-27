@@ -210,7 +210,14 @@ class FrozenErasureCompilerTests(unittest.TestCase):
             '[[bench]]\nname="bench_kotodama"\nharness=false\n'
         )
         self.source.write_text('fn main() { panic!("original input ran"); }\n')
-        self.external.write_text('fn main() { println!("verified erasure reference input"); }\n')
+        self.external.write_text(
+            'fn main() { assert_eq!(std::env::args().skip(1).collect::<Vec<_>>(), '
+            '["^kotodama_runtime_phase_(dirty_reset|execute_prepared)$", '
+            '"--save-baseline", "erasure-base", "--bench"]); '
+            'assert!(std::path::Path::new("benches/bench_kotodama.rs").is_file()); '
+            'let target = std::path::PathBuf::from(std::env::var_os("CARGO_TARGET_DIR").unwrap()); '
+            'std::fs::write(target.join("measured"), "verified erasure reference input").unwrap(); }\n'
+        )
         target = self.parent / "target"
         receipt = self.parent / "receipt.json"
         log = self.parent / "cargo.jsonl"
@@ -231,15 +238,13 @@ class FrozenErasureCompilerTests(unittest.TestCase):
             subprocess.run(["cargo", "generate-lockfile", "--offline"], cwd=self.root, check=True)
             command = ["cargo", "bench", "--locked", "--offline", "-p", "ivm", "--bench", "bench_kotodama",
                        "--message-format=json-render-diagnostics"]
-            for measured in (False, True):
-                with log.open("w") as output:
-                    subprocess.run(command + ([] if measured else ["--no-run"]), cwd=self.root, stdout=output, check=True)
-                if measured:
-                    self.assertIn("verified erasure reference input", log.read_text())
-                record = wrapper.erasure_benchmark_artifact(log, measured=measured)
-                self.assertEqual(record["compiled_input_sha256"], digest(self.external.read_bytes()))
-                wrapper.verify_receipt(record, receipt, measured=measured)
-            # Reject changed settings even when Cargo reports the same ref for both steps.
+            with log.open("w") as output:
+                subprocess.run([*command, "--no-run"], cwd=self.root, stdout=output, check=True)
+            wrapper.measure_benchmark("erasure", log, receipt)
+            self.assertEqual((target / "measured").read_text(), "verified erasure reference input")
+            record = json.loads(receipt.read_text())
+            self.assertEqual(record["compiled_input_sha256"], digest(self.external.read_bytes()))
+            # Reject changes to the recorded Cargo settings before running.
             messages = log.read_text().splitlines()
             altered = self.parent / "other-profile.jsonl"
             for field, value in (("features", ["default", "metal", "other"]),
@@ -254,14 +259,26 @@ class FrozenErasureCompilerTests(unittest.TestCase):
                     modified.append(line)
                 altered.write_text("\n".join(modified) + "\n")
                 with self.subTest(field=field), self.assertRaisesRegex(SystemExit, "verified reference"):
-                    wrapper.erasure_benchmark_artifact(altered, measured=True)
-            saved = json.loads(receipt.read_text())
+                    wrapper.erasure_benchmark_artifact(altered)
+            failed = self.parent / "failed.json"
             for field, value in (("executable_sha256", "0" * 64), ("features", ["other"]), ("profile", {})):
-                with self.subTest(field=field), self.assertRaisesRegex(SystemExit, "changed during measurement"):
-                    wrapper.verify_receipt({**saved, field: value}, receipt, measured=True)
+                with (
+                    self.subTest(field=field),
+                    mock.patch.object(wrapper, "erasure_benchmark_artifact", side_effect=[record, {**record, field: value}]),
+                    mock.patch.object(subprocess, "run"),
+                    self.assertRaisesRegex(SystemExit, "changed during measurement"),
+                ):
+                    wrapper.measure_benchmark("erasure", log, failed)
+                self.assertFalse(failed.exists())
+            with (
+                mock.patch.object(subprocess, "run", side_effect=subprocess.CalledProcessError(1, ["bench"])),
+                self.assertRaises(subprocess.CalledProcessError),
+            ):
+                wrapper.measure_benchmark("erasure", log, failed)
+            self.assertFalse(failed.exists())
             Path(record["executable"]).with_suffix(".d").write_text(f'{record["executable"]}: {self.source}\n')
             with self.assertRaisesRegex(SystemExit, "dep-info"):
-                wrapper.erasure_benchmark_artifact(log, measured=True)
+                wrapper.erasure_benchmark_artifact(log)
 
 
 if __name__ == "__main__":

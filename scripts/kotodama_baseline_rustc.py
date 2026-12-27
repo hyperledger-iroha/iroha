@@ -89,12 +89,11 @@ def prepare_query_fixture(root: Path, destination: Path) -> None:
 
 def _artifact_identity(
     root: Path, target_dir: Path, fixture: Path, messages: Path, *, name: str,
-    source: Path, features: set[str], fresh: bool,
+    source: Path, features: set[str],
 ) -> dict[str, object]:
     """Bind the Cargo executable and its sole rustc source to the same measurement."""
     from check_kotodama_perf import _sha256_regular_file
 
-    # Cargo's JSON stream ends before the Criterion process writes its own text.
     records = []
     with messages.open(encoding="utf-8") as stream:
         for line in stream:
@@ -117,7 +116,7 @@ def _artifact_identity(
     artifact = matches[0]
     package = root / source.parents[1]
     if (
-        artifact.get("fresh") is not fresh
+        artifact.get("fresh") is not False
         or artifact.get("manifest_path") != str(package / "Cargo.toml")
         or artifact["target"].get("src_path") != str(root / source)
         or artifact["target"].get("crate_types") != ["bin"]
@@ -154,22 +153,22 @@ def _artifact_identity(
     }
 
 
-def query_benchmark_artifact(
-    root: Path, target_dir: Path, fixture: Path, messages: Path, *, fresh: bool
-) -> dict[str, object]:
+def query_benchmark_artifact(messages: Path) -> dict[str, object]:
     """Identify the newly built Cargo bench and verify its compiler input."""
     from check_kotodama_perf import (
         QUERY_BASELINE_CARGO_LOCK_SHA256, QUERY_BASELINE_SHA,
     )
 
-    root = root.resolve(strict=True)
+    root = Path(os.environ["KOTODAMA_BASELINE_ROOT"]).resolve(strict=True)
+    target_dir = Path(os.environ["CARGO_TARGET_DIR"])
+    fixture = Path(os.environ["KOTODAMA_BASELINE_QUERY_FIXTURE"])
     authenticated_query_source(root)
     source_hash = checked_query_fixture(root, fixture)
     return {
         "revision": QUERY_BASELINE_SHA,
         "cargo_lock_sha256": QUERY_BASELINE_CARGO_LOCK_SHA256,
         **_artifact_identity(root, target_dir, fixture, messages, name="queries",
-                             source=QUERY_SOURCE, features={"bench", "iroha-core-tests"}, fresh=fresh),
+                             source=QUERY_SOURCE, features={"bench", "iroha-core-tests"}),
         "compiled_input_sha256": source_hash,
         "original_input_sha256": ORIGINAL_QUERY_SHA256,
         "permission": "CanReadAllLedgerData",
@@ -196,7 +195,7 @@ def erasure_fixture(root: Path, path: Path, *, create: bool = False) -> None:
         raise SystemExit("effective erasure fixture mismatch")
 
 
-def erasure_benchmark_artifact(messages: Path, *, measured: bool) -> dict[str, object]:
+def erasure_benchmark_artifact(messages: Path) -> dict[str, object]:
     """Identify both source forms and the executable used for the September comparison."""
     from check_kotodama_perf import (
         ERASURE_BASELINE_SHA, ERASURE_BASELINE_CARGO_LOCK_SHA256,
@@ -208,7 +207,7 @@ def erasure_benchmark_artifact(messages: Path, *, measured: bool) -> dict[str, o
     erasure_fixture(root, fixture)
     artifact = _artifact_identity(
         root, Path(os.environ["CARGO_TARGET_DIR"]), fixture, messages, name="bench_kotodama",
-        source=ERASURE_SOURCE, features={"default", "metal"}, fresh=measured,
+        source=ERASURE_SOURCE, features={"default", "metal"},
     )
     if set(artifact["features"]) != {"default", "metal"} or artifact["profile"] != {
         "opt_level": "3", "debug_assertions": False, "overflow_checks": False,
@@ -224,24 +223,32 @@ def erasure_benchmark_artifact(messages: Path, *, measured: bool) -> dict[str, o
     }
 
 
-def verify_query_benchmark(messages: Path, receipt: Path, *, measured: bool) -> None:
-    """Bind Cargo's measured artifact to its authenticated pre-run identity."""
-    record = query_benchmark_artifact(
-        Path(os.environ["KOTODAMA_BASELINE_ROOT"]), Path(os.environ["CARGO_TARGET_DIR"]),
-        Path(os.environ["KOTODAMA_BASELINE_QUERY_FIXTURE"]), messages, fresh=measured,
-    )
-    verify_receipt(record, receipt, measured=measured)
-
-
-def verify_receipt(record: dict[str, object], receipt: Path, *, measured: bool) -> None:
-    """Refuse reuse unless the measured executable has the complete pre-run identity."""
-    if measured:
-        if record != json.loads(receipt.read_text(encoding="utf-8")):
-            raise SystemExit("frozen benchmark artifact changed during measurement")
+def measure_benchmark(lane: str, messages: Path, receipt: Path) -> None:
+    """Measure the authenticated --no-run executable and seal its unchanged identity."""
+    root = Path(os.environ["KOTODAMA_BASELINE_ROOT"]).resolve(strict=True)
+    if lane == "query":
+        identify = query_benchmark_artifact
+        source = QUERY_SOURCE
+        pattern = "typed_core_query_"
+    elif lane == "erasure":
+        identify = erasure_benchmark_artifact
+        source = ERASURE_SOURCE
+        pattern = "^kotodama_runtime_phase_(dirty_reset|execute_prepared)$"
     else:
-        with receipt.open("x", encoding="utf-8") as output:
-            json.dump(record, output, sort_keys=True, indent=2)
-            output.write("\n")
+        raise SystemExit("unknown frozen benchmark")
+    record = identify(messages)
+    # A second Cargo invocation may rebuild the substituted compiler input.
+    # Match Cargo's package directory and Criterion benchmark mode directly.
+    subprocess.run(
+        [record["executable"], pattern, "--save-baseline", f"{lane}-base", "--bench"],
+        cwd=root / source.parents[1],
+        check=True,
+    )
+    if identify(messages) != record:
+        raise SystemExit("frozen benchmark artifact changed during measurement")
+    with receipt.open("x", encoding="utf-8") as output:
+        json.dump(record, output, sort_keys=True, indent=2)
+        output.write("\n")
 
 
 def erasure_compiler_args(rustc: str, args: list[str], fixture: Path) -> list[str]:
@@ -328,18 +335,12 @@ if __name__ == "__main__":
     if len(sys.argv) == 4 and sys.argv[1] == "--prepare-erasure-fixture":
         erasure_fixture(Path(sys.argv[2]), Path(sys.argv[3]), create=True)
         sys.exit(0)
-    if len(sys.argv) == 4 and sys.argv[1] in {"--record-erasure-artifact", "--verify-measured-erasure"}:
-        measured = sys.argv[1] == "--verify-measured-erasure"
-        verify_receipt(erasure_benchmark_artifact(Path(sys.argv[2]), measured=measured),
-                       Path(sys.argv[3]), measured=measured)
-        sys.exit(0)
     if len(sys.argv) == 4 and sys.argv[1] == "--prepare-query-fixture":
         prepare_query_fixture(Path(sys.argv[2]), Path(sys.argv[3]))
         sys.exit(0)
-    if len(sys.argv) == 4 and sys.argv[1] in {"--record-query-artifact", "--verify-measured-query"}:
-        verify_query_benchmark(
-            Path(sys.argv[2]), Path(sys.argv[3]), measured=sys.argv[1] == "--verify-measured-query"
-        )
+    if len(sys.argv) == 4 and sys.argv[1] in {"--measure-query-artifact", "--measure-erasure-artifact"}:
+        lane = "query" if sys.argv[1] == "--measure-query-artifact" else "erasure"
+        measure_benchmark(lane, Path(sys.argv[2]), Path(sys.argv[3]))
         sys.exit(0)
     compiler, *arguments = sys.argv[1:]
     os.execvp(compiler, [compiler, *compiler_args(compiler, arguments)])
