@@ -153,30 +153,30 @@ expected_hash_file = "genesis.expected_hash"
 
 ## Native AMX relay in flat node files only. Empty routes start no workers.
 ## See specs/native_amx_relay.md for signed trust inputs and bounded storage.
-# [amx_relay]
-# journal_dir = "./storage/amx/workflows"
-# poll_interval_ms = 2000
-# max_source_heights_per_pass = 32
-# max_finality_proof_reads = 64
-# max_pending_finality_walks = 16
-#
+## [amx_relay]
+## journal_dir = "./storage/amx/workflows"
+## poll_interval_ms = 2000
+## max_source_heights_per_pass = 32
+## max_finality_proof_reads = 64
+## max_pending_finality_walks = 16
+##
 ## One route per destination. Supply both JSON fields as exact Norito JSON strings.
-# [[amx_relay.routes]]
-# network_id = "<destination NetworkId>"
-# chain_id = "<destination chain label>"
-# scope_json = '<SumeragiRootScope JSON>'
-# signed_genesis = "bank/genesis.signed.nrt"
-# signed_genesis_sha256 = "<64 lowercase hex characters>"
-# genesis_public_key = "<pinned genesis public key>"
-# authority = "<Prepare signer I105>"
-# account_config = "bank/prepare.toml"
-# fee_payment_json = '<FeePaymentIntent JSON>'
+## [[amx_relay.routes]]
+## network_id = "<destination NetworkId>"
+## chain_id = "<destination chain label>"
+## scope_json = '<SumeragiRootScope JSON>'
+## signed_genesis = "bank/genesis.signed.nrt"
+## signed_genesis_sha256 = "<64 lowercase hex characters>"
+## genesis_public_key = "<pinned genesis public key>"
+## authority = "<Prepare signer I105>"
+## account_config = "bank/prepare.toml"
+## fee_payment_json = '<FeePaymentIntent JSON>'
 ## Private data spaces require both fields below and an authority-paid Nexus
 ## limit in the signed fee currency. Fund this signer separately for Settle
 ## and Global handoffs. Reserve the key and file for this route alone.
 ## Omit both recovery fields when the destination is Global.
-# recovery_authority = "<dedicated recovery signer I105>"
-# recovery_account_config = "bank/recovery.toml"
+## recovery_authority = "<dedicated recovery signer I105>"
+## recovery_account_config = "bank/recovery.toml"
 
 [torii]
 # address =

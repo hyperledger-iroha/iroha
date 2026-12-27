@@ -3,7 +3,6 @@ mod account_alias_readers;
 mod anonymous_ballot;
 pub use anonymous_ballot::AnonymousBallotPeerUnavailable;
 mod authority_originals;
-pub(crate) mod bounded_async_response;
 #[cfg(test)]
 mod capability_test_support;
 mod collections;

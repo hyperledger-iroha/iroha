@@ -7,11 +7,28 @@ other validation boundary.
 
 ## Ownership & Update Cadence
 - **Owners:** Security Working Group (SWG) with support from the CLI maintainers.
-- **Cadence:** The full-workspace release workflow runs nightly, on pushes to `main`, on release tags, and when
-  dispatched or called explicitly. Manual updates are expected when new security regression seeds are discovered;
-  batch updates should land within 48 hours of discovery.
-- **Escalation:** Failures stop the release job and retain any crash artifacts. Repository automation does not
-  create or label an issue; the release owner must escalate the failure to the SWG through the incident process.
+- The [workspace diagnostic](../.github/workflows/workspace_release.yml) runs nightly and when a caller or
+  manual dispatch sets `run_diagnostics` to true. The job uses `continue-on-error`. A failed diagnostic
+  leaves the release build running. A push or tag alone does not enable this job.
+- The separate [Numeric V1 check](../.github/workflows/numeric_v1_fuzz.yml) runs on matching pull requests,
+  pushes to `main`, `v*` tags, dispatches and workflow calls. It covers only `numeric_v1`.
+- Review new regression seeds as they arrive and batch updates within 48 hours of discovery.
+- The release owner escalates failures to the SWG through the incident process. Repository automation does not
+  create or label an issue. The workspace job retains available crash artifacts for 30 days.
+
+## First integrity check
+
+From the repository root, run these checks with Python 3.11 or newer.
+
+```bash
+python3 scripts/replay_security_corpora.py
+python3 -m unittest pytests.scripts.corpora_integrity_replay_test pytests.scripts.fuzz_smoke_inventory_test
+```
+
+The first command reports how many fingerprints match. The tests also check the target list with stand-in
+tools. Neither command runs a fuzz campaign. If a fingerprint differs, compare the named file and its
+provenance against the last reviewed revision before changing the inventory. Record the commit, check name
+and outcome in the pull request. Escalate unexplained differences without refreshing their fingerprints.
 
 ## Directory Layout
 - `cli_dsl/` – JSON DSL payloads exercised via `iroha_cli`. Files capture transaction, query, and configuration
@@ -27,7 +44,7 @@ other validation boundary.
 2. Run `scripts/replay_security_corpora.py --update` to refresh fingerprints.
 3. Update the provenance table below if a new family is introduced.
 4. Run `scripts/replay_security_corpora.py` (without `--update`) and ensure it exits successfully.
-5. Mention the update in `status.md` (maintenance log). Record a `ValidationFail` as observed only when a separate
+5. Include the reviewed fingerprint changes in the pull request. Record a `ValidationFail` as observed only when a separate
    test invokes the real production validation boundary and captures that result.
 
 ## Provenance Summary
@@ -68,18 +85,19 @@ scripts/replay_security_corpora.py
 - Manifests may contain placeholders such as `{CODE_HASH}`; consumers are responsible for substituting runtime values
   prior to submission while leaving the canonical structure intact.
 
-## Release-Wired Fuzzing Entry Points
+## Workspace diagnostics
 
-`scripts/fuzz_smoke.sh --strict` runs all currently executable fuzz packages with the pinned nightly and
+`scripts/fuzz_smoke.sh --strict` runs the Norito and IVM packages with the pinned nightly and
 `cargo-fuzz` version, per-target run/time/RSS bounds, and fail-closed prerequisite checks. Its exact inventory is:
 
 - Norito: `json_parse_string`, `json_parse_string_ref`, `json_skip_value`, `json_from_json_equiv`,
   `aos_view_optstr_equiv`, `aos_view_optu32_equiv`, `aos_view_enum_equiv`, `aos_ncb_equiv_str_u32`, and
   `aos_ncb_equiv_bytes_u32`.
-- IVM: `tlv_validate`, `kotodama_lower`, and `numeric_v1`.
+- IVM: `tlv_validate`, `kotodama_lower`, `numeric_v1`, and `artifact_admission_v1`.
 
-The full-workspace release workflow invokes that strict mode and archives crash artifacts. A fake-tool test pins
-the exact 9+3 invocation inventory without treating the fake tools as execution evidence.
+The workspace job limits each target to 10,000 runs or 60 seconds, whichever comes first. The inventory
+test checks all nine Norito and four IVM invocations. To report execution, check the actual job log for
+the commit and target. Sustained campaigns need separate records of coverage, duration and findings.
 
 ## Blocked Top-Level Fuzz Targets
 

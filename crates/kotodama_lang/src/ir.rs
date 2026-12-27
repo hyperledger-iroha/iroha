@@ -1733,14 +1733,22 @@ fn rebuild_function_value_from_words(
         }
     }
 }
-fn list_layout_for_type(ty: &Type) -> Option<(Type, ivm_abi::list::ListLayoutV1)> {
-    let Type::List(element, capacity) = semantic::resolve_struct_type(ty) else {
+fn list_layout_for_type(ty: &Type) -> Option<(&Type, ivm_abi::list::ListLayoutV1)> {
+    let Type::List(element, capacity) = ty else {
         return None;
     };
-    let element_words = u64::try_from(runtime_value_word_types(&element).len()).ok()?;
-    let layout = ivm_abi::list::ListLayoutV1::try_new(u64::from(capacity), element_words).ok()?;
-    Some((*element, layout))
+    // Products flatten into words. Scalars and opaque handles always occupy
+    // one slot, so their layout requires no temporary type vector.
+    let element_words = match element.as_ref() {
+        Type::Struct { .. } | Type::Tuple(_) => {
+            u64::try_from(runtime_value_word_types(element).len()).ok()?
+        }
+        _ => 1,
+    };
+    let layout = ivm_abi::list::ListLayoutV1::try_new(u64::from(*capacity), element_words).ok()?;
+    Some((element, layout))
 }
+#[inline]
 fn emit_i64_const(ctx: &mut LowerCtx, value: i64) -> Temp {
     let temp = ctx.new_temp();
     ctx.current_instr(Instr::Const { dest: temp, value });
@@ -1890,6 +1898,7 @@ fn emit_list_allocation(ctx: &mut LowerCtx, list_ty: &Type, initial_len: u64) ->
     emit_store64_imm(ctx, list, 8, capacity);
     list
 }
+#[inline]
 fn emit_list_slot_base(ctx: &mut LowerCtx, list: Temp, index: Temp, element_words: usize) -> Temp {
     let stride = element_words
         .checked_mul(8)
@@ -1902,6 +1911,7 @@ fn emit_list_slot_base(ctx: &mut LowerCtx, list: Temp, index: Temp, element_word
     let offset = emit_binary(ctx, BinaryOp::Mul, index, stride);
     emit_binary(ctx, BinaryOp::Add, list, offset)
 }
+#[inline]
 fn emit_list_word_address(ctx: &mut LowerCtx, slot: Temp, word_index: usize) -> Temp {
     let offset = word_index
         .checked_add(2)
@@ -1994,7 +2004,7 @@ fn lower_list_literal(
     list_ty: &Type,
     vars: &mut HashMap<String, Temp>,
 ) -> Temp {
-    let Some((element_ty, _)) = list_layout_for_type(list_ty) else {
+    let Some((element_ty, layout)) = list_layout_for_type(list_ty) else {
         ctx.record_error("internal error: typed List literal lacks List type".into());
         return emit_i64_const(ctx, 0);
     };
@@ -2003,10 +2013,19 @@ fn lower_list_literal(
         list_ty,
         u64::try_from(elements.len()).unwrap_or(u64::MAX),
     );
+    // A one-word literal emits a value, its index, three slot operations,
+    // two address operations and the store. Reserve once for these common
+    // instructions without constraining control flow or larger products.
+    if let Some(block) = &mut ctx.current {
+        let count = elements.len().min(usize::from(layout.capacity()));
+        // Match normal geometric growth so the next statement also fits.
+        let required = (block.instrs.len() + count * 8).next_power_of_two();
+        block.instrs.reserve(required - block.instrs.len());
+    }
     for (index, element) in elements.iter().enumerate() {
         let value = lower_expr(ctx, element, vars);
         let index = emit_i64_const(ctx, i64::try_from(index).unwrap_or(i64::MAX));
-        store_list_element(ctx, list, index, value, &element_ty);
+        store_list_element(ctx, list, index, value, element_ty);
     }
     list
 }
@@ -2072,7 +2091,7 @@ fn lower_list_comprehension(
     let value = lower_expr(ctx, expression, &mut comprehension_vars);
     copy_env_to_phi(ctx, &comprehension_vars, &carried);
     let result_len = emit_load64_imm(ctx, result, 0);
-    store_list_element(ctx, result, result_len, value, &result_element);
+    store_list_element(ctx, result, result_len, value, result_element);
     ctx.current_instr(Instr::Binary {
         dest: result_len,
         op: BinaryOp::Add,
@@ -2618,7 +2637,7 @@ fn lower_list_take(
     });
     ctx.start_block(body);
     let value = load_list_element(ctx, source, index, &source_element);
-    store_list_element(ctx, result, index, value, &result_element);
+    store_list_element(ctx, result, index, value, result_element);
     let new_len = emit_binary(ctx, BinaryOp::Add, index, one);
     emit_store64_imm(ctx, result, 0, new_len);
     emit_copy(ctx, index, new_len);
@@ -2660,7 +2679,7 @@ fn lower_list_enumerate(
     let value = load_list_element(ctx, source, index, &source_element);
     let source_index = emit_int_from_u64(ctx, index);
     let pair = emit_tuple_pack(ctx, vec![source_index, value]);
-    store_list_element(ctx, result, index, pair, &result_element);
+    store_list_element(ctx, result, index, pair, result_element);
     let new_len = emit_binary(ctx, BinaryOp::Add, index, one);
     emit_store64_imm(ctx, result, 0, new_len);
     emit_copy(ctx, index, new_len);
@@ -7849,6 +7868,7 @@ impl LowerCtx {
             }
         }
     }
+    #[inline]
     fn current_instr(&mut self, instr: Instr) {
         if matches!(
             &instr,
@@ -9098,6 +9118,10 @@ mod tests {
         assert_eq!(layout.capacity(), 64);
         assert_eq!(layout.element_words(), 1);
         assert_eq!(layout.allocation_bytes(), Ok((2 + 64) * 8));
+        let Type::List(original, _) = &nested else {
+            panic!("expected a List")
+        };
+        assert!(std::ptr::eq(element, original.as_ref()));
         let enumerated = Type::List(
             Box::new(Type::Tuple(vec![Type::Int, Type::Quantity].into())),
             4,
@@ -9381,6 +9405,14 @@ mod tests {
         assert!(instructions.iter().all(|instruction| {
             !matches!(instruction, Instr::Call { callee, .. } if callee.contains("list"))
         }));
+        let stores = instructions
+            .iter()
+            .filter(|op| matches!(op, Instr::Store64 { .. }))
+            .count();
+        assert_eq!(
+            stores, 4,
+            "three literal stores and one comprehension store"
+        );
     }
     #[test]
     fn identity_comprehension_does_not_exceed_bounded_copy_baseline() {

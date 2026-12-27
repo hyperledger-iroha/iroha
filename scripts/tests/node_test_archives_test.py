@@ -119,6 +119,27 @@ class NodeTestArchives(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(ci.run_harness("iroha_core", self.suites["iroha_core"])["cases"], self.runnable)
 
+    def test_nested_sample_archive_uses_only_the_captured_cargo_output(self):
+        import tomllib
+
+        with contextlib.chdir(self.root):
+            ci.OUTPUT.mkdir(parents=True)
+            self.assertEqual(ci.sample_archive_args(self.suites), [])
+            out = self.root / "target/debug/build/iroha_test_samples-1234/out"
+            (out / "ivm/samples").mkdir(parents=True)
+            (out.parent.parent / "iroha_test_samples-stale/out/ivm").mkdir(parents=True)
+            self.suites["iroha_test_samples"] = {"env": {"OUT_DIR": str(out)}}
+            flag, value = ci.sample_archive_args(self.suites)
+            self.assertEqual(flag, "--tool-config-file")
+            tool, path = value.split(":", 1)
+            self.assertEqual(tool, "iroha")
+            include = tomllib.loads(Path(path).read_text())["profile"]["default"]["archive"]["include"]
+            self.assertEqual(include, [{"path": "debug/build/iroha_test_samples-1234/out/ivm",
+                                        "relative-to": "target", "depth": 2, "on-missing": "error"}])
+            (out / "ivm").rename(out / "absent")
+            with self.assertRaises(FileNotFoundError):
+                ci.sample_archive_args(self.suites)
+
     def test_cargo_invocations_must_match_each_native_harness(self):
         launches = [{key: suite[key] for key in ("path", "cwd", "env")} for suite in self.suites.values()]
         self.assertEqual(ci.bind_invocations(self.suites, launches), list(self.suites))

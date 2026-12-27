@@ -2952,6 +2952,8 @@ fn mk_app_state_for_tests_with_native_scope(
         #[cfg(feature = "app_api")]
         public_dataspace_upstreams: Arc::new(BTreeMap::new()),
         #[cfg(feature = "app_api")]
+        public_read_client: tokio::sync::OnceCell::new(),
+        #[cfg(feature = "app_api")]
         recipient_lookup: Arc::new(
             iroha_config::parameters::actual::ToriiRecipientLookup::default(),
         ),

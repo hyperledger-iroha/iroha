@@ -680,6 +680,7 @@ jobs:
           docker exec --env CARGO_BUILD_WARNINGS=deny
           --env CI --env GITHUB_ACTIONS --env GITHUB_WORKSPACE
           --env IROHA_CLI_DIR --env NEXTEST_PROFILE --env RUSTDOCFLAGS
+          --env RUST_MIN_STACK=33554432
           --env TMPDIR="${{ startsWith(matrix.lane, 'node') && '/iroha-tmp' || '/tmp' }}"
           iroha-core-tests
           python3 scripts/rust_ci.py run
@@ -730,6 +731,8 @@ jobs:
       # These packages own real networks; parallel harness tests exhaust the
       # bounded network-permit queue before queued scenarios can start.
       RUST_TEST_THREADS: "1"
+      # Debug builds of the four-peer fixtures exceed libtest's default thread stack.
+      RUST_MIN_STACK: "33554432"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:

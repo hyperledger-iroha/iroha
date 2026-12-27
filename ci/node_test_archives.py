@@ -122,6 +122,21 @@ def bind_invocations(suites: dict, launches: list[dict]) -> list[str]:
     return order
 
 
+def sample_archive_args(suites: dict) -> list[str]:
+    """Carry the exact nested IVM fixtures that nextest's shallow OUT_DIR copy omits."""
+    if "iroha_test_samples" not in suites:
+        return []
+    out_dir = Path(suites["iroha_test_samples"]["env"]["OUT_DIR"])
+    ivm = (out_dir / "ivm").resolve(strict=True).relative_to(Path.cwd() / "target")
+    config = OUTPUT / "ivm-samples.toml"
+    config.write_text(
+        '[[profile.default.archive.include]]\n'
+        f'path = {json.dumps(ivm.as_posix())}\n'
+        'relative-to = "target"\ndepth = 2\non-missing = "error"\n'
+    )
+    return ["--tool-config-file", f"iroha:{config.resolve()}"]
+
+
 def build(packages: list[str]) -> None:
     sys.path.insert(0, str(SCRIPT.parents[1] / "scripts"))
     from rust_ci import commands_for_checks
@@ -145,12 +160,14 @@ def build(packages: list[str]) -> None:
     runner = json.dumps([sys.executable, "-I", "-S", str(SCRIPT), "--capture", str(log)])
     subprocess.run([*command, "--tests", "--config", f"target.{host}.runner={runner}"], check=True)
     order = bind_invocations(suites, [json.loads(line) for line in log.read_text().splitlines()])
+    # Other groups can consume the same compiled sample paths through a dependency.
+    sample_args = sample_archive_args(suites)
     archives = {}
     for group in group_names(suites):
         selected = [binary for binary in order if suites[binary]["group"] == group]
         selector = " | ".join(f"binary_id(={binary})" for binary in selected)
         path = OUTPUT / f"{group}.tar.zst"
-        subprocess.run(["cargo", "nextest", "archive", "--profile", "default", *args,
+        subprocess.run(["cargo", "nextest", "archive", "--profile", "default", *sample_args, *args,
                         "--filterset", selector, "--archive-file", str(path)], check=True)
         archives[group] = digest(path)
         print(f"{group}: {len(selected)} whole harnesses, {path.stat().st_size:,} archived bytes", flush=True)

@@ -177,7 +177,7 @@ def validate_source(source: str, owners: dict[Path, str] | None = None) -> None:
     value_traits = owners[OWNER_PATHS[0]]
     _require(value_traits.count("if left_name != right_name || left_fields.len() != right_fields.len()") == 2,
              "nominal type identity comparison missing")
-    _require("while let Some((left, right)) = pending.pop()" in value_traits,
+    _require("while let Some((left, right)) = next.take().or_else(|| pending.pop())" in value_traits,
              "active typed equality traversal is not iterative")
     _require('code: "E_TRIGGER_INVALID_NAME"' in owners[OWNER_PATHS[1]],
              "trigger name rejection diagnostic missing")
@@ -438,8 +438,8 @@ class KotodamaSemanticHelpersSourceTest(unittest.TestCase):
             ),
             (
                 "active typed equality", OWNER_PATHS[0],
-                "while let Some((left, right)) = pending.pop()",
-                "while let Some((left, right)) = pending.first().copied()",
+                "while let Some((left, right)) = next.take().or_else(|| pending.pop())",
+                "while let Some((left, right)) = next.take().or_else(|| pending.first().copied())",
                 1,
             ),
         )

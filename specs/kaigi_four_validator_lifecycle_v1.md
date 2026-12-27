@@ -131,7 +131,7 @@ block.
 | Cold restart of all four validators | The same roster is proven everywhere, and media goes on with a room that existed before. |
 | Payment | A host's usage report and an idle session move no money. The claim of a third account pays the host the price of the acknowledged time once. A forged voucher and an early refund get the exact native refusal. |
 | End, refund and removal in one transaction | Payer and host together hold what the payer had at first. |
-| A private call | Joins, a leave, a return at sequence 2, two usage segments and the end with real proofs. The end was proven before anyone joined and is still valid. |
+| A private call | Prove joins, a leave and a return at sequence 2. At 17,250 gas per minute, two 1,200 ms segments total 690 gas. Replaying the first proof must fail with the stale usage context error. The end proven before anyone joined is still valid. |
 | Strict replay | A fresh State replays all blocks and reaches the same certified roots. |
 
 The daemon differs from a release build in the genesis identity that the Taira certificates name, so
@@ -144,6 +144,7 @@ Only the coordinated build owner should execute these commands:
 ```sh
 cargo test --locked -p iroha_core --lib --features privacy-release-evidence --no-run --message-format=json-render-diagnostics
 cargo test --locked -p integration_tests --test network_functional --features privacy-release-evidence,stark-network-tests --no-run --message-format=json-render-diagnostics
+cargo test --locked -p integration_tests --test taira_keyed_state_campaign --features privacy-release-evidence --no-run --message-format=json-render-diagnostics
 ```
 
 First run these exact non-network leaves from the captured binaries with `--exact`:
@@ -153,17 +154,43 @@ First run these exact non-network leaves from the captured binaries with `--exac
 - Network harness: `kaigi_privacy_network::kaigi_proof_corruption_preserves_framing_and_public_instances`
 - Network harness: `kaigi_privacy_network::kaigi_standing_requires_exact_admission_and_usage`
 - Core: `privacy_release_evidence::kaigi::tests::typed_call_proofs_bind_the_constant_authorization_root`
-- Campaign harness: `signed_genesis_with_kaigi_keys_fits_the_input_limit` in the module of the typed leaf
+- Campaign harness: `parliament::kaigi::private_usage_matches_the_release_segments`
+- Campaign harness: `parliament::kaigi::signed_genesis_with_kaigi_keys_fits_the_input_limit`
 
-The typed leaf belongs to the test target `taira_keyed_state_campaign` with the feature
-`privacy-release-evidence`. It builds two daemons for its own genesis with
-`scripts/tests/taira_parliament_campaign_daemons.py`, so it takes hours and needs the variables that
-script names.
+Before starting the typed leaf, build the CLI, both Parliament wallet helpers
+and the ceremony and broker programs from the same checkout. These local
+diagnostic commands use the standard Cargo target layout.
+
+```sh
+cargo build --locked --release -p iroha_cli --bin iroha
+cargo build --locked --release -p iroha --example parliament_credential_draft --example parliament_ballot_wallet
+cargo build --locked --release -p irohad --features test-network-disposable-broker --bin iroha3d_taira --bin iroha_test_runtime_provider_broker
+bin="$PWD/target/release"
+export TEST_NETWORK_BIN_IROHA="$bin/iroha"
+export TEST_NETWORK_BIN_IROHAD_TAIRA="$bin/iroha3d_taira"
+export TEST_NETWORK_BIN_IROHAD_DISPOSABLE_BROKER="$bin/iroha_test_runtime_provider_broker"
+```
+
+For a separate target directory or retained binaries, use absolute executable
+paths. Keep `examples/parliament_credential_draft` and `examples/parliament_ballot_wallet`
+beside the CLI. The [decision driver](../integration_tests/tests/taira_keyed_state_campaign/parliament/decision.rs)
+checks for them only after proposal admission.
+
+The typed campaign builds its daemon pair with
+`scripts/tests/taira_parliament_campaign_daemons.py`. Set `TAIRA_PARLIAMENT_SOURCE_COMMIT`
+to the full commit ID and `TAIRA_PARLIAMENT_SOURCE_REPO` to the matching Git checkout.
+For a patched harness, pass the same ordered patches in `TAIRA_PARLIAMENT_CANDIDATE_PATCHES`
+using the platform path separator. Use an absolute `TAIRA_PARLIAMENT_SOURCE_CACHE`,
+an existing absolute `CARGO_TARGET_DIR` and one to six Cargo build jobs. Allow hours
+for the builds. Point `TEST_NETWORK_BIN_IROHAD` at the future
+`artifacts/iroha3d-fixture` under a private run directory. The builder creates
+`artifacts` and refuses to reuse it.
 
 Each network leaf needs `--ignored --exact --nocapture --test-threads=1` and explicitly
-`IROHA_TEST_REQUIRE_NETWORK=1`; a skipped network fails the gate. For a local diagnostic,
-use an absolute newly built `TEST_NETWORK_BIN_IROHAD` and `IROHA_TEST_SKIP_BUILD=1`,
-preserving source, binary and invocation hashes. The daemon needs no feature for this:
+`IROHA_TEST_REQUIRE_NETWORK=1`. A skipped network fails the gate. For local diagnostics,
+set `IROHA_TEST_SKIP_BUILD=1` and preserve source, binary and invocation hashes.
+For the baseline leaf, set `TEST_NETWORK_BIN_IROHAD` to the absolute path of the
+newly built daemon. The daemon needs no extra feature because
 native STARK/FRI verification is compiled into every build. This is
 separate from official release evidence, which also requires the clean signed source
 identity, release-profile daemon/tools/harness and authenticated same-candidate program

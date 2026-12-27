@@ -250,6 +250,13 @@ policy remains fixed through cloning, authority views and `to_builder()`, and
 validates every HTTP request before dispatch, including injected transports. Remote
 clients retain ordinary HTTP/HTTPS handling. This policy has no environment override.
 
+Both built-in HTTP transports retain repeated response headers and enforce the
+per-request body limit as bytes arrive. The asynchronous reader reserves body
+storage as chunks arrive. The blocking reader caps its initial buffer
+at 16 KiB. Both use fallible growth bounded by the configured limit.
+Dispatch errors retain their typed cause and include at most the URL origin.
+Credentials, paths, queries and fragments are omitted from the request context.
+
 The built-in blocking transport uses a fixed-length reader for private settlement
 availability shares and leg uploads larger than 1 MiB at the exact cleartext
 loopback routes without a prefix or query. This limits bursts of socket-buffer

@@ -19,16 +19,23 @@ operational guardrails that now ship with the snapshot lane.
     precharged before full merge sidecars are resolved, so false predicates and
     underfunded continuations cannot force unaccounted sidecar decoding or
     Merkle-proof reconstruction.
-- `live_query_store.capacity` limits the total number of stored cursors.
-- `live_query_store.capacity_per_user` enforces per-authority quotas. When the
+- `torii.query_store_capacity` limits the total number of stored cursors.
+- `torii.query_store_capacity_per_user` enforces per-authority quotas. When the
   quota is exceeded the server returns the `AuthorityQuotaExceeded` error.
+- A stored metadata sort using the bounded prefix fast path still scans all
+  matches. When the result limit fits in one fetch, the scan keeps only the
+  best `offset + limit` rows. A continuing query retains the rows needed to
+  reproduce its ordering and pagination.
 
 ## Cursor TTL and Garbage Collection
 
-Stored cursors inherit `live_query_store.idle_time`. A background pruning task
-removes cursors whose `last_access_time` exceeds this TTL. Subsequent `Continue`
-requests for evicted cursors surface `QueryExecutionFail::Expired` so clients can
-recover gracefully.
+The store checks `torii.query_idle_time_ms` when binding or reading the original
+request, looking up execution limits, and advancing a cursor. Once idle time
+exceeds this interval, access returns `QueryExecutionFail::Expired` even before
+the next cleanup pass. Only a successful batch with more results renews the
+timer. The background task reclaims abandoned cursors. Advancing a cursor
+through its last page retires it atomically, so concurrent continuations cannot
+evaluate that page twice.
 
 ## Telemetry
 

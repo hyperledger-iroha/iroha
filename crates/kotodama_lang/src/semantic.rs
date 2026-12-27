@@ -2382,8 +2382,11 @@ fn measure_expanded_type(
     named: &HashMap<String, ExpandedTypeResources>,
 ) -> ExpandedTypeResources {
     let mut resources = ExpandedTypeResources::default();
-    let mut pending = vec![(ty, 1_usize)];
-    while let Some((current, depth)) = pending.pop() {
+    // Check the root and single-child paths without allocating a stack per
+    // expression. Branched types retain the same iterative visit order.
+    let mut next = Some((ty, 1_usize));
+    let mut pending: Vec<(&Type, usize)> = Vec::new();
+    while let Some((current, depth)) = next.take().or_else(|| pending.pop()) {
         match current {
             Type::NamedStruct(name) => {
                 let contribution = named
@@ -2399,12 +2402,12 @@ fn measure_expanded_type(
                 resources.nodes = capped_expanded_nodes(resources.nodes, 1);
                 resources.depth = resources.depth.max(depth);
                 pending.push((value, depth.saturating_add(1)));
-                pending.push((key, depth.saturating_add(1)));
+                next = Some((key, depth.saturating_add(1)));
             }
             Type::Secret(inner) | Type::Option(inner) | Type::List(inner, _) => {
                 resources.nodes = capped_expanded_nodes(resources.nodes, 1);
                 resources.depth = resources.depth.max(depth);
-                pending.push((inner, depth.saturating_add(1)));
+                next = Some((inner, depth.saturating_add(1)));
             }
             Type::Tuple(items) => {
                 resources.nodes = capped_expanded_nodes(resources.nodes, 1);
@@ -14192,12 +14195,10 @@ fn convert_type_expr_inner(
     })
 }
 fn ensure_assignable(expected: &Type, actual: &Type) -> Result<(), SemanticError> {
-    let expected = resolve_struct_type(expected);
-    let actual = resolve_struct_type(actual);
     if expected == actual {
         return Ok(());
     }
-    match (&expected, &actual) {
+    match (expected, actual) {
         (Type::StateMap(ek, ev), Type::StateMap(ak, av)) => {
             ensure_assignable(ek, ak)?;
             ensure_assignable(ev, av)
@@ -14240,8 +14241,8 @@ fn ensure_assignable(expected: &Type, actual: &Type) -> Result<(), SemanticError
             code: "E_TYPE_ANNOTATION_MISMATCH",
             message: format!(
                 "expected {}, found {}",
-                type_help::quoted(&expected),
-                type_help::quoted(&actual)
+                type_help::quoted(expected),
+                type_help::quoted(actual)
             ),
         }),
     }
@@ -16523,6 +16524,17 @@ mod tests {
         );
         let copy = ty.clone();
         assert_eq!(ty, copy);
+        ensure_assignable(&ty, &copy).expect("the nested type is assignable to itself");
+        let resources = measure_expanded_type(&ty, &HashMap::new());
+        assert_eq!((resources.nodes, resources.depth), (8, 4));
+        // The right sibling must still be checked after the left Option.
+        let mut changed = copy.clone();
+        let Type::Result(_, right) = &mut changed else {
+            panic!("expected Result")
+        };
+        **right = Type::Bool;
+        assert_ne!(ty, changed);
+        assert!(ensure_assignable(&ty, &changed).is_err());
         let Type::Result(ok, _) = &copy else {
             panic!("expected Result")
         };

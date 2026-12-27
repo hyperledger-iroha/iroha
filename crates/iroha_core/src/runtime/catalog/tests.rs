@@ -728,6 +728,17 @@ mod addition_tests {
         assert!(
             !crate::runtime::attestation::release_host_profiles(catalog).contains(&carrier.host)
         );
+        // Soracles publishes a distinct host for review and grants no execution support.
+        let oracle = catalog.oracle_candidate.expect("Soracles host candidate");
+        assert_eq!(
+            oracle,
+            crate::smartcontracts::ivm::profile::ResolvedIvmProfile::of_policy(
+                ivm::SyscallPolicy::AbiV1Oracle,
+            )
+            .definition_id()
+        );
+        assert!(!catalog.executes_definition(&oracle));
+        assert!(expected.insert(oracle), "the Soracles host has one owner");
         // The authority service adds only its exact compiled profile and native owners
         // composed with that profile; its declared interfaces/storage are counted above.
         for (id, descriptor) in &catalog.definitions {
@@ -750,10 +761,23 @@ mod addition_tests {
                 expected.insert(*id);
             }
         }
-        // Derive the two private-root bindings from implementations already attributed above.
-        // An extra implementation with the same module name still needs its exact predecessor.
-        composed.definitions.retain(|id, _| expected.contains(id));
+        // Both orders of child administration and retirement publish the original owners.
+        // The wrapper binds that exact predecessor. Later AMX and AXT projections preserve
+        // its code and are already counted above, so they cannot seed new wrappers.
+        let predecessors: BTreeSet<_> = catalog
+            .child_admin_compositions
+            .values()
+            .chain(catalog.retirement_compositions.values())
+            .flat_map(|composition| composition.definitions())
+            .collect();
+        composed.definitions.retain(|id, descriptor| {
+            expected.contains(id)
+                && (!matches!(descriptor, DefinitionDescriptorV1::Implementation(_))
+                    || predecessors.contains(id))
+        });
+        let original_count = composed.definitions.len();
         composed.compile_child_retirement().unwrap();
+        assert!(composed.definitions.len() > original_count);
         expected.extend(composed.definitions.into_keys());
 
         expected.extend(catalog.migrations.keys().copied());

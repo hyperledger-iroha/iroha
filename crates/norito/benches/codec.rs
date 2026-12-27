@@ -56,6 +56,21 @@ fn bench_codec(c: &mut Criterion) {
             std::hint::black_box(val)
         })
     });
+
+    // Cover both known-size and streaming zstd writers with raw byte payloads.
+    let mut group = c.benchmark_group("norito_storage_decode");
+    for kib in [1_u32, 64, 1024] {
+        let value: Vec<_> = (0..kib * 256).flat_map(u32::to_le_bytes).collect();
+        let frame = norito::to_storage_bytes(&value).unwrap();
+        let header = norito::core::Header::read(frame.as_slice()).unwrap();
+        assert_eq!(header.compression, norito::Compression::Zstd);
+        assert_eq!(norito::decode_from_bytes::<Vec<u8>>(&frame).unwrap(), value);
+        group.throughput(criterion::Throughput::Bytes(value.len() as u64));
+        group.bench_function(format!("{kib}KiB"), |b| {
+            b.iter(|| norito::decode_from_bytes::<Vec<u8>>(std::hint::black_box(&frame)).unwrap())
+        });
+    }
+    group.finish();
 }
 /// Entry point for the benchmark binary.
 #[cfg(feature = "bench-internal")]
