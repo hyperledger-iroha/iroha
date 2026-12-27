@@ -2563,8 +2563,7 @@ pub mod zk1_test_helpers {
     }
 }
 
-// Generic, fixed-depth variants consolidated here to enable easy parameterization
-// and future chip-backed swaps under the `zk-halo2-ipa-poseidon` feature flag.
+// Inline fixed-depth examples. The chip-backed variants live in poseidon_depth.
 #[cfg(any(feature = "zk-halo2", feature = "zk-halo2-ipa"))]
 /// Depth-parameterized example circuits over Halo2 (Pasta).
 ///
@@ -2579,12 +2578,6 @@ pub mod depth {
         poly::Rotation,
     };
 
-    #[cfg(feature = "zk-halo2-ipa-poseidon")]
-    #[allow(unused_imports)]
-    use crate::zk::pasta_tiny::poseidon::{Poseidon2ChipWrapper, Pow5Chip, Pow5Config};
-    #[cfg(feature = "zk-halo2-ipa-poseidon")]
-    #[allow(unused_imports)]
-    use crate::zk::pasta_tiny::poseidon_compress2_native;
     /// Vote-bool commit with a toy Merkle membership chain of fixed depth.
     #[derive(Clone, Default)]
     pub struct VoteBoolCommitMerkle<const DEPTH: usize>;
@@ -3071,27 +3064,24 @@ pub mod depth {
     }
 }
 
-// Poseidon-backed depth-param circuits.
+#[cfg(feature = "zk-halo2-ipa-poseidon")]
+mod poseidon_examples;
+#[cfg(feature = "zk-halo2-ipa-poseidon")]
+mod pow5;
+
 #[cfg(any(feature = "zk-halo2", feature = "zk-halo2-ipa"))]
-/// Poseidon-like depth-parameterized circuits (Pow5 S-box) for internal tests.
-///
-/// These circuits mimic Poseidon permutation behaviour with small, fixed
-/// round parameters and are used to exercise backends that implement
-/// transparent hashing (e.g., IPA over Pasta) in our verifier dispatch.
+/// Fixed-depth Pasta smoke circuits. The optional chip implementation
+/// uses the full P128Pow5T3 permutation for every opening and path level.
+/// Generate the proving and verifying keys with the same feature selection.
+/// The inline and chip layouts have distinct keys and row requirements.
 pub mod poseidon_depth {
+    #[cfg(not(feature = "zk-halo2-ipa-poseidon"))]
     use halo2_proofs::{
         circuit::{Layouter, SimpleFloorPlanner},
         halo2curves::pasta::Fp as Scalar,
         plonk::{Circuit, ConstraintSystem, Error as PlonkError, Selector},
         poly::Rotation,
     };
-
-    #[cfg(feature = "zk-halo2-ipa-poseidon")]
-    #[allow(unused_imports)]
-    use crate::zk::pasta_tiny::poseidon::{Poseidon2ChipWrapper, Pow5Chip, Pow5Config};
-    #[cfg(feature = "zk-halo2-ipa-poseidon")]
-    #[allow(unused_imports)]
-    use crate::zk::pasta_tiny::poseidon_compress2_native;
 
     #[cfg(not(feature = "zk-halo2-ipa-poseidon"))]
     // Simple Pow5 helpers (constraint expressions) used as a local gadget when the Poseidon
@@ -3238,315 +3228,6 @@ pub mod poseidon_depth {
                     Ok(())
                 },
             )
-        }
-    }
-
-    #[cfg(feature = "zk-halo2-ipa-poseidon")]
-    impl<const DEPTH: usize> Circuit<Scalar> for VoteBoolCommitMerklePoseidon<DEPTH> {
-        type Config = (
-            halo2_proofs::plonk::Column<halo2_proofs::plonk::Advice>, // v
-            halo2_proofs::plonk::Column<halo2_proofs::plonk::Advice>, // rho
-            halo2_proofs::plonk::Column<halo2_proofs::plonk::Advice>, // commit_left
-            halo2_proofs::plonk::Column<halo2_proofs::plonk::Advice>, // commit_right
-            halo2_proofs::plonk::Column<halo2_proofs::plonk::Advice>, // commit_hash
-            [halo2_proofs::plonk::Column<halo2_proofs::plonk::Advice>; DEPTH], // sibs
-            [halo2_proofs::plonk::Column<halo2_proofs::plonk::Advice>; DEPTH], // dirs
-            [halo2_proofs::plonk::Column<halo2_proofs::plonk::Advice>; DEPTH], // w nodes
-            [halo2_proofs::plonk::Column<halo2_proofs::plonk::Advice>; DEPTH], // poseidon_left
-            [halo2_proofs::plonk::Column<halo2_proofs::plonk::Advice>; DEPTH], // poseidon_right
-            halo2_proofs::plonk::Column<halo2_proofs::plonk::Instance>, // commit
-            halo2_proofs::plonk::Column<halo2_proofs::plonk::Instance>, // root
-            Selector,
-            Pow5Config<Scalar, 3, 2>,
-        );
-        type FloorPlanner = SimpleFloorPlanner;
-
-        type Params = ();
-        fn without_witnesses(&self) -> Self {
-            Self
-        }
-        #[allow(clippy::too_many_lines)]
-        fn configure(meta: &mut ConstraintSystem<Scalar>) -> Self::Config {
-            let v = meta.advice_column();
-            let rho = meta.advice_column();
-            let commit_left = meta.advice_column();
-            meta.enable_equality(commit_left);
-            let commit_right = meta.advice_column();
-            meta.enable_equality(commit_right);
-            let commit_hash = meta.advice_column();
-            meta.enable_equality(commit_hash);
-            let sibs = std::array::from_fn(|_| meta.advice_column());
-            let dirs = std::array::from_fn(|_| meta.advice_column());
-            let ws = std::array::from_fn(|_| {
-                let col = meta.advice_column();
-                meta.enable_equality(col);
-                col
-            });
-            let poseidon_left = std::array::from_fn(|_| {
-                let col = meta.advice_column();
-                meta.enable_equality(col);
-                col
-            });
-            let poseidon_right = std::array::from_fn(|_| {
-                let col = meta.advice_column();
-                meta.enable_equality(col);
-                col
-            });
-            let inst_cm = meta.instance_column();
-            let inst_root = meta.instance_column();
-            let s = meta.selector();
-            // Gadget config
-            let st0 = meta.advice_column();
-            let st1 = meta.advice_column();
-            let st2 = meta.advice_column();
-            let partial = meta.advice_column();
-            let rc_a = meta.fixed_column();
-            let rc_b = meta.fixed_column();
-            let poseidon_cfg = Pow5Chip::configure(meta, [st0, st1, st2], partial, rc_a, rc_b);
-            meta.create_gate("vote_commit_merkle_poseidon_depth", |meta| {
-                let s = meta.query_selector(s);
-                let vq = meta.query_advice(v, Rotation::cur());
-                let rhoq = meta.query_advice(rho, Rotation::cur());
-                let commit_left_q = meta.query_advice(commit_left, Rotation::cur());
-                let commit_right_q = meta.query_advice(commit_right, Rotation::cur());
-                let commit_hash_q = meta.query_advice(commit_hash, Rotation::cur());
-                let cmq = meta.query_instance(inst_cm, Rotation::cur());
-                let rootq = meta.query_instance(inst_root, Rotation::cur());
-                let one = halo2_proofs::plonk::Expression::Constant(Scalar::from(1u64));
-
-                let mut constraints = vec![
-                    s.clone() * (vq.clone() * (vq.clone() - one.clone())),
-                    s.clone() * (commit_left_q.clone() - vq.clone()),
-                    s.clone() * (commit_right_q.clone() - rhoq.clone()),
-                    s.clone() * (commit_hash_q.clone() - cmq),
-                ];
-
-                let mut prev = commit_hash_q;
-                for i in 0..DEPTH {
-                    let sib = meta.query_advice(sibs[i], Rotation::cur());
-                    let dir = meta.query_advice(dirs[i], Rotation::cur());
-                    let wi = meta.query_advice(ws[i], Rotation::cur());
-                    let left = meta.query_advice(poseidon_left[i], Rotation::cur());
-                    let right = meta.query_advice(poseidon_right[i], Rotation::cur());
-
-                    let one_minus_dir = one.clone() - dir.clone();
-                    constraints.push(s.clone() * (dir.clone() * (dir.clone() - one.clone())));
-                    constraints.push(
-                        s.clone()
-                            * (left.clone()
-                                - (one_minus_dir.clone() * prev.clone()
-                                    + dir.clone() * sib.clone())),
-                    );
-                    constraints.push(
-                        s.clone()
-                            * (right.clone()
-                                - (dir.clone() * prev.clone() + one_minus_dir * sib.clone())),
-                    );
-                    constraints.push(s.clone() * (wi.clone() - wi.clone()));
-                    prev = wi;
-                }
-
-                constraints.push(s * (prev - rootq));
-                constraints
-            });
-            (
-                v,
-                rho,
-                commit_left,
-                commit_right,
-                commit_hash,
-                sibs,
-                dirs,
-                ws,
-                poseidon_left,
-                poseidon_right,
-                inst_cm,
-                inst_root,
-                s,
-                poseidon_cfg,
-            )
-        }
-        #[allow(clippy::too_many_lines)]
-        fn synthesize(
-            &self,
-            (
-                v,
-                rho,
-                commit_left,
-                commit_right,
-                commit_hash,
-                sibs,
-                dirs,
-                ws,
-                poseidon_left,
-                poseidon_right,
-                _inst_cm,
-                _inst_root,
-                s,
-                poseidon_cfg,
-            ): Self::Config,
-            mut layouter: impl Layouter<Scalar>,
-        ) -> Result<(), PlonkError> {
-            use halo2_proofs::circuit::Value;
-            let v_val = Scalar::from(1);
-            let rho_val = Scalar::from(12345);
-            let commit_digest = poseidon_compress2_native(v_val, rho_val);
-            let (
-                commit_left_cell,
-                commit_right_cell,
-                commit_hash_cell,
-                sib_cells,
-                dir_cells,
-                w_cells,
-                left_cells,
-                right_cells,
-            ) = layouter.assign_region(
-                || "vote_commit_merkle_poseidon_depth",
-                |mut region| {
-                    s.enable(&mut region, 0)?;
-                    crate::zk::assign_advice_compat(
-                        &mut region,
-                        || "v",
-                        v,
-                        0,
-                        || Value::known(v_val),
-                    )?;
-                    crate::zk::assign_advice_compat(
-                        &mut region,
-                        || "rho",
-                        rho,
-                        0,
-                        || Value::known(rho_val),
-                    )?;
-                    let commit_left_cell = crate::zk::assign_advice_compat(
-                        &mut region,
-                        || "commit_left",
-                        commit_left,
-                        0,
-                        || Value::known(v_val),
-                    )?;
-                    let commit_right_cell = crate::zk::assign_advice_compat(
-                        &mut region,
-                        || "commit_right",
-                        commit_right,
-                        0,
-                        || Value::known(rho_val),
-                    )?;
-                    let commit_hash_cell = crate::zk::assign_advice_compat(
-                        &mut region,
-                        || "commit_hash",
-                        commit_hash,
-                        0,
-                        || Value::known(commit_digest),
-                    )?;
-
-                    let mut sib_cells = Vec::with_capacity(DEPTH);
-                    let mut dir_cells = Vec::with_capacity(DEPTH);
-                    let mut w_cells = Vec::with_capacity(DEPTH);
-                    let mut left_cells = Vec::with_capacity(DEPTH);
-                    let mut right_cells = Vec::with_capacity(DEPTH);
-
-                    let mut prev_val = commit_digest;
-
-                    for i in 0..DEPTH {
-                        let sib_val = Scalar::from(20 + i as u64);
-                        let dir_val = if i % 2 == 0 {
-                            Scalar::zero()
-                        } else {
-                            Scalar::one()
-                        };
-                        sib_cells.push(crate::zk::assign_advice_compat(
-                            &mut region,
-                            move || format!("sib{i}"),
-                            sibs[i],
-                            0,
-                            || Value::known(sib_val),
-                        )?);
-                        dir_cells.push(crate::zk::assign_advice_compat(
-                            &mut region,
-                            move || format!("dir{i}"),
-                            dirs[i],
-                            0,
-                            || Value::known(dir_val),
-                        )?);
-
-                        let (left_val, right_val) = if dir_val == Scalar::one() {
-                            (sib_val, prev_val)
-                        } else {
-                            (prev_val, sib_val)
-                        };
-
-                        left_cells.push(crate::zk::assign_advice_compat(
-                            &mut region,
-                            move || format!("poseidon_left{i}"),
-                            poseidon_left[i],
-                            0,
-                            || Value::known(left_val),
-                        )?);
-                        right_cells.push(crate::zk::assign_advice_compat(
-                            &mut region,
-                            move || format!("poseidon_right{i}"),
-                            poseidon_right[i],
-                            0,
-                            || Value::known(right_val),
-                        )?);
-
-                        let digest_val = poseidon_compress2_native(left_val, right_val);
-                        w_cells.push(crate::zk::assign_advice_compat(
-                            &mut region,
-                            move || format!("w{i}"),
-                            ws[i],
-                            0,
-                            || Value::known(digest_val),
-                        )?);
-
-                        prev_val = digest_val;
-                    }
-
-                    Ok((
-                        commit_left_cell,
-                        commit_right_cell,
-                        commit_hash_cell,
-                        sib_cells,
-                        dir_cells,
-                        w_cells,
-                        left_cells,
-                        right_cells,
-                    ))
-                },
-            )?;
-
-            let commit_digest_cells = Poseidon2ChipWrapper::new().hash2_chip(
-                &mut layouter,
-                &poseidon_cfg,
-                Value::known(v_val),
-                Value::known(rho_val),
-            )?;
-            layouter.constrain_equal(commit_digest_cells.left.cell(), commit_left_cell.cell())?;
-            layouter.constrain_equal(commit_digest_cells.right.cell(), commit_right_cell.cell())?;
-            layouter.constrain_equal(commit_digest_cells.digest.cell(), commit_hash_cell.cell())?;
-
-            let mut prev_val = commit_digest;
-            for i in 0..DEPTH {
-                let dir_val = dir_cells[i].value().copied().unwrap_or_else(Scalar::zero);
-                let sib_val = sib_cells[i].value().copied().unwrap_or_else(Scalar::zero);
-                let (left_val, right_val) = if dir_val == Scalar::one() {
-                    (sib_val, prev_val)
-                } else {
-                    (prev_val, sib_val)
-                };
-                let digest_cells = Poseidon2ChipWrapper::new().hash2_chip(
-                    &mut layouter,
-                    &poseidon_cfg,
-                    Value::known(left_val),
-                    Value::known(right_val),
-                )?;
-                layouter.constrain_equal(digest_cells.left.cell(), left_cells[i].cell())?;
-                layouter.constrain_equal(digest_cells.right.cell(), right_cells[i].cell())?;
-                layouter.constrain_equal(digest_cells.digest.cell(), w_cells[i].cell())?;
-                prev_val = w_cells[i].value().copied().unwrap_or(prev_val);
-            }
-            Ok(())
         }
     }
 
@@ -3848,379 +3529,6 @@ pub mod poseidon_depth {
                     Ok(())
                 },
             )
-        }
-    }
-
-    #[cfg(feature = "zk-halo2-ipa-poseidon")]
-    impl<const DEPTH: usize> Circuit<Scalar> for AnonTransfer2x2CommitMerklePoseidon<DEPTH> {
-        type Config = (
-            halo2_proofs::plonk::Column<halo2_proofs::plonk::Advice>, // in0
-            halo2_proofs::plonk::Column<halo2_proofs::plonk::Advice>, // in1
-            halo2_proofs::plonk::Column<halo2_proofs::plonk::Advice>, // out0
-            halo2_proofs::plonk::Column<halo2_proofs::plonk::Advice>, // out1
-            halo2_proofs::plonk::Column<halo2_proofs::plonk::Advice>, // r_in0
-            halo2_proofs::plonk::Column<halo2_proofs::plonk::Advice>, // r_in1
-            halo2_proofs::plonk::Column<halo2_proofs::plonk::Advice>, // r_out0
-            halo2_proofs::plonk::Column<halo2_proofs::plonk::Advice>, // r_out1
-            halo2_proofs::plonk::Column<halo2_proofs::plonk::Advice>, // sk
-            halo2_proofs::plonk::Column<halo2_proofs::plonk::Advice>, // serial
-            [halo2_proofs::plonk::Column<halo2_proofs::plonk::Advice>; DEPTH], // sib_a
-            [halo2_proofs::plonk::Column<halo2_proofs::plonk::Advice>; DEPTH], // dir_a
-            [halo2_proofs::plonk::Column<halo2_proofs::plonk::Advice>; DEPTH], // w_a
-            [halo2_proofs::plonk::Column<halo2_proofs::plonk::Advice>; DEPTH], // sib_b
-            [halo2_proofs::plonk::Column<halo2_proofs::plonk::Advice>; DEPTH], // dir_b
-            [halo2_proofs::plonk::Column<halo2_proofs::plonk::Advice>; DEPTH], // w_b
-            [halo2_proofs::plonk::Column<halo2_proofs::plonk::Instance>; 5], // cm_in0..cm_out1, nf
-            halo2_proofs::plonk::Column<halo2_proofs::plonk::Instance>, // root
-            Selector,
-            Pow5Config<Scalar, 3, 2>,
-        );
-        type FloorPlanner = SimpleFloorPlanner;
-
-        type Params = ();
-        fn without_witnesses(&self) -> Self {
-            Self
-        }
-        #[allow(clippy::too_many_lines)]
-        fn configure(meta: &mut ConstraintSystem<Scalar>) -> Self::Config {
-            let in0 = meta.advice_column();
-            let in1 = meta.advice_column();
-            let out0 = meta.advice_column();
-            let out1 = meta.advice_column();
-            let r0 = meta.advice_column();
-            let r1 = meta.advice_column();
-            let r2 = meta.advice_column();
-            let r3 = meta.advice_column();
-            let sk = meta.advice_column();
-            let serial = meta.advice_column();
-            let sib_a = std::array::from_fn(|_| meta.advice_column());
-            let dir_a = std::array::from_fn(|_| meta.advice_column());
-            let w_a = std::array::from_fn(|_| meta.advice_column());
-            let sib_b = std::array::from_fn(|_| meta.advice_column());
-            let dir_b = std::array::from_fn(|_| meta.advice_column());
-            let w_b = std::array::from_fn(|_| meta.advice_column());
-            for w in &w_a {
-                meta.enable_equality(*w);
-            }
-            for w in &w_b {
-                meta.enable_equality(*w);
-            }
-            let cm_cols = [
-                meta.instance_column(),
-                meta.instance_column(),
-                meta.instance_column(),
-                meta.instance_column(),
-                meta.instance_column(),
-            ];
-            let root = meta.instance_column();
-            let s = meta.selector();
-            // Poseidon chip config
-            let st0 = meta.advice_column();
-            let st1 = meta.advice_column();
-            let st2 = meta.advice_column();
-            let partial = meta.advice_column();
-            let rc_a = meta.fixed_column();
-            let rc_b = meta.fixed_column();
-            let poseidon_cfg = Pow5Chip::configure(meta, [st0, st1, st2], partial, rc_a, rc_b);
-            // Constraints unchanged
-            meta.create_gate("anon_transfer_commit_merkle_poseidon_depth", |meta| {
-                let s = meta.query_selector(s);
-                let a = meta.query_advice(in0, Rotation::cur());
-                let b = meta.query_advice(in1, Rotation::cur());
-                let c = meta.query_advice(out0, Rotation::cur());
-                let d = meta.query_advice(out1, Rotation::cur());
-                let r0q = meta.query_advice(r0, Rotation::cur());
-                let r1q = meta.query_advice(r1, Rotation::cur());
-                let r2q = meta.query_advice(r2, Rotation::cur());
-                let r3q = meta.query_advice(r3, Rotation::cur());
-                let skq = meta.query_advice(sk, Rotation::cur());
-                let serq = meta.query_advice(serial, Rotation::cur());
-                let cm_in0 = meta.query_instance(cm_cols[0], Rotation::cur());
-                let cm_in1 = meta.query_instance(cm_cols[1], Rotation::cur());
-                let cm_out0 = meta.query_instance(cm_cols[2], Rotation::cur());
-                let cm_out1 = meta.query_instance(cm_cols[3], Rotation::cur());
-                let nf = meta.query_instance(cm_cols[4], Rotation::cur());
-                let rootq = meta.query_instance(root, Rotation::cur());
-                let cm0 = h2(a.clone(), r0q.clone())
-                    + halo2_proofs::plonk::Expression::Constant(Scalar::from(7));
-                let cm1 = h2(b.clone(), r1q.clone())
-                    + halo2_proofs::plonk::Expression::Constant(Scalar::from(7));
-                let cm2 = h2(c.clone(), r2q.clone())
-                    + halo2_proofs::plonk::Expression::Constant(Scalar::from(7));
-                let cm3 = h2(d.clone(), r3q.clone())
-                    + halo2_proofs::plonk::Expression::Constant(Scalar::from(7));
-                let nf_exp = h2(skq.clone(), serq.clone())
-                    + halo2_proofs::plonk::Expression::Constant(Scalar::from(7));
-                let mut cons = vec![
-                    s.clone() * (a.clone() + b.clone() - (c.clone() + d.clone())),
-                    s.clone() * (cm0.clone() - cm_in0),
-                    s.clone() * (cm1.clone() - cm_in1),
-                    s.clone() * (cm2 - cm_out0),
-                    s.clone() * (cm3 - cm_out1),
-                    s.clone() * (nf_exp - nf),
-                ];
-                let one = halo2_proofs::plonk::Expression::Constant(Scalar::from(1));
-                let mut prev = cm0;
-                for i in 0..DEPTH {
-                    let si = meta.query_advice(sib_a[i], Rotation::cur());
-                    let di = meta.query_advice(dir_a[i], Rotation::cur());
-                    let wi = meta.query_advice(w_a[i], Rotation::cur());
-                    cons.push(s.clone() * (di.clone() * (di.clone() - one.clone())));
-                    let h_l = h2(prev.clone(), si.clone());
-                    let h_r = h2(si.clone(), prev.clone());
-                    let wi_exp = (one.clone() - di.clone()) * h_l + di.clone() * h_r;
-                    cons.push(s.clone() * (wi.clone() - wi_exp));
-                    prev = wi;
-                }
-                let mut prev_b = cm1;
-                for i in 0..DEPTH {
-                    let si = meta.query_advice(sib_b[i], Rotation::cur());
-                    let di = meta.query_advice(dir_b[i], Rotation::cur());
-                    let wi = meta.query_advice(w_b[i], Rotation::cur());
-                    cons.push(s.clone() * (di.clone() * (di.clone() - one.clone())));
-                    let h_l = h2(prev_b.clone(), si.clone());
-                    let h_r = h2(si.clone(), prev_b.clone());
-                    let wi_exp = (one.clone() - di.clone()) * h_l + di.clone() * h_r;
-                    cons.push(s.clone() * (wi.clone() - wi_exp));
-                    prev_b = wi;
-                }
-                cons.push(s.clone() * (prev - rootq.clone()));
-                cons.push(s * (prev_b - rootq));
-                cons
-            });
-            (
-                in0,
-                in1,
-                out0,
-                out1,
-                r0,
-                r1,
-                r2,
-                r3,
-                sk,
-                serial,
-                sib_a,
-                dir_a,
-                w_a,
-                sib_b,
-                dir_b,
-                w_b,
-                cm_cols,
-                root,
-                s,
-                poseidon_cfg,
-            )
-        }
-        fn synthesize(
-            &self,
-            cfg: Self::Config,
-            mut layouter: impl Layouter<Scalar>,
-        ) -> Result<(), PlonkError> {
-            use halo2_proofs::circuit::Value;
-            let (
-                in0,
-                in1,
-                out0,
-                out1,
-                r0,
-                r1,
-                r2,
-                r3,
-                sk,
-                serial,
-                sib_a,
-                dir_a,
-                w_a,
-                sib_b,
-                dir_b,
-                w_b,
-                _cm_cols,
-                _root,
-                s,
-                poseidon_cfg,
-            ) = cfg;
-            layouter.assign_region(
-                || "anon_transfer_commit_merkle_poseidon",
-                |mut region| {
-                    s.enable(&mut region, 0)?;
-                    crate::zk::assign_advice_compat(
-                        &mut region,
-                        || "in0",
-                        in0,
-                        0,
-                        || Value::known(Scalar::from(7)),
-                    )?;
-                    crate::zk::assign_advice_compat(
-                        &mut region,
-                        || "in1",
-                        in1,
-                        0,
-                        || Value::known(Scalar::from(5)),
-                    )?;
-                    crate::zk::assign_advice_compat(
-                        &mut region,
-                        || "out0",
-                        out0,
-                        0,
-                        || Value::known(Scalar::from(6)),
-                    )?;
-                    crate::zk::assign_advice_compat(
-                        &mut region,
-                        || "out1",
-                        out1,
-                        0,
-                        || Value::known(Scalar::from(6)),
-                    )?;
-                    crate::zk::assign_advice_compat(
-                        &mut region,
-                        || "r0",
-                        r0,
-                        0,
-                        || Value::known(Scalar::from(11)),
-                    )?;
-                    crate::zk::assign_advice_compat(
-                        &mut region,
-                        || "r1",
-                        r1,
-                        0,
-                        || Value::known(Scalar::from(13)),
-                    )?;
-                    crate::zk::assign_advice_compat(
-                        &mut region,
-                        || "r2",
-                        r2,
-                        0,
-                        || Value::known(Scalar::from(17)),
-                    )?;
-                    crate::zk::assign_advice_compat(
-                        &mut region,
-                        || "r3",
-                        r3,
-                        0,
-                        || Value::known(Scalar::from(19)),
-                    )?;
-                    crate::zk::assign_advice_compat(
-                        &mut region,
-                        || "sk",
-                        sk,
-                        0,
-                        || Value::known(Scalar::from(1_234_567)),
-                    )?;
-                    crate::zk::assign_advice_compat(
-                        &mut region,
-                        || "serial",
-                        serial,
-                        0,
-                        || Value::known(Scalar::from(42)),
-                    )?;
-                    for (i, col) in sib_a.iter().enumerate() {
-                        crate::zk::assign_advice_compat(
-                            &mut region,
-                            move || format!("sib_a{i}"),
-                            *col,
-                            0,
-                            || Value::known(Scalar::from(20 + i as u64)),
-                        )?;
-                    }
-                    for (i, col) in dir_a.iter().enumerate() {
-                        crate::zk::assign_advice_compat(
-                            &mut region,
-                            move || format!("dir_a{i}"),
-                            *col,
-                            0,
-                            || Value::known(Scalar::from(0)),
-                        )?;
-                    }
-                    for (i, col) in sib_b.iter().enumerate() {
-                        crate::zk::assign_advice_compat(
-                            &mut region,
-                            move || format!("sib_b{i}"),
-                            *col,
-                            0,
-                            || Value::known(Scalar::from(30 + i as u64)),
-                        )?;
-                    }
-                    for (i, col) in dir_b.iter().enumerate() {
-                        crate::zk::assign_advice_compat(
-                            &mut region,
-                            move || format!("dir_b{i}"),
-                            *col,
-                            0,
-                            || Value::known(Scalar::from(0)),
-                        )?;
-                    }
-                    Ok(())
-                },
-            )?;
-            // Use concrete witness values assigned above
-            let in0v = Scalar::from(7);
-            let in1v = Scalar::from(5);
-            let out0v = Scalar::from(6);
-            let out1v = Scalar::from(6);
-            let r0v = Scalar::from(11);
-            let r1v = Scalar::from(13);
-            let r2v = Scalar::from(17);
-            let r3v = Scalar::from(19);
-            // Commit-like hashes (+7 offset) for cm and nf
-            let cm0 = poseidon_compress2_native(in0v, r0v) + Scalar::from(7);
-            let cm1 = poseidon_compress2_native(in1v, r1v) + Scalar::from(7);
-            let _cm2 = poseidon_compress2_native(out0v, r2v) + Scalar::from(7);
-            let _cm3 = poseidon_compress2_native(out1v, r3v) + Scalar::from(7);
-            // Chain A via gadget
-            let mut prev_a = cm0;
-            for (i, w_col) in w_a.iter().enumerate() {
-                let sib_val = Scalar::from(20 + i as u64);
-                let hash_cells = Poseidon2ChipWrapper::new().hash2_chip(
-                    &mut layouter,
-                    &poseidon_cfg,
-                    Value::known(prev_a),
-                    Value::known(sib_val),
-                )?;
-                let digest = hash_cells.digest;
-                let w_val = poseidon_compress2_native(prev_a, sib_val);
-                let w_cell = layouter.assign_region(
-                    || format!("w_a_{i}"),
-                    |mut region| {
-                        crate::zk::assign_advice_compat(
-                            &mut region,
-                            || "w_a",
-                            *w_col,
-                            0,
-                            || Value::known(w_val),
-                        )
-                    },
-                )?;
-                layouter.constrain_equal(digest.cell(), w_cell.cell())?;
-                prev_a = w_val;
-            }
-            // Chain B via gadget
-            let mut prev_b = cm1;
-            for (i, w_col) in w_b.iter().enumerate() {
-                let sib_val = Scalar::from(30 + i as u64);
-                let hash_cells = Poseidon2ChipWrapper::new().hash2_chip(
-                    &mut layouter,
-                    &poseidon_cfg,
-                    Value::known(prev_b),
-                    Value::known(sib_val),
-                )?;
-                let digest = hash_cells.digest;
-                let w_val = poseidon_compress2_native(prev_b, sib_val);
-                let w_cell = layouter.assign_region(
-                    || format!("w_b_{i}"),
-                    |mut region| {
-                        crate::zk::assign_advice_compat(
-                            &mut region,
-                            || "w_b",
-                            *w_col,
-                            0,
-                            || Value::known(w_val),
-                        )
-                    },
-                )?;
-                layouter.constrain_equal(digest.cell(), w_cell.cell())?;
-                prev_b = w_val;
-            }
-            Ok(())
         }
     }
 }
@@ -7757,477 +7065,8 @@ mod pasta_tiny {
         }
     }
 
-    // Real Poseidon-like gadgets (x^5 S-box, small MDS) implemented directly
-    // Note: This is a self-contained permutation suitable for proofs without trusted setup.
-    // It is independent from external poseidon crates to keep determinism and avoid version drift.
     #[cfg(feature = "zk-halo2-ipa-poseidon")]
-    pub mod poseidon {
-        #[cfg(feature = "zk-halo2-ipa-poseidon")]
-        use halo2_gadgets::poseidon::primitives::P128Pow5T3;
-        #[cfg(feature = "zk-halo2-ipa-poseidon")]
-        pub use halo2_gadgets::poseidon::{
-            Hash as PoseidonHash, Pow5Chip, Pow5Config, primitives::ConstantLength,
-        };
-        use halo2_proofs::{
-            circuit::{AssignedCell, Layouter, Region, Value},
-            plonk::{Circuit, ConstraintSystem, Error as PlonkError, Selector},
-            poly::Rotation,
-        };
-
-        use super::*;
-
-        pub(super) fn compress2_native(
-            a: halo2_proofs::halo2curves::pasta::Fp,
-            b: halo2_proofs::halo2curves::pasta::Fp,
-        ) -> halo2_proofs::halo2curves::pasta::Fp {
-            use halo2_proofs::halo2curves::pasta::Fp as F;
-            let t0 = a + F::from(7u64);
-            let t1 = b + F::from(13u64);
-            let t0_2 = t0 * t0;
-            let t0_4 = t0_2 * t0_2;
-            let t0_5 = t0_4 * t0;
-            let t1_2 = t1 * t1;
-            let t1_4 = t1_2 * t1_2;
-            let t1_5 = t1_4 * t1;
-            F::from(2) * t0_5 + F::from(3) * t1_5
-        }
-
-        // Two-element state, 2 full rounds, x^5 S-box
-        fn sbox5<E: std::ops::Mul<Output = E> + Copy>(x: E) -> E {
-            // x^5 = x * x^2 * x^2
-            // We'll build constraints in-gate; this helper is only for witness calc.
-            x
-        }
-
-        /// Minimal wrapper intended to be swapped with halo2-ecc Poseidon gadget.
-        /// For now, it assigns the compressor output using the native helper to a target
-        /// advice column. This preserves circuit layout and determinism.
-        #[derive(Clone, Default)]
-        pub struct Poseidon2ChipWrapper;
-
-        #[derive(Clone)]
-        pub struct PoseidonHashCells<F: halo2_proofs::halo2curves::ff::Field> {
-            pub digest: AssignedCell<F, F>,
-            pub left: AssignedCell<F, F>,
-            pub right: AssignedCell<F, F>,
-        }
-        impl Poseidon2ChipWrapper {
-            pub fn new() -> Self {
-                Self
-            }
-
-            /// Compute Poseidon Pow5 hash of two field elements using the halo2_gadgets chip.
-            /// Returns the assigned digest cell.
-            #[allow(unused_variables)]
-            pub fn hash2_chip(
-                &self,
-                layouter: &mut impl Layouter<halo2_proofs::halo2curves::pasta::Fp>,
-                poseidon_cfg: &Pow5Config<halo2_proofs::halo2curves::pasta::Fp, 3, 2>,
-                a: Value<halo2_proofs::halo2curves::pasta::Fp>,
-                b: Value<halo2_proofs::halo2curves::pasta::Fp>,
-            ) -> Result<PoseidonHashCells<halo2_proofs::halo2curves::pasta::Fp>, PlonkError>
-            {
-                // Construct chip and initialize hasher
-                let chip = Pow5Chip::<halo2_proofs::halo2curves::pasta::Fp, 3, 2>::construct(
-                    poseidon_cfg.clone(),
-                );
-                let mut hasher = PoseidonHash::<
-                    halo2_proofs::halo2curves::pasta::Fp,
-                    P128Pow5T3,
-                    ConstantLength<2>,
-                    3,
-                    2,
-                >::init(chip, layouter.namespace(|| "poseidon2"))
-                .map_err(|_| PlonkError::Synthesis)?;
-
-                // Assign inputs in a small region and feed into the hasher
-                let (a_cell, b_cell) = layouter.assign_region(
-                    || "poseidon2_inputs",
-                    |mut region| {
-                        let a_cell = crate::zk::assign_advice_compat(
-                            &mut region,
-                            || "a",
-                            poseidon_cfg.state[0],
-                            0,
-                            || a,
-                        )?;
-                        let b_cell = crate::zk::assign_advice_compat(
-                            &mut region,
-                            || "b",
-                            poseidon_cfg.state[1],
-                            0,
-                            || b,
-                        )?;
-                        Ok((a_cell, b_cell))
-                    },
-                )?;
-                hasher
-                    .update(&[a_cell, b_cell])
-                    .map_err(|_| PlonkError::Synthesis)?;
-                let digest = hasher.squeeze().map_err(|_| PlonkError::Synthesis)?;
-                Ok(PoseidonHashCells {
-                    digest,
-                    left: a_cell,
-                    right: b_cell,
-                })
-            }
-        }
-
-        #[derive(Clone, Default)]
-        pub struct CommitOpenPoseidon;
-        impl Circuit<halo2_proofs::halo2curves::pasta::Fp> for CommitOpenPoseidon {
-            type Config = (
-                halo2_proofs::plonk::Column<halo2_proofs::plonk::Advice>, // m
-                halo2_proofs::plonk::Column<halo2_proofs::plonk::Advice>, // r
-                halo2_proofs::plonk::Column<halo2_proofs::plonk::Advice>, // s0
-                halo2_proofs::plonk::Column<halo2_proofs::plonk::Advice>, // s1
-                halo2_proofs::plonk::Column<halo2_proofs::plonk::Instance>, // commit (public)
-                Selector,
-                Pow5Config<halo2_proofs::halo2curves::pasta::Fp, 3, 2>, // Poseidon chip config
-            );
-            type FloorPlanner = SimpleFloorPlanner;
-
-            type Params = ();
-            fn without_witnesses(&self) -> Self {
-                Self
-            }
-            fn configure(
-                meta: &mut ConstraintSystem<halo2_proofs::halo2curves::pasta::Fp>,
-            ) -> Self::Config {
-                let m = meta.advice_column();
-                let r = meta.advice_column();
-                let s0 = meta.advice_column();
-                meta.enable_equality(s0);
-                let s1 = meta.advice_column();
-                let inst = meta.instance_column();
-                let sel = meta.selector();
-                // Configure Poseidon Pow5 chip (T=3, RATE=2)
-                let st0 = meta.advice_column();
-                let st1 = meta.advice_column();
-                let st2 = meta.advice_column();
-                let partial = meta.advice_column();
-                let rc_a = meta.fixed_column();
-                let rc_b = meta.fixed_column();
-                let poseidon_cfg = Pow5Chip::configure(meta, [st0, st1, st2], partial, rc_a, rc_b);
-                meta.create_gate("poseidon2_commit", |meta| {
-                    let s = meta.query_selector(sel);
-                    let m = meta.query_advice(m, Rotation::cur());
-                    let r = meta.query_advice(r, Rotation::cur());
-                    let s0_cur = meta.query_advice(s0, Rotation::cur());
-                    let s1_cur = meta.query_advice(s1, Rotation::cur());
-                    let c = meta.query_instance(inst, Rotation::cur());
-                    // s0 is the compressor output; s1 is a secondary mix value
-                    let rc0 = halo2_proofs::plonk::Expression::Constant(
-                        halo2_proofs::halo2curves::pasta::Fp::from(7u64),
-                    );
-                    let rc1 = halo2_proofs::plonk::Expression::Constant(
-                        halo2_proofs::halo2curves::pasta::Fp::from(13u64),
-                    );
-                    let three = halo2_proofs::plonk::Expression::Constant(
-                        halo2_proofs::halo2curves::pasta::Fp::from(3u64),
-                    );
-                    let five = halo2_proofs::plonk::Expression::Constant(
-                        halo2_proofs::halo2curves::pasta::Fp::from(5u64),
-                    );
-                    let t0 = m + rc0;
-                    let t0_2 = t0.clone() * t0.clone();
-                    let t0_4 = t0_2.clone() * t0_2;
-                    let t0_5 = t0_4 * t0;
-                    let t1 = r + rc1;
-                    let t1_2 = t1.clone() * t1.clone();
-                    let t1_4 = t1_2.clone() * t1_2;
-                    let t1_5 = t1_4 * t1;
-                    let exp_s1 = three * t0_5 + five * t1_5;
-                    // Constrain s0_cur,s1_cur equal to exp and s0_cur == c
-                    vec![s.clone() * (s1_cur - exp_s1), s * (c - s0_cur)]
-                });
-                (m, r, s0, s1, inst, sel, poseidon_cfg)
-            }
-            fn synthesize(
-                &self,
-                (m, r, s0, s1, _inst, sel, poseidon_cfg): Self::Config,
-                mut layouter: impl Layouter<halo2_proofs::halo2curves::pasta::Fp>,
-            ) -> Result<(), PlonkError> {
-                use halo2_proofs::halo2curves::pasta::Fp as F;
-                layouter.assign_region(
-                    || "poseidon2_commit",
-                    |mut region| {
-                        sel.enable(&mut region, 0)?;
-                        let m_v = F::from(11u64);
-                        let r_v = F::from(31u64);
-                        // assign inputs
-                        let _m_cell = crate::zk::assign_advice_compat(
-                            &mut region,
-                            || "m",
-                            m,
-                            0,
-                            || Value::known(m_v),
-                        )?;
-                        let _r_cell = crate::zk::assign_advice_compat(
-                            &mut region,
-                            || "r",
-                            r,
-                            0,
-                            || Value::known(r_v),
-                        )?;
-                        // assign s0 via native helper for constraints, then constrain equal to gadget digest
-                        let s0_v = compress2_native(m_v, r_v);
-                        let s0_cell = crate::zk::assign_advice_compat(
-                            &mut region,
-                            || "s0",
-                            s0,
-                            0,
-                            || Value::known(s0_v),
-                        )?;
-                        // s1 remains secondary mix value for the circuit
-                        let t0 = m_v + F::from(7u64);
-                        let t1 = r_v + F::from(13u64);
-                        let t0_2 = t0 * t0;
-                        let t0_4 = t0_2 * t0_2;
-                        let t0_5 = t0_4 * t0;
-                        let t1_2 = t1 * t1;
-                        let t1_4 = t1_2 * t1_2;
-                        let t1_5 = t1_4 * t1;
-                        let s1_v = F::from(3u64) * t0_5 + F::from(5u64) * t1_5;
-                        crate::zk::assign_advice_compat(
-                            &mut region,
-                            || "s1",
-                            s1,
-                            0,
-                            || Value::known(s1_v),
-                        )?;
-                        // Compute gadget digest and constrain equality to s0
-                        let hash_cells = Poseidon2ChipWrapper::new().hash2_chip(
-                            &mut layouter,
-                            &poseidon_cfg,
-                            Value::known(m_v),
-                            Value::known(r_v),
-                        )?;
-                        layouter.constrain_equal(hash_cells.digest.cell(), s0_cell.cell())?;
-                        Ok(())
-                    },
-                )
-            }
-        }
-
-        const MERKLE2_POSEIDON_DEPTH: usize = 8;
-        const MERKLE2_POSEIDON_SAMPLE_LEAF: u64 = 9;
-        const MERKLE2_POSEIDON_SAMPLE_SIBS: [u64; MERKLE2_POSEIDON_DEPTH] =
-            [5, 11, 7, 13, 17, 23, 19, 29];
-        const MERKLE2_POSEIDON_SAMPLE_DIRS: [u64; MERKLE2_POSEIDON_DEPTH] =
-            [0, 1, 1, 0, 1, 0, 1, 0];
-
-        pub(crate) fn merkle2_poseidon_sample_path() -> (
-            halo2_proofs::halo2curves::pasta::Fp,
-            [halo2_proofs::halo2curves::pasta::Fp; MERKLE2_POSEIDON_DEPTH],
-            [halo2_proofs::halo2curves::pasta::Fp; MERKLE2_POSEIDON_DEPTH],
-        ) {
-            use halo2_proofs::halo2curves::pasta::Fp as F;
-            let leaf = F::from(MERKLE2_POSEIDON_SAMPLE_LEAF);
-            let siblings = MERKLE2_POSEIDON_SAMPLE_SIBS.map(F::from);
-            let dirs = MERKLE2_POSEIDON_SAMPLE_DIRS.map(F::from);
-            (leaf, siblings, dirs)
-        }
-
-        pub(crate) fn merkle2_poseidon_sample_root() -> halo2_proofs::halo2curves::pasta::Fp {
-            use halo2_proofs::halo2curves::pasta::Fp as F;
-            let (mut current, siblings, dirs) = merkle2_poseidon_sample_path();
-            for (sib, dir) in siblings.iter().zip(dirs.iter()) {
-                let left = current + *dir * (*sib - current);
-                let right = *sib + *dir * (current - *sib);
-                current = compress2_native(left, right);
-            }
-            current
-        }
-
-        #[derive(Clone, Default)]
-        pub struct Merkle2Poseidon;
-        impl Circuit<halo2_proofs::halo2curves::pasta::Fp> for Merkle2Poseidon {
-            type Config = (
-                halo2_proofs::plonk::Column<halo2_proofs::plonk::Advice>, // node (current value)
-                halo2_proofs::plonk::Column<halo2_proofs::plonk::Advice>, // sibling
-                halo2_proofs::plonk::Column<halo2_proofs::plonk::Advice>, // direction bit
-                halo2_proofs::plonk::Column<halo2_proofs::plonk::Advice>, // left input
-                halo2_proofs::plonk::Column<halo2_proofs::plonk::Advice>, // right input
-                halo2_proofs::plonk::Column<halo2_proofs::plonk::Advice>, // hash output
-                halo2_proofs::plonk::Column<halo2_proofs::plonk::Instance>, // root
-                Selector,
-                Pow5Config<halo2_proofs::halo2curves::pasta::Fp, 3, 2>,
-            );
-            type FloorPlanner = SimpleFloorPlanner;
-
-            type Params = ();
-            fn without_witnesses(&self) -> Self {
-                Self
-            }
-            fn configure(
-                meta: &mut ConstraintSystem<halo2_proofs::halo2curves::pasta::Fp>,
-            ) -> Self::Config {
-                let node = meta.advice_column();
-                meta.enable_equality(node);
-                let sibling = meta.advice_column();
-                let dir = meta.advice_column();
-                let left = meta.advice_column();
-                meta.enable_equality(left);
-                let right = meta.advice_column();
-                meta.enable_equality(right);
-                let out = meta.advice_column();
-                meta.enable_equality(out);
-                let inst = meta.instance_column();
-                let sel = meta.selector();
-
-                let st0 = meta.advice_column();
-                let st1 = meta.advice_column();
-                let st2 = meta.advice_column();
-                let partial = meta.advice_column();
-                let rc_a = meta.fixed_column();
-                let rc_b = meta.fixed_column();
-                let poseidon_cfg = Pow5Chip::configure(meta, [st0, st1, st2], partial, rc_a, rc_b);
-
-                meta.create_gate("merkle_poseidon_layer", |meta| {
-                    use halo2_proofs::halo2curves::pasta::Fp as F;
-                    let s = meta.query_selector(sel);
-                    let node_q = meta.query_advice(node, Rotation::cur());
-                    let sibling_q = meta.query_advice(sibling, Rotation::cur());
-                    let dir_q = meta.query_advice(dir, Rotation::cur());
-                    let left_q = meta.query_advice(left, Rotation::cur());
-                    let right_q = meta.query_advice(right, Rotation::cur());
-                    let one = halo2_proofs::plonk::Expression::Constant(F::from(1u64));
-
-                    let left_expected =
-                        node_q.clone() + dir_q.clone() * (sibling_q.clone() - node_q.clone());
-                    let right_expected =
-                        sibling_q.clone() + dir_q.clone() * (node_q.clone() - sibling_q.clone());
-
-                    vec![
-                        s.clone() * dir_q.clone() * (dir_q.clone() - one.clone()),
-                        s.clone() * (left_q - left_expected),
-                        s * (right_q - right_expected),
-                    ]
-                });
-
-                (
-                    node,
-                    sibling,
-                    dir,
-                    left,
-                    right,
-                    out,
-                    inst,
-                    sel,
-                    poseidon_cfg,
-                )
-            }
-            fn synthesize(
-                &self,
-                (node, sibling, dir, left, right, out, inst, sel, poseidon_cfg): Self::Config,
-                mut layouter: impl Layouter<halo2_proofs::halo2curves::pasta::Fp>,
-            ) -> Result<(), PlonkError> {
-                use halo2_proofs::halo2curves::pasta::Fp as F;
-                layouter.assign_region(
-                    || "merkle_poseidon_layers",
-                    |mut region| {
-                        let mut current = F::from(MERKLE2_POSEIDON_SAMPLE_LEAF);
-                        let mut previous_output: Option<AssignedCell<F, F>> = None;
-                        let chip = Poseidon2ChipWrapper::new();
-
-                        for (row, (&sib_raw, &dir_raw)) in MERKLE2_POSEIDON_SAMPLE_SIBS
-                            .iter()
-                            .zip(MERKLE2_POSEIDON_SAMPLE_DIRS.iter())
-                            .enumerate()
-                        {
-                            let sib_val = F::from(sib_raw);
-                            let dir_val = F::from(dir_raw);
-                            let left_val = current + dir_val * (sib_val - current);
-                            let right_val = sib_val + dir_val * (current - sib_val);
-                            let hash_val = compress2_native(left_val, right_val);
-
-                            let node_cell = crate::zk::assign_advice_compat(
-                                &mut region,
-                                || format!("node_{row}"),
-                                node,
-                                row,
-                                || Value::known(current),
-                            )?;
-                            if let Some(ref prev) = previous_output {
-                                layouter.constrain_equal(node_cell.cell(), prev.cell())?;
-                            }
-                            crate::zk::assign_advice_compat(
-                                &mut region,
-                                || format!("sibling_{row}"),
-                                sibling,
-                                row,
-                                || Value::known(sib_val),
-                            )?;
-                            crate::zk::assign_advice_compat(
-                                &mut region,
-                                || format!("dir_{row}"),
-                                dir,
-                                row,
-                                || Value::known(dir_val),
-                            )?;
-                            let left_cell = crate::zk::assign_advice_compat(
-                                &mut region,
-                                || format!("left_{row}"),
-                                left,
-                                row,
-                                || Value::known(left_val),
-                            )?;
-                            let right_cell = crate::zk::assign_advice_compat(
-                                &mut region,
-                                || format!("right_{row}"),
-                                right,
-                                row,
-                                || Value::known(right_val),
-                            )?;
-
-                            sel.enable(&mut region, row)?;
-
-                            let hash_cells = chip.hash2_chip(
-                                &mut layouter,
-                                &poseidon_cfg,
-                                Value::known(left_val),
-                                Value::known(right_val),
-                            )?;
-                            layouter.constrain_equal(left_cell.cell(), hash_cells.left.cell())?;
-                            layouter.constrain_equal(right_cell.cell(), hash_cells.right.cell())?;
-
-                            let out_cell = crate::zk::assign_advice_compat(
-                                &mut region,
-                                || format!("out_{row}"),
-                                out,
-                                row,
-                                || Value::known(hash_val),
-                            )?;
-                            layouter.constrain_equal(out_cell.cell(), hash_cells.digest.cell())?;
-
-                            previous_output = Some(out_cell.clone());
-                            current = hash_val;
-                        }
-
-                        if let Some(ref root_cell) = previous_output {
-                            layouter.constrain_instance(root_cell.cell(), inst, 0)?;
-                        } else {
-                            return Err(PlonkError::Synthesis);
-                        }
-                        Ok(())
-                    },
-                )?;
-                Ok(())
-            }
-        }
-    }
-
-    #[cfg(feature = "zk-halo2-ipa-poseidon")]
-    #[allow(unused_imports)]
-    pub use self::poseidon::CommitOpenPoseidon as CommitOpen;
-    #[cfg(feature = "zk-halo2-ipa-poseidon")]
-    #[allow(unused_imports)]
-    pub use self::poseidon::Merkle2Poseidon as Merkle2;
-    #[cfg(feature = "zk-halo2-ipa-poseidon")]
-    pub fn poseidon_compress2_native(a: Scalar, b: Scalar) -> Scalar {
-        poseidon::compress2_native(a, b)
-    }
+    pub(super) use super::poseidon_examples as poseidon;
 
     #[derive(Clone, Default)]
     pub struct VoteBoolCommit; // commit = Poseidon2_like(v, rho) public
@@ -8940,12 +7779,16 @@ mod pasta_tiny {
     const VOTE_BOOL_COMMIT_MERKLE8_SAMPLE_SIBS: [u64; 8] = [10, 11, 12, 13, 14, 15, 16, 17];
     const VOTE_BOOL_COMMIT_MERKLE8_SAMPLE_DIRS: [u64; 8] = [0; 8];
 
+    #[cfg(feature = "zk-halo2-ipa-poseidon")]
+    use super::pow5::hash as poseidon_pair;
+    #[cfg(not(feature = "zk-halo2-ipa-poseidon"))]
     fn poseidon_pow5(x: Scalar) -> Scalar {
         let x2 = x * x;
         let x4 = x2 * x2;
         x4 * x
     }
 
+    #[cfg(not(feature = "zk-halo2-ipa-poseidon"))]
     fn poseidon_pair(lhs: Scalar, rhs: Scalar) -> Scalar {
         let lhs = lhs + Scalar::from(7u64);
         let rhs = rhs + Scalar::from(13u64);
@@ -9139,191 +7982,6 @@ mod pasta_tiny {
         }
     }
 
-    #[cfg(feature = "zk-halo2-ipa-poseidon")]
-    impl Circuit<Scalar> for VoteBoolCommitMerkle8 {
-        type Config = (
-            halo2_proofs::plonk::Column<halo2_proofs::plonk::Advice>, // v
-            halo2_proofs::plonk::Column<halo2_proofs::plonk::Advice>, // rho
-            // 8 siblings
-            [halo2_proofs::plonk::Column<halo2_proofs::plonk::Advice>; 8],
-            // 8 direction bits
-            [halo2_proofs::plonk::Column<halo2_proofs::plonk::Advice>; 8],
-            // 8 intermediate nodes
-            [halo2_proofs::plonk::Column<halo2_proofs::plonk::Advice>; 8],
-            halo2_proofs::plonk::Column<halo2_proofs::plonk::Instance>, // commit
-            halo2_proofs::plonk::Column<halo2_proofs::plonk::Instance>, // root
-            Selector,
-            poseidon::Pow5Config<Scalar, 3, 2>,
-        );
-        type FloorPlanner = SimpleFloorPlanner;
-
-        type Params = ();
-        fn without_witnesses(&self) -> Self {
-            Self
-        }
-        fn configure(meta: &mut ConstraintSystem<Scalar>) -> Self::Config {
-            let v = meta.advice_column();
-            let rho = meta.advice_column();
-            let mut sibs = [v; 8];
-            let mut dirs = [rho; 8];
-            let mut ws = [rho; 8];
-            for i in 0..8 {
-                sibs[i] = meta.advice_column();
-            }
-            for i in 0..8 {
-                dirs[i] = meta.advice_column();
-            }
-            for i in 0..8 {
-                ws[i] = meta.advice_column();
-                meta.enable_equality(ws[i]);
-            }
-            let inst_cm = meta.instance_column();
-            let inst_root = meta.instance_column();
-            let s = meta.selector();
-            let st0 = meta.advice_column();
-            let st1 = meta.advice_column();
-            let st2 = meta.advice_column();
-            let partial = meta.advice_column();
-            let rc_a = meta.fixed_column();
-            let rc_b = meta.fixed_column();
-            let poseidon_cfg =
-                poseidon::Pow5Chip::configure(meta, [st0, st1, st2], partial, rc_a, rc_b);
-            meta.create_gate("vote_commit_merkle8", |meta| {
-                let s = meta.query_selector(s);
-                let vq = meta.query_advice(v, Rotation::cur());
-                let rhoq = meta.query_advice(rho, Rotation::cur());
-                let cmq = meta.query_instance(inst_cm, Rotation::cur());
-                let rootq = meta.query_instance(inst_root, Rotation::cur());
-                let constant =
-                    |value: u64| halo2_proofs::plonk::Expression::Constant(Scalar::from(value));
-                let shift = |expr: halo2_proofs::plonk::Expression<Scalar>, offset: u64| {
-                    expr + constant(offset)
-                };
-                let pow5 = |expr: halo2_proofs::plonk::Expression<Scalar>| {
-                    let squared = expr.clone() * expr.clone();
-                    let fourth = squared.clone() * squared.clone();
-                    fourth * expr
-                };
-                let pedersen_pair =
-                    |lhs: halo2_proofs::plonk::Expression<Scalar>,
-                     rhs: halo2_proofs::plonk::Expression<Scalar>| {
-                        constant(2) * pow5(lhs) + constant(3) * pow5(rhs)
-                    };
-                let one = constant(1);
-                let boolc = vq.clone() * (vq.clone() - one.clone());
-                let commit_hash = pedersen_pair(shift(vq.clone(), 7), shift(rhoq.clone(), 13));
-                let commitment_delta = commit_hash.clone() - cmq.clone();
-                let mut cons = vec![s.clone() * boolc, s.clone() * commitment_delta];
-                let mut prev = commit_hash;
-                for i in 0..8 {
-                    let sibling = meta.query_advice(sibs[i], Rotation::cur());
-                    let direction_bit = meta.query_advice(dirs[i], Rotation::cur());
-                    let witness = meta.query_advice(ws[i], Rotation::cur());
-                    cons.push(
-                        s.clone() * (direction_bit.clone() * (direction_bit.clone() - one.clone())),
-                    );
-                    let forward_hash =
-                        pedersen_pair(shift(prev.clone(), 7), shift(sibling.clone(), 13));
-                    let reverse_hash =
-                        pedersen_pair(shift(sibling.clone(), 7), shift(prev.clone(), 13));
-                    let expected_branch = (one.clone() - direction_bit.clone())
-                        * forward_hash.clone()
-                        + direction_bit.clone() * reverse_hash;
-                    cons.push(s.clone() * (witness.clone() - expected_branch));
-                    prev = witness;
-                }
-                cons.push(s * (prev - rootq));
-                cons
-            });
-            (v, rho, sibs, dirs, ws, inst_cm, inst_root, s, poseidon_cfg)
-        }
-        fn synthesize(
-            &self,
-            (v, rho, sibs, dirs, ws, _cm, _root, s, poseidon_cfg): Self::Config,
-            mut layouter: impl Layouter<Scalar>,
-        ) -> Result<(), PlonkError> {
-            use halo2_proofs::circuit::Value;
-            let (v_val, rho_val, sibling_vals, dir_vals) = vote_bool_commit_merkle8_sample_inputs();
-            let (commit_val, witness_vals, _root_val) =
-                vote_bool_commit_merkle8_witnesses(v_val, rho_val, sibling_vals, dir_vals);
-            let mut w_cells = Vec::with_capacity(8);
-            layouter.assign_region(
-                || "vote_commit_merkle8",
-                |mut region| {
-                    s.enable(&mut region, 0)?;
-                    crate::zk::assign_advice_compat(
-                        &mut region,
-                        || "v",
-                        v,
-                        0,
-                        || Value::known(v_val),
-                    )?;
-                    crate::zk::assign_advice_compat(
-                        &mut region,
-                        || "rho",
-                        rho,
-                        0,
-                        || Value::known(rho_val),
-                    )?;
-                    for (i, col) in sibs.iter().enumerate() {
-                        let sib_val = sibling_vals[i];
-                        crate::zk::assign_advice_compat(
-                            &mut region,
-                            move || format!("sib{i}"),
-                            *col,
-                            0,
-                            || Value::known(sib_val),
-                        )?;
-                    }
-                    for (i, col) in dirs.iter().enumerate() {
-                        let dir_val = dir_vals[i];
-                        crate::zk::assign_advice_compat(
-                            &mut region,
-                            move || format!("dir{i}"),
-                            *col,
-                            0,
-                            || Value::known(dir_val),
-                        )?;
-                    }
-                    for (i, col) in ws.iter().enumerate() {
-                        let w_val = witness_vals[i];
-                        let cell = crate::zk::assign_advice_compat(
-                            &mut region,
-                            move || format!("w{i}"),
-                            *col,
-                            0,
-                            || Value::known(w_val),
-                        )?;
-                        w_cells.push(cell);
-                    }
-                    Ok(())
-                },
-            )?;
-            let poseidon_chip = poseidon::Poseidon2ChipWrapper::new();
-            let mut prev_scalar = commit_val;
-            for (i, witness_cell) in w_cells.iter().enumerate() {
-                let dir_val = dir_vals[i];
-                let sib_val = sibling_vals[i];
-                let is_right = dir_val == Scalar::from(1u64);
-                let (lhs, rhs) = if is_right {
-                    (sib_val, prev_scalar)
-                } else {
-                    (prev_scalar, sib_val)
-                };
-                let mut ns = layouter.namespace(|| format!("poseidon_vote_merkle8_layer_{i}"));
-                let digest = poseidon_chip.hash2_chip(
-                    &mut ns,
-                    &poseidon_cfg,
-                    Value::known(lhs),
-                    Value::known(rhs),
-                )?;
-                layouter.constrain_equal(digest.cell(), witness_cell.cell())?;
-                prev_scalar = witness_vals[i];
-            }
-            Ok(())
-        }
-    }
-
     #[derive(Clone, Default)]
     #[allow(dead_code)] // circuit scaffolding, constructed in gated tests/examples
     pub struct AnonTransfer2x2CommitMerkle8; // instances: [cm_in0, cm_in1, cm_out0, cm_out1, nf, root]
@@ -9388,8 +8046,8 @@ mod pasta_tiny {
             ];
             let root = meta.instance_column();
             let s = meta.selector();
-            // Poseidon gadget wiring mirrors the halo2-ecc interface; once `zk-halo2-ipa-poseidon`
-            // lands we can swap the inline Pow5 equations below without changing the layout.
+            // This fixed-layout fixture uses the inline Pow5 equations. The optional
+            // P128Pow5T3 circuit uses a separate layout and its own verifying key.
             meta.create_gate("anon_transfer_commit_merkle8", |meta| {
                 let s = meta.query_selector(s);
                 let a = meta.query_advice(in0, Rotation::cur());
@@ -11255,7 +9913,12 @@ mod tests {
         let (commit, _witnesses, root) =
             vote_bool_commit_merkle8_witnesses(v_val, rho_val, sibling_vals, dir_vals);
         let public_inputs = vec![vec![commit], vec![root]];
-        let prover = MockProver::run(8, &circuit, public_inputs).expect("mock prover");
+        let k = if cfg!(feature = "zk-halo2-ipa-poseidon") {
+            10
+        } else {
+            8
+        };
+        let prover = MockProver::run(k, &circuit, public_inputs).expect("mock prover");
         prover.assert_satisfied();
     }
 
@@ -11269,7 +9932,7 @@ mod tests {
         let (commit, _witnesses, root) =
             vote_bool_commit_merkle8_witnesses(v_val, rho_val, sibling_vals, dir_vals);
         let public_inputs = vec![vec![commit], vec![root]];
-        let prover = MockProver::run(8, &circuit, public_inputs).expect("mock prover");
+        let prover = MockProver::run(10, &circuit, public_inputs).expect("mock prover");
         prover.assert_satisfied();
     }
 
@@ -12722,10 +11385,12 @@ mod tests {
         assert!(super::verify_backend(backend, &prf_box, Some(&vk_box)));
     }
 
+    #[cfg(feature = "zk-halo2-ipa-poseidon")]
+    use super::poseidon_examples::samples as poseidon_samples;
+
     // Chip-backed Poseidon circuits (IPA): commit-open and merkle2
     #[cfg(all(
         feature = "zk-halo2-ipa",
-        feature = "zk-halo2-ipa-poseidon",
         feature = "zk-halo2",
         feature = "zk-halo2-ipa-poseidon"
     ))]
@@ -12740,7 +11405,7 @@ mod tests {
         use rand_core_06::OsRng;
 
         // Params
-        let k = 6u32;
+        let k = 7u32;
         let params: PastaParams = pasta_params_new(k);
 
         // Keys for Poseidon-backed circuit
@@ -12756,25 +11421,9 @@ mod tests {
         )
         .expect("pk");
 
-        // Create proof with 1 public instance (commitment)
+        let commit = poseidon_samples::commitment();
+        let insts: [&[&[Scalar]]; 1] = [&[&[commit]]];
         let mut transcript = Blake2bWrite::<_, Curve, Challenge255<Curve>>::init(vec![]);
-        let insts: [&[&[Scalar]]; 1] = [&[&[{
-            // Expected commitment as computed in-circuit
-            // Constants must match the circuit: rc0=7, rc1=13; MDS [[2,3],[3,5]]; x^5 S-box
-            let m = Scalar::from(11u64);
-            let r = Scalar::from(31u64);
-            let t0 = m + Scalar::from(7u64);
-            let t1 = r + Scalar::from(13u64);
-            let t0_2 = t0 * t0;
-            let t0_4 = t0_2 * t0_2;
-            let t0_5 = t0_4 * t0;
-            let t1_2 = t1 * t1;
-            let t1_4 = t1_2 * t1_2;
-            let t1_5 = t1_4 * t1;
-            let s0_v = Scalar::from(2u64) * t0_5 + Scalar::from(3u64) * t1_5;
-            s0_v
-        }][..]]];
-
         halo2_proofs::plonk::create_proof::<
             IPACommitmentScheme<Curve>,
             ProverIPA<'_, Curve>,
@@ -12810,7 +11459,6 @@ mod tests {
 
     #[cfg(all(
         feature = "zk-halo2-ipa",
-        feature = "zk-halo2-ipa-poseidon",
         feature = "zk-halo2",
         feature = "zk-halo2-ipa-poseidon"
     ))]
@@ -12824,7 +11472,7 @@ mod tests {
         };
         use rand_core_06::OsRng;
 
-        let k = 6u32;
+        let k = 10u32;
         let params: PastaParams = pasta_params_new(k);
 
         let vk_h2: VerifyingKey<Curve> =
@@ -12836,10 +11484,8 @@ mod tests {
         )
         .expect("pk");
 
-        // Prepare expected root instance using the same poseidon path as circuit.
         let root = pasta_tiny::poseidon::merkle2_poseidon_sample_root();
-        let insts: [&[&[Scalar]]; 1] = [&[&[root][..]]];
-
+        let insts: [&[&[Scalar]]; 1] = [&[&[root]]];
         let mut transcript = Blake2bWrite::<_, Curve, Challenge255<Curve>>::init(vec![]);
         halo2_proofs::plonk::create_proof::<
             IPACommitmentScheme<Curve>,
@@ -13099,7 +11745,7 @@ mod tests {
         };
         use rand_core_06::OsRng;
 
-        let k = 6u32;
+        let k = 10u32;
         let params: PastaParams = pasta_params_new(k);
         let vk_h2: VerifyingKey<Curve> = keygen_vk(
             &params,
@@ -13113,39 +11759,9 @@ mod tests {
         )
         .expect("pk");
 
-        // Compute expected [commit, root] using the same internal round as the circuit
-        let v = Scalar::from(1u64);
-        let rho = Scalar::from(12345u64);
-        let rc0 = Scalar::from(7u64);
-        let rc1 = Scalar::from(13u64);
-        let two = Scalar::from(2u64);
-        let three = Scalar::from(3u64);
-        let a = v + rc0;
-        let b = rho + rc1;
-        let a2 = a * a;
-        let a4 = a2 * a2;
-        let a5 = a4 * a;
-        let b2 = b * b;
-        let b4 = b2 * b2;
-        let b5 = b4 * b;
-        let commit = two * a5 + three * b5;
-        let mut prev = commit;
-        for i in 0..8u64 {
-            let sib = Scalar::from(20 + i);
-            let t0 = prev + rc0;
-            let t1 = sib + rc1;
-            let t0_2 = t0 * t0;
-            let t0_4 = t0_2 * t0_2;
-            let t0_5 = t0_4 * t0;
-            let t1_2 = t1 * t1;
-            let t1_4 = t1_2 * t1_2;
-            let t1_5 = t1_4 * t1;
-            prev = two * t0_5 + three * t1_5;
-        }
-        let root = prev;
-
+        let [commit, root] = poseidon_samples::vote(8);
+        let insts: [&[&[Scalar]]; 1] = [&[&[commit], &[root]]];
         let mut transcript = Blake2bWrite::<_, Curve, Challenge255<Curve>>::init(vec![]);
-        let insts: [&[&[Scalar]]; 1] = [&[&[commit, root]]];
         halo2_proofs::plonk::create_proof::<
             IPACommitmentScheme<Curve>,
             ProverIPA<'_, Curve>,
@@ -13203,7 +11819,7 @@ mod tests {
             Unknown(u32),
         }
 
-        let k = 6u32;
+        let k = 10u32;
         let params: PastaParams = pasta_params_new(k);
         let vk_h2: VerifyingKey<Curve> = keygen_vk(
             &params,
@@ -13217,39 +11833,9 @@ mod tests {
         )
         .expect("pk");
 
-        // Compute expected instances
-        let v = Scalar::from(1u64);
-        let rho = Scalar::from(12345u64);
-        let rc0 = Scalar::from(7u64);
-        let rc1 = Scalar::from(13u64);
-        let two = Scalar::from(2u64);
-        let three = Scalar::from(3u64);
-        let a = v + rc0;
-        let b = rho + rc1;
-        let a2 = a * a;
-        let a4 = a2 * a2;
-        let a5 = a4 * a;
-        let b2 = b * b;
-        let b4 = b2 * b2;
-        let b5 = b4 * b;
-        let commit = two * a5 + three * b5;
-        let mut prev = commit;
-        for i in 0..8u64 {
-            let sib = Scalar::from(20 + i);
-            let t0 = prev + rc0;
-            let t1 = sib + rc1;
-            let t0_2 = t0 * t0;
-            let t0_4 = t0_2 * t0_2;
-            let t0_5 = t0_4 * t0;
-            let t1_2 = t1 * t1;
-            let t1_4 = t1_2 * t1_2;
-            let t1_5 = t1_4 * t1;
-            prev = two * t0_5 + three * t1_5;
-        }
-        let root = prev;
-
+        let [commit, root] = poseidon_samples::vote(8);
+        let insts: [&[&[Scalar]]; 1] = [&[&[commit], &[root]]];
         let mut transcript = Blake2bWrite::<_, Curve, Challenge255<Curve>>::init(vec![]);
-        let insts: [&[&[Scalar]]; 1] = [&[&[commit, root]]];
         halo2_proofs::plonk::create_proof::<
             IPACommitmentScheme<Curve>,
             ProverIPA<'_, Curve>,
@@ -13358,7 +11944,7 @@ mod tests {
         };
         use rand_core_06::OsRng;
 
-        let k = 6u32;
+        let k = 10u32;
         let params: PastaParams = pasta_params_new(k);
         let vk_h2: VerifyingKey<Curve> = keygen_vk(
             &params,
@@ -13372,7 +11958,8 @@ mod tests {
         )
         .expect("pk");
 
-        // Produce a valid proof with no instances for malformed INST test
+        let [commit, root] = poseidon_samples::vote(8);
+        let insts: [&[&[Scalar]]; 1] = [&[&[commit], &[root]]];
         let mut transcript = Blake2bWrite::<_, Curve, Challenge255<Curve>>::init(vec![]);
         halo2_proofs::plonk::create_proof::<
             IPACommitmentScheme<Curve>,
@@ -13385,7 +11972,7 @@ mod tests {
             &params,
             &pk,
             &[poseidon_depth::VoteBoolCommitMerklePoseidon::<8>::default()],
-            &[&[]],
+            &insts,
             OsRng,
             &mut transcript,
         )
@@ -13424,7 +12011,7 @@ mod tests {
         };
         use rand_core_06::OsRng;
 
-        let k = 6u32;
+        let k = 10u32;
         let params: PastaParams = pasta_params_new(k);
         let vk_h2: VerifyingKey<Curve> = keygen_vk(
             &params,
@@ -13437,6 +12024,9 @@ mod tests {
             &poseidon_depth::VoteBoolCommitMerklePoseidon::<8>::default(),
         )
         .expect("pk");
+
+        let [commit, root] = poseidon_samples::vote(8);
+        let insts: [&[&[Scalar]]; 1] = [&[&[commit], &[root]]];
         let mut transcript = Blake2bWrite::<_, Curve, Challenge255<Curve>>::init(vec![]);
         halo2_proofs::plonk::create_proof::<
             IPACommitmentScheme<Curve>,
@@ -13449,7 +12039,7 @@ mod tests {
             &params,
             &pk,
             &[poseidon_depth::VoteBoolCommitMerklePoseidon::<8>::default()],
-            &[&[]],
+            &insts,
             OsRng,
             &mut transcript,
         )
@@ -13487,7 +12077,7 @@ mod tests {
         };
         use rand_core_06::OsRng;
 
-        let k = 6u32;
+        let k = 11u32;
         let params: PastaParams = pasta_params_new(k);
         let vk_h2: VerifyingKey<Curve> = keygen_vk(
             &params,
@@ -13501,40 +12091,9 @@ mod tests {
         )
         .expect("pk");
 
-        // Expected instances
-        let v = Scalar::from(1u64);
-        let rho = Scalar::from(12345u64);
-        let rc0 = Scalar::from(7u64);
-        let rc1 = Scalar::from(13u64);
-        let two = Scalar::from(2u64);
-        let three = Scalar::from(3u64);
-        let a = v + rc0;
-        let b = rho + rc1;
-        let a2 = a * a;
-        let a4 = a2 * a2;
-        let a5 = a4 * a;
-        let b2 = b * b;
-        let b4 = b2 * b2;
-        let b5 = b4 * b;
-        let commit = two * a5 + three * b5;
-        let mut prev = commit;
-        for i in 0..16u64 {
-            let sib = Scalar::from(20 + i);
-            let t0 = prev + rc0;
-            let t1 = sib + rc1;
-            let t0_2 = t0 * t0;
-            let t0_4 = t0_2 * t0_2;
-            let t0_5 = t0_4 * t0;
-            let t1_2 = t1 * t1;
-            let t1_4 = t1_2 * t1_2;
-            let t1_5 = t1_4 * t1;
-            prev = two * t0_5 + three * t1_5;
-        }
-        let root = prev;
-
-        // Create proof
+        let [commit, root] = poseidon_samples::vote(16);
+        let insts: [&[&[Scalar]]; 1] = [&[&[commit], &[root]]];
         let mut transcript = Blake2bWrite::<_, Curve, Challenge255<Curve>>::init(vec![]);
-        let insts: [&[&[Scalar]]; 1] = [&[&[commit, root]]];
         halo2_proofs::plonk::create_proof::<
             IPACommitmentScheme<Curve>,
             ProverIPA<'_, Curve>,
@@ -13583,7 +12142,7 @@ mod tests {
         };
         use rand_core_06::OsRng;
 
-        let k = 7u32;
+        let k = 12u32;
         let params: PastaParams = pasta_params_new(k);
         let vk_h2: VerifyingKey<Curve> = keygen_vk(
             &params,
@@ -13597,51 +12156,10 @@ mod tests {
         )
         .expect("pk");
 
-        let in0 = Scalar::from(7u64);
-        let in1 = Scalar::from(5u64);
-        let out0 = Scalar::from(6u64);
-        let out1 = Scalar::from(6u64);
-        let r0 = Scalar::from(11u64);
-        let r1 = Scalar::from(13u64);
-        let r2 = Scalar::from(17u64);
-        let r3 = Scalar::from(19u64);
-        let sk = Scalar::from(1_234_567u64);
-        let serial = Scalar::from(42u64);
-        let rc0 = Scalar::from(7u64);
-        let rc1 = Scalar::from(13u64);
-        let two = Scalar::from(2u64);
-        let three = Scalar::from(3u64);
-        let h2 = |x: Scalar, r: Scalar| {
-            let x2 = x * x;
-            let x4 = x2 * x2;
-            let x5 = x4 * x;
-            let r2 = r * r;
-            let r4 = r2 * r2;
-            let r5 = r4 * r;
-            two * x5 + three * r5 + Scalar::from(7u64)
-        };
-        let cm_in0 = h2(in0, r0);
-        let cm_in1 = h2(in1, r1);
-        let cm_out0 = h2(out0, r2);
-        let cm_out1 = h2(out1, r3);
-        let nf = h2(sk, serial);
-        let mut prev = cm_in0;
-        for i in 0..16u64 {
-            let sib = Scalar::from(20 + i);
-            let t0 = prev + rc0;
-            let t1 = sib + rc1;
-            let t0_2 = t0 * t0;
-            let t0_4 = t0_2 * t0_2;
-            let t0_5 = t0_4 * t0;
-            let t1_2 = t1 * t1;
-            let t1_4 = t1_2 * t1_2;
-            let t1_5 = t1_4 * t1;
-            prev = two * t0_5 + three * t1_5;
-        }
-        let root = prev;
-
+        let [cm_in0, cm_in1, cm_out0, cm_out1, nf, root] = poseidon_samples::transfer(16);
+        let insts: [&[&[Scalar]]; 1] =
+            [&[&[cm_in0], &[cm_in1], &[cm_out0], &[cm_out1], &[nf], &[root]]];
         let mut transcript = Blake2bWrite::<_, Curve, Challenge255<Curve>>::init(vec![]);
-        let insts: [&[&[Scalar]]; 1] = [&[&[cm_in0, cm_in1, cm_out0, cm_out1, nf, root]]];
         halo2_proofs::plonk::create_proof::<
             IPACommitmentScheme<Curve>,
             ProverIPA<'_, Curve>,
@@ -13697,7 +12215,7 @@ mod tests {
         };
         use rand_core_06::OsRng;
 
-        let k = 6u32;
+        let k = 11u32;
         let params: PastaParams = pasta_params_new(k);
         let vk_h2: VerifyingKey<Curve> = keygen_vk(
             &params,
@@ -13711,7 +12229,8 @@ mod tests {
         )
         .expect("pk");
 
-        // Produce a valid proof (instances irrelevant for malformed INST test)
+        let [commit, root] = poseidon_samples::vote(16);
+        let insts: [&[&[Scalar]]; 1] = [&[&[commit], &[root]]];
         let mut transcript = Blake2bWrite::<_, Curve, Challenge255<Curve>>::init(vec![]);
         halo2_proofs::plonk::create_proof::<
             IPACommitmentScheme<Curve>,
@@ -13724,7 +12243,7 @@ mod tests {
             &params,
             &pk,
             &[poseidon_depth::VoteBoolCommitMerklePoseidon::<16>::default()],
-            &[&[]],
+            &insts,
             OsRng,
             &mut transcript,
         )
@@ -13765,7 +12284,7 @@ mod tests {
         };
         use rand_core_06::OsRng;
 
-        let k = 6u32;
+        let k = 11u32;
         let params: PastaParams = pasta_params_new(k);
         let vk_h2: VerifyingKey<Curve> = keygen_vk(
             &params,
@@ -13778,6 +12297,9 @@ mod tests {
             &poseidon_depth::VoteBoolCommitMerklePoseidon::<16>::default(),
         )
         .expect("pk");
+
+        let [commit, root] = poseidon_samples::vote(16);
+        let insts: [&[&[Scalar]]; 1] = [&[&[commit], &[root]]];
         let mut transcript = Blake2bWrite::<_, Curve, Challenge255<Curve>>::init(vec![]);
         halo2_proofs::plonk::create_proof::<
             IPACommitmentScheme<Curve>,
@@ -13790,7 +12312,7 @@ mod tests {
             &params,
             &pk,
             &[poseidon_depth::VoteBoolCommitMerklePoseidon::<16>::default()],
-            &[&[]],
+            &insts,
             OsRng,
             &mut transcript,
         )
@@ -13832,7 +12354,7 @@ mod tests {
         };
         use rand_core_06::OsRng;
 
-        let k = 7u32;
+        let k = 12u32;
         let params: PastaParams = pasta_params_new(k);
         let vk_h2: VerifyingKey<Curve> = keygen_vk(
             &params,
@@ -13846,7 +12368,9 @@ mod tests {
         )
         .expect("pk");
 
-        // Produce a valid proof
+        let [cm_in0, cm_in1, cm_out0, cm_out1, nf, root] = poseidon_samples::transfer(16);
+        let insts: [&[&[Scalar]]; 1] =
+            [&[&[cm_in0], &[cm_in1], &[cm_out0], &[cm_out1], &[nf], &[root]]];
         let mut transcript = Blake2bWrite::<_, Curve, Challenge255<Curve>>::init(vec![]);
         halo2_proofs::plonk::create_proof::<
             IPACommitmentScheme<Curve>,
@@ -13859,7 +12383,7 @@ mod tests {
             &params,
             &pk,
             &[poseidon_depth::AnonTransfer2x2CommitMerklePoseidon::<16>::default()],
-            &[&[]],
+            &insts,
             OsRng,
             &mut transcript,
         )
@@ -13903,7 +12427,7 @@ mod tests {
         };
         use rand_core_06::OsRng;
 
-        let k = 7u32;
+        let k = 12u32;
         let params: PastaParams = pasta_params_new(k);
         let vk_h2: VerifyingKey<Curve> = keygen_vk(
             &params,
@@ -13916,6 +12440,10 @@ mod tests {
             &poseidon_depth::AnonTransfer2x2CommitMerklePoseidon::<16>::default(),
         )
         .expect("pk");
+
+        let [cm_in0, cm_in1, cm_out0, cm_out1, nf, root] = poseidon_samples::transfer(16);
+        let insts: [&[&[Scalar]]; 1] =
+            [&[&[cm_in0], &[cm_in1], &[cm_out0], &[cm_out1], &[nf], &[root]]];
         let mut transcript = Blake2bWrite::<_, Curve, Challenge255<Curve>>::init(vec![]);
         halo2_proofs::plonk::create_proof::<
             IPACommitmentScheme<Curve>,
@@ -13928,7 +12456,7 @@ mod tests {
             &params,
             &pk,
             &[poseidon_depth::AnonTransfer2x2CommitMerklePoseidon::<16>::default()],
-            &[&[]],
+            &insts,
             OsRng,
             &mut transcript,
         )
@@ -13976,7 +12504,7 @@ mod tests {
             Unknown(u32),
         }
 
-        let k = 7u32;
+        let k = 11u32;
         let params: PastaParams = pasta_params_new(k);
         let vk_h2: VerifyingKey<Curve> = keygen_vk(
             &params,
@@ -13990,51 +12518,10 @@ mod tests {
         )
         .expect("pk");
 
-        let in0 = Scalar::from(7u64);
-        let in1 = Scalar::from(5u64);
-        let out0 = Scalar::from(6u64);
-        let out1 = Scalar::from(6u64);
-        let r0 = Scalar::from(11u64);
-        let r1 = Scalar::from(13u64);
-        let r2 = Scalar::from(17u64);
-        let r3 = Scalar::from(19u64);
-        let sk = Scalar::from(1_234_567u64);
-        let serial = Scalar::from(42u64);
-        let two = Scalar::from(2u64);
-        let three = Scalar::from(3u64);
-        let h2 = |x: Scalar, r: Scalar| {
-            let x2 = x * x;
-            let x4 = x2 * x2;
-            let x5 = x4 * x;
-            let r2 = r * r;
-            let r4 = r2 * r2;
-            let r5 = r4 * r;
-            two * x5 + three * r5 + Scalar::from(7u64)
-        };
-        let cm_in0 = h2(in0, r0);
-        let cm_in1 = h2(in1, r1);
-        let cm_out0 = h2(out0, r2);
-        let cm_out1 = h2(out1, r3);
-        let nf = h2(sk, serial);
-        let rc0 = Scalar::from(7u64);
-        let rc1 = Scalar::from(13u64);
-        let mut prev = cm_in0;
-        for i in 0..8u64 {
-            let sib = Scalar::from(20 + i);
-            let t0 = prev + rc0;
-            let t1 = sib + rc1;
-            let t0_2 = t0 * t0;
-            let t0_4 = t0_2 * t0_2;
-            let t0_5 = t0_4 * t0;
-            let t1_2 = t1 * t1;
-            let t1_4 = t1_2 * t1_2;
-            let t1_5 = t1_4 * t1;
-            prev = two * t0_5 + three * t1_5;
-        }
-        let root = prev;
-
+        let [cm_in0, cm_in1, cm_out0, cm_out1, nf, root] = poseidon_samples::transfer(8);
+        let insts: [&[&[Scalar]]; 1] =
+            [&[&[cm_in0], &[cm_in1], &[cm_out0], &[cm_out1], &[nf], &[root]]];
         let mut transcript = Blake2bWrite::<_, Curve, Challenge255<Curve>>::init(vec![]);
-        let insts: [&[&[Scalar]]; 1] = [&[&[cm_in0, cm_in1, cm_out0, cm_out1, nf, root]]];
         halo2_proofs::plonk::create_proof::<
             IPACommitmentScheme<Curve>,
             ProverIPA<'_, Curve>,
@@ -14160,7 +12647,7 @@ mod tests {
             Uk(u32),
         }
 
-        let k = 6u32;
+        let k = 11u32;
         let params: PastaParams = pasta_params_new(k);
         let vk_h2: VerifyingKey<Curve> = keygen_vk(
             &params,
@@ -14174,39 +12661,9 @@ mod tests {
         )
         .expect("pk");
 
-        // Expected [commit, root]
-        let v = Scalar::from(1u64);
-        let rho = Scalar::from(12345u64);
-        let rc0 = Scalar::from(7u64);
-        let rc1 = Scalar::from(13u64);
-        let two = Scalar::from(2u64);
-        let three = Scalar::from(3u64);
-        let a = v + rc0;
-        let b = rho + rc1;
-        let a2 = a * a;
-        let a4 = a2 * a2;
-        let a5 = a4 * a;
-        let b2 = b * b;
-        let b4 = b2 * b2;
-        let b5 = b4 * b;
-        let commit = two * a5 + three * b5;
-        let mut prev = commit;
-        for i in 0..16u64 {
-            let sib = Scalar::from(20 + i);
-            let t0 = prev + rc0;
-            let t1 = sib + rc1;
-            let t0_2 = t0 * t0;
-            let t0_4 = t0_2 * t0_2;
-            let t0_5 = t0_4 * t0;
-            let t1_2 = t1 * t1;
-            let t1_4 = t1_2 * t1_2;
-            let t1_5 = t1_4 * t1;
-            prev = two * t0_5 + three * t1_5;
-        }
-        let root = prev;
-
+        let [commit, root] = poseidon_samples::vote(16);
+        let insts: [&[&[Scalar]]; 1] = [&[&[commit], &[root]]];
         let mut transcript = Blake2bWrite::<_, Curve, Challenge255<Curve>>::init(vec![]);
-        let insts: [&[&[Scalar]]; 1] = [&[&[commit, root]]];
         halo2_proofs::plonk::create_proof::<
             IPACommitmentScheme<Curve>,
             ProverIPA<'_, Curve>,
@@ -14302,7 +12759,7 @@ mod tests {
             Uk(u32),
         }
 
-        let k = 7u32;
+        let k = 12u32;
         let params: PastaParams = pasta_params_new(k);
         let vk_h2: VerifyingKey<Curve> = keygen_vk(
             &params,
@@ -14316,53 +12773,10 @@ mod tests {
         )
         .expect("pk");
 
-        // Expected instances
-        let in0 = Scalar::from(7u64);
-        let in1 = Scalar::from(5u64);
-        let out0 = Scalar::from(6u64);
-        let out1 = Scalar::from(6u64);
-        let r0 = Scalar::from(11u64);
-        let r1 = Scalar::from(13u64);
-        let r2 = Scalar::from(17u64);
-        let r3 = Scalar::from(19u64);
-        let sk = Scalar::from(1_234_567u64);
-        let serial = Scalar::from(42u64);
-        let two = Scalar::from(2u64);
-        let three = Scalar::from(3u64);
-        let h2 = |x: Scalar, r: Scalar| {
-            let x2 = x * x;
-            let x4 = x2 * x2;
-            let x5 = x4 * x;
-            let r2 = r * r;
-            let r4 = r2 * r2;
-            let r5 = r4 * r;
-            two * x5 + three * r5 + Scalar::from(7u64)
-        };
-        let cm_in0 = h2(in0, r0);
-        let cm_in1 = h2(in1, r1);
-        let cm_out0 = h2(out0, r2);
-        let cm_out1 = h2(out1, r3);
-        let nf = h2(sk, serial);
-        let rc0 = Scalar::from(7u64);
-        let rc1 = Scalar::from(13u64);
-        let mut prev = cm_in0;
-        for i in 0..16u64 {
-            let sib = Scalar::from(20 + i);
-            let t0 = prev + rc0;
-            let t1 = sib + rc1;
-            let t0_2 = t0 * t0;
-            let t0_4 = t0_2 * t0_2;
-            let t0_5 = t0_4 * t0;
-            let t1_2 = t1 * t1;
-            let t1_4 = t1_2 * t1_2;
-            let t1_5 = t1_4 * t1;
-            prev = two * t0_5 + three * t1_5;
-        }
-        let root = prev;
-
-        // Build proof
+        let [cm_in0, cm_in1, cm_out0, cm_out1, nf, root] = poseidon_samples::transfer(16);
+        let insts: [&[&[Scalar]]; 1] =
+            [&[&[cm_in0], &[cm_in1], &[cm_out0], &[cm_out1], &[nf], &[root]]];
         let mut transcript = Blake2bWrite::<_, Curve, Challenge255<Curve>>::init(vec![]);
-        let insts: [&[&[Scalar]]; 1] = [&[&[cm_in0, cm_in1, cm_out0, cm_out1, nf, root]]];
         halo2_proofs::plonk::create_proof::<
             IPACommitmentScheme<Curve>,
             ProverIPA<'_, Curve>,
@@ -14456,7 +12870,7 @@ mod tests {
         };
         use rand_core_06::OsRng;
 
-        let k = 7u32;
+        let k = 11u32;
         let params: PastaParams = pasta_params_new(k);
         let vk_h2: VerifyingKey<Curve> = keygen_vk(
             &params,
@@ -14470,7 +12884,9 @@ mod tests {
         )
         .expect("pk");
 
-        // Valid proof
+        let [cm_in0, cm_in1, cm_out0, cm_out1, nf, root] = poseidon_samples::transfer(8);
+        let insts: [&[&[Scalar]]; 1] =
+            [&[&[cm_in0], &[cm_in1], &[cm_out0], &[cm_out1], &[nf], &[root]]];
         let mut transcript = Blake2bWrite::<_, Curve, Challenge255<Curve>>::init(vec![]);
         halo2_proofs::plonk::create_proof::<
             IPACommitmentScheme<Curve>,
@@ -14483,7 +12899,7 @@ mod tests {
             &params,
             &pk,
             &[poseidon_depth::AnonTransfer2x2CommitMerklePoseidon::<8>::default()],
-            &[&[]],
+            &insts,
             OsRng,
             &mut transcript,
         )
@@ -14526,7 +12942,7 @@ mod tests {
         };
         use rand_core_06::OsRng;
 
-        let k = 7u32;
+        let k = 11u32;
         let params: PastaParams = pasta_params_new(k);
         let vk_h2: VerifyingKey<Curve> = keygen_vk(
             &params,
@@ -14539,6 +12955,10 @@ mod tests {
             &poseidon_depth::AnonTransfer2x2CommitMerklePoseidon::<8>::default(),
         )
         .expect("pk");
+
+        let [cm_in0, cm_in1, cm_out0, cm_out1, nf, root] = poseidon_samples::transfer(8);
+        let insts: [&[&[Scalar]]; 1] =
+            [&[&[cm_in0], &[cm_in1], &[cm_out0], &[cm_out1], &[nf], &[root]]];
         let mut transcript = Blake2bWrite::<_, Curve, Challenge255<Curve>>::init(vec![]);
         halo2_proofs::plonk::create_proof::<
             IPACommitmentScheme<Curve>,
@@ -14551,7 +12971,7 @@ mod tests {
             &params,
             &pk,
             &[poseidon_depth::AnonTransfer2x2CommitMerklePoseidon::<8>::default()],
-            &[&[]],
+            &insts,
             OsRng,
             &mut transcript,
         )
@@ -14591,7 +13011,7 @@ mod tests {
         };
         use rand_core_06::OsRng;
 
-        let k = 6u32;
+        let k = 7u32;
         let params: PastaParams = pasta_params_new(k);
         let vk_h2: VerifyingKey<Curve> = keygen_vk(
             &params,
@@ -14605,6 +13025,8 @@ mod tests {
         )
         .expect("pk");
 
+        let commit = poseidon_samples::commitment();
+        let insts: [&[&[Scalar]]; 1] = [&[&[commit]]];
         let mut transcript = Blake2bWrite::<_, Curve, Challenge255<Curve>>::init(vec![]);
         halo2_proofs::plonk::create_proof::<
             IPACommitmentScheme<Curve>,
@@ -14617,7 +13039,7 @@ mod tests {
             &params,
             &pk,
             &[pasta_tiny::poseidon::CommitOpenPoseidon::default()],
-            &[&[]],
+            &insts,
             OsRng,
             &mut transcript,
         )
@@ -14655,7 +13077,7 @@ mod tests {
         };
         use rand_core_06::OsRng;
 
-        let k = 6u32;
+        let k = 10u32;
         let params: PastaParams = pasta_params_new(k);
         let vk_h2: VerifyingKey<Curve> =
             keygen_vk(&params, &pasta_tiny::poseidon::Merkle2Poseidon::default()).expect("vk");
@@ -14666,6 +13088,8 @@ mod tests {
         )
         .expect("pk");
 
+        let root = pasta_tiny::poseidon::merkle2_poseidon_sample_root();
+        let insts: [&[&[Scalar]]; 1] = [&[&[root]]];
         let mut transcript = Blake2bWrite::<_, Curve, Challenge255<Curve>>::init(vec![]);
         halo2_proofs::plonk::create_proof::<
             IPACommitmentScheme<Curve>,
@@ -14678,7 +13102,7 @@ mod tests {
             &params,
             &pk,
             &[pasta_tiny::poseidon::Merkle2Poseidon::default()],
-            &[&[]],
+            &insts,
             OsRng,
             &mut transcript,
         )
@@ -14731,7 +13155,7 @@ mod tests {
         };
         use rand_core_06::OsRng;
 
-        let k = 6u32;
+        let k = 7u32;
         let params: PastaParams = pasta_params_new(k);
         let vk_h2: VerifyingKey<Curve> = keygen_vk(
             &params,
@@ -14745,22 +13169,9 @@ mod tests {
         )
         .expect("pk");
 
-        // Create proof with expected commitment as instance (computed in-circuit)
+        let commit = poseidon_samples::commitment();
+        let insts: [&[&[Scalar]]; 1] = [&[&[commit]]];
         let mut transcript = Blake2bWrite::<_, Curve, Challenge255<Curve>>::init(vec![]);
-        let insts: [&[&[Scalar]]; 1] = [&[&[{
-            // Same commit as in circuit synthesize: m=11, r=31; Pow5 compressor
-            let m = Scalar::from(11u64);
-            let r = Scalar::from(31u64);
-            let t0 = m + Scalar::from(7u64);
-            let t1 = r + Scalar::from(13u64);
-            let t0_2 = t0 * t0;
-            let t0_4 = t0_2 * t0_2;
-            let t0_5 = t0_4 * t0;
-            let t1_2 = t1 * t1;
-            let t1_4 = t1_2 * t1_2;
-            let t1_5 = t1_4 * t1;
-            Scalar::from(2u64) * t0_5 + Scalar::from(3u64) * t1_5
-        }][..]]];
         halo2_proofs::plonk::create_proof::<
             IPACommitmentScheme<Curve>,
             ProverIPA<'_, Curve>,
@@ -14809,7 +13220,7 @@ mod tests {
         };
         use rand_core_06::OsRng;
 
-        let k = 6u32;
+        let k = 10u32;
         let params: PastaParams = pasta_params_new(k);
         let vk_h2: VerifyingKey<Curve> =
             keygen_vk(&params, &pasta_tiny::poseidon::Merkle2Poseidon::default()).expect("vk");
@@ -14820,9 +13231,9 @@ mod tests {
         )
         .expect("pk");
 
-        let mut transcript = Blake2bWrite::<_, Curve, Challenge255<Curve>>::init(vec![]);
         let root = pasta_tiny::poseidon::merkle2_poseidon_sample_root();
         let insts: [&[&[Scalar]]; 1] = [&[&[root]]];
+        let mut transcript = Blake2bWrite::<_, Curve, Challenge255<Curve>>::init(vec![]);
         halo2_proofs::plonk::create_proof::<
             IPACommitmentScheme<Curve>,
             ProverIPA<'_, Curve>,
@@ -14871,7 +13282,7 @@ mod tests {
         };
         use rand_core_06::OsRng;
 
-        let k = 6u32;
+        let k = 7u32;
         let params: PastaParams = pasta_params_new(k);
         let vk_h2: VerifyingKey<Curve> = keygen_vk(
             &params,
@@ -14885,21 +13296,9 @@ mod tests {
         )
         .expect("pk");
 
-        // Create proof with 1 public instance
+        let commit = poseidon_samples::commitment();
+        let insts: [&[&[Scalar]]; 1] = [&[&[commit]]];
         let mut transcript = Blake2bWrite::<_, Curve, Challenge255<Curve>>::init(vec![]);
-        let insts: [&[&[Scalar]]; 1] = [&[&[{
-            let m = Scalar::from(11u64);
-            let r = Scalar::from(31u64);
-            let t0 = m + Scalar::from(7u64);
-            let t1 = r + Scalar::from(13u64);
-            let t0_2 = t0 * t0;
-            let t0_4 = t0_2 * t0_2;
-            let t0_5 = t0_4 * t0;
-            let t1_2 = t1 * t1;
-            let t1_4 = t1_2 * t1_2;
-            let t1_5 = t1_4 * t1;
-            Scalar::from(2u64) * t0_5 + Scalar::from(3u64) * t1_5
-        }][..]]];
         halo2_proofs::plonk::create_proof::<
             IPACommitmentScheme<Curve>,
             ProverIPA<'_, Curve>,
@@ -14959,7 +13358,7 @@ mod tests {
         };
         use rand_core_06::OsRng;
 
-        let k = 6u32;
+        let k = 7u32;
         let params: PastaParams = pasta_params_new(k);
         let vk_h2: VerifyingKey<Curve> = keygen_vk(
             &params,
@@ -14973,21 +13372,9 @@ mod tests {
         )
         .expect("pk");
 
-        // Proof with 1 instance (commit)
+        let commit = poseidon_samples::commitment();
+        let insts: [&[&[Scalar]]; 1] = [&[&[commit]]];
         let mut transcript = Blake2bWrite::<_, Curve, Challenge255<Curve>>::init(vec![]);
-        let insts: [&[&[Scalar]]; 1] = [&[&[{
-            let m = Scalar::from(11u64);
-            let r = Scalar::from(31u64);
-            let t0 = m + Scalar::from(7u64);
-            let t1 = r + Scalar::from(13u64);
-            let t0_2 = t0 * t0;
-            let t0_4 = t0_2 * t0_2;
-            let t0_5 = t0_4 * t0;
-            let t1_2 = t1 * t1;
-            let t1_4 = t1_2 * t1_2;
-            let t1_5 = t1_4 * t1;
-            Scalar::from(2u64) * t0_5 + Scalar::from(3u64) * t1_5
-        }][..]]];
         halo2_proofs::plonk::create_proof::<
             IPACommitmentScheme<Curve>,
             ProverIPA<'_, Curve>,
@@ -15059,7 +13446,7 @@ mod tests {
         };
         use rand_core_06::OsRng;
 
-        let k = 6u32;
+        let k = 7u32;
         let params: PastaParams = pasta_params_new(k);
         let vk_h2: VerifyingKey<Curve> = keygen_vk(
             &params,
@@ -15073,22 +13460,9 @@ mod tests {
         )
         .expect("pk");
 
-        // Create proof with expected commitment as instance
-        let mut transcript = Blake2bWrite::<_, Curve, Challenge255<Curve>>::init(vec![]);
-        let commit = {
-            let m = Scalar::from(11u64);
-            let r = Scalar::from(31u64);
-            let t0 = m + Scalar::from(7u64);
-            let t1 = r + Scalar::from(13u64);
-            let t0_2 = t0 * t0;
-            let t0_4 = t0_2 * t0_2;
-            let t0_5 = t0_4 * t0;
-            let t1_2 = t1 * t1;
-            let t1_4 = t1_2 * t1_2;
-            let t1_5 = t1_4 * t1;
-            Scalar::from(2u64) * t0_5 + Scalar::from(3u64) * t1_5
-        };
+        let commit = poseidon_samples::commitment();
         let insts: [&[&[Scalar]]; 1] = [&[&[commit]]];
+        let mut transcript = Blake2bWrite::<_, Curve, Challenge255<Curve>>::init(vec![]);
         halo2_proofs::plonk::create_proof::<
             IPACommitmentScheme<Curve>,
             ProverIPA<'_, Curve>,
@@ -15141,7 +13515,7 @@ mod tests {
         };
         use rand_core_06::OsRng;
 
-        let k = 6u32;
+        let k = 7u32;
         let params: PastaParams = pasta_params_new(k);
         let vk_h2: VerifyingKey<Curve> = keygen_vk(
             &params,
@@ -15154,21 +13528,10 @@ mod tests {
             &pasta_tiny::poseidon::CommitOpenPoseidon::default(),
         )
         .expect("pk");
-        let mut transcript = Blake2bWrite::<_, Curve, Challenge255<Curve>>::init(vec![]);
-        let commit = {
-            let m = Scalar::from(11u64);
-            let r = Scalar::from(31u64);
-            let t0 = m + Scalar::from(7u64);
-            let t1 = r + Scalar::from(13u64);
-            let t0_2 = t0 * t0;
-            let t0_4 = t0_2 * t0_2;
-            let t0_5 = t0_4 * t0;
-            let t1_2 = t1 * t1;
-            let t1_4 = t1_2 * t1_2;
-            let t1_5 = t1_4 * t1;
-            Scalar::from(2u64) * t0_5 + Scalar::from(3u64) * t1_5
-        };
+
+        let commit = poseidon_samples::commitment();
         let insts: [&[&[Scalar]]; 1] = [&[&[commit]]];
+        let mut transcript = Blake2bWrite::<_, Curve, Challenge255<Curve>>::init(vec![]);
         halo2_proofs::plonk::create_proof::<
             IPACommitmentScheme<Curve>,
             ProverIPA<'_, Curve>,
@@ -15220,7 +13583,7 @@ mod tests {
         };
         use rand_core_06::OsRng;
 
-        let k = 6u32;
+        let k = 7u32;
         let params: PastaParams = pasta_params_new(k);
         let vk_h2: VerifyingKey<Curve> = keygen_vk(
             &params,
@@ -15234,22 +13597,9 @@ mod tests {
         )
         .expect("pk");
 
-        // Proof with 1 instance
-        let mut transcript = Blake2bWrite::<_, Curve, Challenge255<Curve>>::init(vec![]);
-        let commit = {
-            let m = Scalar::from(11u64);
-            let r = Scalar::from(31u64);
-            let t0 = m + Scalar::from(7u64);
-            let t1 = r + Scalar::from(13u64);
-            let t0_2 = t0 * t0;
-            let t0_4 = t0_2 * t0_2;
-            let t0_5 = t0_4 * t0;
-            let t1_2 = t1 * t1;
-            let t1_4 = t1_2 * t1_2;
-            let t1_5 = t1_4 * t1;
-            Scalar::from(2u64) * t0_5 + Scalar::from(3u64) * t1_5
-        };
+        let commit = poseidon_samples::commitment();
         let insts: [&[&[Scalar]]; 1] = [&[&[commit]]];
+        let mut transcript = Blake2bWrite::<_, Curve, Challenge255<Curve>>::init(vec![]);
         halo2_proofs::plonk::create_proof::<
             IPACommitmentScheme<Curve>,
             ProverIPA<'_, Curve>,
@@ -15330,7 +13680,7 @@ mod tests {
         }
 
         // Prepare circuit, proof and expected instance (commit)
-        let k = 6u32;
+        let k = 7u32;
         let params: PastaParams = pasta_params_new(k);
         let vk_h2: VerifyingKey<Curve> = keygen_vk(
             &params,
@@ -15344,23 +13694,9 @@ mod tests {
         )
         .expect("pk");
 
-        // Expected commitment (same as in synthesize)
-        let commit = {
-            let m = Scalar::from(11u64);
-            let r = Scalar::from(31u64);
-            let t0 = m + Scalar::from(7u64);
-            let t1 = r + Scalar::from(13u64);
-            let t0_2 = t0 * t0;
-            let t0_4 = t0_2 * t0_2;
-            let t0_5 = t0_4 * t0;
-            let t1_2 = t1 * t1;
-            let t1_4 = t1_2 * t1_2;
-            let t1_5 = t1_4 * t1;
-            Scalar::from(2u64) * t0_5 + Scalar::from(3u64) * t1_5
-        };
-
-        let mut transcript = Blake2bWrite::<_, Curve, Challenge255<Curve>>::init(vec![]);
+        let commit = poseidon_samples::commitment();
         let insts: [&[&[Scalar]]; 1] = [&[&[commit]]];
+        let mut transcript = Blake2bWrite::<_, Curve, Challenge255<Curve>>::init(vec![]);
         halo2_proofs::plonk::create_proof::<
             IPACommitmentScheme<Curve>,
             ProverIPA<'_, Curve>,

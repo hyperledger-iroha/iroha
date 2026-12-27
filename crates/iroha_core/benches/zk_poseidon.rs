@@ -1,203 +1,185 @@
-//! Micro-benchmarks for the chip-backed Poseidon Pow5 path (IPA, Zcash gadgets).
-#![allow(clippy::all, clippy::pedantic, clippy::nursery, clippy::restriction)]
-#![allow(clippy::all)]
+//! Compare Axiom IPA proof creation for a chain of P128Pow5T3 hashes.
 //!
-//! Compares repeated 2-input compressor calls implemented via the halo2_gadgets
-//! Pow5 chip against a native Pow5 helper inside tiny synthetic circuits. These
-//! benches are intended to provide order-of-magnitude signals; absolute numbers
-//! depend on the host and are not used for consensus decisions.
+//! The chip harness constrains each hash in the circuit. The native harness
+//! computes the same chain on the host and assigns the intermediate digests.
 //!
-//! Run (with features):
+//! ```sh
 //!   cargo bench -p iroha_core --bench zk_poseidon \
 //!       --features zk-halo2,zk-halo2-ipa,zk-halo2-ipa-poseidon
+//! ```
 
-#![allow(clippy::needless_range_loop)]
+use criterion::{criterion_group, criterion_main};
 
-use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
+#[cfg(all(feature = "zk-halo2-ipa", feature = "zk-halo2-ipa-poseidon"))]
+#[path = "../src/zk/pow5.rs"]
+mod pow5;
 
 #[cfg(all(feature = "zk-halo2-ipa", feature = "zk-halo2-ipa-poseidon"))]
 mod benches {
-    use halo2_gadgets::poseidon::{
-        Hash as PoseidonHash, Pow5Chip, Pow5Config,
-        primitives::{ConstantLength, P128Pow5T3},
-    };
+    use std::hint::black_box;
+
+    use criterion::{BenchmarkId, Criterion};
     use halo2_proofs::{
         circuit::{Layouter, SimpleFloorPlanner, Value},
         halo2curves::pasta::{EqAffine as Curve, Fp as Scalar},
         plonk::{
-            Circuit, ConstraintSystem, Error as PlonkError, VerifyingKey, keygen_pk, keygen_vk,
+            Advice, Circuit, Column, ConstraintSystem, Error as PlonkError, VerifyingKey,
+            create_proof, keygen_pk, keygen_vk,
         },
-        poly::commitment::Params,
-        transcript::{Blake2bWrite, Challenge255},
+        poly::{
+            commitment::ParamsProver as _,
+            ipa::{
+                commitment::{IPACommitmentScheme, ParamsIPA},
+                multiopen::ProverIPA,
+            },
+        },
+        transcript::{Blake2bWrite, Challenge255, TranscriptWriterBuffer as _},
     };
-    use rand::rngs::OsRng;
+    use rand_core_06::OsRng;
 
-    use super::*;
+    use super::pow5;
 
-    // Local native Pow5 compressor used for comparison
-    fn compress2_native(a: Scalar, b: Scalar) -> Scalar {
-        let t0 = a + Scalar::from(7u64);
-        let t1 = b + Scalar::from(13u64);
-        let t0_2 = t0 * t0;
-        let t0_4 = t0_2 * t0_2;
-        let t0_5 = t0_4 * t0;
-        let t1_2 = t1 * t1;
-        let t1_4 = t1_2 * t1_2;
-        let t1_5 = t1_4 * t1;
-        Scalar::from(2) * t0_5 + Scalar::from(3) * t1_5
-    }
-
-    #[derive(Clone, Default)]
+    #[derive(Clone, Copy)]
     struct ChipHarness<const REPS: usize>;
     impl<const REPS: usize> Circuit<Scalar> for ChipHarness<REPS> {
-        type Config = (
-            Pow5Config<Scalar, 3, 2>,
-            halo2_proofs::plonk::Column<halo2_proofs::plonk::Advice>,
-        );
+        type Config = (pow5::Config, Column<Advice>);
         type FloorPlanner = SimpleFloorPlanner;
+        type Params = ();
+
         fn without_witnesses(&self) -> Self {
             Self
         }
+
         fn configure(meta: &mut ConstraintSystem<Scalar>) -> Self::Config {
-            // Configure chip and an output column (equality for copy constraints if needed)
-            let st0 = meta.advice_column();
-            let st1 = meta.advice_column();
-            let st2 = meta.advice_column();
-            let partial = meta.advice_column();
-            let rc_a = meta.fixed_column();
-            let rc_b = meta.fixed_column();
-            let out = meta.advice_column();
-            meta.enable_equality(out);
-            let cfg =
-                Pow5Chip::<Scalar, 3, 2>::configure(meta, [st0, st1, st2], partial, rc_a, rc_b);
-            (cfg, out)
+            let config = pow5::Config::configure(meta);
+            let inputs = meta.advice_column();
+            meta.enable_equality(inputs);
+            (config, inputs)
         }
+
         fn synthesize(
             &self,
-            (cfg, out): Self::Config,
+            (config, inputs): Self::Config,
             mut layouter: impl Layouter<Scalar>,
         ) -> Result<(), PlonkError> {
-            // Run REPS compress2 calls via the gadget; assign outputs to `out`
-            let chip = Pow5Chip::<Scalar, 3, 2>::construct(cfg.clone());
-            let mut hasher = PoseidonHash::<Scalar, P128Pow5T3, ConstantLength<2>, 3, 2>::init(
-                chip,
-                layouter.namespace(|| "poseidon_harness"),
+            layouter.assign_region(
+                || "chained Pow5 hashes",
+                |mut region| {
+                    let a = Value::known(Scalar::from(1));
+                    let b = Value::known(Scalar::from(2));
+                    let mut left = (region.assign_advice(inputs, 0, a).cell(), a);
+                    let right = (region.assign_advice(inputs, 1, b).cell(), b);
+                    // The two seeds occupy their own column alongside the chip.
+                    let mut offset = 0;
+                    for _ in 0..REPS {
+                        left = config.hash(&mut region, &mut offset, [left, right])?;
+                    }
+                    Ok(())
+                },
             )
-            .map_err(|_| PlonkError::Synthesis)?;
-
-            // Fixed inputs to avoid RNG effects; chain the digest
-            let mut cur = Scalar::from(1);
-            let b = Scalar::from(2);
-            for i in 0..REPS {
-                let (a_cell, b_cell) = layouter.assign_region(
-                    || format!("inputs_{i}"),
-                    |mut region| {
-                        let a_cell = region.assign_advice(cfg.state[0], 0, Value::known(cur));
-                        let b_cell = region.assign_advice(cfg.state[1], 0, Value::known(b));
-                        Ok((a_cell, b_cell))
-                    },
-                )?;
-                hasher
-                    .update(&[a_cell, b_cell])
-                    .map_err(|_| PlonkError::Synthesis)?;
-                let digest = hasher.squeeze().map_err(|_| PlonkError::Synthesis)?;
-                let d = *digest.value();
-                layouter.assign_region(
-                    || format!("out_{i}"),
-                    |mut region| {
-                        region.assign_advice(out, 0, Value::known(d));
-                        Ok(())
-                    },
-                )?;
-                cur = d;
-            }
-            Ok(())
         }
     }
 
-    #[derive(Clone, Default)]
+    #[derive(Clone, Copy)]
     struct NativeHarness<const REPS: usize>;
     impl<const REPS: usize> Circuit<Scalar> for NativeHarness<REPS> {
-        type Config = halo2_proofs::plonk::Column<halo2_proofs::plonk::Advice>;
+        type Config = Column<Advice>;
         type FloorPlanner = SimpleFloorPlanner;
+        type Params = ();
+
         fn without_witnesses(&self) -> Self {
             Self
         }
+
         fn configure(meta: &mut ConstraintSystem<Scalar>) -> Self::Config {
-            let out = meta.advice_column();
-            out
+            meta.advice_column()
         }
+
         fn synthesize(
             &self,
             out: Self::Config,
             mut layouter: impl Layouter<Scalar>,
         ) -> Result<(), PlonkError> {
-            let mut cur = Scalar::from(1);
-            let b = Scalar::from(2);
-            for i in 0..REPS {
-                cur = compress2_native(cur, b);
-                layouter.assign_region(
-                    || format!("out_{i}"),
-                    |mut region| {
-                        region.assign_advice(out, 0, Value::known(cur));
-                        Ok(())
-                    },
-                )?;
-            }
-            Ok(())
+            layouter.assign_region(
+                || "native Pow5 digests",
+                |mut region| {
+                    let mut cur = Scalar::from(1);
+                    let b = Scalar::from(2);
+                    for row in 0..REPS {
+                        cur = pow5::hash(cur, b);
+                        region.assign_advice(out, row, Value::known(cur));
+                    }
+                    Ok(())
+                },
+            )
         }
     }
 
     fn bench_group<const REPS: usize>(c: &mut Criterion) {
         let mut group = c.benchmark_group(format!("poseidon_pow5_reps_{REPS}"));
-        let k = 6u32;
-        let params: Params<Curve> = Params::new(k);
+        // Each hash occupies 65 rows. Give both harnesses the same domain
+        // and reserve extra rows for blinding and the floor planner.
+        let k = (65 * REPS + 16).next_power_of_two().ilog2();
+        let params = ParamsIPA::<Curve>::new(k);
+        let instances: &[&[&[Scalar]]] = &[&[]];
 
-        // CHIP path
-        let vk_chip: VerifyingKey<Curve> =
-            keygen_vk(&params, &ChipHarness::<REPS>::default()).expect("vk");
-        let pk_chip =
-            keygen_pk(&params, vk_chip.clone(), &ChipHarness::<REPS>::default()).expect("pk");
+        let chip = ChipHarness::<REPS>;
+        let vk_chip: VerifyingKey<Curve> = keygen_vk(&params, &chip).expect("chip verifying key");
+        let pk_chip = keygen_pk(&params, vk_chip, &chip).expect("chip proving key");
         group.bench_function(BenchmarkId::new("chip", REPS), |b| {
             b.iter(|| {
                 let mut transcript = Blake2bWrite::<_, Curve, Challenge255<Curve>>::init(vec![]);
-                halo2_proofs::plonk::create_proof::<Curve, Challenge255<Curve>, _, _, _, _>(
-                    std::hint::black_box(&params),
-                    std::hint::black_box(&pk_chip),
-                    std::hint::black_box(&[ChipHarness::<REPS>::default()]),
-                    std::hint::black_box(&[&[][..]]),
-                    std::hint::black_box(OsRng),
-                    std::hint::black_box(&mut transcript),
+                create_proof::<
+                    IPACommitmentScheme<Curve>,
+                    ProverIPA<'_, Curve>,
+                    Challenge255<Curve>,
+                    _,
+                    _,
+                    _,
+                >(
+                    black_box(&params),
+                    black_box(&pk_chip),
+                    black_box(std::slice::from_ref(&chip)),
+                    black_box(instances),
+                    black_box(OsRng),
+                    black_box(&mut transcript),
                 )
-                .expect("proof");
-                std::hint::black_box(transcript.finalize());
-            })
+                .expect("chip proof");
+                black_box(transcript.finalize());
+            });
         });
 
-        // Native path
+        let native = NativeHarness::<REPS>;
         let vk_nat: VerifyingKey<Curve> =
-            keygen_vk(&params, &NativeHarness::<REPS>::default()).expect("vk");
-        let pk_nat =
-            keygen_pk(&params, vk_nat.clone(), &NativeHarness::<REPS>::default()).expect("pk");
+            keygen_vk(&params, &native).expect("native verifying key");
+        let pk_nat = keygen_pk(&params, vk_nat, &native).expect("native proving key");
         group.bench_function(BenchmarkId::new("native", REPS), |b| {
             b.iter(|| {
                 let mut transcript = Blake2bWrite::<_, Curve, Challenge255<Curve>>::init(vec![]);
-                halo2_proofs::plonk::create_proof::<Curve, Challenge255<Curve>, _, _, _, _>(
-                    std::hint::black_box(&params),
-                    std::hint::black_box(&pk_nat),
-                    std::hint::black_box(&[NativeHarness::<REPS>::default()]),
-                    std::hint::black_box(&[&[][..]]),
-                    std::hint::black_box(OsRng),
-                    std::hint::black_box(&mut transcript),
+                create_proof::<
+                    IPACommitmentScheme<Curve>,
+                    ProverIPA<'_, Curve>,
+                    Challenge255<Curve>,
+                    _,
+                    _,
+                    _,
+                >(
+                    black_box(&params),
+                    black_box(&pk_nat),
+                    black_box(std::slice::from_ref(&native)),
+                    black_box(instances),
+                    black_box(OsRng),
+                    black_box(&mut transcript),
                 )
-                .expect("proof");
-                std::hint::black_box(transcript.finalize());
-            })
+                .expect("native proof");
+                black_box(transcript.finalize());
+            });
         });
 
         group.finish();
     }
 
+    /// Measure both harnesses with the same number of chained hashes.
     pub fn criterion_benchmarks(c: &mut Criterion) {
         bench_group::<1>(c);
         bench_group::<8>(c);
