@@ -1,5 +1,6 @@
 """Verify the coverage build partition independently of hosted runner capacity."""
 
+from io import StringIO
 import json
 from pathlib import Path
 import sys
@@ -8,6 +9,7 @@ from unittest.mock import patch
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "ci"))
+from coverage_report import write_lcov
 import coverage_shard as shard
 
 
@@ -67,3 +69,53 @@ def test_main_filters_the_build_and_propagates_failure(monkeypatch):
          "--test", "common"],
         check=True,
     )
+
+
+def test_branch_coverage_uses_matching_llvm_tools_and_exports_every_shard():
+    """The March nightly crashed during LCOV export of branch-only function records."""
+    workflow = (Path(__file__).resolve().parents[2] / ".github/workflows/pr.yml").read_text()
+    coverage = workflow.split("\n  coverage:\n", 1)[1].split("\n  test:\n", 1)[0]
+    # This nightly includes LLVM's empty-region guard (llvm/llvm-project#189270).
+    assert "RUSTUP_TOOLCHAIN: nightly-2026-10-23" in coverage
+    install = 'rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal'
+    assert f"{install} --component llvm-tools-preview" in coverage
+    assert "cargo llvm-cov --doc --locked --branch --no-report" in coverage
+    assert "set -o pipefail" in coverage
+    assert "python3-ijson" in coverage
+    assert 'LLVM_COV_FLAGS=-skip-functions cargo llvm-cov report "${args[@]}" --lcov' in coverage
+    assert 'cargo llvm-cov report "${args[@]}" --json |' in coverage
+    assert '/usr/bin/python3 ci/coverage_report.py "$trace" > "coverage-$SHARD.info"' in coverage
+    assert 'test -s "coverage-$SHARD.info"' in coverage
+
+
+def test_lcov_preserves_branch_only_regions_and_named_functions():
+    source = "SF:src/lib.rs\n"
+    counts = (
+        "FNF:2\nFNH:1\nDA:4,2\nDA:9,0\n"
+        "BRDA:5,0,0,1\nBRDA:5,0,1,1\nBRF:2\nBRH:2\nLF:2\nLH:1\nend_of_record\n"
+    )
+    functions = iter(
+        [
+            {"filenames": ["ignored.rs"], "regions": [[1]], "name": "ignored", "count": 4},
+            {"filenames": ["src/lib.rs"], "regions": [[4]], "name": "lookup", "count": 2},
+            {"filenames": ["src/lib.rs"], "regions": [], "branches": [[5]], "count": 0},
+            {"filenames": ["src/lib.rs"], "regions": [[9]], "name": "unused", "count": 0},
+        ]
+    )
+    out = StringIO()
+    write_lcov(StringIO(source + counts), functions, out)
+    assert out.getvalue() == (
+        source + "FN:4,lookup\nFN:9,unused\nFNDA:2,lookup\nFNDA:0,unused\n" + counts
+    )
+
+
+@pytest.mark.parametrize("trace", ["", "SF:src/lib.rs\nFNF:1\n", "SF:src/lib.rs\nFN:4,f\n"])
+def test_inconsistent_lcov_inputs_are_rejected(trace):
+    with pytest.raises(ValueError):
+        write_lcov(StringIO(trace), iter(()), StringIO())
+
+
+def test_partial_function_export_fails_before_aggregation():
+    functions = [{"filenames": ["lib.rs"], "regions": [[1]], "name": "only", "count": 1}]
+    with pytest.raises(ValueError, match="missing function data"):
+        write_lcov(StringIO("SF:lib.rs\nFNF:2\n"), functions, StringIO())

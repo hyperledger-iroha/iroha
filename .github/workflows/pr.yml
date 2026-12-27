@@ -170,7 +170,9 @@ jobs:
     needs: pre_build
     env:
       # Branch and doctest coverage both need the matching nightly LLVM tools.
-      RUSTUP_TOOLCHAIN: nightly-2026-03-02
+      # LLVM 23 includes llvm/llvm-project#189270, which lets llvm-cov export
+      # branch-only function records without crashing in getInstantiationGroups.
+      RUSTUP_TOOLCHAIN: nightly-2026-10-23
       # Reuse the matching binary's profile across nextest child processes.
       LLVM_PROFILE_FILE_NAME: "iroha-%m.profraw"
       CARGO_BUILD_JOBS: "2"
@@ -204,7 +206,7 @@ jobs:
             sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
           fi
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends mold
+          sudo apt-get install -y --no-install-recommends mold python3-ijson
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component llvm-tools-preview
       - uses: Swatinem/rust-cache@v2
         with:
@@ -234,10 +236,16 @@ jobs:
         env:
           SHARD: ${{ matrix.shard }}
         run: |
-          args=()
+          set -o pipefail
+          args=(--ignore-filename-regex 'iroha_cli|iroha_torii')
           if [[ "$SHARD" == 0 ]]; then args+=(--doctests); fi
-          cargo llvm-cov report "${args[@]}" --ignore-filename-regex 'iroha_cli|iroha_torii' \
-            --lcov --output-path "coverage-$SHARD.info"
+          # LLVM's native FN exporter crashes on branch-only async functions.
+          # Keep its line and branch records and stream the matching function data.
+          trace="$(mktemp)"
+          trap 'rm -f "$trace"' EXIT
+          LLVM_COV_FLAGS=-skip-functions cargo llvm-cov report "${args[@]}" --lcov --output-path "$trace"
+          cargo llvm-cov report "${args[@]}" --json |
+            /usr/bin/python3 ci/coverage_report.py "$trace" > "coverage-$SHARD.info"
           test -s "coverage-$SHARD.info"
       - name: Upload shard coverage
         uses: actions/upload-artifact@v4
