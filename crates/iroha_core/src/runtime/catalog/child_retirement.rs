@@ -37,7 +37,7 @@ fn scoped(
     authority_storage: DefinitionId,
 ) -> DefinitionDescriptorV1 {
     let mut descriptor = original.clone();
-    descriptor.entrypoint = EntrypointV1::Instructions(vec![interface]);
+    descriptor.entrypoint = EntrypointV1::Instructions(vec![interface].into());
     if let Err(index) = descriptor.reads.binary_search(&authority_storage) {
         descriptor.reads.insert(index, authority_storage);
     }
