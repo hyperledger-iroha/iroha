@@ -284,19 +284,15 @@ requests the full path. A shorter path authenticates only its fragment.
 
 ## Fixed canonical memory Merkle nodes
 
-Memory construction and runtime-template copying prepay the complete canonical
-SHA-256 node geometry alongside the memory image, leaf digests and dirty bitmaps.
-Only the image and the bitmaps are allocated then. Leaf digests and canonical
-nodes cost about three times the image, and ordinary execution never reads a
-memory root, so they are allocated by the first root or path request
-(`Memory::root`, `merkle_path`, `merkle_root_and_path`, `merkle_compact`,
-`merkle_commitment`). ZK trace collection, which records a root every cycle,
-makes that request when the invocation begins, before any guest effect.
+Construction charges the memory image and its dirty bitmaps. Leaf digests and
+canonical SHA-256 nodes cost about three times the image. The first root or
+path request admits and allocates that storage from the image's original
+execution pool (`Memory::root`, `merkle_path`, `merkle_root_and_path`,
+`merkle_compact`, `merkle_commitment`). ZK trace collection records a root
+every cycle and makes this request before any guest effect.
 
-Construction charges the image and its dirty bitmaps. The first root or path request
-admits the complete leaf and node storage from the image's original execution pool.
-A deferred image and a copy of one hold no cache retention or pool credit for that tree.
-A copy of an allocated tree includes its backing in the copy plan.
+A deferred image and a copy of one hold no cache retention or pool credit for
+that tree. A copy of an allocated tree includes its backing in the copy plan.
 
 A pool or allocator refusal leaves the tree absent and the pending bitmap intact.
 Dropping a partially built tree refunds its backing to the original pool. A later

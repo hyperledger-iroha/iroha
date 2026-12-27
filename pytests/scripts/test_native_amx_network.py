@@ -82,7 +82,9 @@ def test_rejects_nonpositive_cargo_job_count():
     assert error.value.code == 2
 
 
-@pytest.mark.parametrize("fault", [None, "missing_rotation", "missing_crash", "zero", "ignored", "wrong", "exit"])
+@pytest.mark.parametrize("fault", [
+    None, "missing_rotation", "missing_crash", "missing_upgrade", "zero", "ignored", "wrong", "exit"
+])
 def test_exact_network_verdict_for_every_discovered_case(tmp_path, monkeypatch, fault):
     monkeypatch.setenv("IROHA_TEST_SERIALIZE_NETWORKS", "1")
     monkeypatch.setenv("RUST_TEST_NOCAPTURE", "1")
@@ -90,6 +92,11 @@ def test_exact_network_verdict_for_every_discovered_case(tmp_path, monkeypatch, 
     extra = "native_amx_network::harness::new_regular_case"
     names = {target: [*cases, "unrelated"] for target, cases in gate.REQUIRED.items()}
     names["core_api"].append(extra)
+    names["core_api"].append("child_runtime_admin::unrelated")
+    if fault == "missing_upgrade":
+        names["core_api"].remove(
+            "child_runtime_admin::four_validators_activate_amx_and_axt_source_receipts_then_restart"
+        )
     if fault == "missing_rotation":
         names[gate.network.HARNESS].pop(0)
     if fault == "missing_crash":
@@ -126,7 +133,7 @@ def test_exact_network_verdict_for_every_discovered_case(tmp_path, monkeypatch, 
             gate.run_networks(executables, tmp_path)
     else:
         gate.run_networks(executables, tmp_path)
-    if fault in {"missing_rotation", "missing_crash"}:
+    if fault in {"missing_rotation", "missing_crash", "missing_upgrade"}:
         assert runs == []
     else:
         assert runs == [*gate.REQUIRED["core_api"], extra, *gate.REQUIRED[gate.network.HARNESS]]

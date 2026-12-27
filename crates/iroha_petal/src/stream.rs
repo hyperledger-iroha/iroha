@@ -587,8 +587,14 @@ pub struct Progress {
 
 struct Active {
     meta: StreamMeta,
-    decoder: FountainDecoder,
-    done: bool,
+    state: Assembly,
+    atoms_received: u32,
+}
+
+enum Assembly {
+    Receiving(FountainDecoder),
+    // Verification releases the decoder. Taking the bytes leaves progress complete.
+    Verified(Option<Vec<u8>>),
 }
 
 /// Receiver side: collects atoms from any lane of any frame.
@@ -597,8 +603,6 @@ pub struct StreamAssembler {
     active: Option<Active>,
     pending: VecDeque<(u8, u32, Atom)>,
     conflicting: Option<(StreamMeta, u16)>,
-    completed: Option<Completed>,
-    atoms_received: u32,
     integrity_failures: u32,
 }
 
@@ -611,8 +615,6 @@ impl StreamAssembler {
             active: None,
             pending: VecDeque::new(),
             conflicting: None,
-            completed: None,
-            atoms_received: 0,
             integrity_failures: 0,
         }
     }
@@ -622,27 +624,27 @@ impl StreamAssembler {
         self.active = None;
         self.pending.clear();
         self.conflicting = None;
-        self.completed = None;
-        self.atoms_received = 0;
     }
 
     /// Current progress.
     #[must_use]
     pub fn progress(&self) -> Progress {
-        let (meta, source_atoms, rank, complete) =
-            self.active.as_ref().map_or((None, 0, 0, false), |a| {
-                (
-                    Some(a.meta),
-                    a.decoder.source_atoms(),
-                    a.decoder.rank(),
-                    a.done,
-                )
-            });
+        let Some(active) = &self.active else {
+            return Progress {
+                integrity_failures: self.integrity_failures,
+                ..Progress::default()
+            };
+        };
+        let source_atoms = active.meta.source_atoms();
+        let (rank, complete) = match &active.state {
+            Assembly::Receiving(decoder) => (decoder.rank(), false),
+            Assembly::Verified(_) => (source_atoms, true),
+        };
         Progress {
-            meta,
+            meta: Some(active.meta),
             source_atoms,
             rank,
-            atoms_received: self.atoms_received,
+            atoms_received: active.atoms_received,
             integrity_failures: self.integrity_failures,
             complete,
         }
@@ -650,18 +652,23 @@ impl StreamAssembler {
 
     /// Takes the completed payload, if any.
     pub fn take_completed(&mut self) -> Option<Completed> {
-        self.completed.take()
+        let active = self.active.as_mut()?;
+        let Assembly::Verified(payload) = &mut active.state else {
+            return None;
+        };
+        Some(Completed {
+            meta: active.meta,
+            payload: payload.take()?,
+        })
     }
 
     fn start(&mut self, meta: StreamMeta) {
         self.active = Some(Active {
             meta,
-            decoder: FountainDecoder::new(meta.source_atoms()),
-            done: false,
+            state: Assembly::Receiving(FountainDecoder::new(meta.source_atoms())),
+            atoms_received: 0,
         });
         self.conflicting = None;
-        self.completed = None;
-        self.atoms_received = 0;
         let tag = meta.tag();
         let pending = std::mem::take(&mut self.pending);
         for (pending_tag, id, atom) in pending {
@@ -702,44 +709,43 @@ impl StreamAssembler {
     /// A torn capture may contain several counters. Give the rings precedence
     /// and never mix a conflicting checked identity into the current stream.
     pub(crate) fn push_packets(&mut self, ring: Option<Beacon>, packets: &[AtomPacket]) -> bool {
-        if let Some(beacon) = ring.or_else(|| packets.iter().find_map(|p| p.beacon)) {
+        let identity = ring.or_else(|| packets.iter().find_map(|p| p.beacon));
+        if let Some(beacon) = identity {
             self.push_beacon(&beacon);
-            if self.progress().meta != Some(beacon.meta) {
-                return false;
-            }
+        }
+        let meta = self.active.as_ref().map(|active| active.meta);
+        if identity.is_some_and(|b| Some(b.meta) != meta) {
+            return false;
         }
         for packet in packets {
-            if packet
-                .beacon
-                .is_some_and(|b| Some(b.meta) != self.progress().meta)
+            let tag = packet.header.tag;
+            if packet.beacon.is_some_and(|b| Some(b.meta) != meta)
+                || meta.is_some_and(|m| m.tag() != tag)
             {
                 continue;
             }
-            self.push_packet_atoms(packet);
+            for (index, &atom) in packet.atoms.iter().enumerate() {
+                let id = packet.first_id + index as u32;
+                if meta.is_some() {
+                    self.add_atom(id, atom);
+                } else {
+                    self.buffer_atom(tag, id, atom);
+                }
+            }
         }
         true
     }
 
-    fn push_packet_atoms(&mut self, packet: &AtomPacket) {
-        for (index, atom) in packet.atoms.iter().enumerate() {
-            let id = packet.first_id + index as u32;
-            match &self.active {
-                Some(active) if active.meta.tag() == packet.header.tag => self.add_atom(id, *atom),
-                Some(_) => {}
-                None => {
-                    // Several camera captures can see the same lane before the rings read.
-                    // An exact repeat must not evict an independent atom or refresh its age.
-                    let entry = (packet.header.tag, id, *atom);
-                    if self.limits.max_pending_atoms == 0 || self.pending.contains(&entry) {
-                        continue;
-                    }
-                    if self.pending.len() >= self.limits.max_pending_atoms {
-                        self.pending.pop_front();
-                    }
-                    self.pending.push_back(entry);
-                }
-            }
+    fn buffer_atom(&mut self, tag: u8, id: u32, atom: Atom) {
+        // A repeat must not evict an independent atom or refresh its age.
+        let entry = (tag, id, atom);
+        if self.limits.max_pending_atoms == 0 || self.pending.contains(&entry) {
+            return;
         }
+        if self.pending.len() >= self.limits.max_pending_atoms {
+            self.pending.pop_front();
+        }
+        self.pending.push_back(entry);
     }
 
     /// Offers whatever lane `D` carried.
@@ -754,29 +760,22 @@ impl StreamAssembler {
         let Some(active) = &mut self.active else {
             return;
         };
-        if active.done {
-            return;
-        }
-        self.atoms_received = self.atoms_received.saturating_add(1);
-        active.decoder.add_encoded(active.meta.crc, id, atom);
-        if !active.decoder.is_complete() {
-            return;
-        }
-        let Some(source) = active.decoder.solve() else {
+        let Assembly::Receiving(decoder) = &mut active.state else {
             return;
         };
-        let mut payload: Vec<u8> = source.iter().flatten().copied().collect();
+        active.atoms_received = active.atoms_received.saturating_add(1);
+        decoder.add_encoded(active.meta.crc, id, atom);
+        let Some(source) = decoder.solve() else {
+            return;
+        };
+        let mut payload = source.into_flattened();
         payload.truncate(active.meta.len as usize);
         if crc32c(&payload) == active.meta.crc {
-            active.done = true;
-            self.completed = Some(Completed {
-                meta: active.meta,
-                payload,
-            });
+            active.state = Assembly::Verified(Some(payload));
         } else {
             // Corrupt atoms slipped through: start the elimination over.
             self.integrity_failures = self.integrity_failures.saturating_add(1);
-            active.decoder = FountainDecoder::new(active.meta.source_atoms());
+            *decoder = FountainDecoder::new(active.meta.source_atoms());
         }
     }
 }
@@ -806,6 +805,25 @@ mod tests {
                 _ => assembler.push_atoms(&parse_atom_lane(*lane, &data).expect("atoms")),
             }
         }
+    }
+
+    #[test]
+    fn taking_a_partial_last_atom_payload_preserves_verified_progress() {
+        let bytes = payload(35, 123);
+        let encoder = StreamEncoder::new(&bytes, 2).unwrap();
+        let mut assembler = StreamAssembler::new(AssemblerLimits::default());
+        feed_frame(&mut assembler, &encoder, 0, &Lane::ALL);
+        let complete = assembler.progress();
+        assert!(complete.complete);
+        assert_eq!(complete.rank, encoder.meta().source_atoms());
+        assert_eq!(complete.atoms_received as usize, complete.rank);
+        assert_eq!(assembler.take_completed().unwrap().payload, bytes);
+
+        feed_frame(&mut assembler, &encoder, 1, &Lane::ALL);
+        assert_eq!(assembler.progress(), complete);
+        assert!(assembler.take_completed().is_none());
+        assembler.reset();
+        assert_eq!(assembler.progress(), Progress::default());
     }
 
     #[test]

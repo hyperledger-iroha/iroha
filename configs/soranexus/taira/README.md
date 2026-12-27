@@ -98,11 +98,16 @@ through nine bytes, with and without a nonce. At that size, 51 is the smallest
 positive whole nano-XOR gas rate that also gives a whole nano-XOR byte rate
 and prices the reference exactly.
 
-The encoded fee limit can itself change the byte count. Taira's deployed
-binaries start without a suggested fee and have quoted **0.100547395 XOR**
-for the same transfer at 551 bytes. The Core changes that start empty
-authority quotes at 0.1 XOR and validate a conservative cap if fee sizes
-cycle are in source only.
+The encoded fee limit can itself change the byte count. The previous release
+quoted **0.100547395 XOR** at 551 bytes when the reference draft had no
+limits. The update to `6819a63853fa7112b7cb29ce648b1d138ef0d6dc` retained
+block 2219 on all four validators. With the TEU schedule active, Core now
+starts empty authority quotes at 0.1 XOR. The reference quote takes 548 bytes
+with either an explicit or an empty initial limit. When the limit alternates
+between two decimal widths, Core validates a funded upper bound against the
+final payload. The live quote for the 19-byte amount test returned a
+0.1036493 XOR cap. Subsequent MCP router calls settled in both directions
+at blocks 2220 and 2221.
 
 ## Feature coverage on a fresh network
 

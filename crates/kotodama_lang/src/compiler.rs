@@ -5292,8 +5292,7 @@ impl Compiler {
                             spill_syscall_result(dest, &mut code)?;
                         }
                         Instr::CoreQueryGet { dest, key, entity } => {
-                            let rkey = src_reg(key, scratch1, &mut code)?;
-                            push_word(&mut code, isa::encode_addi(10, rkey, 0)?);
+                            emit_values_to_syscall_registers(&[*key], &mut code)?;
                             code.extend_from_slice(&publish_tlv);
                             push_word(&mut code, isa::encode_addi(11, 10, 0)?);
                             emit_addi(&mut code, 10, 0, entity.as_u64() as i64);

@@ -187,7 +187,7 @@ fn assert_prepared_without_digit_requests<'value>(
     }
 }
 fn assert_integer(bytes: &[u8]) {
-    let source = BigInt::from_twos_bytes(bytes).unwrap();
+    let (source, construction) = measured(|| BigInt::from_twos_bytes(bytes).unwrap());
     let value = IntValueV1::try_new(source.clone()).unwrap();
     let expected = literal_body(bytes, None);
     assert_body_without_requests(&value, &expected);
@@ -196,7 +196,12 @@ fn assert_integer(bytes: &[u8]) {
         frame,
         norito::core::frame_bare_with_header_flags::<IntValueV1>(&expected, 0).unwrap(),
     );
-    assert_eq!(IntValueV1::decode_frame(&frame), Ok(value.clone()));
+    let (decoded, decoding) = measured(|| IntValueV1::decode_frame(&frame));
+    assert_eq!(decoded, Ok(value.clone()));
+    assert_eq!(
+        decoding, construction,
+        "mantissa validation allocated for {bytes:x?}"
+    );
     assert_eq!(
         value.as_int(),
         &source,

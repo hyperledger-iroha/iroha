@@ -101,6 +101,41 @@ def test_counter_observer_cannot_override_the_serial_build_environment(tmp_path,
     assert log.with_suffix(".exit").read_text() == "0\n"
 
 
+@pytest.mark.parametrize("expected", [0, 41])
+def test_queued_launch_waits_before_receipts_and_keeps_the_first_exit(tmp_path, monkeypatch, expected):
+    listings = iter(["/bin/rustc\n", "(ld)\n", "/bin/ps\n"])
+    calls = []
+
+    def pause(seconds):
+        assert not list(tmp_path.iterdir())
+        calls.append(seconds)
+
+    def launch(argv, **kwargs):
+        calls.append(argv)
+        return subprocess.CompletedProcess(argv, 41)
+
+    monkeypatch.setattr(subprocess, "check_output", lambda *a, **kw: next(listings))
+    monkeypatch.setattr(driver.time, "sleep", pause)
+    monkeypatch.setattr(subprocess, "run", launch)
+    log = tmp_path / "test"
+    if expected:
+        assert driver.run_when_idle(log, ["example"], expected=expected) == tmp_path / "test.out"
+    else:
+        with pytest.raises(subprocess.CalledProcessError) as failure:
+            driver.run_when_idle(log, ["example"])
+        assert failure.value.returncode == 41
+    assert calls == [5, 5, ["example"]]
+    assert (tmp_path / "test.exit").read_text() == "41\n"
+
+
+def test_queue_refuses_an_unknown_process_state(tmp_path, monkeypatch):
+    monkeypatch.setattr(subprocess, "check_output", lambda *a, **kw: " ")
+    monkeypatch.setattr(driver.time, "sleep", lambda _: pytest.fail("unexpected retry"))
+    with pytest.raises(ValueError, match="empty process listing"):
+        driver.run_when_idle(tmp_path / "test", ["example"])
+    assert not list(tmp_path.iterdir())
+
+
 def test_busy_host_stops_before_launch_and_command_is_private(tmp_path, monkeypatch):
     for busy in ("cargo", "rustc", "leanchecker"):
         monkeypatch.setattr(subprocess, "check_output", lambda *a, name=busy, **kw: f"/path/to/{name}\n")

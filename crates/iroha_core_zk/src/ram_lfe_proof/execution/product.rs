@@ -4,16 +4,19 @@
 use iroha_zkp_vole::{field::Gf256, quicksilver::ConstraintSystem};
 use zeroize::{Zeroize, Zeroizing};
 
-use super::{super::decryption::arithmetic::remainder, machine::add};
+use super::{
+    super::decryption::arithmetic::{nibble, remainder, window},
+    machine::add,
+};
 
 const COEFFICIENTS: usize = 17 * 128;
 const WIDTH: usize = 50;
-const ACCUMULATOR: usize = 66;
+const ACCUMULATOR: usize = 63;
 
-/// Check the previous residue, bind two sign intermediates and ten additions
-/// per coefficient, then reduce the sum with 101 bindings per input bit.
+/// Check the previous residue, bind two sign intermediates and four pair
+/// products, then add three residues per coefficient and reduce the sum.
 pub(super) const BINDINGS: usize =
-    WIDTH + COEFFICIENTS * (2 + 10 * ACCUMULATOR) + ACCUMULATOR * (2 * WIDTH + 1);
+    WIDTH + COEFFICIENTS * (6 + 3 * ACCUMULATOR) + ACCUMULATOR * (2 * WIDTH + 1);
 /// Direct checks for the previous residue and each canonical u16 coefficient.
 pub(super) const CONSTRAINTS: usize = 1 + COEFFICIENTS * (7 + 8);
 
@@ -67,24 +70,32 @@ pub(super) fn accumulate<C: ConstraintSystem<Field = Gf256>>(
         let mut negative = bind(cs, cs.mul_add(word[7], cs.add_bit(low_zero, true), word[8]));
         low_zero.zeroize();
 
-        // The nine binary powers contribute the unsigned lift. For a
-        // negative lift also add -257 * weight. Each public product fits in
-        // 59 bits and the accumulator holds fewer than 2^15 terms below q.
-        for (j, &bit) in word[..9].iter().chain([&negative]).enumerate() {
-            let residue = if j == 9 {
-                (modulus - 257 * weight % modulus) % modulus
-            } else {
-                (weight << j) % modulus
-            };
-            for (i, dst) in term[..WIDTH].iter_mut().enumerate() {
-                *dst = if residue & (1 << i) != 0 {
-                    bit
-                } else {
-                    cs.bit(false)
-                };
-            }
+        // The two low nibbles give the unsigned byte. Select the
+        // remaining 256 and -257 contributions together. At most
+        // 1 + 3 * 2176 residues below 2^50 fit in 63 bits.
+        for (shift, digit) in word[..8].chunks_exact(4).enumerate() {
+            nibble(
+                cs,
+                bind,
+                digit,
+                (weight << (4 * shift)) % modulus,
+                modulus,
+                false,
+                &mut term,
+            );
             sum = add(cs, bind, &sum[..ACCUMULATOR], &term, false);
         }
+        let correction = (modulus - 257 * weight % modulus) % modulus;
+        let pair = Zeroizing::new([word[8], negative]);
+        window(
+            cs,
+            &pair[..],
+            256 * weight % modulus,
+            correction,
+            modulus,
+            &mut term,
+        );
+        sum = add(cs, bind, &sum[..ACCUMULATOR], &term, false);
         negative.zeroize();
     }
     remainder(cs, bind, modulus, &sum[..ACCUMULATOR])
@@ -129,7 +140,7 @@ mod tests {
 
     #[test]
     fn all_centered_lifts_match_signed_integer_accumulation() {
-        assert_eq!(BINDINGS, 1_447_228);
+        assert_eq!(BINDINGS, 430_733);
         assert_eq!(CONSTRAINTS, 32_641);
         let profile = BgvCandidate::AffineF257.review_parameters().unwrap();
         let packed: Vec<_> = (0..COEFFICIENTS).map(|i| (i % 257) as u16).collect();

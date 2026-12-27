@@ -163,69 +163,208 @@ fn exhausted_sequence_preserves_custody_before_build_sign_and_cancel() {
     }
 }
 
+fn sign_restored_transaction(
+    world: &FakeWorkflowWorld,
+    journal: &mut WorkflowJournalV1,
+) -> TransactionIdentityV1 {
+    let bytes = b"signed:0#1".to_vec();
+    let identity = world.identify(&bytes).unwrap();
+    for input in [
+        TransactionInputV1::OpenAttempt,
+        TransactionInputV1::BuildStarted,
+        TransactionInputV1::PayloadBuilt {
+            payload: FakeWorkflowWorld::payload("0#1"),
+        },
+        TransactionInputV1::Signed {
+            signed_transaction: bytes,
+            identity,
+        },
+    ] {
+        journal.apply_transaction(0, input).unwrap();
+    }
+    identity
+}
+
 #[test]
-fn last_sequence_permits_cancel_but_cannot_cover_an_intent_and_its_result() {
+fn insufficient_sequence_preserves_signed_bytes_and_allows_pre_effect_cancellation() {
     let world = world();
     let driver = CustodyDriver {
         secret_share: Vec::new(),
         custody: Mutex::new(Vec::new()),
     };
-    for plan in [
-        single_transaction(),
-        plan(vec![StepDescriptorV1::offchain_round(
-            "deal",
-            fixture_digest("intent:deal"),
-            true,
-            2,
-            1,
-        )]),
+    let mut payment = single_transaction();
+    payment.kind = WorkflowKindV1::NativePayment;
+    for (plan, needed) in [
+        (single_transaction(), 5),
+        (payment, 6),
+        (
+            plan(vec![StepDescriptorV1::offchain_round(
+                "deal",
+                fixture_digest("intent:deal"),
+                true,
+                2,
+                1,
+            )]),
+            4,
+        ),
     ] {
         let storage = Arc::new(MemoryWorkflowStorage::new());
         let mut journal = WorkflowJournalV1::new(&plan, &binding(), 7).unwrap();
-        journal.sequence = u64::MAX - 1;
         let handle = engine(&world, storage.clone()).workflow(plan).unwrap();
-        let mut expected_identity = None;
-        if journal.steps[0].transaction.is_some() {
-            let bytes = b"signed:0#1".to_vec();
-            let identity = world.identify(&bytes).unwrap();
-            expected_identity = Some(identity);
-            for input in [
-                TransactionInputV1::OpenAttempt,
-                TransactionInputV1::BuildStarted,
-                TransactionInputV1::PayloadBuilt {
-                    payload: FakeWorkflowWorld::payload("0#1"),
-                },
-                TransactionInputV1::Signed {
-                    signed_transaction: bytes,
-                    identity,
-                },
-            ] {
-                journal.apply_transaction(0, input).unwrap();
-            }
-        }
-        let original = journal.encode_record().unwrap();
-        storage
-            .compare_and_store(&handle.id(), None, &original)
-            .unwrap();
-        let error = run_until_interrupted(&world, handle.run(&driver, &options()))
-            .unwrap()
-            .unwrap_err();
-        assert_eq!(error.code, WorkflowErrorCode::ResourceLimitExceeded);
-        assert_eq!(error.stage, WorkflowStage::Store);
-        assert_eq!(error.transaction.as_deref(), expected_identity.as_ref());
-        assert_eq!(error.progress.as_deref(), Some(&journal.progress()));
-        let bounds = error.bounds.unwrap();
-        assert_eq!((bounds.actual, bounds.maximum), (2, 1));
-        assert_eq!(storage.load(&handle.id()).unwrap(), Some(original));
-        assert!(world.take_trace().is_empty());
-        assert!(driver.custody.lock().unwrap().is_empty());
+        let expected_identity = journal.steps[0]
+            .transaction
+            .is_some()
+            .then(|| sign_restored_transaction(&world, &mut journal));
+        for remaining in 1..needed {
+            journal.sequence = u64::MAX - remaining;
+            let original = journal.encode_record().unwrap();
+            storage.overwrite_unchecked(&handle.id(), original.clone());
+            world.script(
+                vec![],
+                vec![FakeDispatch::Outcome(DispatchOutcome::Accepted)],
+                vec![FakeStatus::Outcome(CommittedOutcome::Applied {
+                    block_height: Some(2),
+                })],
+            );
+            let error = run_until_interrupted(&world, handle.run(&driver, &options()))
+                .unwrap()
+                .unwrap_err();
+            assert!(world.take_trace().is_empty());
+            assert_eq!(error.code, WorkflowErrorCode::ResourceLimitExceeded);
+            assert_eq!(error.stage, WorkflowStage::Store);
+            assert_eq!(error.transaction.as_deref(), expected_identity.as_ref());
+            assert_eq!(error.progress.as_deref(), Some(&journal.progress()));
+            let bounds = error.bounds.unwrap();
+            assert_eq!((bounds.actual, bounds.maximum), (needed, remaining));
+            assert_eq!(storage.load(&handle.id()).unwrap(), Some(original));
+            assert!(driver.custody.lock().unwrap().is_empty());
 
-        let cancelled = handle.cancel().unwrap();
-        assert_eq!(cancelled.sequence, u64::MAX);
-        assert_eq!(cancelled.status, WorkflowStatusV1::Cancelled);
-        assert_eq!(handle.cancel().unwrap(), cancelled);
-        assert_eq!(handle.progress().unwrap(), Some(cancelled));
+            let cancelled = handle.cancel().unwrap();
+            assert_eq!(cancelled.sequence, journal.sequence + 1);
+            assert_eq!(cancelled.status, WorkflowStatusV1::Cancelled);
+            assert_eq!(handle.cancel().unwrap(), cancelled);
+            assert_eq!(handle.progress().unwrap(), Some(cancelled));
+        }
     }
+}
+
+#[test]
+fn last_native_payment_sequences_cover_ambiguous_dispatch_cancellation_and_receipt() {
+    let network = iroha_data_model::NetworkId::from_genesis_hash(
+        iroha_crypto::HashOf::from_untyped_unchecked(iroha_crypto::Hash::new(b"engine-payment")),
+    );
+    let mut binding = binding();
+    binding.network = network.to_string();
+    let world = Arc::new(FakeWorkflowWorld::new(binding.clone()));
+    let mut plan = single_transaction();
+    plan.kind = WorkflowKindV1::NativePayment;
+    let mut journal = WorkflowJournalV1::new(&plan, &binding, 7).unwrap();
+    let identity = sign_restored_transaction(&world, &mut journal);
+    journal.sequence = u64::MAX - 6;
+    let storage = Arc::new(MemoryWorkflowStorage::new());
+    let handle = engine(&world, storage.clone()).workflow(plan).unwrap();
+    storage
+        .compare_and_store(&handle.id(), None, &journal.encode_record().unwrap())
+        .unwrap();
+    let cancel = handle.clone();
+    world.set_effect_hook(Some(Arc::new(move |effect| {
+        if effect.starts_with("dispatch:") {
+            let progress = cancel.cancel().unwrap();
+            assert_eq!(progress.status, WorkflowStatusV1::Cancelling);
+            assert_eq!(progress.sequence, u64::MAX - 4);
+        }
+    })));
+    world.script(
+        vec![],
+        vec![FakeDispatch::Outcome(DispatchOutcome::Ambiguous {
+            detail: "response lost".into(),
+        })],
+        vec![
+            FakeStatus::Outcome(CommittedOutcome::ObservedNotFinal),
+            FakeStatus::Outcome(CommittedOutcome::Applied {
+                block_height: Some(2),
+            }),
+        ],
+    );
+    let result = run_until_interrupted(&world, handle.run(&NoCapabilities, &options())).unwrap();
+    world.set_effect_hook(None);
+    assert_eq!(result.unwrap_err().progress.unwrap().sequence, u64::MAX - 2);
+    let progress = run_until_interrupted(&world, handle.recover(None, &options()))
+        .unwrap()
+        .unwrap();
+    assert_eq!(progress.sequence, u64::MAX - 1);
+    assert_eq!(progress.status, WorkflowStatusV1::Completed);
+    assert_eq!(world.unconsumed(), 0);
+    let completion = super::journal::NativePaymentCompletionV1 {
+        network: *network.as_bytes(),
+        request_digest: journal.identity.request_context_digest,
+        transaction_hash: identity.signed_transaction_hash,
+        block_height: 2,
+        block_hash: [3; 32],
+        context_id: [4; 32],
+        receipt_digest: [5; 32],
+    };
+    let settled = handle
+        .record_native_payment_completion(&completion)
+        .unwrap();
+    assert_eq!(settled.sequence, u64::MAX);
+    assert_eq!(
+        handle
+            .record_native_payment_completion(&completion)
+            .unwrap(),
+        settled
+    );
+    assert_eq!(
+        handle
+            .journal_snapshot()
+            .unwrap()
+            .unwrap()
+            .native_payment_completion,
+        Some(completion)
+    );
+}
+
+#[test]
+fn cancellation_cannot_consume_the_last_pending_finality_write() {
+    let world = world();
+    let storage = Arc::new(MemoryWorkflowStorage::new());
+    let handle = engine(&world, storage.clone())
+        .workflow(single_transaction())
+        .unwrap();
+    let mut journal = WorkflowJournalV1::new(&single_transaction(), &binding(), 7).unwrap();
+    sign_restored_transaction(&world, &mut journal);
+    journal
+        .apply_transaction(
+            0,
+            TransactionInputV1::DispatchIntent {
+                retransmission_after_exact_absence: false,
+            },
+        )
+        .unwrap();
+    journal
+        .apply_transaction(0, TransactionInputV1::DispatchAccepted)
+        .unwrap();
+    journal.sequence = u64::MAX - 1;
+    let original = journal.encode_record().unwrap();
+    storage
+        .compare_and_store(&handle.id(), None, &original)
+        .unwrap();
+    let refusal = handle.cancel().unwrap_err();
+    assert_eq!(refusal.code, WorkflowErrorCode::ResourceLimitExceeded);
+    assert_eq!(refusal.progress.as_deref(), Some(&journal.progress()));
+    assert_eq!(storage.load(&handle.id()).unwrap(), Some(original));
+    world.script(
+        vec![],
+        vec![],
+        vec![FakeStatus::Outcome(CommittedOutcome::Applied {
+            block_height: Some(2),
+        })],
+    );
+    let progress = run_until_interrupted(&world, handle.recover(None, &options()))
+        .unwrap()
+        .unwrap();
+    assert_eq!(progress.sequence, u64::MAX);
+    assert_eq!(progress.status, WorkflowStatusV1::Completed);
 }
 
 #[test]
@@ -1004,7 +1143,7 @@ fn explicit_retry_signs_once_per_call_from_fresh_unsigned_and_presign_journals_u
 }
 
 #[test]
-fn retransmission_needs_sequence_space_for_both_intent_and_immediate_result() {
+fn retransmission_needs_sequence_space_through_finality() {
     let world = world();
     let storage = Arc::new(MemoryWorkflowStorage::new());
     let driver = CustodyDriver {
@@ -1053,7 +1192,7 @@ fn retransmission_needs_sequence_space_for_both_intent_and_immediate_result() {
     assert_eq!(error.transaction, first.transaction);
     assert!(error.transaction.is_some());
     let bounds = error.bounds.unwrap();
-    assert_eq!((bounds.actual, bounds.maximum), (2, 1));
+    assert_eq!((bounds.actual, bounds.maximum), (5, 1));
     assert_eq!(world.take_trace(), ["status:0#1+0"]);
     assert_eq!(world.unconsumed(), 0);
     assert_eq!(storage.load(&handle.id()).unwrap(), Some(original));

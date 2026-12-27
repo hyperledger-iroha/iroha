@@ -94,10 +94,16 @@ def repository_root() -> Path:
 def is_historical_document(document: Path) -> bool:
     """Historical evidence never participates in current compiler qualification."""
 
-    return document == HISTORICAL_ROOT or HISTORICAL_ROOT in document.parents
+    return document.is_relative_to(HISTORICAL_ROOT)
 
 
-def _relative_document(root: Path, raw: object, context: str) -> Path:
+def _is_current_markdown(document: Path) -> bool:
+    return document.suffix in {".md", ".mdx"} and not is_historical_document(document)
+
+
+def _inventory_path(
+    root: Path, raw: object, context: str, *, directory: bool = False
+) -> Path:
     if not isinstance(raw, str) or not raw:
         raise DocumentationCheckError(f"{context} must be a non-empty path string")
     relative = Path(raw)
@@ -107,7 +113,7 @@ def _relative_document(root: Path, raw: object, context: str) -> Path:
         raise DocumentationCheckError(
             f"{context} must be a normalized repository-relative path: {raw!r}"
         )
-    if relative.suffix != ".md":
+    if not directory and relative.suffix != ".md":
         raise DocumentationCheckError(f"{context} must name a Markdown file: {raw!r}")
     if is_historical_document(relative):
         raise DocumentationCheckError(f"{context} cannot use historical evidence: {raw!r}")
@@ -122,37 +128,25 @@ def _relative_document(root: Path, raw: object, context: str) -> Path:
         ) from error
     if is_historical_document(canonical):
         raise DocumentationCheckError(f"{context} resolves to historical evidence: {raw!r}")
-    if not resolved.is_file():
+    if directory:
+        if not resolved.is_dir():
+            raise DocumentationCheckError(f"{context} is not a directory: {raw!r}")
+    elif not resolved.is_file():
         raise DocumentationCheckError(f"{context} does not exist: {raw!r}")
     return relative
 
 
-def _relative_source_root(root: Path, raw: object, context: str) -> Path:
-    if not isinstance(raw, str) or not raw:
-        raise DocumentationCheckError(f"{context} must be a non-empty path string")
-    relative = Path(raw)
-    if relative.is_absolute() or any(
-        part in {"", ".", ".."} for part in relative.parts
-    ):
-        raise DocumentationCheckError(
-            f"{context} must be a normalized repository-relative path: {raw!r}"
-        )
-    if is_historical_document(relative):
-        raise DocumentationCheckError(f"{context} cannot use historical evidence: {raw!r}")
-
-    root = root.resolve()
-    resolved = (root / relative).resolve()
-    try:
-        canonical = resolved.relative_to(root)
-    except ValueError as error:
-        raise DocumentationCheckError(
-            f"{context} escapes the repository: {raw!r}"
-        ) from error
-    if is_historical_document(canonical):
-        raise DocumentationCheckError(f"{context} resolves to historical evidence: {raw!r}")
-    if not resolved.is_dir():
-        raise DocumentationCheckError(f"{context} is not a directory: {raw!r}")
-    return relative
+def _inventory_paths(root: Path, manifest: dict[str, object], key: str) -> tuple[Path, ...]:
+    values = manifest[key]
+    if not isinstance(values, list) or not values:
+        raise DocumentationCheckError(f"{key} must be a non-empty array")
+    paths = tuple(
+        _inventory_path(root, value, f"{key}[{index}]", directory=key == "source_roots")
+        for index, value in enumerate(values)
+    )
+    if len(set(paths)) != len(paths):
+        raise DocumentationCheckError(f"{key} contains duplicate paths")
+    return paths
 
 
 def load_document_set(manifest: Path, root: Path) -> DocumentSet:
@@ -199,39 +193,19 @@ def load_document_set(manifest: Path, root: Path) -> DocumentSet:
             f"{MANIFEST_SCHEMA}, got {schema!r}"
         )
 
-    grammar = _relative_document(root, raw["normative_grammar"], "normative_grammar")
-    document_values = raw["source_documents"]
-    if not isinstance(document_values, list) or not document_values:
-        raise DocumentationCheckError("source_documents must be a non-empty array")
-    documents = tuple(
-        _relative_document(root, value, f"source_documents[{index}]")
-        for index, value in enumerate(document_values)
-    )
-    if len(set(documents)) != len(documents):
-        raise DocumentationCheckError("source_documents contains duplicate paths")
+    grammar = _inventory_path(root, raw["normative_grammar"], "normative_grammar")
+    documents = _inventory_paths(root, raw, "source_documents")
     if grammar not in documents:
         raise DocumentationCheckError(
             "normative_grammar must also appear in source_documents so its "
             "examples are checked"
         )
 
-    root_values = raw["source_roots"]
-    if not isinstance(root_values, list) or not root_values:
-        raise DocumentationCheckError("source_roots must be a non-empty array")
-    source_roots = tuple(
-        _relative_source_root(root, value, f"source_roots[{index}]")
-        for index, value in enumerate(root_values)
-    )
-    if len(set(source_roots)) != len(source_roots):
-        raise DocumentationCheckError("source_roots contains duplicate paths")
-    uncovered_documents = tuple(
-        document
-        for document in documents
-        if not any(
-            document == source_root or source_root in document.parents
-            for source_root in source_roots
-        )
-    )
+    source_roots = _inventory_paths(root, raw, "source_roots")
+    uncovered_documents = [
+        document for document in documents
+        if not any(document.is_relative_to(source_root) for source_root in source_roots)
+    ]
     if uncovered_documents:
         rendered = ", ".join(path.as_posix() for path in uncovered_documents)
         raise DocumentationCheckError(
@@ -539,6 +513,23 @@ def _git_document_text(root: Path, revision: str, document: Path) -> str:
         raise DocumentationCheckError(f"Git documentation is not UTF-8: {document}") from error
 
 
+def _current_document_text(root: Path, document: Path, *, allow_deleted: bool = False) -> str:
+    """Only the Git comparison may treat a deleted document as empty."""
+
+    path = root / document
+    try:
+        if is_historical_document(path.resolve().relative_to(root.resolve())):
+            raise DocumentationCheckError(
+                f"current document resolves to historical evidence: {document}"
+            )
+        if allow_deleted and not path.exists() and not path.is_symlink():
+            return ""
+        return path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError, ValueError) as error:
+        action = "cannot read current documentation" if allow_deleted else "failed to read"
+        raise DocumentationCheckError(f"{action} {document}: {error}") from error
+
+
 def changed_executable_documents(
     changed_paths: Sequence[Path], root: Path, manifest: Path, *, base_revision: str = "HEAD",
 ) -> tuple[Path, ...]:
@@ -550,15 +541,15 @@ def changed_executable_documents(
     can select the compiler check conservatively.
     """
 
-    candidates = [path for path in changed_paths
-                  if path.suffix in {".md", ".mdx"} and not is_historical_document(path)]
+    candidates = [path for path in changed_paths if _is_current_markdown(path)]
     if not candidates:
         return ()
     document_set = load_document_set(manifest, root)
-    candidates = [path for path in candidates if any(
-        path == source_root or source_root in path.parents
-        for source_root in document_set.source_roots
-    )]
+    candidates = [
+        path
+        for path in candidates
+        if any(path.is_relative_to(source_root) for source_root in document_set.source_roots)
+    ]
     if not candidates:
         return ()
     revision = _git_output(root, "rev-parse", "--verify", "--end-of-options",
@@ -567,14 +558,7 @@ def changed_executable_documents(
         raise DocumentationCheckError("Git comparison revision is not a commit identity")
     selected = []
     for document in candidates:
-        path = root / document
-        try:
-            canonical = path.resolve().relative_to(root.resolve())
-            if is_historical_document(canonical):
-                raise DocumentationCheckError(f"current document resolves to historical evidence: {document}")
-            current = path.read_text(encoding="utf-8") if path.exists() or path.is_symlink() else ""
-        except (OSError, UnicodeError, ValueError) as error:
-            raise DocumentationCheckError(f"cannot read current documentation {document}: {error}") from error
+        current = _current_document_text(root, document, allow_deleted=True)
         previous = _git_document_text(root, revision, document)
         before = tuple((fence.source, fence.zk) for fence in extract_source_fences(document, previous))
         after = tuple((fence.source, fence.zk) for fence in extract_source_fences(document, current))
@@ -619,7 +603,7 @@ def tracked_markdown_documents(
             f"failed to inventory documentation: {message or 'git failed'}"
         )
 
-    documents: list[Path] = []
+    documents: set[Path] = set()
     for raw in completed.stdout.split(b"\0"):
         if not raw:
             continue
@@ -629,13 +613,9 @@ def tracked_markdown_documents(
             raise DocumentationCheckError(
                 "documentation path inventory is not valid UTF-8"
             ) from error
-        if document.suffix not in {".md", ".mdx"}:
-            continue
-        if is_historical_document(document):
-            continue
-        if (root / document).is_file():
-            documents.append(document)
-    return tuple(sorted(set(documents)))
+        if _is_current_markdown(document) and (root / document).is_file():
+            documents.add(document)
+    return tuple(sorted(documents))
 
 
 def collect_source_fences(
@@ -644,30 +624,19 @@ def collect_source_fences(
     """Extract every repository source snippet and require canonical coverage."""
 
     fences: list[SourceFence] = []
-    candidates = set(document_set.documents)
-    candidates.update(tracked_markdown_documents(root, document_set.source_roots))
-    covered_required: set[Path] = set()
+    missing_required = set(document_set.documents)
+    candidates = missing_required.union(tracked_markdown_documents(root, document_set.source_roots))
     for document in sorted(candidates):
         if is_historical_document(document):
             raise DocumentationCheckError(f"required document cannot use historical evidence: {document}")
-        path = root / document
-        try:
-            canonical = path.resolve().relative_to(root.resolve())
-            if is_historical_document(canonical):
-                raise DocumentationCheckError(f"current document resolves to historical evidence: {document}")
-            text = path.read_text(encoding="utf-8")
-        except (OSError, UnicodeError, ValueError) as error:
-            raise DocumentationCheckError(
-                f"failed to read {document}: {error}"
-            ) from error
+        text = _current_document_text(root, document)
         document_fences = extract_source_fences(document, text)
-        if document_fences and document in document_set.documents:
-            covered_required.add(document)
+        if document_fences:
+            missing_required.discard(document)
         fences.extend(document_fences)
 
-    missing_required = sorted(set(document_set.documents) - covered_required)
     if missing_required:
-        rendered = ", ".join(path.as_posix() for path in missing_required)
+        rendered = ", ".join(path.as_posix() for path in sorted(missing_required))
         raise DocumentationCheckError(
             "required source_documents contain no Kotodama source: " + rendered
         )

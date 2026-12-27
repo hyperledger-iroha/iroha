@@ -129,33 +129,41 @@ impl DecodedFrame {
         if let Some(DLane::Beacon(beacon)) = self.d_lane() {
             return Some(beacon);
         }
+        self.field_packets().find_map(|packet| packet.beacon)
+    }
+
+    fn field_packets(&self) -> impl Iterator<Item = AtomPacket> + '_ {
         Lane::FIELDS
             .into_iter()
-            .find_map(|lane| parse_atom_lane(lane, &self.lane(lane)?.data)?.beacon)
+            .filter_map(|lane| parse_atom_lane(lane, &self.lane(lane)?.data))
+    }
+
+    fn packets(&self) -> (Option<Beacon>, Vec<AtomPacket>) {
+        let mut packets = Vec::with_capacity(self.lanes_ok());
+        packets.extend(self.field_packets());
+        let ring = match self.d_lane() {
+            Some(DLane::Beacon(beacon)) => Some(beacon),
+            Some(DLane::Atoms(packet)) => {
+                packets.push(packet);
+                None
+            }
+            None => None,
+        };
+        (ring, packets)
     }
 
     /// Atom packets from every lane that decoded.
     #[must_use]
     pub fn atom_packets(&self) -> Vec<AtomPacket> {
-        let mut packets: Vec<AtomPacket> = Lane::FIELDS
-            .into_iter()
-            .filter_map(|lane| self.lane(lane).and_then(|r| parse_atom_lane(lane, &r.data)))
-            .collect();
-        if let Some(DLane::Atoms(packet)) = self.d_lane() {
-            packets.push(packet);
-        }
-        packets
+        self.packets().1
     }
 
     /// Offers everything this frame carries to `assembler`.
     /// Returns false if a checked identity was declined. In that case
     /// the capture's turn and kana atoms must also be skipped.
     pub fn feed(&self, assembler: &mut StreamAssembler) -> bool {
-        let ring = match self.d_lane() {
-            Some(DLane::Beacon(beacon)) => Some(beacon),
-            _ => None,
-        };
-        assembler.push_packets(ring, &self.atom_packets())
+        let (ring, packets) = self.packets();
+        assembler.push_packets(ring, &packets)
     }
 }
 
@@ -1170,6 +1178,18 @@ mod tests {
         assert_all_lanes(&decoded, &encoder.lane_data(5), "clean");
         assert_eq!((decoded.rotation, decoded.mirrored), (0, false));
         assert_eq!(decoded.letters(), "D0123");
+        let packets = decoded.atom_packets();
+        let ids: Vec<_> = packets.iter().map(|p| p.first_id).collect();
+        let expected = Lane::FIELDS
+            .into_iter()
+            .chain([Lane::D])
+            .map(|lane| crate::stream::lane_first_id(lane, 5))
+            .collect::<Vec<_>>();
+        assert_eq!(ids, expected);
+        assert_eq!(decoded.beacon().unwrap().meta, encoder.meta());
+        let mut assembler = StreamAssembler::new(Default::default());
+        assert!(decoded.feed(&mut assembler));
+        assert_eq!(assembler.progress().atoms_received, 20);
         assert_eq!(decoded.pose.distortion.to_bits(), 0.0f64.to_bits());
     }
 

@@ -16,6 +16,27 @@ function report(currency, value) {
   });
 }
 
+test("balances and entries retain their XML layout and indexed validation paths", () => {
+  const row = { amount: { currency: "USD", value: "2.5" }, indicator: "crdt" };
+  const base = { ...header, reportId: "report", account: { otherId: "ledger" } };
+  const xml = buildCamt052Message({
+    ...base,
+    balances: [row],
+    entries: [{ ...row, reference: "a & b\nnext" }],
+  });
+  const amount = '      <Amt Ccy="USD">2.50</Amt>\n      <CdtDbtInd>CRDT</CdtDbtInd>';
+  assert.ok(xml.includes(`${amount}\n    </Bal>\n    <Ntry>\n${amount}\n      <Sts>BOOK</Sts>`));
+  assert.ok(xml.includes("      <AcctSvcrRef>a &amp; b\n    next</AcctSvcrRef>"));
+
+  for (const key of ["balances", "entries"]) {
+    const bad = { ...row, creditDebitIndicator: "invalid" };
+    assert.throws(() => buildCamt052Message({ ...base, [key]: [row, bad] }), {
+      code: ValidationErrorCode.INVALID_STRING,
+      path: `${key}[1].creditDebitIndicator`,
+    });
+  }
+});
+
 test("amounts require one explicit numeric value and never coerce objects or arrays", () => {
   for (const value of [[1.5], { toString: () => "1.50" }, null, undefined]) {
     assert.throws(() => report("USD", value), {

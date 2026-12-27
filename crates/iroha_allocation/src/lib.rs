@@ -993,15 +993,8 @@ impl AllocationReservation {
     /// # Errors
     /// Returns the requested and remaining byte counts when the partition exceeds the remainder.
     pub fn try_partition_bytes(&mut self, bytes: usize) -> Result<Self, InsufficientReservation> {
-        if bytes > self.remaining {
-            return Err(InsufficientReservation {
-                requested_bytes: bytes,
-                remaining_bytes: self.remaining,
-            });
-        }
-        self.remaining -= bytes;
         Ok(Self {
-            pool: self.pool.clone(),
+            pool: self.take_bytes(bytes)?,
             remaining: bytes,
         })
     }
@@ -1016,18 +1009,22 @@ impl AllocationReservation {
         &mut self,
         layout: Layout,
     ) -> Result<AllocationCharge, InsufficientReservation> {
-        let bytes = layout.size();
-        if bytes > self.remaining {
-            return Err(InsufficientReservation {
-                requested_bytes: bytes,
-                remaining_bytes: self.remaining,
-            });
-        }
-        self.remaining -= bytes;
         Ok(AllocationCharge {
-            pool: self.pool.clone(),
+            pool: self.take_bytes(layout.size())?,
             layout,
         })
+    }
+
+    // Preserve the exact refund route, including credits retained by an attempt.
+    fn take_bytes(&mut self, bytes: usize) -> Result<RefundOwner, InsufficientReservation> {
+        self.remaining = self
+            .remaining
+            .checked_sub(bytes)
+            .ok_or(InsufficientReservation {
+                requested_bytes: bytes,
+                remaining_bytes: self.remaining,
+            })?;
+        Ok(self.pool.clone())
     }
 }
 

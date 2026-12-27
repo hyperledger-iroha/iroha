@@ -1,7 +1,5 @@
-//! One coefficient of the public-key or ciphertext equation at one prime.
-//! All rows commit to the same ternary secret. Rows of a coefficient also
-//! bind its signed error and centered phase, independently of the RNS limb.
-
+//! Open 128 committed records, check signed bounds and packed plaintext,
+//! and advance every projected equation using the same records.
 use iroha_crypto::RamLfeBgvAffineOpeningWitnessV1;
 use iroha_zkp_vole::{
     field::Gf256,
@@ -11,300 +9,308 @@ use zeroize::{Zeroize, Zeroizing};
 
 use super::{
     super::{
-        Error, backend, circuit,
+        Error, backend,
+        batch::ROUNDS,
+        circuit,
         execution::machine::{add, residue_sum},
     },
     arithmetic,
 };
 
-const SECRET_DOMAIN: &[u8] = b"iroha.ram_lfe.v1.decryption.ternary";
-const COEFFICIENT_DOMAIN: &[u8] = b"iroha.ram_lfe.v1.decryption.coefficient";
+pub(super) const BLOCK_DOMAIN: &[u8] = b"iroha.ram_lfe.v1.decryption.block";
+pub(super) const CARRY_DOMAIN: &[u8] = b"iroha.ram_lfe.v1.decryption.carry";
 const PACKED_DOMAIN: &[u8] = RamLfeBgvAffineOpeningWitnessV1::PACKED_DOMAIN;
-const PHASE_BITS: usize = 320;
-
-// The first 32 bytes are the backend's private labels. Salt is independent of
-// the opening blinding, which can later be disclosed to the beneficiary.
-const SALT: usize = backend::PAD_BYTES;
-const BLIND: usize = SALT + 32;
+pub(super) const WIDTH: usize = 128;
+pub(super) const RECORD: usize = 9;
+pub(super) const BLOCK_BYTES: usize = 32 + WIDTH * RECORD;
+pub(super) const EQUATIONS: usize = 6 * ROUNDS;
+pub(super) const CARRY_BYTES: usize = 32 + 8 * EQUATIONS;
+const BLOCK: usize = backend::PAD_BYTES;
+const BLIND: usize = BLOCK + BLOCK_BYTES;
 const PACKED: usize = BLIND + 32;
-const SIGNS: usize = PACKED + 256;
-const ERROR: usize = SIGNS + 1;
-const PHASE: usize = ERROR + 2;
-const SECRET: usize = PHASE + PHASE_BITS / 8;
-const FIXED_BINDINGS: usize = 256 + 2 * (16 + PHASE_BITS) + 24 + 28 * PHASE_BITS;
-const FIXED_CONSTRAINTS: usize = 1 + 4 + 6 + 16 + 3 * 384;
+const PREVIOUS: usize = PACKED + 256;
+const NEXT_SALT: usize = PREVIOUS + CARRY_BYTES;
+const AUX: usize = (NEXT_SALT + 32) * 8;
+const fn permutations(bytes: usize) -> usize {
+    bytes / circuit::RATE + 1
+}
+const HASHES: usize = permutations(BLOCK_DOMAIN.len() + 8 + BLOCK_BYTES)
+    + permutations(PACKED_DOMAIN.len() + 288)
+    + 2 * permutations(CARRY_DOMAIN.len() + CARRY_BYTES);
+const BINDINGS: usize = 256
+    + WIDTH * (2 * (6 + 64) + 8 * 28)
+    + HASHES * 12 * 1600
+    + ROUNDS * (4 * arithmetic::bindings(false) + 2 * arithmetic::bindings(true));
+pub(super) const WITNESS_BITS: usize = (AUX + BINDINGS).next_multiple_of(8);
+pub(super) const EMITTED: usize =
+    WITNESS_BITS - AUX + 1 + WIDTH * (1 + 4 + 16) + 14 * EQUATIONS + 4 * 384;
+
+pub(super) struct Weights {
+    pub(super) prime: u64,
+    pub(super) constant: u64,
+    pub(super) secret: [u64; WIDTH],
+    pub(super) error: [u64; WIDTH],
+    pub(super) phase: Option<[u64; WIDTH]>,
+}
 
 pub(super) struct Private<'a> {
-    pub(super) salt: &'a [u8; 32],
+    pub(super) block: &'a [u8; BLOCK_BYTES],
     pub(super) blinding: &'a [u8; 32],
     pub(super) packed: &'a [u8; 256],
-    pub(super) secret: &'a [i64],
-    pub(super) error: i64,
-    pub(super) negative: u8,
-    pub(super) magnitude: &'a [u64],
+    pub(super) previous: &'a [u8; CARRY_BYTES],
+    pub(super) next_salt: &'a [u8; 32],
 }
 
 #[derive(Clone, Copy)]
 pub(super) struct Images {
-    pub(super) secret: [u8; 48],
-    pub(super) coefficient: [u8; 48],
+    pub(super) block: [u8; 48],
     pub(super) packed: [u8; 48],
+    pub(super) previous: [u8; 48],
+    pub(super) next: [u8; 48],
 }
 
-pub(super) struct Row<'a> {
-    pub(super) n: usize,
+pub(super) struct Block<'a> {
     pub(super) index: usize,
-    pub(super) key: bool,
-    pub(super) prime: u64,
-    pub(super) mask: &'a [u64],
-    pub(super) constant: u64,
+    pub(super) weights: &'a [Weights],
     pub(super) error_bound: u16,
-    pub(super) phase_bound: &'a [u64],
+    pub(super) phase_bound: u128,
 }
 
-// Carry out of bound + !x + 1 is the unsigned comparison x <= bound.
-// Both representations of signed zero cannot be used as distinct witnesses.
+pub(super) struct Trace {
+    pub(super) bytes: Zeroizing<Vec<u8>>,
+    pub(super) images: Images,
+    pub(super) carry: Zeroizing<[u8; CARRY_BYTES]>,
+}
+
+// Flipping the sign bit maps signed two's complement to unsigned order.
+// Check both inclusive endpoints using the carries from two additions.
 fn bounded<C: ConstraintSystem>(
     cs: &mut C,
     bind: &mut impl FnMut(&mut C, C::Value) -> C::Value,
     bits: &[C::Value],
-    negative: C::Value,
-    bound: &[u64],
+    bound: u128,
 ) {
-    let mut carry = cs.bit(true);
-    let mut zero = cs.bit(true);
-    for (i, &x) in bits.iter().enumerate() {
-        let b = cs.bit((bound.get(i / 64).copied().unwrap_or(0) >> (i % 64)) & 1 != 0);
-        let inv = cs.add_bit(x, true);
-        zero = bind(cs, cs.mul(zero, inv));
-        carry = bind(cs, cs.mul_add(cs.add(inv, carry), cs.add(b, carry), carry));
+    let mid = 1u128 << (bits.len() - 1);
+    let mut biased = Zeroizing::new(bits.to_vec());
+    biased[bits.len() - 1] = cs.add_bit(bits[bits.len() - 1], true);
+    for (offset, expected) in [(mid + bound, true), (mid - 1 - bound, false)] {
+        let word: Vec<_> = (0..bits.len())
+            .map(|i| cs.bit(offset >> i & 1 != 0))
+            .collect();
+        let sum = add(cs, bind, &biased, &word, false);
+        cs.constrain(cs.add_bit(sum[bits.len()], expected));
     }
-    cs.constrain(cs.add_bit(carry, true));
-    cs.constrain(cs.mul(negative, zero));
-    zero.zeroize();
-    carry.zeroize();
 }
 
-// Signed reduction using only public powers of two and the common F257 adder.
 fn decoded<C: ConstraintSystem>(
     cs: &mut C,
     bind: &mut impl FnMut(&mut C, C::Value) -> C::Value,
-    magnitude: &[C::Value],
-    negative: C::Value,
+    phase: &[C::Value],
 ) -> Zeroizing<Vec<C::Value>> {
-    let mut weight = 1u16;
-    let mut sum = Zeroizing::new(vec![cs.bit(false); 9]);
-    let mut term = Zeroizing::new(vec![cs.bit(false); 9]);
-    for &bit in magnitude {
-        for (i, dst) in term.iter_mut().enumerate() {
-            let plus = weight & (1 << i) != 0;
-            let minus = (257 - weight) & (1 << i) != 0;
-            let selected = cs.mul_add(negative, cs.bit(plus != minus), cs.bit(plus));
-            *dst = cs.mul(bit, selected);
+    // 256 = -1 in F257. Complement each odd byte and add two
+    // per complemented byte. Flip the top byte's sign bit first to
+    // bias its signed value by 128, then add that bias back.
+    let mut sum = Zeroizing::new(
+        (0..9)
+            .map(|i| cs.bit(136 & (1 << i) != 0))
+            .collect::<Vec<_>>(),
+    );
+    let mut term = Zeroizing::new([cs.bit(false); 9]);
+    for (i, byte) in phase.chunks_exact(8).enumerate() {
+        for (j, &bit) in byte.iter().enumerate() {
+            term[j] = cs.add_bit(bit, i % 2 == 1 && !(i == 7 && j == 7));
         }
-        sum = residue_sum(cs, bind, &sum, &term);
-        weight = weight * 2 % 257;
+        sum = residue_sum(cs, bind, &sum, &term[..]);
     }
     sum
 }
 
-impl Row<'_> {
-    fn start(&self) -> usize {
-        SECRET * 8 + self.n * 2
-    }
+struct Outputs<V: Zeroize> {
+    hashes: [Zeroizing<Vec<V>>; 4],
+    next: Zeroizing<Vec<V>>,
+}
 
-    fn bindings(&self) -> usize {
-        let blocks = |len: usize| len / circuit::RATE + 1;
-        let permutations = blocks(SECRET_DOMAIN.len() + 32 + self.n / 4)
-            + blocks(COEFFICIENT_DOMAIN.len() + 32 + 8 + SECRET - SIGNS)
-            + blocks(PACKED_DOMAIN.len() + 32 + 256);
-        FIXED_BINDINGS + permutations * 12 * 1600 + arithmetic::bindings(self.n, PHASE_BITS)
-    }
-
-    pub(super) fn trace(
-        &self,
-        private: &Private<'_>,
-    ) -> Result<(Zeroizing<Vec<u8>>, Images), Error> {
-        if private.secret.len() != self.n || private.magnitude.len() > 6 || private.negative > 1 {
-            return Err(Error::Layout);
-        }
-        let mut trace = circuit::Trace::empty(self.witness_bits() / 8);
+impl Block<'_> {
+    pub(super) fn trace(&self, private: &Private<'_>) -> Result<Trace, Error> {
+        let mut trace = circuit::Trace::empty(WITNESS_BITS / 8);
         let b = &mut trace.bytes;
-        b[SALT..BLIND].copy_from_slice(private.salt);
+        b[BLOCK..BLIND].copy_from_slice(private.block);
         b[BLIND..PACKED].copy_from_slice(private.blinding);
-        b[PACKED..SIGNS].copy_from_slice(private.packed);
-        b[SIGNS] = u8::from(private.error < 0) | private.negative << 1;
-        b[ERROR..PHASE].copy_from_slice(
-            &u16::try_from(private.error.unsigned_abs())
-                .map_err(|_| Error::Opening)?
-                .to_le_bytes(),
-        );
-        if private.magnitude.get(5).copied().unwrap_or(0) != 0 {
-            return Err(Error::Opening);
-        }
-        for (dst, word) in b[PHASE..SECRET].chunks_exact_mut(8).zip(private.magnitude) {
-            dst.copy_from_slice(&word.to_le_bytes());
-        }
-        let mut bad = 0u8;
-        for (i, &value) in private.secret.iter().enumerate() {
-            bad |= u8::from(value.unsigned_abs() > 1);
-            let bits = u8::from(value == 1) | u8::from(value == -1) << 1;
-            b[SECRET + i / 4] |= bits << (2 * (i % 4));
-        }
-        if bad != 0 {
-            return Err(Error::Opening);
-        }
-        let mut next = self.start();
-        let hashes = self.compute(&mut trace, |t, bit| {
-            t.bytes[next / 8] |= u8::from(bit) << (next % 8);
-            next += 1;
+        b[PACKED..PREVIOUS].copy_from_slice(private.packed);
+        b[PREVIOUS..NEXT_SALT].copy_from_slice(private.previous);
+        b[NEXT_SALT..AUX / 8].copy_from_slice(private.next_salt);
+        let mut cursor = AUX;
+        let out = self.compute(&mut trace, |t, bit| {
+            t.bytes[cursor / 8] |= u8::from(bit) << (cursor % 8);
+            cursor += 1;
             bit
         });
-        if next != self.start() + self.bindings()
-            || trace.constraints + self.bindings() + 3 * 384 + self.witness_bits() - next
-                != self.constraints()
+        if cursor != AUX + BINDINGS
+            || trace.constraints + BINDINGS + 4 * 384 + WITNESS_BITS - cursor != EMITTED
         {
             return Err(Error::Layout);
         }
         if trace.invalid {
             return Err(Error::Opening);
         }
-        Ok((
-            trace.bytes,
-            Images {
-                secret: circuit::pack(&hashes[0]),
-                coefficient: circuit::pack(&hashes[1]),
-                packed: circuit::pack(&hashes[2]),
+        let mut carry = Zeroizing::new([0; CARRY_BYTES]);
+        for (i, &bit) in out.next.iter().enumerate() {
+            carry[i / 8] |= u8::from(bit) << (i % 8);
+        }
+        let [block, packed, previous, next] = out.hashes.each_ref().map(|bits| circuit::pack(bits));
+        Ok(Trace {
+            bytes: trace.bytes,
+            images: Images {
+                block,
+                packed,
+                previous,
+                next,
             },
-        ))
+            carry,
+        })
     }
 
     fn compute<C: ConstraintSystem<Field = Gf256>>(
         &self,
         cs: &mut C,
         mut bind: impl FnMut(&mut C, C::Value) -> C::Value,
-    ) -> [Zeroizing<Vec<C::Value>>; 3] {
-        let bits = |cs: &C, a: usize, b: usize| {
+    ) -> Outputs<C::Value> {
+        let bits = |a: usize, b: usize| {
             Zeroizing::new((8 * a..8 * b).map(|i| cs.witness(i)).collect::<Vec<_>>())
         };
-        let salt = bits(cs, SALT, BLIND);
+        let block = bits(BLOCK, BLIND);
+        let packed = bits(BLIND, PREVIOUS);
+        let previous = bits(PREVIOUS, NEXT_SALT);
+        let mut next = Zeroizing::new(Vec::with_capacity(CARRY_BYTES * 8));
+        next.extend_from_slice(&bits(NEXT_SALT, AUX / 8));
         let mut zero = cs.bit(true);
-        for &v in salt.iter() {
+        for &v in &block[..256] {
             zero = bind(cs, cs.mul(zero, cs.add_bit(v, true)));
         }
         cs.constrain(zero);
         zero.zeroize();
-        let secret = bits(cs, SECRET, SECRET + self.n / 4);
-        for pair in secret.chunks_exact(2) {
-            cs.constrain(cs.mul(pair[0], pair[1]));
+        let terms = &block[256..];
+        for (offset, record) in terms.chunks_exact(RECORD * 8).enumerate() {
+            cs.constrain(cs.mul(record[0], record[1]));
+            bounded(cs, &mut bind, &record[2..8], u128::from(self.error_bound));
+            bounded(cs, &mut bind, &record[8..], self.phase_bound);
+            let plain = decoded(cs, &mut bind, &record[8..]);
+            let position = self.index * WIDTH + offset;
+            for i in 0..16 {
+                let expected = if position.is_multiple_of(super::N / 128) {
+                    packed[256 + 16 * (position / (super::N / 128)) + i]
+                } else {
+                    cs.bit(false)
+                };
+                cs.constrain(cs.add(
+                    expected,
+                    plain.get(i).copied().unwrap_or_else(|| cs.bit(false)),
+                ));
+            }
         }
-        let mut key = circuit::constants(cs, SECRET_DOMAIN);
-        key.reserve_exact(8 * (32 + self.n / 4 + circuit::RATE));
-        key.extend_from_slice(&salt);
-        key.extend_from_slice(&secret);
-        let key_hash = circuit::sha3_384(cs, key, &mut bind);
-
-        let mut coefficient = circuit::constants(cs, COEFFICIENT_DOMAIN);
-        coefficient.reserve_exact(8 * (32 + 8 + SECRET - SIGNS + circuit::RATE));
-        coefficient.extend_from_slice(&salt);
-        coefficient.extend_from_slice(&circuit::constants(cs, &(self.index as u64).to_le_bytes()));
-        coefficient.extend_from_slice(&bits(cs, SIGNS, SECRET));
-        let coefficient_hash = circuit::sha3_384(cs, coefficient, &mut bind);
-
-        let mut packed = circuit::constants(cs, PACKED_DOMAIN);
-        packed.reserve_exact(8 * (32 + 256 + circuit::RATE));
-        packed.extend_from_slice(&bits(cs, BLIND, SIGNS));
-        let packed_hash = circuit::sha3_384(cs, packed, &mut bind);
-        for i in 2..8 {
-            cs.constrain(cs.witness(8 * SIGNS + i));
-        }
-        let sign_e = cs.witness(8 * SIGNS);
-        let sign_p = cs.witness(8 * SIGNS + 1);
-        let error = bits(cs, ERROR, PHASE);
-        let phase = bits(cs, PHASE, SECRET);
-        bounded(
-            cs,
-            &mut bind,
-            &error,
-            sign_e,
-            &[u64::from(self.error_bound)],
-        );
-        bounded(cs, &mut bind, &phase, sign_p, self.phase_bound);
-
-        // Each packed scalar occupies one stride. The whole remaining ring is zero.
-        let plain = decoded(cs, &mut bind, &phase, sign_p);
-        let stride = self.n / 128;
-        for i in 0..16 {
-            let expected = if self.index.is_multiple_of(stride) {
-                cs.witness(PACKED * 8 + 16 * (self.index / stride) + i)
-            } else {
-                cs.bit(false)
-            };
-            cs.constrain(cs.add(
-                expected,
-                plain.get(i).copied().unwrap_or_else(|| cs.bit(false)),
+        // The initial image fixes zero. Every successor is reduced by the
+        // circuit and zero-extended, so its opening also fixes the next input.
+        for (weights, prior) in self.weights.iter().zip(previous[256..].chunks_exact(64)) {
+            for &unused in &prior[50..] {
+                cs.constrain(unused)
+            }
+            next.extend_from_slice(&arithmetic::accumulate(
+                cs,
+                &mut bind,
+                weights,
+                &prior[..50],
+                terms,
             ));
+            next.extend_from_slice(&[cs.bit(false); 14]);
         }
-        // The public-key equation has target 257*e. Its 16-bit magnitude
-        // times 257 fits in 25 bits. The ciphertext equation targets the phase.
-        let mut lo = Zeroizing::new(vec![cs.bit(false); 24]);
-        let mut hi = lo.clone();
-        lo[..16].copy_from_slice(&error);
-        hi[8..].copy_from_slice(&error);
-        let short = add(cs, &mut bind, &lo, &hi, false);
-        let mut scaled = Zeroizing::new(vec![cs.bit(false); PHASE_BITS]);
-        scaled[..short.len()].copy_from_slice(&short);
-        let (sign, target) = if self.key {
-            (sign_e, &scaled)
-        } else {
-            (sign_p, &phase)
+        let mut hash = |domain: &[u8], index: Option<usize>, payload: &[C::Value]| {
+            let mut message = circuit::constants(cs, domain);
+            message.reserve_exact(payload.len() + 64 + circuit::RATE * 8);
+            if let Some(index) = index {
+                message.extend_from_slice(&circuit::constants(cs, &(index as u64).to_le_bytes()));
+            }
+            message.extend_from_slice(payload);
+            circuit::sha3_384(cs, message, &mut bind)
         };
-        arithmetic::check(
-            cs,
-            &mut bind,
-            self.prime,
-            self.constant,
-            self.mask,
-            self.index,
-            &secret,
-            sign,
-            target,
-        );
-        [key_hash, coefficient_hash, packed_hash]
+        let hashes = [
+            hash(BLOCK_DOMAIN, Some(self.index), &block),
+            hash(PACKED_DOMAIN, None, &packed),
+            hash(CARRY_DOMAIN, None, &previous),
+            hash(CARRY_DOMAIN, None, &next),
+        ];
+        Outputs { hashes, next }
     }
 }
 
-impl Relation<Gf256> for Row<'_> {
+impl Relation<Gf256> for Block<'_> {
     type PublicInput = Images;
     fn witness_bits(&self) -> usize {
-        (self.start() + self.bindings()).next_multiple_of(8)
+        WITNESS_BITS
     }
     fn constraints(&self) -> usize {
-        self.witness_bits() - self.start()
-            + self.n
-            + FIXED_CONSTRAINTS
-            + arithmetic::constraints(self.n, PHASE_BITS)
+        EMITTED
     }
     fn emit<C: ConstraintSystem<Field = Gf256>>(&self, public: &Images, cs: &mut C) {
-        let mut next = self.start();
-        let hashes = self.compute(cs, |cs, value| {
-            let bit = cs.witness(next);
-            next += 1;
+        let mut cursor = AUX;
+        let out = self.compute(cs, |cs, value| {
+            let bit = cs.witness(cursor);
+            cursor += 1;
             cs.constrain(cs.add(bit, value));
             bit
         });
-        debug_assert_eq!(next, self.start() + self.bindings());
-        for i in next..self.witness_bits() {
-            cs.constrain(cs.witness(i));
+        debug_assert_eq!(cursor, AUX + BINDINGS);
+        for i in cursor..WITNESS_BITS {
+            cs.constrain(cs.witness(i))
         }
-        for (hash, expected) in
-            hashes
-                .iter()
-                .zip([&public.secret, &public.coefficient, &public.packed])
-        {
+        for (hash, expected) in out.hashes.iter().zip([
+            &public.block,
+            &public.packed,
+            &public.previous,
+            &public.next,
+        ]) {
             for (i, &bit) in hash.iter().enumerate() {
                 cs.constrain(cs.add_bit(bit, (expected[i / 8] >> (i % 8)) & 1 != 0));
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn signed_byte_reduction_matches_integer_arithmetic() {
+        let input = [
+            i64::MIN,
+            i64::MAX,
+            -4_666_572_550_426_329_344,
+            4_666_572_550_426_329_344,
+            -257,
+            -1,
+            0,
+            1,
+            257,
+        ];
+        let shifted = (0..8).flat_map(|i| (0..=255).map(move |b| i64::from(b) << (8 * i)));
+        for value in input.into_iter().chain(shifted) {
+            let bits: [bool; 64] = std::array::from_fn(|i| value >> i & 1 != 0);
+            let mut cs = circuit::Trace::empty(0);
+            let mut count = 0;
+            let reduced = decoded(
+                &mut cs,
+                &mut |_, bit| {
+                    count += 1;
+                    bit
+                },
+                &bits,
+            );
+            assert_eq!(count, 8 * 28);
+            let residue = reduced
+                .iter()
+                .rev()
+                .fold(0i64, |v, &bit| v * 2 + i64::from(bit));
+            assert_eq!(residue, value.rem_euclid(257));
         }
     }
 }

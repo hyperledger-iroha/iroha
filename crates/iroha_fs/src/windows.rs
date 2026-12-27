@@ -1133,18 +1133,6 @@ impl Directory {
         self.revalidate()
     }
 
-    pub(super) fn write_atomic(
-        &self,
-        name: &OsStr,
-        bytes: &[u8],
-        mode: PublishMode,
-        private_destination: bool,
-    ) -> io::Result<()> {
-        self.write_atomic_observed(name, bytes, mode, private_destination, 128, &mut |_, _| {
-            Ok(())
-        })
-    }
-
     pub(super) fn write_atomic_observed(
         &self,
         name: &OsStr,
@@ -1164,26 +1152,6 @@ impl Directory {
                 temporary_attempts,
             },
             before,
-        )
-    }
-
-    pub(super) fn write_atomic_from_staging(
-        &self,
-        staging: &Self,
-        name: &OsStr,
-        bytes: &[u8],
-        mode: PublishMode,
-    ) -> io::Result<()> {
-        self.write_atomic_from_staging_observed(
-            staging,
-            name,
-            bytes,
-            mode,
-            crate::AtomicWriteOptions {
-                private_destination: true,
-                temporary_attempts: 128,
-            },
-            &mut |_, _| Ok(()),
         )
     }
 

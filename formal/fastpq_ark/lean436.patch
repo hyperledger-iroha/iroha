@@ -535,3 +535,103 @@
 
  end
  end Fastpq.Security.Observer
+--- a/Fastpq/Security/LedgerSlots.lean
++++ b/Fastpq/Security/LedgerSlots.lean
+@@ -53,6 +53,16 @@
+ variable {s : Statement} {w : Trace}
+   (ok : Run s w) {a : Nat} (ha : a < 65536)
+
++private theorem interpSub (f : AirEvaluator.Inputs Extension) (c n : Fin 342 → Extension)
++    (x y : AirEvaluator.Expr) :
++    interpret f c n (x-y) = interpret f c n x - interpret f c n y := rfl
++private theorem interpAdd (f : AirEvaluator.Inputs Extension) (c n : Fin 342 → Extension)
++    (x y : AirEvaluator.Expr) :
++    interpret f c n (x+y) = interpret f c n x + interpret f c n y := rfl
++private theorem interpMul (f : AirEvaluator.Inputs Extension) (c n : Fin 342 → Extension)
++    (x y : AirEvaluator.Expr) :
++    interpret f c n (x*y) = interpret f c n x * interpret f c n y := rfl
++
+ include ok ha
+
+ theorem oldImport (i : Fin 8) :
+@@ -60,7 +70,7 @@
+   have h := ok.slots a ha ⟨171+i.val,by omega⟩
+   have limb : (171+i.val-171)%8 = i.val := by omega
+   simp (disch := omega) only [smtExpr,if_neg,if_pos,dif_neg,limb] at h
+-  simp only [interpret,ok.sparse ha] at h
++  simp only [interpSub,interpAdd,interpMul,interpret,ok.sparse ha] at h
+   exact h
+
+ theorem newImport (i : Fin 8) :
+@@ -68,7 +78,7 @@
+   have h := ok.slots a ha ⟨179+i.val,by omega⟩
+   have limb : (179+i.val-171)%8 = i.val := by omega
+   simp (disch := omega) only [smtExpr,if_neg,if_pos,dif_neg,limb] at h
+-  simp only [interpret,ok.sparse ha] at h
++  simp only [interpSub,interpAdd,interpMul,interpret,ok.sparse ha] at h
+   exact h
+
+ theorem source (i : Fin 8) :
+@@ -76,7 +86,7 @@
+   have h := ok.slots a ha ⟨187+i.val,by omega⟩
+   have limb : (187+i.val-171)%8 = i.val := by omega
+   simp (disch := omega) only [smtExpr,if_neg,if_pos,dif_neg,limb] at h
+-  simp only [interpret,ok.sparse ha] at h
++  simp only [interpSub,interpAdd,interpMul,interpret,ok.sparse ha] at h
+   exact h
+
+ theorem prior (i : Fin 8) :
+@@ -84,7 +94,7 @@
+   have h := ok.slots a ha ⟨195+i.val,by omega⟩
+   have limb : (195+i.val-171)%8 = i.val := by omega
+   simp (disch := omega) only [smtExpr,if_neg,if_pos,dif_neg,limb] at h
+-  simp only [interpret,ok.sparse ha] at h
++  simp only [interpSub,interpAdd,interpMul,interpret,ok.sparse ha] at h
+   exact h
+
+ theorem target (i : Fin 8) :
+@@ -93,7 +103,7 @@
+   have h := ok.slots a ha ⟨203+i.val,by omega⟩
+   have limb : (203+i.val-171)%8 = i.val := by omega
+   simp (disch := omega) only [smtExpr,if_neg,if_pos,dif_neg,limb] at h
+-  simp only [interpret,ok.sparse ha] at h
++  simp only [interpSub,interpAdd,interpMul,interpret,ok.sparse ha] at h
+   exact h
+
+ theorem startCarry (i : Fin 8) :
+@@ -102,7 +112,7 @@
+   have h := ok.slots a ha ⟨211+i.val,by omega⟩
+   have limb : (211+i.val-171)%8 = i.val := by omega
+   simp (disch := omega) only [smtExpr,if_neg,if_pos,dif_neg,limb] at h
+-  simp only [interpret,ok.sparse ha,Semiring.natCast_one] at h
++  simp only [interpSub,interpAdd,interpMul,interpret,ok.sparse ha,Semiring.natCast_one] at h
+   exact h
+
+ theorem oldCarry (i : Fin 8) :
+@@ -111,7 +121,7 @@
+   have h := ok.slots a ha ⟨219+i.val,by omega⟩
+   have limb : (219+i.val-171)%8 = i.val := by omega
+   simp (disch := omega) only [smtExpr,if_neg,if_pos,dif_neg,limb] at h
+-  simp only [interpret,ok.sparse ha,Semiring.natCast_one] at h
++  simp only [interpSub,interpAdd,interpMul,interpret,ok.sparse ha,Semiring.natCast_one] at h
+   exact h
+
+ theorem newCarry (i : Fin 8) :
+@@ -120,7 +130,7 @@
+   have h := ok.slots a ha ⟨227+i.val,by omega⟩
+   have limb : (227+i.val-171)%8 = i.val := by omega
+   simp (disch := omega) only [smtExpr,if_neg,if_pos,dif_neg,limb] at h
+-  simp only [interpret,ok.sparse ha,Semiring.natCast_one] at h
++  simp only [interpSub,interpAdd,interpMul,interpret,ok.sparse ha,Semiring.natCast_one] at h
+   exact h
+
+ theorem siblingCarry (i : Fin 8) :
+@@ -128,7 +138,7 @@
+   have h := ok.slots a ha ⟨235+i.val,by omega⟩
+   have limb : (235+i.val-171)%8 = i.val := by omega
+   simp (disch := omega) only [smtExpr,if_neg,dif_neg,limb] at h
+-  simp only [interpret,ok.sparse ha,Semiring.natCast_one] at h
++  simp only [interpSub,interpAdd,interpMul,interpret,ok.sparse ha,Semiring.natCast_one] at h
+   exact h
+
+ end
