@@ -112,12 +112,14 @@ pub fn export_checkpoint(
     let mut exporter = CheckpointPrefixExport::new(Arc::clone(&state), height)?;
     // The root is exclusive. Partial output may be inspected or removed by the operator, but
     // cannot overwrite a previous transfer or be confused with a completed package.
-    let mut builder = std::fs::DirBuilder::new();
+    let builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
-    {
+    let builder = {
         use std::os::unix::fs::DirBuilderExt as _;
+        let mut builder = builder;
         builder.mode(0o700);
-    }
+        builder
+    };
     builder.create(output).map_err(|error| io(output, error))?;
     let directory = iroha_fs::OwnerDirectory::open(output).map_err(|error| io(output, error))?;
     let snapshots = directory

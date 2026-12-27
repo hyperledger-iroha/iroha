@@ -2090,6 +2090,7 @@ impl Kura {
         )
     }
     #[must_use]
+    #[cfg(not(windows))]
     fn promote_sidecar_temp(temp_path: &Path, main_path: &Path, kind: &str, label: &str) -> bool {
         if !temp_path.exists() {
             return false;
@@ -2143,6 +2144,7 @@ impl Kura {
         }
         true
     }
+    #[cfg(not(windows))]
     fn sidecar_index_sane_with_label(
         index_path: &Path,
         data_len: u64,
@@ -2280,6 +2282,7 @@ impl Kura {
         true
     }
 
+    #[cfg(not(windows))]
     fn sidecar_index_contains_required_heights(
         index_path: &Path,
         data_len: u64,
@@ -4175,6 +4178,7 @@ impl Kura {
             }
         }
     }
+    #[cfg(not(windows))]
     fn sync_indexed_sidecar_bound_mutation(
         data: &std::fs::File,
         index: &std::fs::File,
@@ -4251,6 +4255,7 @@ impl Kura {
     ///
     /// Calling this for an exact existing payload is intentional: a prior attempt may have made
     /// both files readable through the page cache while failing the index or directory barrier.
+    #[cfg(not(windows))]
     fn sync_indexed_sidecar_barriers(data_path: &Path, index_path: &Path, kind: &str) -> bool {
         let data = match std::fs::OpenOptions::new()
             .read(true)

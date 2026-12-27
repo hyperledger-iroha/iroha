@@ -7597,25 +7597,7 @@ fn read_bounded_archive_file(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>>
 }
 #[cfg(not(windows))]
 fn sync_archive_directory(path: &Path) -> io::Result<()> {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt as _;
-        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
-        let mut options = fs::OpenOptions::new();
-        options.read(true).custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
-        options.open(path)?.sync_all()
-    }
-    #[cfg(not(windows))]
-    {
-        fs::File::open(path)?.sync_all()
-    }
-}
-#[cfg(windows)]
-fn sync_archive_directory(path: &Path) -> io::Result<()> {
-    let owner = iroha_fs::OwnerDirectory::open(path)?;
-    let result = owner.sync();
-    let final_check = owner.revalidate();
-    result.and(final_check)
+    fs::File::open(path)?.sync_all()
 }
 /// Fail-closed errors returned by the finalized provider-ingest archive.
 #[derive(Debug, Error)]

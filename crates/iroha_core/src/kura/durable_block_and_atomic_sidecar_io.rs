@@ -571,6 +571,7 @@ impl Kura {
     fn write_atomic_synced_noclobber(&self, path: &Path, bytes: &[u8]) -> Result<bool> {
         self.write_atomic_synced_impl(path, bytes, false)
     }
+    #[cfg(any(not(windows), test))]
     fn write_atomic_synced_impl(
         &self,
         path: &Path,
@@ -579,6 +580,7 @@ impl Kura {
     ) -> Result<bool> {
         self.write_atomic_synced_impl_with_prefix(path, bytes, allow_replace, ".kura-sidecar-")
     }
+    #[cfg(any(not(windows), test))]
     fn write_atomic_synced_impl_with_prefix(
         &self,
         path: &Path,

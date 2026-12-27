@@ -14633,6 +14633,12 @@
      "write_moderation_ballots_executor_bundle"
     ]
    },
+   {
+    "family": "rust",
+    "path": "crates/iroha_cli/src/deployment_genesis_fixture.rs",
+    "product": "voting",
+    "symbols": ["referendum_governance_uses_taira_xor_and_the_fixture_ballot_custody"]
+   },
    {"family": "rust", "path": "crates/iroha_cli/src/gov/anonymous_parliament/driver.rs", "product": "voting", "symbols": ["ballot_board"]},
    {
     "family": "rust",

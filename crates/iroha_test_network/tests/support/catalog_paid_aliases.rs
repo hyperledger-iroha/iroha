@@ -1,12 +1,13 @@
 //! Paid SNS ownership and exact charges across the four-validator catalog replays.
 
 use super::*;
-use iroha::sns::SnsNamespacePath;
+use iroha::{query::QueryError, sns::SnsNamespacePath};
 use iroha_data_model::{
     account::address::ChainDiscriminantGuard,
     alias_setup::{ALIAS_LEASE_YEAR_MS, AliasDataspaceBootstrapGrantV1},
     asset::{AssetDefinitionId, AssetId},
-    prelude::{FindAssetById, FindAssetsByAccountId, QueryBuilderExt},
+    prelude::FindAssetById,
+    query::error::{FindError, QueryExecutionFail},
     sns::{NameRecordV1, NameStatus, SuffixPolicyV1},
 };
 use iroha_primitives::numeric::Quantity;
@@ -47,15 +48,18 @@ impl Rent {
             );
             let asset = AssetDefinitionId::parse_address_literal(&policies[0].payment_asset_id)?;
             let id = AssetId::new(asset.clone(), collector.clone());
-            // The first lease can create the holding. Only an exhausted query
-            // establishes a zero balance when the holding does not exist.
-            let balances = client
-                .query(FindAssetsByAccountId::new(collector.clone()))
-                .execute_all()?;
-            let collector_before = balances
-                .iter()
-                .find(|entry| entry.id == id)
-                .map_or_else(Quantity::zero, |entry| entry.value().clone());
+            // The first lease can create this holding. Only typed absence of the
+            // exact collector, definition and scope establishes a zero balance.
+            let collector_before = match client.query_single(FindAssetById::new(id.clone())) {
+                Ok(entry) => {
+                    ensure!(entry.id == id, "collector balance returned another holding");
+                    entry.value().clone()
+                }
+                Err(QueryError::Validation(iroha_data_model::ValidationFail::QueryFailed(
+                    QueryExecutionFail::Find(FindError::Asset(missing)),
+                ))) if missing.as_ref() == &id => Quantity::zero(),
+                Err(error) => return Err(error.into()),
+            };
             Ok(Self {
                 grant,
                 policies,
