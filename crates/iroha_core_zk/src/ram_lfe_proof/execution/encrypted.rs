@@ -59,8 +59,7 @@ struct Expansion {
 }
 
 impl ExecutionMaterial<'_> {
-    fn expand(&self, context: &ExecutionContext<'_>) -> Result<Expansion, Error> {
-        context.check(0)?;
+    fn checked_plan(&self, context: &ExecutionContext<'_>) -> Result<RamLfeBgvAffinePlanV1, Error> {
         let policy = context.policy;
         let profile = self.profile;
         let plan = RamLfeBgvAffinePlanV1::for_proof(profile).map_err(|_| Error::Policy)?;
@@ -79,10 +78,6 @@ impl ExecutionMaterial<'_> {
         let public = self.public.to_bytes(profile).map_err(|_| Error::Policy)?;
         if policy.encryption_key != RamLfeEncryptionKeyCommitmentV1::commit(&public)?
             || policy.opening_key != RamLfeOpeningKeyCommitmentV1::commit(&public)?
-            || policy.evaluation_key
-                != RamLfeEvaluationKeyCommitmentV1::commit(
-                    &self.keys.to_bytes(profile).map_err(|_| Error::Policy)?,
-                )?
             || context.receipt.input_ciphertext
                 != RamLfeInputCiphertextCommitmentV1::commit(
                     &self.input.to_bytes(profile).map_err(|_| Error::Policy)?,
@@ -91,20 +86,36 @@ impl ExecutionMaterial<'_> {
                 != RamLfeOutputCiphertextCommitmentV1::commit(
                     &self.output.to_bytes(profile).map_err(|_| Error::Policy)?,
                 )?
+            || policy.evaluation_key
+                != RamLfeEvaluationKeyCommitmentV1::commit(
+                    &self.keys.to_bytes(profile).map_err(|_| Error::Policy)?,
+                )?
         {
             return Err(Error::Policy);
         }
-        drop(public);
+        Ok(plan)
+    }
+
+    fn expand(
+        &self,
+        context: &ExecutionContext<'_>,
+        plan: &RamLfeBgvAffinePlanV1,
+    ) -> Result<Expansion, Error> {
+        let profile = self.profile;
         let primes = profile.parameters().main_primes[..=self.output.level()].to_vec();
         let output = self.output.canonical_words();
         if output.len() != 2 * N * primes.len() {
             return Err(Error::Layout);
         }
-        let mut broadcasts = Vec::with_capacity(64);
-        for slot in 0..64 {
-            let selected = plan
-                .proof_broadcast(profile, self.input, self.keys, slot)
-                .map_err(|_| Error::Policy)?;
+        let batch = plan
+            .proof_broadcasts(profile, self.input, self.keys)
+            .map_err(|_| Error::Policy)?;
+        if batch.len() != BLOCKS * 16 {
+            return Err(Error::Layout);
+        }
+        let mut broadcasts = Vec::with_capacity(batch.len());
+        for selected in batch {
+            let selected = selected.map_err(|_| Error::Policy)?;
             let words = selected.canonical_words();
             if selected.level() != self.output.level() || words.len() != output.len() {
                 return Err(Error::Layout);
@@ -246,7 +257,8 @@ impl ExecutionContext<'_> {
             &iroha_crypto::RamLfeProgramKeyV1::from_bytes(*key)?,
             program,
         )?;
-        let expansion = material.expand(self)?;
+        let plan = material.checked_plan(self)?;
+        let expansion = material.expand(self, &plan)?;
         let mut columns = Vec::with_capacity(65);
         for i in 0..=64 {
             let (proof, column) = self.prove_projection(material.profile, i, key, program)?;
@@ -274,6 +286,10 @@ impl ExecutionContext<'_> {
         material: ExecutionMaterial<'_>,
         parts: impl IntoIterator<Item = ExecutionPart>,
     ) -> Result<(), Error> {
+        self.check(0)?;
+        // Bind the public material before consuming the stream. Defer the
+        // broadcasts until all projection proofs have passed.
+        let plan = material.checked_plan(self)?;
         let mut parts = parts.into_iter();
         let mut columns = [[0; 48]; 65];
         for (i, column) in columns.iter_mut().enumerate() {
@@ -283,7 +299,7 @@ impl ExecutionContext<'_> {
             self.verify_projection(i as u8, &proof)?;
             *column = proof.output;
         }
-        let expansion = material.expand(self)?;
+        let expansion = material.expand(self, &plan)?;
         for word in 0..expansion.output.len() {
             let mut previous = link::endpoint(0);
             for block in 0..BLOCKS {
@@ -351,16 +367,22 @@ pub(in crate::ram_lfe_proof) fn check_real_execution(
         output: material.input,
         ..material
     };
-    assert!(wrong.expand(context).is_err());
-    let expansion = material.expand(context).unwrap();
+    let unread = std::iter::from_fn(|| panic!("read a proof before checking material"));
+    assert!(matches!(
+        context.verify_execution(wrong, unread),
+        Err(Error::Policy)
+    ));
+    let plan = material.checked_plan(context).unwrap();
+    let expansion = material.expand(context, &plan).unwrap();
     assert_eq!(expansion.primes.len(), 2);
+    check_all_words(&expansion, &columns);
     let link = expansion.link(0, 0);
     assert_eq!(
         (link.witness_bits(), link.constraints()),
         (2_831_232, 2_831_183)
     );
     let initial = Zeroizing::new([0; 40]);
-    let (part, _) = expansion.prove_block(0, 0, &columns, &initial).unwrap();
+    let (part, mut carry) = expansion.prove_block(0, 0, &columns, &initial).unwrap();
     let ExecutionPart::Product { next, proof } = part else {
         panic!("expected product")
     };
@@ -393,6 +415,18 @@ pub(in crate::ram_lfe_proof) fn check_real_execution(
         next
     );
 
+    // Prove every block of the first word, including the final public
+    // endpoint. Each block contains a nonzero input column in this fixture.
+    let mut previous = next;
+    for block in 1..BLOCKS {
+        let (part, updated) = expansion.prove_block(0, block, &columns, &carry).unwrap();
+        previous = expansion
+            .verify_block(0, block, &commitments, previous, part)
+            .unwrap();
+        carry = updated;
+    }
+    assert_eq!(previous, link::endpoint(expansion.output[0]));
+
     // Reconstruct real ciphertext words on both sides of a stride boundary,
     // both components, and both moduli. The last block adds the offset.
     for word in [0, STRIDE - 1, N + STRIDE, 2 * N + 1, 4 * N - 1] {
@@ -417,6 +451,47 @@ pub(in crate::ram_lfe_proof) fn check_real_execution(
         assert_eq!(
             previous,
             link::endpoint(expansion.output[word]),
+            "word {word}"
+        );
+    }
+}
+
+// Independently evaluate the verifier's public rows as signed integer
+// products against the packed columns, including every wraparound, limb,
+// component and offset position. This checks arithmetic, not proof bytes.
+#[cfg(test)]
+fn check_all_words(expansion: &Expansion, columns: &[Column]) {
+    let mut terms = Vec::new();
+    for block in 0..BLOCKS {
+        let mut nonzero = Vec::new();
+        for slot in 0..17 {
+            let column = &columns[column_index(block, slot)];
+            for (k, bytes) in column[32..].chunks_exact(2).enumerate() {
+                let scalar = i128::from(u16::from_le_bytes([bytes[0], bytes[1]]));
+                assert!(scalar <= 256);
+                if scalar != 0 {
+                    let lift = if scalar > 128 { scalar - 257 } else { scalar };
+                    nonzero.push((slot * 128 + k, lift));
+                }
+            }
+        }
+        assert!(nonzero.iter().any(|&(position, _)| position < 16 * 128));
+        terms.push(nonzero);
+    }
+    assert_eq!(expansion.output.len(), 131_072);
+    for (word, &expected) in expansion.output.iter().enumerate() {
+        let prime = expansion.primes[(word / N) % 2];
+        let mut sum = 0i128;
+        for (block, inputs) in terms.iter().enumerate() {
+            let link = expansion.link(word, block);
+            assert_eq!(link.prime, prime);
+            for &(position, lift) in inputs {
+                sum += lift * i128::from(link.weights[position]);
+            }
+        }
+        assert_eq!(
+            sum.rem_euclid(i128::from(prime)),
+            i128::from(expected),
             "word {word}"
         );
     }

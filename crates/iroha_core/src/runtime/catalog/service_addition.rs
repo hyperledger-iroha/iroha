@@ -145,8 +145,8 @@ impl ReleaseCatalog {
         if self.unsupported_stock(selection).is_some() {
             return false;
         }
-        // Source receipt ownership changes only the services dependency of
-        // each auxiliary implementation. Match the same immutable interfaces.
+        // Recover the family before receipt and child service projection. Both
+        // keep the auxiliary interfaces. The child also widens storage access.
         let (profile, receipts) = match self.axt_source_receipts_enabled(selection) {
             Ok(false) => (selection.services_profile, None),
             Ok(true) => {
@@ -157,10 +157,19 @@ impl ReleaseCatalog {
                 else {
                     return false;
                 };
-                (*prior, Some(projection))
+                (*prior, Some(&projection.replacements))
             }
             Err(_) => return false,
         };
+        // A child is founded with lifecycle already installed. Its exact
+        // replacements are compiled without a separate lifecycle draft.
+        let (profile, child) = self
+            .child_admin_compositions
+            .iter()
+            .find(|(_, composition)| composition.services == profile)
+            .map_or((profile, None), |(prior, composition)| {
+                (*prior, Some(&composition.replacements))
+            });
         let matches = |family: additions::Addition,
                        compiled: Option<&AdditionDefinitions>,
                        required: bool| {
@@ -172,8 +181,8 @@ impl ReleaseCatalog {
                         return false;
                     };
                     let mut owner = expected.implementation;
-                    if let Some(projection) = receipts {
-                        let Some(&projected) = projection.replacements.get(&owner) else {
+                    for replacements in [child, receipts].into_iter().flatten() {
+                        let Some(&projected) = replacements.get(&owner) else {
                             return false;
                         };
                         owner = projected;

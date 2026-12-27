@@ -2185,6 +2185,7 @@ password = "fixture-password-not-runtime"
         let retained = retain_client_network_file(&source, &parent.join("client.toml"), &network)
             .unwrap()
             .unwrap();
+        retained.check().expect("unchanged input ancestry");
         let before = private_client_snapshot(&fs::metadata(&identity).unwrap());
         let displaced = root.join("displaced");
         fs::rename(&parent, &displaced).unwrap();
@@ -3171,8 +3172,28 @@ password = "fixture-password-not-runtime"
         }
     }
 
+    // Retaining a private HOME includes its directory timestamps. Creation and
+    // removal of another fixture there are observable custody changes. Keep the
+    // guard until after TempDir has removed this fixture, including on unwind.
     #[cfg(unix)]
-    fn operator_runtime_fixture() -> tempfile::TempDir {
+    struct OperatorRuntimeFixture {
+        directory: tempfile::TempDir,
+        _home_guard: std::sync::MutexGuard<'static, ()>,
+    }
+
+    #[cfg(unix)]
+    impl OperatorRuntimeFixture {
+        fn path(&self) -> &Path {
+            self.directory.path()
+        }
+    }
+
+    #[cfg(unix)]
+    fn operator_runtime_fixture() -> OperatorRuntimeFixture {
+        static HOME_FIXTURES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let guard = HOME_FIXTURES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         // Real key generation must pass the production repository exclusion, including in tests.
         let home = std::env::var_os("HOME").expect("native operator test home");
         let root = Path::new(&home).canonicalize().unwrap();
@@ -3181,7 +3202,10 @@ password = "fixture-password-not-runtime"
             .tempdir_in(root)
             .unwrap();
         fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
-        directory
+        OperatorRuntimeFixture {
+            directory,
+            _home_guard: guard,
+        }
     }
 
     #[cfg(unix)]

@@ -103,11 +103,8 @@ impl IdentifierResolutionService {
             &request,
         );
         request.normalized_input.zeroize();
-        let mut evaluated = evaluation?;
-        evaluated.output.zeroize();
-        // The generic HKDF evaluator echoes its input; never expose that output
-        // through app receipts. Its independently derived opaque PRF digest is stable.
-        let output = evaluated.opaque_id.as_ref().to_vec();
+        let evaluated = evaluation?;
+        let output = evaluated.output;
         let output_hash = ram_lfe_output_hash(&output);
         let input_ciphertext_hash = hkdf_identifier_input_commitment_v1(
             network_id,
@@ -341,7 +338,8 @@ mod owner_prf_current_tests {
         let expected =
             evaluate_commitment(runtime.secret.as_ref(), &program.commitment, &request).unwrap();
         assert_eq!(first.output.as_slice(), expected.opaque_id.as_ref());
-        assert_ne!(first.output, expected.output);
+        assert_eq!(first.output, expected.output);
+        assert_ne!(first.output, request.normalized_input);
         let output_hash = ram_lfe_output_hash(expected.opaque_id.as_ref());
         assert_eq!(first.output_hash, output_hash);
         assert_eq!(

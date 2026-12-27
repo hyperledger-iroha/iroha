@@ -34,19 +34,26 @@ where
     static INSTALLED: OnceLock<Mutex<HashSet<TypeId>>> = OnceLock::new();
     let registry = INSTALLED.get_or_init(|| Mutex::new(HashSet::new()));
     let type_id = TypeId::of::<T>();
+    if registry
+        .lock()
+        .expect("hook installation registry is poisoned")
+        .contains(&type_id)
     {
-        let mut guard = registry
-            .lock()
-            .expect("hook installation registry is poisoned");
-        if !guard.insert(type_id) {
-            return;
-        }
+        return;
     }
+    // Publish only after the hook is usable. Concurrent first callers may
+    // install the same hook (error-stack replaces it by type), but no caller
+    // can skip ahead and render an unformatted attachment. Keep our mutex out
+    // of error-stack's own formatting and registration locks.
     Report::install_debug_hook::<T>(|value, context| {
         let message = format!("{value}");
         let formatted = colorize_attachment_message(&message, context.color_mode());
         context.push_body(formatted);
     });
+    registry
+        .lock()
+        .expect("hook installation registry is poisoned")
+        .insert(type_id);
 }
 use crate::{ParameterId, ParameterOrigin};
 /// Attach a file path
@@ -414,6 +421,27 @@ mod tests {
     fn reset_color_mode(mode: ColorMode) {
         Report::set_color_mode(mode);
     }
+    #[test]
+    fn concurrent_first_use_always_renders_the_attachment() {
+        struct Probe;
+        impl Display for Probe {
+            fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+                f.write_str("probe: config-hook-ready")
+            }
+        }
+        let start = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    start.wait();
+                    ensure_display_hook::<Probe>();
+                    let report = Report::new(Error::from(ErrorKind::Other)).attach_opaque(Probe);
+                    assert!(format!("{report:?}").contains("config-hook-ready"));
+                });
+            }
+        });
+    }
+
     #[test]
     fn file_path_hook_colors_label() {
         let _guard = COLOR_MODE_GUARD

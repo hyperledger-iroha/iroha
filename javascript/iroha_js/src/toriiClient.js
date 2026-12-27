@@ -5015,6 +5015,7 @@ export class ToriiClient {
   /**
    * Submit one exact canonical VersionedSignedTransaction V1 payload.
    * Throws ToriiDataModelMismatchError when the node data model version mismatches.
+   * Rejects before POST unless the advertised SignedTransaction schema hash matches this SDK.
    * A failure carrying Torii's canonical error envelope rejects with a
    * `ToriiHttpError` that exposes the envelope's code and exact message.
    * @param {ArrayBufferView | ArrayBuffer | Buffer} payload
@@ -5097,6 +5098,7 @@ export class ToriiClient {
   /**
    * Submit an input-ordered batch of exact canonical VersionedSignedTransaction V1 payloads.
    * Throws ToriiDataModelMismatchError when the node data model version mismatches.
+   * Rejects before POST unless the advertised SignedTransaction schema hash matches this SDK.
    * @throws {TransactionBatchAdmissionAmbiguousError} Reconcile each hash in
    *   `transactionHashes` before retrying a lost or inconsistent acknowledgement.
    * @param {ReadonlyArray<ArrayBufferView | ArrayBuffer | Buffer>} payloads
@@ -9707,9 +9709,7 @@ export class ToriiClient {
         query: url.search.startsWith("?") ? url.search.slice(1) : url.search,
         body: bodyForSigning,
         privateKey: canonicalAuth.privateKey,
-        // Node requests name their single signing key; Torii treats the header
-        // as optional until the account-ID cutover (section 6.3). The browser
-        // client leaves it off until the edge CORS allow-list names it.
+        // Single-key Torii authentication requires the signer's public key.
         includePublicKeyHeader: true,
       });
       for (const [key, value] of objectEntries(canonicalHeaders)) {

@@ -5,6 +5,7 @@ import Fastpq.HonestVerifier
 import Fastpq.Geometry
 import Fastpq.Quotient
 import Fastpq.QuerySampler
+import Fastpq.Security.MirChecked
 import Fastpq.Security.BooleanReplies
 import Fastpq.Security.ByteVerifier
 import Fastpq.Security.CompiledVerifier

@@ -3478,7 +3478,7 @@
    "component": "Plaintext HKDF-SHA3-512 PRF backend that R.6 retires",
    "tasks": ["R.6"],
    "executes": ["plaintext_prf"],
-   "note": "Recorded under hkdf.ram_lfe_backend. It evaluates a keyed PRF on plaintext input and returns an input echo alongside the opaque digest; the authenticated Torii owner consumer clears the echo before exposing its opaque output.",
+   "note": "Recorded under hkdf.ram_lfe_backend. It evaluates a keyed PRF on plaintext input. The result carries the opaque PRF digest as its output bytes.",
    "path": "crates/iroha_crypto/src/ram_lfe.rs",
    "symbols": [{"symbol": "evaluate_hkdf_prf"}, {"symbol": "hkdf_request_transcript"}, {"symbol": "policy_commitment"}]
   },
@@ -6329,7 +6329,7 @@
      "RamLfeBgvAffinePlanV1::plan_arithmetic_at_level",
      "RamLfeBgvAffinePlanV1::plan_packed",
      "RamLfeBgvAffinePlanV1::plan_proof",
-     "RamLfeBgvAffinePlanV1::proof_broadcast",
+     "RamLfeBgvAffinePlanV1::proof_broadcasts",
      "RamLfeBgvAffinePlanV1::require_review_parameters",
      "RamLfeBgvAffineProgramV1::evaluate",
      "RamLfeBgvAffineProgramV1::evaluate_preflighted",
@@ -12244,7 +12244,7 @@
   "ram_lfe_backend": {
    "disposition": "retire",
    "retired_by": "R.6",
-   "summary": "`HkdfSha3_512PrfV1` is the only backend `require_production_support` accepts. It evaluates a plaintext keyed PRF in the authenticated Torii owner path. Core validates pinned signed policy and receipt metadata, original openings, bounded leases and independent phone attestations. The low-level evaluator echoes normalized input, but the Torii owner path clears that echo and returns only the opaque PRF digest. This path provides neither encrypted evaluation nor a program-execution proof; both BFV backends remain refused for production.",
+   "summary": "`HkdfSha3_512PrfV1` is the only backend `require_production_support` accepts. It evaluates a plaintext keyed PRF in the authenticated Torii owner path. Core validates pinned signed policy and receipt metadata, original openings, bounded leases and independent phone attestations. The evaluator returns the opaque digest as its output. Torii clears the normalized request before handling the result. This path provides neither encrypted evaluation nor a program-execution proof. Both BFV backends remain refused for production.",
    "replacement": "R.6 still requires genuine class-bound replacements before retiring this current plaintext owner-PRF consumer, its backend tag and Signed mode. Retirement must reject old tags at Norito/JSON decoding and registration without an alias; an empty census is not replacement evidence.",
    "users": [
     {"path": "artifacts/openapi/torii.json", "kind": "source_anchor", "literals": ["hkdf-sha3-512-prf-v1"]},
@@ -12640,7 +12640,7 @@
     {
      "path": "crates/iroha_torii/src/identifier_resolution/owner_prf.rs",
      "symbol": "IdentifierResolutionService::execute_owner_prf",
-     "note": "The authenticated owner path validates the supported signed HKDF policy and runtime keys, evaluates the exact network/program/input transcript, clears the echoed input and returns only opaque PRF output."
+     "note": "The authenticated owner path validates the supported signed HKDF policy and runtime keys, evaluates the exact network/program/input transcript, clears the request input and returns the opaque PRF digest."
     },
     {
      "path": "crates/iroha_torii/src/identifier_resolution/owner_prf.rs",
@@ -15809,7 +15809,12 @@
     {"path": "crates/iroha_core/src/smartcontracts/isi/mod.rs", "patterns": ["fhe", "ram_lfe"]},
     {"path": "crates/iroha_core/src/smartcontracts/isi/ram_lfe.rs", "patterns": ["bfv", "hkdf", "hkdf_ram_lfe", "ram_lfe"]},
     {"path": "crates/iroha_core/src/smartcontracts/isi/ram_lfe/preflight.rs", "patterns": ["ram_lfe"]},
-    {"path": "crates/iroha_core/src/smartcontracts/isi/ram_lfe/preflight/tests.rs", "patterns": ["bgv", "fhe", "ram_lfe"], "cfg": ["test"], "test_only": true},
+    {
+     "path": "crates/iroha_core/src/smartcontracts/isi/ram_lfe/preflight/tests.rs",
+     "patterns": ["bgv", "fhe", "ram_lfe"],
+     "cfg": ["test"],
+     "test_only": true
+    },
     {"path": "crates/iroha_core/src/state.rs", "patterns": ["ram_lfe"]},
     {"path": "crates/iroha_core/src/state/authority_registry/complete/table_capture.rs", "patterns": ["ram_lfe"]},
     {"path": "crates/iroha_core/src/state/authority_registry/complete/table_capture/native_world.rs", "patterns": ["fhe"]},
@@ -16420,10 +16425,7 @@
     {"path": "specs/state_table_inventory.json", "patterns": ["bfv", "fhe", "hkdf", "hkdf_ram_lfe", "ram_lfe", "rns"]},
     {"path": "specs/zk_economic_invariants.json", "patterns": ["fhe", "ram_lfe"]},
     {"path": "specs/zk_operation_inventory.json", "patterns": ["bfv", "bgv", "fhe", "hkdf", "hkdf_ram_lfe", "mkhe", "ram_lfe", "rns"]},
-    {
-     "path": "specs/zk_primitive_workloads.json",
-     "patterns": ["bfv", "bgv", "fhe", "hkdf", "hkdf_ram_lfe", "mkhe", "ram_lfe", "rns"]
-    },
+    {"path": "specs/zk_primitive_workloads.json", "patterns": ["bfv", "bgv", "fhe", "hkdf", "hkdf_ram_lfe", "mkhe", "ram_lfe", "rns"]},
     {"path": "specs/zk_resource_contract.json", "patterns": ["bfv", "bgv", "fhe", "hkdf", "ram_lfe", "rns"]},
     {"path": "specs/zk_runtime_validity_census.json", "patterns": ["bfv", "bgv", "fhe", "mkhe", "ntt", "ram_lfe", "rns"]}
    ]

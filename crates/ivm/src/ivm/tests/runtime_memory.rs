@@ -953,6 +953,7 @@ fn funded_vm_admits_image_at_construction_and_merkle_storage_at_first_request() 
                     requested_bytes, reserved_bytes, ..
                 }))) if requested_bytes == read_bytes && reserved_bytes == total_bytes
             ));
+            assert!(!vm.program_image_valid);
             assert_eq!(budget.reserved_bytes(), total_bytes);
             assert_eq!(vm.remaining_gas(), gas_limit);
             assert!(matches!(

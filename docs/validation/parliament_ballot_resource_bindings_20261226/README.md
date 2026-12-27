@@ -1,6 +1,6 @@
 # Parliament ballot resource source review
 
-[The delta](source-delta.json) binds 39 changed files and three additions
+[The delta](source-delta.json) binds 42 changed files and three additions
 to the [previous scope](../parliament_ballot_resource_bindings_20261222/codec-scope.json).
 It supplies no new executable, measurement, external review or release approval.
 The historical inventories and their timings keep their original identities.
@@ -11,6 +11,16 @@ closure with the shared derive syntax crate, and the current 211-package
 closure. The last change includes the resolved JSON and URL dependencies
 and a Windows dependency edge bringing in the 0.52 target family. Package
 membership alone cannot establish which providers reached a binary.
+
+The primitives and two Norito derive manifests change package metadata
+and formatting. Their dependency declarations and feature lists are
+unchanged. A compact length below 128 consumes one byte. Continuation
+bytes, truncation and overflow still go through the canonical varint
+parser. The field ceiling still precedes cumulative allocation in the
+original layer order. A nested slice decoder gets its own payload frame. Its guard
+restores the prior flags and payload on success, refusal and unwind.
+These paths add no heap owner. See the
+[slice scope tests](../../../crates/norito/src/core/slice_field_scope_tests.rs).
 
 The framing review covers canonical compact lengths, nested ballot and stamp
 records, fixed proof sizes, bounded decoding, diagnostic owners and refusal
@@ -47,6 +57,11 @@ the progress lines emitted after saving each launch. These checks change
 the supervisor identity only. They leave the worker, measured interval,
 case order, raw sample retention and exclusive time limit unchanged.
 Registration site observations belong to a separate instrumented process.
+The cold runner checks for build activity before each canonical launch,
+charged launch and standalone series. It waits between invocations when
+another build occupies the host. Waiting consumes no sample and cannot
+replace an earlier result. The check cannot reserve the machine during
+a running process.
 
 The separate context and diagnostic inventories include Norito's
 `prepaid_validation_error`. The ordinary formatting closure was renamed.

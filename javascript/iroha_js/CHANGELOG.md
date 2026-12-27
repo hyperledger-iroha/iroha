@@ -4,6 +4,8 @@ All notable changes to `@iroha/iroha-js` are documented in this file.
 
 ## [Unreleased]
 
+- Browser contract deployment validates the lowercase, marked block hash returned by Torii deployment state.
+
 - `getBlock` returns `createdAt: null` for a block whose time Torii does not know (an empty
   `created_at`) instead of failing, and refuses any other text that is not an RFC 3339 UTC time.
 
@@ -33,14 +35,14 @@ All notable changes to `@iroha/iroha-js` are documented in this file.
   `x-iroha-public-key`. The native host is ABI 34 and admits account keys through
   `accountPublicKeyAdmit`.
 
-- `ToriiClient` (Node) canonical requests now also send `X-Iroha-Public-Key`, strict padded
-  base64 of the signing key (specs/account_id_commitment.md section 6.3); the signed message
-  is unchanged and Torii treats the header as optional until the account-ID cutover.
+- Single-key requests from `ToriiClient`, `ToriiBrowserClient` and
+  `buildCanonicalJsonRequest` now send `X-Iroha-Public-Key` with the signing key
+  in padded standard base64 (specs/account_id_commitment.md section 6.3).
+  The signed message is unchanged.
   `buildCanonicalRequestHeaders` sends it only with `includePublicKeyHeader: true`.
-  `ToriiBrowserClient` and `buildCanonicalJsonRequest` never send it, because the deployed edge's
-  CORS allow-list does not name it yet. A caller-supplied copy is treated like `X-Iroha-Account`:
-  it marks a client as credentialed (HTTPS required), and canonical, SoraFS reputation witness,
-  ISO 20022 operator and browser operator requests refuse it.
+  Browser deployments must allow this header in CORS preflights. A caller-supplied
+  copy marks a client as credentialed (HTTPS required). Canonical client requests,
+  SoraFS reputation witnesses and ISO 20022 and browser operator requests refuse it.
 
 - Added browser account QR reads and typed Explorer asset rows. Asset detail now reads
   the canonical `value` field returned by Torii.

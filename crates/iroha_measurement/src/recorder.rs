@@ -146,7 +146,6 @@ struct Node {
     process_cpu_exclusive_ns: u64,
     peak_concurrent_children: u32,
     active_threads_max: u32,
-    entered: bool,
     load_first: u64,
     load_last: u64,
     load_max: u64,
@@ -157,11 +156,11 @@ struct Node {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Span {
-    open: bool,
+    // Generations increase across all slots, so they identify a call and order its entry.
     generation: u64,
-    sequence: u64,
     node: u32,
     parent: u32,
+    // A slot is free exactly when it has no opening thread.
     thread: Option<ThreadId>,
     start_wall: u64,
     start_process_cpu: u64,
@@ -311,7 +310,6 @@ struct State {
     workers_provenance: &'static str,
     health: RecorderHealth,
     next_generation: u64,
-    next_sequence: u64,
     last_wall: u64,
     last_process_cpu: u64,
     begin_usage: Option<ResourceUsage>,
@@ -454,7 +452,6 @@ impl State {
             workers_provenance: provenance,
             health: RecorderHealth::default(),
             next_generation: 1,
-            next_sequence: 1,
             last_wall: 0,
             last_process_cpu: 0,
             begin_usage: platform::resource_usage(),
@@ -481,7 +478,7 @@ impl State {
     fn span_is(&self, slot: u32, generation: u64) -> bool {
         self.spans
             .get(index(slot))
-            .is_some_and(|span| span.open && span.generation == generation)
+            .is_some_and(|span| span.thread.is_some() && span.generation == generation)
     }
 
     /// The most recently opened phase still open on `thread`.
@@ -489,8 +486,8 @@ impl State {
         self.spans
             .iter()
             .enumerate()
-            .filter(|(_, span)| span.open && span.thread == Some(thread))
-            .max_by_key(|(_, span)| span.sequence)
+            .filter(|(_, span)| span.thread == Some(thread))
+            .max_by_key(|(_, span)| span.generation)
             .map(|(slot, _)| narrow(slot))
     }
 
@@ -508,7 +505,7 @@ impl State {
     fn active_threads(&mut self) -> u32 {
         self.threads.clear();
         for span in &self.spans {
-            if let (true, Some(thread)) = (span.open, span.thread)
+            if let Some(thread) = span.thread
                 && !self.threads.contains(&thread)
             {
                 self.threads.push(thread);
@@ -538,7 +535,7 @@ impl State {
     }
 
     fn free_slot(&mut self) -> Option<u32> {
-        if let Some(found) = self.spans.iter().position(|span| !span.open) {
+        if let Some(found) = self.spans.iter().position(|span| span.thread.is_none()) {
             return Some(narrow(found));
         }
         if self.spans.len() >= MAX_OPEN_SPANS {
@@ -590,13 +587,9 @@ impl State {
         }
         let generation = self.next_generation;
         self.next_generation += 1;
-        let sequence = self.next_sequence;
-        self.next_sequence += 1;
         let live = self.live_total();
         *self.spans.get_mut(index(slot))? = Span {
-            open: true,
             generation,
-            sequence,
             node,
             parent: parent_slot,
             thread: Some(boundary.thread),
@@ -609,8 +602,7 @@ impl State {
         let threads = self.active_threads();
         let entry = self.nodes.get_mut(index(node))?;
         entry.calls += 1;
-        if !entry.entered {
-            entry.entered = true;
+        if entry.calls == 1 {
             entry.load_first = boundary.load;
         }
         entry.load_max = entry.load_max.max(boundary.load);
@@ -633,7 +625,7 @@ impl State {
         while let Some(child) = self
             .spans
             .iter()
-            .position(|span| span.open && span.parent == slot)
+            .position(|span| span.thread.is_some() && span.parent == slot)
         {
             self.close_span(
                 narrow(child),
@@ -648,7 +640,7 @@ impl State {
         let Some(span) = self.spans.get(index(slot)).copied() else {
             return;
         };
-        if !span.open {
+        if span.thread.is_none() {
             return;
         }
         let live = self.live_total();
@@ -926,7 +918,6 @@ impl State {
         self.workers_provenance = "";
         self.health = RecorderHealth::default();
         self.next_generation = 0;
-        self.next_sequence = 0;
         self.last_wall = 0;
         self.last_process_cpu = 0;
         self.begin_usage = None;
@@ -959,6 +950,7 @@ impl State {
             && self.workers == 0
             && self.workers_provenance.is_empty()
             && self.health == RecorderHealth::default()
+            && self.next_generation == 0
             && self.begin_usage.is_none()
             && self.begin_thermal.is_none()
             && self.last_wall == 0
@@ -1091,6 +1083,7 @@ impl Shared {
     }
 }
 
+#[derive(Clone)]
 struct OpenPhase {
     shared: Arc<Shared>,
     slot: u32,
@@ -1133,11 +1126,7 @@ impl PhaseGuard {
     /// A token under which other threads can open child phases of this call.
     pub fn parent(&self) -> PhaseParent {
         PhaseParent {
-            open: self.open.as_ref().map(|open| OpenPhase {
-                shared: Arc::clone(&open.shared),
-                slot: open.slot,
-                generation: open.generation,
-            }),
+            open: self.open.clone(),
         }
     }
 }
@@ -1174,6 +1163,7 @@ impl Drop for PhaseGuard {
 ///
 /// A child opened through a token whose phase has already ended is attached
 /// to the root and counted in the recorder health section.
+#[derive(Clone)]
 pub struct PhaseParent {
     open: Option<OpenPhase>,
 }
@@ -1189,18 +1179,6 @@ impl PhaseParent {
             },
             |open| open.shared.enter(label, Some((open.slot, open.generation))),
         )
-    }
-}
-
-impl Clone for PhaseParent {
-    fn clone(&self) -> Self {
-        Self {
-            open: self.open.as_ref().map(|open| OpenPhase {
-                shared: Arc::clone(&open.shared),
-                slot: open.slot,
-                generation: open.generation,
-            }),
-        }
     }
 }
 
@@ -2505,6 +2483,39 @@ mod tests {
                 .iter()
                 .all(|finding| matches!(finding, Finding::UnattributedExceedsLimit { .. }))
         );
+    }
+
+    #[test]
+    fn reused_slot_orders_calls_by_entry_and_rejects_the_previous_parent_token() {
+        let (sink, clock) = (CollectingSink::new(), ManualClock::default());
+        let session = begin_manual(&sink, &clock);
+        let outer = session.enter("outer");
+        let parent = outer.parent();
+        let first = parent.enter("task");
+        let stale = first.parent();
+        let sibling = parent.clone().enter("sibling");
+        first.complete();
+
+        // The new task reuses a lower slot than its still-open sibling.
+        clock.set_load(800);
+        let second = parent.enter("task");
+        stale.enter("late").complete();
+        session.enter("nested").complete();
+        second.complete();
+        session.enter("resumed").complete();
+        sibling.complete();
+        outer.complete();
+        session.finish();
+
+        let record = only(&sink);
+        let (task_id, task) = node(&record, "task");
+        let (sibling_id, _) = node(&record, "sibling");
+        assert_eq!(task.calls, 2);
+        assert_eq!((task.load_milli_first_enter, task.load_milli_max), (0, 800));
+        assert_eq!(node(&record, "nested").1.parent, Some(task_id));
+        assert_eq!(node(&record, "resumed").1.parent, Some(sibling_id));
+        assert_eq!(node(&record, "late").1.parent, Some(0));
+        assert_eq!(record.recorder.stale_parent_events, 1);
     }
 
     #[test]

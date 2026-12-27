@@ -575,7 +575,7 @@ pub struct ClientRequest {
 )]
 #[norito_schema(name = "iroha_crypto::ram_lfe::EvalResponse")]
 pub struct EvalResponse {
-    /// Backend output bytes; diagnostic programmed evaluation produces ciphertext.
+    /// The opaque PRF digest for HKDF or the encrypted output frame for diagnostic BFV.
     pub output: Vec<u8>,
     /// Opaque identifier derived by the hidden policy.
     pub opaque_id: Hash,
@@ -1075,6 +1075,8 @@ fn build_policy_commitment(
     })
 }
 /// Evaluate a request using the commitment-bound HKDF-SHA3-512 backend.
+/// The output bytes are the opaque identifier digest. The response contains
+/// no copy of the normalized input.
 ///
 /// # Errors
 /// Rejects both diagnostic BFV backends before inspecting private inputs.
@@ -1171,7 +1173,7 @@ fn evaluate_hkdf_prf(
         opaque_id.as_ref(),
     ]);
     Ok(EvalResponse {
-        output: request.normalized_input.clone(),
+        output: opaque_id.as_ref().to_vec(),
         opaque_id,
         receipt_hash,
         backend: commitment.backend,

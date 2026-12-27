@@ -3,10 +3,12 @@
 use super::*;
 use iroha::{query::QueryError, sns::SnsNamespacePath};
 use iroha_data_model::{
+    ValidationFail,
     account::address::ChainDiscriminantGuard,
     alias_setup::{ALIAS_LEASE_YEAR_MS, AliasDataspaceBootstrapGrantV1},
     asset::{Asset, AssetDefinitionId, AssetId},
     prelude::FindAssetById,
+    query::error::{FindError, QueryExecutionFail},
     sns::{NameRecordV1, NameStatus, SuffixPolicyV1},
 };
 use iroha_primitives::numeric::Quantity;
@@ -35,9 +37,6 @@ pub(crate) struct Deployment {
     leases: Vec<NameRecordV1>,
 }
 
-// The fixture funds the steward at genesis. A singular read of the global
-// holding avoids iterable fanout across data spaces and must succeed even
-// before either lease has been purchased.
 fn exact_holding(id: &AssetId, reply: Result<Asset, QueryError>) -> Result<Quantity> {
     let asset = reply?;
     ensure!(
@@ -49,12 +48,7 @@ fn exact_holding(id: &AssetId, reply: Result<Asset, QueryError>) -> Result<Quant
 
 #[test]
 fn paid_alias_balance_requires_the_exact_funded_holding() -> Result<()> {
-    use iroha_data_model::{
-        ValidationFail,
-        asset::AssetBalanceScope,
-        parameter::system::SumeragiNposParameters,
-        query::error::{FindError, QueryExecutionFail},
-    };
+    use iroha_data_model::{asset::AssetBalanceScope, parameter::system::SumeragiNposParameters};
     use iroha_test_samples::{ALICE_ID, BOB_ID};
 
     let definition = SumeragiNposParameters::default().xor_asset_definition_id;
@@ -81,6 +75,48 @@ fn paid_alias_balance_requires_the_exact_funded_holding() -> Result<()> {
     Ok(())
 }
 
+fn collector_opening_balance(
+    id: &AssetId,
+    response: Result<Asset, QueryError>,
+) -> Result<Quantity> {
+    match response {
+        Err(QueryError::Validation(ValidationFail::QueryFailed(QueryExecutionFail::Find(
+            FindError::Asset(missing),
+        )))) if missing.as_ref() == id => Ok(Quantity::zero()),
+        other => exact_holding(id, other),
+    }
+}
+
+#[test]
+fn collector_opening_balance_accepts_only_the_exact_holding_or_its_typed_absence() -> Result<()> {
+    use iroha_model_base::domain::DomainId;
+    use iroha_test_samples::{ALICE_ID, BOB_ID};
+
+    let definition = AssetDefinitionId::derive_from_components(
+        DomainId::try_new("collector", "universal")?,
+        "xor".parse()?,
+    );
+    let id = AssetId::new(definition.clone(), ALICE_ID.clone());
+    let other = AssetId::new(definition, BOB_ID.clone());
+    let missing = |asset| {
+        Err(QueryError::Validation(ValidationFail::QueryFailed(
+            QueryExecutionFail::Find(FindError::Asset(Box::new(asset))),
+        )))
+    };
+    assert_eq!(
+        collector_opening_balance(&id, Ok(Asset::new(id.clone(), 7_u32)))?,
+        Quantity::from(7_u32)
+    );
+    assert_eq!(
+        collector_opening_balance(&id, missing(id.clone()))?,
+        Quantity::zero()
+    );
+    assert!(collector_opening_balance(&id, missing(other.clone())).is_err());
+    assert!(collector_opening_balance(&id, Ok(Asset::new(other, 7_u32))).is_err());
+    assert!(collector_opening_balance(&id, Err(QueryError::Other(eyre!("unavailable")))).is_err());
+    Ok(())
+}
+
 impl Rent {
     pub(crate) async fn before(client: &Client, alias: &str, owner: AccountId) -> Result<Self> {
         let grant = AliasDataspaceBootstrapGrantV1::try_new(alias, owner)?;
@@ -100,8 +136,12 @@ impl Rent {
             );
             let asset = AssetDefinitionId::parse_address_literal(&policies[0].payment_asset_id)?;
             let id = AssetId::new(asset.clone(), collector.clone());
-            let collector_before =
-                exact_holding(&id, client.query_single(FindAssetById::new(id.clone())))?;
+            // The collector may not own a holding until the first lease.
+            // Iterable account queries cannot span multiple data spaces.
+            let collector_before = collector_opening_balance(
+                &id,
+                client.query_single(FindAssetById::new(id.clone())),
+            )?;
             Ok(Self {
                 grant,
                 policies,

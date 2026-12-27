@@ -216,7 +216,7 @@ The combined test graph, complete resource funding and original Validate-to-Appl
 custody remain open. Component repairs do not establish one retained execution
 through finality and restart.
 
-The Windows SoraFS Node library passes 1,607 tests with three intentional
+The Windows SoraFS Node library passes 1,647 tests with three intentional
 ignores. Concurrent initialization retries transient metadata inspection
 on the same directory handle. The Node CLI passes 22 tests and the pin
 workflows pass 17. The SORA CARS release case still needs its distribution
@@ -236,11 +236,9 @@ and retained filesystem witnesses. These results do not qualify the combined
 Windows repairs, installed SDK packages or the release corridor.
 
 The [native Windows checks](docs/validation/windows_native.md) cover commit
-`0b866d2215` (December 15), with one uncommitted patch in the final rebuild,
-on Windows 11 build 26300 with MSVC Rust 1.99.1. No Windows run is recorded
-for the current tree. The six selections in that record passed 2,058 tests
-with three ignored. The Windows results in the rest of this paragraph come
-from that record. The checks pass for the CAR library, manifest builder,
+`c8466f0406` on MSVC Rust 1.99.1. All seven native consumer groups passed
+5,541 tests in 23 selections with the daemon test fixes. The unsigned
+packages use the clean commit. The checks pass for the CAR library, manifest builder,
 fetch, orchestrator, CLI and its parity and integration targets. Deployment
 authenticates signed genesis on a larger Windows worker stack. Signed
 moderation records accommodate ML-DSA-87 within
@@ -544,8 +542,9 @@ signatures. These changes apply only to empty State. Neither the inventory
 nor the [account ID cutover](specs/account_id_commitment.md) authorizes a
 migration. Roots with installed definitions require [governed additions](specs/runtime_upgrades.md#release-additions).
 
-Core’s release identity test expects `acd9edb4…` with keyed AXT spend
-anchor roots and the first-release IVM ABI V1 hash `53704f53…`.
+Core’s release, snapshot and trigger checks pin the compiled wire identity
+`acd9edb4…` including the keyed AXT spend anchor roots and first-release
+IVM ABI V1 hash `53704f53…`.
 [Coordinated decoder rollout](specs/ironwood_runtime_transition.md#mandatory-decoder-rollout-gate)
 still requires qualification of the changed signature schemas, availability
 frame bound and certified result bounds. The recorded rollout pin is `89515a0c…`.

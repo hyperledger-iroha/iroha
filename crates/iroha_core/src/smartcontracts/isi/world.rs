@@ -18934,11 +18934,10 @@ pub mod isi {
                     "not permitted: CanUpgradeExecutor".into(),
                 ));
             }
-            let raw_executor = self.executor();
             // Cloning executor to avoid multiple mutable borrows of `state_transaction`.
             let mut upgraded_executor = state_transaction.world.executor.clone();
             upgraded_executor
-                .migrate(raw_executor.clone(), state_transaction, authority)
+                .migrate(self.executor, state_transaction, authority)
                 .map_err(|migration_error| match migration_error {
                     crate::executor::ExecutorMigrationError::LiveCustody => {
                         InstructionExecutionError::InvariantViolation(

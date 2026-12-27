@@ -18,7 +18,7 @@ use iroha_crypto::{Hash, PublicKey, Signature};
 use iroha_model_base::name::Name;
 use iroha_schema::IntoSchema;
 use norito::codec::{Decode, Encode};
-use std::{fmt, str::FromStr, string::String, vec::Vec};
+use std::{fmt, str::FromStr, string::String};
 /// Error returned while parsing [`IdentifierPolicyId`] literals.
 #[derive(Debug, Clone, thiserror::Error, PartialEq, Eq)]
 pub enum IdentifierPolicyIdParseError {
@@ -405,7 +405,7 @@ pub struct IdentifierResolutionReceiptPayload {
     pub opening: RamLfeOutputOpening,
     /// Opaque identifier derived by the hidden-function resolver.
     pub opaque_id: OpaqueAccountId,
-    /// Hidden-function receipt hash covering the evaluation transcript.
+    /// Receipt hash binding the program ID, opened output hash and opaque identifier.
     pub receipt_hash: Hash,
     /// UAID reached by the opaque identifier.
     pub uaid: UniversalAccountId,
@@ -413,12 +413,6 @@ pub struct IdentifierResolutionReceiptPayload {
     pub account_id: AccountId,
 }
 impl IdentifierResolutionReceipt {
-    /// Encode the compact V1 bare payload without its signature domain.
-    /// Use [`RamLfeAttestationPayload::attestation_message`] for signatures.
-    #[must_use]
-    pub fn payload_bytes(&self) -> Vec<u8> {
-        self.payload.encode()
-    }
     /// Resolution timestamp in milliseconds since Unix epoch.
     #[must_use]
     pub const fn resolved_at_ms(&self) -> u64 {
@@ -431,8 +425,8 @@ impl IdentifierResolutionReceipt {
     }
     /// Verify only the resolver's ML-DSA-87 receipt signature against the provided key.
     /// `phone#retail` callers must also verify the separate canonicality
-    /// attestation and its bindings to the network, program, ciphertexts,
-    /// opening, and beneficiary.
+    /// attestation and its bindings to the network, program, input commitment,
+    /// output hash, opening and beneficiary.
     ///
     /// # Errors
     /// Rejects an execution outside signed mode and a missing or invalid signature.
@@ -685,9 +679,14 @@ mod tests {
             phone_retail_canonicality: None,
         };
         assert_eq!(receipt.payload, payload);
-        assert_eq!(receipt.payload_bytes(), payload.encode());
+        let compact = norito::codec::encode_bare_with_layout(
+            &receipt.payload,
+            norito::core::WireLayout::Compact,
+        )
+        .unwrap();
+        assert_eq!(compact, payload.encode());
         let mut message = b"iroha.identifier.resolution.v1\0".to_vec();
-        message.extend(receipt.payload_bytes());
+        message.extend(compact);
         assert_eq!(payload.attestation_message().unwrap(), message);
         signature.verify(signer.public_key(), &message).unwrap();
         receipt.verify(signer.public_key()).unwrap();
@@ -699,7 +698,14 @@ mod tests {
             "ed01200376E59E9078B647F55003896B59758B7BE99908535EC24BAF80A6D52C8B3EB8",
         )
         .expect("valid resolver key");
-        assert!(!hex::encode_upper(receipt.payload_bytes()).is_empty());
+        let compact = receipt.payload.encode();
+        assert!(!compact.is_empty());
+        let decoded = norito::codec::decode_bare_with_layout::<IdentifierResolutionReceiptPayload>(
+            &compact,
+            norito::core::WireLayout::Compact,
+        )
+        .unwrap();
+        assert_eq!(decoded, receipt.payload);
         assert!(receipt.verify(&resolver_key).is_err());
     }
     #[test]
@@ -714,7 +720,7 @@ mod tests {
         let resolver_key = public_key_literal(fixture_str(&fixture, "resolver_public_key"));
         assert_eq!(
             fixture_str(&fixture, "canonical_payload_sha256"),
-            sha256_hex(&receipt.payload_bytes())
+            sha256_hex(&receipt.payload.encode())
         );
         // This diagnostic BFV wire vector has a valid Ed25519 typed signature.
         // Check it independently from the production ML-DSA-87 policy.

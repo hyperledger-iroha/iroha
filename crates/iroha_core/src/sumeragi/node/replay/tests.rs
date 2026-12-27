@@ -447,6 +447,36 @@ fn isolated_pq_replay_reads_only_public_evidence_across_the_boundary() {
 }
 
 #[test]
+fn replay_from_signed_axt_genesis_reconstructs_the_published_state() {
+    run(|| {
+        let mut config = TestChainConfig::new(World::new(), 1_000);
+        config.clock_bootstrap_in_genesis = true;
+        config
+            .genesis_parameters
+            .push(iroha_data_model::parameter::Parameter::Custom(
+                crate::runtime::catalog::axt_source_receipts_genesis_parameter_v1().unwrap(),
+            ));
+        let (mut chain, seeds) = chain_with_seeds(config, 1);
+        chain.commit_at(2_000, vec![]);
+        let original = chain.state().verify_replayed_state_commitment().unwrap();
+        let target = native(&chain, 2);
+        let deadline = Instant::now() + Duration::from_secs(120);
+        let mut replay = seeds[0].begin(&target, deadline).unwrap();
+        let transport = replay.advance(&target, deadline, 64).unwrap().unwrap();
+        assert!(transport.into_for(&target).unwrap().is_temporary_staging());
+        assert_eq!(replay.prepared.state.committed_height(), 2);
+        assert_eq!(
+            replay
+                .prepared
+                .state
+                .verify_replayed_state_commitment()
+                .unwrap(),
+            original
+        );
+    });
+}
+
+#[test]
 fn replay_initializes_and_completes_on_default_worker_stack() {
     // Fixture construction retains its existing stack; real replay runs on a
     // standard worker with no stack override, matching the FASTPQ worker path.

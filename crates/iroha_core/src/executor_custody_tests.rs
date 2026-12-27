@@ -91,7 +91,7 @@ fn executor_upgrade_refuses_every_live_custody_state_before_migration() {
                 .collect();
             let before =
                 executor_norito::to_bytes(tx.world.executor.get()).expect("executor encodes");
-            let error = iroha_data_model::isi::Upgrade::new(replacement())
+            let error = iroha_data_model::isi::Upgrade::executor(replacement())
                 .execute(&ALICE_ID, tx)
                 .unwrap_err();
             assert!(
@@ -130,7 +130,7 @@ fn executor_upgrade_runs_only_after_every_custody_obligation_has_drained() {
         AssetEscrowStatus::Expired,
     ] {
         with_escrow(status, |tx| {
-            iroha_data_model::isi::Upgrade::new(replacement())
+            iroha_data_model::isi::Upgrade::executor(replacement())
                 .execute(&ALICE_ID, tx)
                 .expect("drained custody permits authorized migration");
             assert!(matches!(tx.world.executor.get(), Executor::UserProvided(_)));
@@ -231,7 +231,7 @@ fn rejected_upgrade_result() -> (
     let malformed = data_model_executor::Executor::new(IvmBytecode::from_compiled(vec![
         0xde, 0xad, 0xbe, 0xef,
     ]));
-    let error = iroha_data_model::isi::Upgrade::new(malformed)
+    let error = iroha_data_model::isi::Upgrade::executor(malformed)
         .execute(&ALICE_ID, &mut tx)
         .unwrap_err();
     let InstructionExecutionError::InvalidParameter(

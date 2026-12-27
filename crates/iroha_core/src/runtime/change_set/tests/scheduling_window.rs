@@ -47,30 +47,39 @@ fn global(tx: &mut StateTransaction<'_, '_>) {
 
 #[test]
 fn axt_governed_universal_receipts_need_disable_notice_and_all_supporters() {
-    use crate::runtime::{self, attestation::sign_support};
-    use iroha_data_model::runtime::axt_source_receipts as receipts;
+    use crate::{
+        runtime::{self, attestation::sign_support},
+        sumeragi::test_chain::{CertifiedTestChain, TestChainConfig, fixture_keys},
+    };
+    use iroha_data_model::{parameter::Parameter, runtime::axt_source_receipts as receipts};
 
-    // Isolate the scheduling effect of Parliament approval on an already keyed
-    // universal root. The child-chain test carries its own signed approvals.
+    // Both scheduling probes extend the same certified keyed prefix. Keep each
+    // probe in a private overlay so neither changes the other's predecessor.
+    let mut world = World::new();
+    runtime::keyed_state::install_for_test(&mut world);
+    let mut rules = policy(2, 1);
+    rules.disable.blocks = 5;
+    let mut config = TestChainConfig::new(world, 1_000);
+    config.clock_bootstrap_in_genesis = true;
+    config
+        .genesis_parameters
+        .push(Parameter::Custom(rules.to_custom_parameter().unwrap()));
+    let mut chain = CertifiedTestChain::start(config).unwrap();
+    for height in 2..=4 {
+        chain.commit_at(height * 1_000, Vec::new());
+    }
+    let header = chain.proposal(Some(10_000), Vec::new()).header();
+    assert_eq!(header.height().get(), 5);
+    let signers = fixture_keys();
+    let committee = chain
+        .validators()
+        .iter()
+        .map(|(peer, _)| peer.public_key().clone())
+        .collect::<Vec<_>>();
+    assert_eq!(committee.len(), 4);
     for supporters in [3, 4] {
-        let mut world = World::new();
-        runtime::keyed_state::install_for_test(&mut world);
-        let state = State::new_for_testing(
-            world,
-            crate::kura::Kura::blank_kura_for_testing(),
-            crate::query::store::LiveQueryStore::start_test(),
-        );
-        let signers = test_support::install_support_committee(&state, 5);
-        let committee = signers
-            .iter()
-            .map(|key| key.public_key().clone())
-            .collect::<Vec<_>>();
-        let mut block = state.block(header_at(5));
+        let mut block = chain.state().block(header);
         let mut tx = block.transaction();
-        global(&mut tx);
-        let mut rules = policy(2, 1);
-        rules.disable.blocks = 5;
-        test_support::commit_policy(&mut tx, &rules);
         let draft = |height| {
             runtime::draft_addition(
                 &tx.world,
@@ -96,7 +105,15 @@ fn axt_governed_universal_receipts_need_disable_notice_and_all_supporters() {
         assert_eq!(approved.notice, rules.disable);
         enact(&mut tx, &approved).unwrap();
         for signer in &signers[..supporters] {
-            let signed = sign_support(&tx.world, &committee, 5, id, signer, [0xA8; 32]).unwrap();
+            let signed = sign_support(
+                &tx.world,
+                &committee,
+                chain.height(),
+                id,
+                signer,
+                [0xA8; 32],
+            )
+            .unwrap();
             crate::runtime::change_set::attest(&mut tx, signed).unwrap();
         }
         activate_due(&mut tx.world, 9, 11_000, &committee).unwrap();

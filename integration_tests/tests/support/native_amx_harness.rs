@@ -416,14 +416,19 @@ fn late_settlement_receipt_preserves_the_last_typed_approval_refusal() -> Result
 
 #[test]
 fn first_escrow_balance_must_finish_within_its_observation_deadline() -> Result<()> {
-    let context = "escrow acquisition deadline";
-    require_timely_approval(
-        tokio::time::Instant::now() + Duration::from_secs(90),
-        None,
-        context,
-    )?;
-    let late = require_timely_approval(tokio::time::Instant::now(), None, context).unwrap_err();
-    assert_eq!(late.to_string(), context);
+    for (context, seconds) in [
+        ("escrow acquisition deadline", 90),
+        ("Global progress evidence deadline", 240),
+        ("quiescent height evidence deadline", 120),
+    ] {
+        require_timely_approval(
+            tokio::time::Instant::now() + Duration::from_secs(seconds),
+            None,
+            context,
+        )?;
+        let late = require_timely_approval(tokio::time::Instant::now(), None, context).unwrap_err();
+        assert_eq!(late.to_string(), context);
+    }
     Ok(())
 }
 
@@ -1181,7 +1186,10 @@ impl Exchange {
                         progressed = true;
                         break;
                     }
-                    if progressed { return Ok(block); }
+                    if progressed {
+                        require_timely_approval(deadline, None, "Global progress evidence deadline")?;
+                        return Ok(block);
+                    }
                 }
                 tokio::time::sleep(Duration::from_millis(200)).await;
             }
@@ -1249,6 +1257,7 @@ impl Exchange {
                             }
                         }
                         if !advanced {
+                            require_timely_approval(deadline, None, "quiescent height evidence deadline")?;
                             return Ok(heights);
                         }
                         // Retain the original phase deadline and wait for another

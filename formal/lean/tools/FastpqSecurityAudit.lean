@@ -627,3 +627,109 @@ open Fastpq.Security
 #print axioms NoritoScope.Order.acceptance
 #check NoritoScope.Order.resumed
 #print axioms NoritoScope.Order.resumed
+
+-- Captured instructions, library operators, native words, AIR and wire routes.
+#check MirTranslation.Extract.run_eq
+#print axioms MirTranslation.Extract.run_eq
+#check RustLib.question_eq
+#print axioms RustLib.question_eq
+#check RustLib.question_option
+#print axioms RustLib.question_option
+#check RustLib.okOr_option
+#print axioms RustLib.okOr_option
+#check RustLib.next_at
+#print axioms RustLib.next_at
+#check RustLib.slots_exact
+#print axioms RustLib.slots_exact
+#check RustLib.transfer_exact
+#print axioms RustLib.transfer_exact
+#check RustLib.operand_kind
+#print axioms RustLib.operand_kind
+#check RustLib.wellTyped
+#print axioms RustLib.wellTyped
+#check RustLib.projection
+#print axioms RustLib.projection
+#check RustLib.lowered
+#print axioms RustLib.lowered
+#check RustLib.bound_return
+#print axioms RustLib.bound_return
+#check RustLib.bound_writes
+#print axioms RustLib.bound_writes
+#check RustLib.verified_payload
+#print axioms RustLib.verified_payload
+#check RustLib.retained
+#print axioms RustLib.retained
+#check RustLib.bound_observed
+#print axioms RustLib.bound_observed
+#check RustLib.root_receipt
+#print axioms RustLib.root_receipt
+#check RustLib.body_eq
+#print axioms RustLib.body_eq
+#check RustLib.original
+#print axioms RustLib.original
+#check RustLib.correspondence
+#print axioms RustLib.correspondence
+#check RustLib.toGame
+#print axioms RustLib.toGame
+#check MirChecked.projected
+#print axioms MirChecked.projected
+#check MirChecked.operators
+#print axioms MirChecked.operators
+#check MirChecked.verdict
+#print axioms MirChecked.verdict
+#check Native.payload
+#print axioms Native.payload
+#check Native.preflight
+#print axioms Native.preflight
+#check Native.boundaries
+#print axioms Native.boundaries
+#check Native.Abi.allocation
+#print axioms Native.Abi.allocation
+#check Native.Abi.schema
+#print axioms Native.Abi.schema
+#check Native.Abi.defaults
+#print axioms Native.Abi.defaults
+#check Native.Abi.segmentLimits
+#print axioms Native.Abi.segmentLimits
+#check Native.Abi.facade
+#print axioms Native.Abi.facade
+#check Native.Abi.observer
+#print axioms Native.Abi.observer
+#check Native.Abi.returned_eq
+#print axioms Native.Abi.returned_eq
+#check ConcreteAir.read_exact
+#print axioms ConcreteAir.read_exact
+#check ConcreteAir.built
+#print axioms ConcreteAir.built
+#check ConcreteAir.maximum_exact
+#print axioms ConcreteAir.maximum_exact
+#check ConcreteAir.phase_exact
+#print axioms ConcreteAir.phase_exact
+#check ConcreteAir.loaded
+#print axioms ConcreteAir.loaded
+#check ConcreteAir.register_exact
+#print axioms ConcreteAir.register_exact
+#check ConcreteAir.slot_exact
+#print axioms ConcreteAir.slot_exact
+#check ConcreteAir.residues_exact
+#print axioms ConcreteAir.residues_exact
+#check ConcreteAir.predicate
+#print axioms ConcreteAir.predicate
+#check ObserverReal.Site.prepare_run
+#print axioms ObserverReal.Site.prepare_run
+#check ObserverReal.Wired.value
+#print axioms ObserverReal.Wired.value
+#check ObserverReal.Connected.run
+#print axioms ObserverReal.Connected.run
+#check ObserverReal.Verified.start
+#print axioms ObserverReal.Verified.start
+#check ObserverReal.Verified.middle
+#print axioms ObserverReal.Verified.middle
+#check ObserverReal.Verified.consistent
+#print axioms ObserverReal.Verified.consistent
+#check ObserverReal.one_request
+#print axioms ObserverReal.one_request
+#check ObserverReal.sequential
+#print axioms ObserverReal.sequential
+#check ObserverReal.Generated.sequential
+#print axioms ObserverReal.Generated.sequential

@@ -1,5 +1,6 @@
 //! Caller-owned exact retained map-pair preparation with no successor copies.
 use super::*;
+use crate::publication::DetachedState;
 use concread::bptree::BptreeMapOwnedAcquisition;
 use iroha_allocation::release::DeferredReleaseBatch;
 
@@ -133,44 +134,30 @@ enum Phase<'a, K: Key, V: Value, A, I, M: StorageMode<K, V>> {
 pub(super) struct DetachedPublicationSlotInner<'a, K: Key, V: Value, A, I, M: StorageMode<K, V>> {
     target: &'a Storage<K, V, M>,
     phase: Phase<'a, K, V, A, I, M>,
-    attempted: bool,
-    complete: bool,
-    retryable: bool,
-    released: bool,
+    pub(super) state: DetachedState,
     cleanup: PublicationCleanup<I>,
 }
 impl<'a, K: Key, V: Value, A, I, M: StorageMode<K, V>>
     DetachedPublicationSlotInner<'a, K, V, A, I, M>
 {
     pub(super) fn new(original: Detached<K, V, A, M>, target: &'a Storage<K, V, M>) -> Self {
-        let mut cleanup = PublicationCleanup::empty();
-        cleanup.writer_batches = [
-            Some(target.blocks_released.deferred_batch()),
-            Some(target.revert_released.deferred_batch()),
-        ];
         Self {
             target,
             phase: Phase::Original(original),
-            attempted: false,
-            complete: false,
-            retryable: true,
-            released: false,
-            cleanup,
+            state: DetachedState::Fresh,
+            cleanup: PublicationCleanup::for_writers(
+                &target.blocks_released,
+                &target.revert_released,
+            ),
         }
     }
     pub(super) fn try_prepare<E>(
         &mut self,
         admit: impl FnOnce(&Detached<K, V, A, M>, &Storage<K, V, M>) -> Result<I, E>,
     ) -> Result<(), PublicationPreparationError<E>> {
-        assert!(
-            !self.attempted && !self.released,
-            "original preparation is one-shot"
-        );
-        self.attempted = true;
-        self.retryable = false;
+        self.state.begin();
         let result = self.prepare_inner(admit);
-        self.retryable = true; // a caught callee panic never reaches this assignment
-        self.complete = result.is_ok();
+        self.state.finish(result.is_ok());
         result
     }
     fn prepare_inner<E>(
@@ -204,20 +191,9 @@ impl<'a, K: Key, V: Value, A, I, M: StorageMode<K, V>>
         let Phase::Acquiring { revert, blocks, .. } = &mut self.phase else {
             unreachable!()
         };
-        revert.acquire(
-            &self.target.revert,
-            &self.target.revert_released,
-            self.cleanup.writer_batches[1]
-                .as_mut()
-                .expect("original undo release"),
-        )?;
-        blocks.acquire(
-            &self.target.blocks,
-            &self.target.blocks_released,
-            self.cleanup.writer_batches[0]
-                .as_mut()
-                .expect("original current release"),
-        )?;
+        let [current, undo] = self.cleanup.writer_batches();
+        revert.acquire(&self.target.revert, &self.target.revert_released, undo)?;
+        blocks.acquire(&self.target.blocks, &self.target.blocks_released, current)?;
         let Phase::Acquiring {
             revert,
             blocks,
@@ -247,62 +223,38 @@ impl<'a, K: Key, V: Value, A, I, M: StorageMode<K, V>>
     }
     /// Inspect readiness without consuming or dropping the original custody.
     pub(super) fn is_prepared(&self) -> bool {
-        self.complete && !self.released
+        self.state == DetachedState::Ready
     }
     pub(super) fn release_writers(&mut self) {
-        if self.released {
+        if !self.state.begin_release() {
             return;
         }
-        self.released = true;
-        self.retryable = false;
-        self.complete = false;
         match &mut self.phase {
             Phase::Acquiring { revert, blocks, .. } => {
-                blocks.release(
-                    &self.target.blocks,
-                    self.cleanup.writer_batches[0]
-                        .as_mut()
-                        .expect("original current release"),
-                );
-                revert.release(
-                    &self.target.revert,
-                    self.cleanup.writer_batches[1]
-                        .as_mut()
-                        .expect("original undo release"),
-                );
+                let [current, undo] = self.cleanup.writer_batches();
+                blocks.release(&self.target.blocks, current);
+                revert.release(&self.target.revert, undo);
             }
             Phase::Prepared(prepared) => prepared.writers.release(),
             _ => {}
         }
     }
     pub(super) fn recover_original(&mut self) -> Detached<K, V, A, M> {
-        assert!(
-            self.retryable && !self.released,
-            "unwound/released preparation grants no journal"
-        );
-        self.released = true;
-        self.complete = false;
+        self.state.recover();
         match std::mem::replace(&mut self.phase, Phase::Empty) {
             Phase::Original(original) => original,
             Phase::Acquiring {
                 revert,
                 blocks,
                 metadata,
-            } => Detached {
-                blocks: blocks.into_owned(
-                    &self.target.blocks,
-                    self.cleanup.writer_batches[0]
-                        .as_mut()
-                        .expect("original current release"),
-                ),
-                revert: revert.into_owned(
-                    &self.target.revert,
-                    self.cleanup.writer_batches[1]
-                        .as_mut()
-                        .expect("original undo release"),
-                ),
-                metadata,
-            },
+            } => {
+                let [current, undo] = self.cleanup.writer_batches();
+                Detached {
+                    blocks: blocks.into_owned(&self.target.blocks, current),
+                    revert: revert.into_owned(&self.target.revert, undo),
+                    metadata,
+                }
+            }
             Phase::Prepared(prepared) => {
                 let (original, cleanup) = prepared.abort();
                 self.cleanup = cleanup;
@@ -314,30 +266,18 @@ impl<'a, K: Key, V: Value, A, I, M: StorageMode<K, V>>
     /// Internal exact-owner transfer for a distinct execution-suspension capability.
     /// The caller retains this emptied slot and all original cleanup beside resumed writers.
     pub(super) fn take_prepared(&mut self) -> PreparedPublication<'a, K, V, A, I, M> {
-        assert!(
-            self.complete && !self.released,
-            "complete original pair required"
-        );
-        self.released = true;
+        self.state.take_prepared();
         let Phase::Prepared(prepared) = std::mem::replace(&mut self.phase, Phase::Empty) else {
             unreachable!()
         };
         prepared
     }
     pub(super) fn into_prepared(mut self) -> PreparedPublication<'a, K, V, A, I, M> {
-        assert!(
-            self.complete && !self.released,
-            "complete original pair required"
-        );
-        self.released = true;
-        let Phase::Prepared(prepared) = std::mem::replace(&mut self.phase, Phase::Empty) else {
-            unreachable!()
-        };
-        prepared
+        self.take_prepared()
     }
     pub(super) fn into_cleanup(mut self) -> PublicationCleanup<I> {
         assert!(
-            self.retryable && self.released && matches!(self.phase, Phase::Empty),
+            self.state == DetachedState::Transferred && matches!(self.phase, Phase::Empty),
             "original journal must first be recovered"
         );
         std::mem::replace(&mut self.cleanup, PublicationCleanup::empty())

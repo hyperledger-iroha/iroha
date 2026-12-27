@@ -357,11 +357,11 @@ fn torii_call_order_is_what_the_inventory_states() {
     );
     assert!(
         position(execute, "request.normalized_input.zeroize()")
-            < position(execute, "let mut evaluated = evaluation?")
+            < position(execute, "let evaluated = evaluation?")
     );
     assert!(
-        position(execute, "evaluated.output.zeroize()")
-            < position(execute, "let output = evaluated.opaque_id")
+        position(execute, "let output = evaluated.output")
+            < position(execute, "ram_lfe_output_hash(&output)")
     );
 
     // Recompute the exact owner input and authenticate the original opening

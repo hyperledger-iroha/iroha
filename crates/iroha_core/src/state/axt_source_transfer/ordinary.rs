@@ -289,11 +289,11 @@ mod tests {
         }
         let asset = AssetId::with_scope(definition, chain.genesis_account().clone(), scope);
         let issued = chain.committed(chain.height()).block_time_ms() + 1;
-        // Input 1 has statement index 0. The mint takes effect ordinal 0,
-        // so transfer pair 1 has effect ordinal 2.
+        // The paid child burns a fee even for a log. Its first input has
+        // a quantity statement, unlike the fee-free global fixture.
         let first = chain.sign(
             &payer,
-            [Log::new(iroha_data_model::Level::INFO, "no quantity effect".into()).into()],
+            [Log::new(iroha_data_model::Level::INFO, "before transfer".into()).into()],
             issued,
         );
         let payment = chain.sign(
@@ -305,6 +305,7 @@ mod tests {
             ],
             issued,
         );
+        let payment_hash = Hash::from(payment.hash_as_entrypoint());
         let proposal = chain.proposal(None, vec![first, payment]);
         let mut pending = chain
             .begin_proposal(proposal, iroha_sumeragi::types::ControlWitness::default())
@@ -315,12 +316,20 @@ mod tests {
         drop(pending);
         let committed = original.native().committed();
         let block = committed.block();
+        let (_, output) = block.network_execution_output_at(1).unwrap();
+        assert!(output.result().is_ok(), "{output:?}");
+        let statement = original
+            .leaves()
+            .iter()
+            .position(|leaf| leaf.entry_index == 1 && leaf.entry_hash == payment_hash)
+            .expect("the second Network input owns the payment statement");
+        assert_eq!(statement, usize::from(child));
         let (opening, root) = fastpq_ordinary_source_statement_opening_v1(
             original.offered_wire_for_test(),
             original.manifest().source,
             original.entries(),
             original.leaves(),
-            0,
+            u32::try_from(statement).unwrap(),
             FastpqSourceOpeningBuildLimits {
                 max_ordinary_writes: 1_024,
                 max_ordinary_write_bytes: 1 << 20,
@@ -332,7 +341,7 @@ mod tests {
         .unwrap();
         assert_eq!(root, committed.commitment().execution.ordinary_writes_root);
         assert_eq!(opening.leaf.entry_index, 1);
-        let effects = original.entry(0).unwrap().effects();
+        let effects = original.entry(statement).unwrap().effects();
         let FastpqExecutionEffectKindV1::Transfer(leg) = &effects.effects[2].kind else {
             panic!("second transfer follows the mint and first transfer");
         };
@@ -456,7 +465,11 @@ mod tests {
             )
         };
         // The original tape passes. The fixture's placeholder proof cannot authorize it.
-        assert!(matches!(check(&opening), Err(Error::SourceProof)));
+        let invalid_proof = check(&opening);
+        assert!(
+            matches!(invalid_proof, Err(Error::SourceProof)),
+            "{invalid_proof:?}"
+        );
         {
             use crate::smartcontracts::ivm::host::{CompletedAxt, HostExecutionArtifacts};
             use iroha_data_model::block::BlockHeader;

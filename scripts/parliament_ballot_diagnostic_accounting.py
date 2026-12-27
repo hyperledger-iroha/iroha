@@ -42,7 +42,7 @@ SOURCES = (
 # Review refusal ownership, Display literals, worker routing and allocation
 # policy on any change. The two macro package checks are independent of
 # unrelated workspace packages moving in Cargo.lock.
-REVIEWED = "6e3ba12a564f529827d0d8044843e97d48e5f91c65e1ae63e5a8a6031b15cc55"
+REVIEWED = "cd9b8ea3642087d9223b0bbf2f5b6c9bb9caa844e042bbb22727563717edb472"
 # The original inventory binds the conversion and rejection sites. Bind
 # the additional Message(String) producers and the policy path separately.
 MESSAGE_SOURCES = (
@@ -60,7 +60,7 @@ NETWORK_INPUTS = {
 REFUSAL_INPUTS = {
     "crates/norito/src/core/budget_scope.rs": "0528fac469fe968664b9278ab0befad54a5ae396842f95213186093a92f321a0",
     "crates/iroha_parliament_ballot/src/ballot.rs": "0e207b40b1c5cb5d8bdbab599d902ecdc6c42bee9dac582735dba4b129d4bfd6",
-    "scripts/parliament_ballot_workspace_accounting.py": "e573896f5409389d737951dc69134dcc4879b220c3b3ebe56b653cdb6789874f",
+    "scripts/parliament_ballot_workspace_accounting.py": "41a7ed10ee41c2a8d640f8697b2d7fbdcfffe7b39f8515987757485e4fca3947",
 }
 DISPLAY_PACKAGES = {
     "thiserror": "09e52cb86a36cede5cb101bf8908837b3e4c6e5e59fe7fd85c23fb56200d189e",

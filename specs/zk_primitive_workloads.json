@@ -9107,7 +9107,7 @@
     },
     "measured": ["time per commitment", "bytes committed", "in-circuit openings required per class"],
     "phases": ["ram_lfe_digest_flow", "canonical_encode", "digest"],
-    "note": "The native workload distinguishes V1 SHA3-384 commitments from the live HKDF policy. RAM-LFE has no proof engine. R.2 and R.3 must define the relations before in-circuit measurements can be made.",
+    "note": "The native workload distinguishes V1 SHA3-384 commitments from the live HKDF policy. The experimental affine VOLE relations check the tape, packed ciphertext products, single-key opening and identifier. The native digest workload does not measure these proofs or establish R.2 phone control.",
     "profiles": ["retained.ram-lfe.private-commitment-sha3-384", "retained.ram-lfe.public-commitment-sha3-384", "retained.ram-lfe.policy-secret-blake3", "retained.ram-lfe.prf-hkdf-sha3-512"],
     "profile_set_identity": "c4e62936045509b5c650acb99afaa701646861cffde9e4b6b370a5b9ba5cc486"
    }

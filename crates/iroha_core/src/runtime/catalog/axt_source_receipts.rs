@@ -250,6 +250,27 @@ mod tests {
                     assert!(!change.publish.is_empty());
                 }
                 let applied = change.apply(&current, &published).unwrap();
+                if module == receipts::MODULE && prefix.contains(&additions::CHILD_ADMIN.module) {
+                    // The child retains its exact lifecycle interfaces. Its old
+                    // implementation is no longer a valid witness for this profile.
+                    assert!(catalog.supports_lifecycle_bindings(&current));
+                    let mut wrong = applied.selection.clone();
+                    let wire = additions::RUNTIME_LIFECYCLE.instructions[0];
+                    let before = current
+                        .bindings
+                        .iter()
+                        .find(|binding| binding.wire_id == wire)
+                        .unwrap();
+                    let after = wrong
+                        .bindings
+                        .iter_mut()
+                        .find(|binding| binding.wire_id == wire)
+                        .unwrap();
+                    assert_eq!(after.interface, before.interface);
+                    assert_ne!(after.implementation, before.implementation);
+                    after.implementation = before.implementation;
+                    assert!(!catalog.supports_lifecycle_bindings(&wrong));
+                }
                 published.extend(applied.published);
                 current = applied.selection;
                 current.check_closure(&published).unwrap();
@@ -270,7 +291,10 @@ mod tests {
                 assert_eq!(catalog.native_module(&binding.implementation), Some(amx));
             }
             assert_eq!(catalog.unsupported(&current), None);
-            assert!(catalog.supports_lifecycle_bindings(&current));
+            assert!(
+                catalog.supports_lifecycle_bindings(&current),
+                "{prefix:?} then {order:?}"
+            );
             assert!(
                 catalog
                     .activation(amx, &current, &published, network(), 50, [0x53; 32])

@@ -1,0 +1,24 @@
+name: Feature request
+description: Suggest a change to Iroha or its SDKs
+title: "[Feature] "
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What are you trying to do, and what prevents you from doing it today?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+      description: Describe the change from the perspective of someone using it.
+    validations:
+      required: true
+  - type: textarea
+    id: how-to-test
+    attributes:
+      label: How to test
+      description: What steps and observable result would show that the feature works?
+      placeholder: Give an example input or command and the expected output.

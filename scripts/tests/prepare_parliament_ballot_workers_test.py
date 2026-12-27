@@ -12,6 +12,13 @@ import prepare_parliament_ballot_workers as driver
 from check_parliament_ballot_cold_test import arguments
 
 
+def test_wait_for_idle_does_not_retry_unknown_process_state(monkeypatch):
+    monkeypatch.setattr(subprocess, "check_output", lambda *a, **kw: "")
+    monkeypatch.setattr(driver, "time", SimpleNamespace(sleep=lambda seconds: pytest.fail("unexpected retry")))
+    with pytest.raises(ValueError, match="empty process listing"):
+        driver.wait_for_idle()
+
+
 def packages(repo):
     return {repo / "crates" / name for name in (driver.BALLOT, driver.PROOF, "iroha_zkp_vole",
             "iroha_data_model", "norito")} | {repo / "vendor/aes"}

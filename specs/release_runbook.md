@@ -70,7 +70,7 @@ build:
   root
 - an absolute, reviewed `git-cliff` executable and its SHA-256
 - reviewed prebuilt binaries for every mandatory Linux/macOS/Windows bundle
-  target
+  target, including the deploy-profile `koto` compiler from `kotodama_toolchain`
 - an absolute, reviewed `zstd` executable and its SHA-256. For macOS builds
   that load `@loader_path/../lib/libzstd.1.dylib`, use the resolved executable
   path and supply the independently reviewed library digest with
@@ -160,7 +160,8 @@ ci/release_bundle_inventory.sh \
 The inventory checks the archive layout, Nexus configuration templates,
 profile metadata, executable formats and CPU architecture. It records SHA-256
 digests. Each deployment must supply its own signed genesis and expected hash.
-Matching hosts run `iroha3d --version`, `iroha --help` and `kagami --help`.
+Matching hosts run `iroha3d --version`, `iroha --help`, `kagami --help` and
+`koto --version`.
 Other hosts report `native_probes = not_run_foreign_target`. Use
 `ci/release_bundle_smoke.sh` on a matching host for execution evidence.
 The smoke command fails on a foreign target.

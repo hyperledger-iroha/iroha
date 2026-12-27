@@ -30,6 +30,8 @@ def _fixture(
     schema.write_bytes(target)
     (schema.parent / "genesis_schema.json").write_bytes(b'{"retained":"genesis"}\n')
 
+    (schema.parent / "permission_token_schema.json").write_bytes(b'{"retained":"permissions"}\n')
+
     fake = tmp_path / "kagami-generator"
     fake.write_text(generator, encoding="utf-8")
     fake.chmod(0o755)
@@ -104,6 +106,7 @@ def test_failed_generator_cannot_truncate_checked_in_schema(tmp_path: Path) -> N
     assert (schema.parent / "genesis_schema.json").read_bytes() == b'{"retained":"genesis"}\n'
     assert not list(schema.parent.glob(".schema.json.*"))
     assert not list(schema.parent.glob(".genesis_schema.json.*"))
+    assert not list(schema.parent.glob(".permission_token_schema.json.*"))
 
 
 def test_empty_generator_cannot_replace_checked_in_schema(tmp_path: Path) -> None:
@@ -118,6 +121,7 @@ def test_empty_generator_cannot_replace_checked_in_schema(tmp_path: Path) -> Non
     assert (schema.parent / "genesis_schema.json").read_bytes() == b'{"retained":"genesis"}\n'
     assert not list(schema.parent.glob(".schema.json.*"))
     assert not list(schema.parent.glob(".genesis_schema.json.*"))
+    assert not list(schema.parent.glob(".permission_token_schema.json.*"))
 
 
 def test_missing_genesis_output_cannot_replace_checked_in_schema(tmp_path: Path) -> None:
@@ -135,9 +139,10 @@ def test_missing_genesis_output_cannot_replace_checked_in_schema(tmp_path: Path)
     assert genesis.read_bytes() == b'{"retained":"genesis"}\n'
     assert not list(schema.parent.glob(".schema.json.*"))
     assert not list(schema.parent.glob(".genesis_schema.json.*"))
+    assert not list(schema.parent.glob(".permission_token_schema.json.*"))
 
 
-def test_successful_update_replaces_both_schemas_with_public_mode(
+def test_successful_update_replaces_all_schemas_with_public_mode(
     tmp_path: Path,
 ) -> None:
     schema, fake = _fixture(
@@ -147,7 +152,9 @@ def test_successful_update_replaces_both_schemas_with_public_mode(
             'test "$1" = advanced\n'
             'test "$2" = schema\n'
             'test "$3" = --genesis-out\n'
+            'test "$5" = --permissions-out\n'
             "printf '%s\\n' '{\"generated\":\"genesis\"}' > \"$4\"\n"
+            "printf '%s\\n' '{\"generated\":\"permissions\"}' > \"$6\"\n"
             "printf '%s\\n' '{\"generated\":\"schema\"}'\n"
         ),
     )
@@ -160,14 +167,31 @@ def test_successful_update_replaces_both_schemas_with_public_mode(
     assert genesis.read_bytes() == b'{"generated":"genesis"}\n'
     assert stat.S_IMODE(schema.stat().st_mode) == 0o644
     assert stat.S_IMODE(genesis.stat().st_mode) == 0o644
+    permissions = schema.parent / "permission_token_schema.json"
+    assert permissions.read_bytes() == b'{"generated":"permissions"}\n'
+    assert stat.S_IMODE(permissions.stat().st_mode) == 0o644
     assert not list(schema.parent.glob(".schema.json.*"))
     assert not list(schema.parent.glob(".genesis_schema.json.*"))
+    assert not list(schema.parent.glob(".permission_token_schema.json.*"))
 
 
-def test_schema_check_reports_stale_genesis_without_changing_either_file(tmp_path: Path) -> None:
+def test_missing_permissions_cannot_replace_any_schema(tmp_path: Path) -> None:
+    schema, fake = _fixture(
+        tmp_path,
+        '#!/bin/sh\necho generated > "$4"\necho schema\n',
+    )
+    original = {p.name: p.read_bytes() for p in schema.parent.iterdir()}
+    result = _run(tmp_path, fake, "--update", "schema")
+    assert result.returncode != 0
+    assert "generator produced an empty output" in result.stdout
+    assert {p.name: p.read_bytes() for p in schema.parent.iterdir()} == original
+
+
+def test_schema_check_reports_stale_genesis_and_permissions_without_writing(tmp_path: Path) -> None:
     schema, fake = _fixture(
         tmp_path,
         '#!/bin/sh\nprintf \'%s\\n\' \'{"generated":"genesis"}\' > "$4"\n'
+        'printf \'%s\\n\' \'{"generated":"permissions"}\' > "$6"\n'
         "printf '%s\\n' '{\"retained\":\"schema\"}'\n",
     )
     genesis = schema.parent / "genesis_schema.json"
@@ -177,5 +201,6 @@ def test_schema_check_reports_stale_genesis_without_changing_either_file(tmp_pat
     assert result.returncode != 0
     assert "[OK] specs/references/schema.json" in result.stdout
     assert "[DIFF] specs/references/genesis_schema.json" in result.stdout
+    assert "[DIFF] specs/references/permission_token_schema.json" in result.stdout
     assert schema.read_bytes() == b'{"retained":"schema"}\n'
     assert genesis.read_bytes() == b'{"retained":"genesis"}\n'

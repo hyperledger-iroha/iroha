@@ -637,7 +637,13 @@ fn assert_original_partial_leg_prefix(
         .iter()
         .map(Layout::size)
         .sum::<usize>();
-    let (prefix, digits) = (controls, original_quantity_layout(&frame.payload));
+    // The typed leg already accounts for the assessment field preceding the amount.
+    let digits = canonical.amount.admission_clone_layout().unwrap().size();
+    assert!(
+        digits > 0,
+        "the fixture must require native quantity backing"
+    );
+    let prefix = controls;
     let mut registration = crate::unit_test_support::release_registration(pool);
     let baseline = pool.reserved_bytes();
     let limit = pool.limit_bytes();
@@ -762,7 +768,8 @@ fn rejected_amx_worker_occurrence_retains_source_prefix_and_replays_before_later
             let expected = norito::decode_canonical::<AmxTransferLegV1>(&valid.transaction.leg(valid.dataspace).unwrap().payload).unwrap();
             // The source and receiver accounts are 50-byte IDs that retain no allocation.
             let controls = norito::core::PreparedDecodeWorkspace::allocation_layouts().iter().map(Layout::size).sum::<usize>();
-            let digits = original_quantity_layout(&valid.transaction.leg(valid.dataspace).unwrap().payload);
+            let digits = expected.amount.admission_clone_layout().unwrap().size();
+            assert!(digits > 0, "the valid fixture must require native quantity backing");
             let original_prefix = controls + digits;
             publication_tests::with_worker_chain(chain, ConsensusMode::Permissioned,
                 Arc::new(crate::sumeragi::lanes::merge::NoLanes),
@@ -862,33 +869,6 @@ fn rejected_amx_worker_occurrence_retains_source_prefix_and_replays_before_later
                     assert_eq!(pool.reserved_bytes(), baseline, "all per-occurrence prefixes, controls and metadata retire with the original bank");
                 });
         })).unwrap().join().unwrap();
-}
-
-fn original_quantity_layout(frame: &[u8]) -> usize {
-    use iroha_data_model::{
-        account::AccountId, asset::AssetId, validation_fee::RetailFeeAssessmentV1,
-    };
-    use iroha_primitives::numeric::{Quantity, QuantityDecodePlan};
-    use norito::core as codec;
-    let view = codec::from_bytes_view(frame).unwrap();
-    let _flags = codec::DecodeFlagsGuard::enter(view.flags());
-    codec::with_payload_ctx(view.as_bytes(), || {
-        let mut offset = 0;
-        let _source = codec::framed_field::<AssetId>(view.as_bytes(), &mut offset).unwrap();
-        let _receiver = codec::framed_field::<AccountId>(view.as_bytes(), &mut offset).unwrap();
-        let _assessment =
-            codec::framed_field::<Option<RetailFeeAssessmentV1>>(view.as_bytes(), &mut offset)
-                .unwrap();
-        codec::framed_field::<Quantity>(view.as_bytes(), &mut offset)
-            .unwrap()
-            .with_payload(|bytes| {
-                QuantityDecodePlan::decode_payload(bytes)
-                    .map_err(codec::DecodeIntoError::<std::convert::Infallible>::Codec)
-            })
-            .unwrap()
-            .allocation_layout()
-            .size()
-    })
 }
 
 fn late_invalid_amx_leg_frame(frame: &[u8]) -> Vec<u8> {

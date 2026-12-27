@@ -23,6 +23,7 @@ import platform
 import re
 import subprocess
 import sys
+import time
 
 if __package__:
     from . import parliament_ballot_worker_fixtures as mining
@@ -67,6 +68,10 @@ BUILD_VARIANTS = re.compile(
 )
 
 
+class BuildBusy(ValueError):
+    """A live build or worker prevents a new measurement from starting."""
+
+
 def idle() -> None:
     """Check for known builds and ballot workers just before launch. This snapshot cannot reserve the host."""
     listing = subprocess.check_output(["/bin/ps", "-axww", "-o", "comm="], text=True)
@@ -74,7 +79,18 @@ def idle() -> None:
     # Darwin can report a short parenthesized comm such as "(rustc)" during process churn.
     names = {Path(line.strip()).name.strip("()") for line in listing.splitlines()}
     busy = {name for name in names if name in BUILD_TOOLS or BUILD_VARIANTS.fullmatch(name)}
-    require(not busy, f"build in progress ({', '.join(sorted(busy))}), wait for an idle host")
+    if busy:
+        raise BuildBusy(f"build in progress ({', '.join(sorted(busy))}), wait for an idle host")
+
+
+def wait_for_idle() -> None:
+    """Wait between cold launches without consuming an observation or retrying a result."""
+    while True:
+        try:
+            idle()
+            return
+        except BuildBusy:
+            time.sleep(5)
 
 
 def run(log: Path, command: list, *, observer: dict | None = None, expected: int = 0) -> Path:

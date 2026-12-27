@@ -20,7 +20,15 @@ projection beside the original canonical parameter. Each block and quote view
 captures that exact version; same-block `SetParameter` instructions cannot change
 that block's admission, charge, output receipt or execution-policy commitment.
 Restore rebuilds the projection from the original parameter bytes. Missing policy
-is permitted only before H1; ordinary execution and quoting reject absence.
+is permitted in the empty State before H1. Ordinary execution and quotes require
+the committed policy.
+
+During authenticated global genesis with AXT source receipts, an intermediate
+receipt projects the actual State around each original transaction. With an
+empty block history, the fee policy remains absent until its signed instruction
+executes. That projection grants no spending or fee authority. Sealing H1,
+publishing or restoring committed State, and validating subsequent blocks still
+require the authored policy.
 
 A fresh `GenesisBuilder` authors the recipe's fee declaration when the caller
 does not supply one. Editing an unsigned manifest preserves its existing

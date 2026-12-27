@@ -255,6 +255,17 @@ impl<'a, K: Clone + Ord + Debug, V: Clone, M: MapMode + NodeCloning<K, V>>
             M::take_parent(&mut self.parent),
             Some(Parent::Generation(_))
         ));
+
+        // Drop would recheck these empty slots and return immediately. Avoid
+        // moving an entire rollback journal into that out-of-line cleanup for
+        // every untouched cursor. Keep the checks above armed on unwind.
+        let Self {
+            cursor: _,
+            parent: _,
+            saved: _,
+        } = &self;
+        const { assert!(!mem::needs_drop::<M::ParentSlot<Parent<'a, K, V, M>>>()) }
+        mem::forget(self);
     }
 
     pub(crate) fn apply(mut self) {

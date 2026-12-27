@@ -1004,6 +1004,62 @@ fn explicit_retry_signs_once_per_call_from_fresh_unsigned_and_presign_journals_u
 }
 
 #[test]
+fn retransmission_needs_sequence_space_for_both_intent_and_immediate_result() {
+    let world = world();
+    let storage = Arc::new(MemoryWorkflowStorage::new());
+    let driver = CustodyDriver {
+        secret_share: Vec::new(),
+        custody: Mutex::new(Vec::new()),
+    };
+    let handle = engine(&world, storage.clone())
+        .workflow(single_transaction())
+        .unwrap();
+    world.script(
+        vec![FakeSign::Ok],
+        vec![FakeDispatch::Outcome(DispatchOutcome::Ambiguous {
+            detail: "lost response".into(),
+        })],
+        vec![FakeStatus::Outcome(CommittedOutcome::ExactAbsence)],
+    );
+    let first = run_until_interrupted(&world, handle.run(&driver, &options()))
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(first.code, WorkflowErrorCode::SubmissionOutcomeUnknown);
+    assert_eq!(
+        world.take_trace(),
+        ["sign:0#1+0", "dispatch:0#1+0", "status:0#1+0"]
+    );
+    let mut journal = handle.journal_snapshot().unwrap().unwrap();
+    journal.sequence = u64::MAX - 1;
+    let original = journal.encode_record().unwrap();
+    storage.overwrite_unchecked(&handle.id(), original.clone());
+    let reopened = engine(&world, storage.clone())
+        .workflow(single_transaction())
+        .unwrap();
+    world.script(
+        vec![],
+        vec![],
+        vec![FakeStatus::Outcome(CommittedOutcome::ExactAbsence)],
+    );
+    let retry = WorkflowRunOptions {
+        retransmit_identical_bytes: true,
+        ..options()
+    };
+    let error = run_until_interrupted(&world, reopened.run(&driver, &retry))
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(error.code, WorkflowErrorCode::ResourceLimitExceeded);
+    assert_eq!(error.stage, WorkflowStage::Store);
+    assert_eq!(error.transaction, first.transaction);
+    assert!(error.transaction.is_some());
+    let bounds = error.bounds.unwrap();
+    assert_eq!((bounds.actual, bounds.maximum), (2, 1));
+    assert_eq!(world.take_trace(), ["status:0#1+0"]);
+    assert_eq!(world.unconsumed(), 0);
+    assert_eq!(storage.load(&handle.id()).unwrap(), Some(original));
+}
+
+#[test]
 fn preflight_refusal_preserves_earlier_ambiguous_dispatch() {
     struct Denied;
     impl WorkflowLedger for Denied {

@@ -11,7 +11,7 @@ pub(in crate::ram_lfe_proof) fn check_real_opening(
     material: OpeningMaterial<'_>,
     result: &RamLfeBgvAffineResultV1,
 ) -> DerivationProof {
-    let (header, first, last) = context
+    let (header, last) = context
         .with_prover(key, prover, material, result, |eq, inputs, header| {
             let binding = Binding::new(&header)?;
             let key_row = eq.row(0, 0);
@@ -32,7 +32,33 @@ pub(in crate::ram_lfe_proof) fn check_real_opening(
                     assert_eq!(header.packed_plaintext, images.packed);
                 }
             }
-            Ok((header, first, last))
+            // Stream the complete first coefficient through the public
+            // verifier, including the boundary from key to ciphertext.
+            // Retain the final row for independent checks after the
+            // producer drops its private phase.
+            let mut consumed = 0;
+            let last_row = DecryptionRow {
+                secret: last.secret,
+                coefficient: last.coefficient,
+                proof: last.proof.clone(),
+            };
+            let rows = std::iter::once(first)
+                .chain((1..eq.width() - 1).map(|position| {
+                    binding
+                        .prove(&eq.row(0, position), &inputs.coefficient(0))
+                        .unwrap()
+                }))
+                .chain(std::iter::once(last_row))
+                .inspect(|_| consumed += 1)
+                .map(OpeningPart::Row);
+            let parts =
+                std::iter::once(OpeningPart::Derivation(Box::new(header.clone()))).chain(rows);
+            assert!(matches!(
+                context.verify_opening(material, parts),
+                Err(Error::Incomplete)
+            ));
+            assert_eq!(consumed, eq.width());
+            Ok((header, last))
         })
         .unwrap();
     // Rebuild verifier inputs after dropping the entire private phase.
@@ -42,14 +68,33 @@ pub(in crate::ram_lfe_proof) fn check_real_opening(
     assert_eq!(eq.width(), 8);
     binding.verify(&eq.row(0, eq.width() - 1), &last).unwrap();
     assert!(binding.verify(&eq.row(0, 1), &last).is_err());
+    let start = || OpeningPart::Derivation(Box::new(header.clone()));
     assert!(matches!(
-        context.verify_opening(material, &header, [first]),
+        context.verify_opening(material, []),
         Err(Error::Incomplete)
     ));
     assert!(matches!(
-        context.verify_opening(material, &header, [last]),
+        context.verify_opening(material, [start()]),
+        Err(Error::Incomplete)
+    ));
+    assert!(matches!(
+        context.verify_opening(material, [start(), start()]),
         Err(Error::Rejected)
     ));
+    assert!(matches!(
+        context.verify_opening(material, [start(), OpeningPart::Row(last)]),
+        Err(Error::Rejected)
+    ));
+    let missing_header = OpeningPart::Row(DecryptionRow {
+        secret: [0; 48],
+        coefficient: [0; 48],
+        proof: Vec::new(),
+    });
+    assert!(matches!(
+        context.verify_opening(material, [missing_header]),
+        Err(Error::Rejected)
+    ));
+
     header
 }
 

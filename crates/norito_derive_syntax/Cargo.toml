@@ -1,5 +1,7 @@
 [package]
 name = "norito_derive_syntax"
+description = "Shared attribute syntax for Norito and Iroha schema derives"
+repository.workspace = true
 edition.workspace = true
 version.workspace = true
 authors.workspace = true

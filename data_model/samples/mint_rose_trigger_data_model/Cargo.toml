@@ -1,5 +1,7 @@
 [package]
 name = "mint_rose_trigger_data_model"
+description = "Argument types for the mint rose trigger example"
+repository.workspace = true
 
 edition.workspace = true
 version.workspace = true
@@ -8,5 +10,9 @@ authors.workspace = true
 license.workspace = true
 
 [dependencies]
-iroha_data_model = { workspace = true, default-features = false, features = ["application-model"] }
-norito = { workspace = true, default-features = false, features = ["base-codec"] }
+iroha_data_model = { workspace = true, default-features = false, features = [
+  "application-model",
+] }
+norito = { workspace = true, default-features = false, features = [
+  "base-codec",
+] }

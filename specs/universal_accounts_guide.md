@@ -150,23 +150,21 @@ identifier requests, the exact identifier policy owner. The claim path selects
 an existing beneficiary account and UAID; ownership authorization does not come
 from that path account. API tokens do not replace the account signature.
 
-Encrypted RAM-LFE and identifier execution are currently unavailable. Core
-registration, activation, restoration and receipt admission reject both
-`bfv-affine-v1` and `bfv-programmed-v1`, including signed mode. The diagnostic
-exact-lift BFV construction exposes a noiseless public-key equation; signatures
-and execution proofs cannot repair that encryption defect. The supported
-`hkdf-sha3-512-prf-v1` primitive is not encrypted-input evaluation.
+The authenticated owner route evaluates `hkdf-sha3-512-prf-v1` over
+cleartext. Production rejects `bfv-affine-v1` and `bfv-programmed-v1`.
+[Taira test programs](ram_lfe_execution_proof.md#registered-programs-on-taira)
+can use signed BFV execution on public synthetic data. That exception
+does not enable encrypted identifier claims. Core refuses proof mode on
+all chains. Experimental affine proofs run outside ledger admission.
 
-The retained configuration uses `torii.ram_lfe.programs[*]`, keyed by
-`program_id`, with a validated clearing hidden-program owner. No configuration
-setting enables the rejected BFV profile. The compiled initializer descriptor,
-canonical program frame and relinearization-only program metadata remain
-validation requirements for stored diagnostic material.
+Runtime material in `torii.ram_lfe.programs[*]` is keyed by `program_id`.
+Only the ledger's chain identity permits the Taira exception. A local
+configuration change cannot authorize BFV on another chain.
 
 The current PRF transcript binds the actual network, exact program and normalized
 owner input using canonical Norito. Its public input commitment additionally
-binds a caller-retained random nonce. Only the genuine native opaque output is
-returned; the generic evaluator's echoed input is immediately cleared. A claim
+binds a caller-retained random nonce. The evaluator returns the opaque PRF
+result and the owner route clears its normalized input. A claim
 reuses its original signed opening time, signature and expiry (at most 120000ms)
 without renewal. The exact `phone#retail`/`phone_retail` contract independently
 pins an attestor distinct from the resolver and opener and binds network,
@@ -175,19 +173,16 @@ Production signing still requires the actual configured runtime secret and
 ledger-pinned signing key. Source/component controls do not establish operator,
 device, Kagemusha monetary authority or release admission.
 
-SDK policy/receipt decoders accept only the exact compiled backend names and
-`signed`/`proof` metadata. Metadata decoding is not proof verification or feature
-activation. The JavaScript plaintext-encryption helper refuses with
-`ram_lfe_encryption_unavailable`, and the Swift, Kotlin, Python and C# SDKs have
-no such helper; caller-supplied seed overrides and shipped
-exact-lift encryption implementations are being retired. Retired encrypted-input request DTOs are rejected. Current SDK callers of those
-retired methods require a coordinated source port; no fallback decoder remains.
+The SDKs decode the exact backend names and `signed` or `proof` metadata.
+Decoding alone does not verify a proof. The JavaScript input-encryption
+helper returns `ram_lfe_encryption_unavailable`. Swift, Kotlin, Python and
+C# provide no input-encryption helper. The authenticated owner route
+requires an owner-input request.
 
 The instruction identities remain `RegisterIdentifierPolicy`,
 `ActivateIdentifierPolicy`, receipt-bound `ClaimIdentifier` and `RevokeIdentifier`.
 Private claim/revoke/rebind component tests preserve account, UAID, lifetime and
-index constraints, while actual BFV entry points require refusal with unchanged
-state. See [the execution contract](ram_lfe_execution_proof.md),
+index constraints. Rejected BFV identifier claims leave State unchanged. See [the execution contract](ram_lfe_execution_proof.md),
 [remediation goals](zk_first_release_goals.md), and the public
 [RAM-LFE availability guide](https://docs.iroha.tech/blockchain/ram-lfe).
 

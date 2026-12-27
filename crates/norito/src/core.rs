@@ -3023,7 +3023,12 @@ impl DecodeTls {
     #[inline]
     fn read_prefix(&self, bytes: &[u8], compact: bool) -> Result<(u64, usize), Error> {
         let (value, used) = if compact {
-            decode_varint_from_slice(bytes)?
+            // One terminated group is always minimal. Leave continuation
+            // groups, overflow and truncation to the canonical varint parser.
+            match bytes.first() {
+                Some(&byte) if byte < 0x80 => (u64::from(byte), 1),
+                _ => decode_varint_from_slice(bytes)?,
+            }
         } else {
             let prefix = bytes
                 .first_chunk::<8>()
@@ -7098,8 +7103,8 @@ impl Drop for FieldScope<'_> {
 }
 /// The field's payload context, left before its consumption is resolved.
 ///
-/// Like [`PayloadCtxGuard`], it is dropped inside [`DecodeTls::decode_field`],
-/// before the borrow of the field bytes it installed ends.
+/// Like [`PayloadCtxGuard`], it is dropped inside the field decoder, before
+/// the borrow of the field bytes it installed ends.
 struct FieldPayload<'tls> {
     tls: &'tls DecodeTls,
     frame: PayloadFrame,
@@ -7604,15 +7609,27 @@ where
         }
         return Err(Error::LengthMismatch);
     }
-    let _flags_guard = enter_field_codec_flags();
-    let payload_guard = PayloadCtxGuard::enter(bytes);
-    let (value, used) = <T as DecodeFromSlice>::decode_from_slice(bytes)?;
-    if require_full_consumption && used != bytes.len() {
-        return Err(Error::LengthMismatch);
-    }
-    note_payload_access(bytes, used);
-    drop(payload_guard);
-    Ok((value, used))
+    DECODE.with(|tls| {
+        // Keep the payload frame and its access marker in the same TLS borrow.
+        // The child owns any nested scopes, so no budget snapshot crosses it.
+        let flags = tls.effective_flags().unwrap_or_else(default_encode_flags);
+        let schema = tls.payload.get().and_then(|state| state.schema);
+        let _payload = FieldPayload {
+            tls,
+            frame: tls.enter_payload(
+                bytes,
+                bytes.len(),
+                schema,
+                Some(sanitize_layout_code(flags)),
+            ),
+        };
+        let (value, used) = <T as DecodeFromSlice>::decode_from_slice(bytes)?;
+        if require_full_consumption && used != bytes.len() {
+            return Err(Error::LengthMismatch);
+        }
+        tls.record_access(bytes.as_ptr(), used.min(bytes.len()));
+        Ok((value, used))
+    })
 }
 pub fn decode_field_canonical_slice<T>(bytes: &[u8]) -> Result<(T, usize), Error>
 where
@@ -7633,6 +7650,10 @@ where
 }
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[path = "core/slice_field_scope_tests.rs"]
+mod slice_field_scope_tests;
 
 #[cfg(test)]
 #[path = "core/budget_context_tests.rs"]

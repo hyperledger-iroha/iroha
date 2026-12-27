@@ -118,10 +118,7 @@ test("the shared signer sends the key only when switched on and signs the same p
   }
 });
 
-// The browser signers take the key (required beside a callback from series
-// step 6) and send it once Taira's CORS allow-lists name the header (section
-// 6.7, item 3).
-test("the browser JSON signer never sends the key", async () => {
+test("canonical JSON requests name the same signing key for private keys and callbacks", async () => {
   const input = {
     accountId: ACCOUNT,
     networkId: NETWORK,
@@ -129,7 +126,6 @@ test("the browser JSON signer never sends the key", async () => {
     body: { x: 1 },
     timestampMs: 1_700_000_000_000,
     nonce: "b2".repeat(16),
-    includePublicKeyHeader: true,
   };
   const withKey = await buildCanonicalJsonRequest({ ...input, privateKey: SEED });
   const withCallback = await buildCanonicalJsonRequest({
@@ -137,16 +133,11 @@ test("the browser JSON signer never sends the key", async () => {
     sign: ({ message }) => ed25519.sign(message, SEED),
     publicKey: PUBLIC_KEY,
   });
-  for (const request of [withKey, withCallback]) {
-    assert.equal(
-      Object.keys(request.headers).some((name) => name.toLowerCase() === "x-iroha-public-key"),
-      false,
-    );
-  }
+  assert.equal(withKey.headers["X-Iroha-Public-Key"], PUBLIC_KEY_HEADER);
   assert.deepEqual(withKey.headers, withCallback.headers);
 });
 
-test("the Node client names its signing key and the browser client does not", async () => {
+test("the Node and browser clients both name their signing key", async () => {
   const nodeCaptured = [];
   const node = new ToriiClient("https://localhost:8080", {
     localSigningContext: new LocalSigningContext(NETWORK, 753),
@@ -193,10 +184,7 @@ test("the Node client names its signing key and the browser client does not", as
   for (const requestInit of browserCaptured) {
     assert.equal(requestInit.headers["X-Iroha-Account"], ACCOUNT);
     assert.ok(requestInit.headers["X-Iroha-Signature"]);
-    assert.equal(
-      Object.keys(requestInit.headers).some((name) => name.toLowerCase() === "x-iroha-public-key"),
-      false,
-    );
+    assert.equal(requestInit.headers["X-Iroha-Public-Key"], PUBLIC_KEY_HEADER);
   }
 });
 

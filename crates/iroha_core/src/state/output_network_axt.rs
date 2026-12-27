@@ -16,7 +16,8 @@ use iroha_data_model::fastpq::TransferTranscript;
 type AttemptError = ExecutionAttemptError<String>;
 
 /// No decoded object can supply this pre-execution cut or its recorder.
-pub(super) struct SourceReceipt {
+pub(super) struct SourceReceipt<'source> {
+    genesis: Option<&'source crate::block::AuthenticatedGenesisTransaction>,
     capture: ExecWitnessCaptureIdentity,
     index: u32,
     call: Hash,
@@ -35,11 +36,12 @@ fn codec_error(error: norito::Error) -> AttemptError {
     norito_decode_attempt_error(error, |cause| cause.to_string())
 }
 
-impl SourceReceipt {
+impl<'source> SourceReceipt<'source> {
     pub(super) fn begin(
         state: &StateBlock<'_>,
         index: u32,
         input: &TransactionEntrypoint,
+        genesis: Option<&'source crate::block::AuthenticatedGenesisTransaction>,
     ) -> Result<Option<Self>, AttemptError> {
         if !state.axt_source_receipts_selected()? {
             return Ok(None);
@@ -57,8 +59,11 @@ impl SourceReceipt {
         }
         // Both projections use the current cut, never the predecessor block's
         // root. Projecting leaves the actual block seal for the common tail.
-        let before = state.project_keyed_state_transition().map_err(cut_error)?;
+        let before = state
+            .project_receipt_transition(genesis)
+            .map_err(cut_error)?;
         Ok(Some(Self {
+            genesis,
             capture,
             index,
             call,
@@ -76,7 +81,7 @@ impl SourceReceipt {
             return Err("AXT receipt requires its successful Network result".into());
         }
         let after = state
-            .project_keyed_state_transition()
+            .project_receipt_transition(self.genesis)
             .map_err(cut_error)?
             .world_state_root
             .0;
@@ -174,6 +179,63 @@ mod tests {
     use iroha_test_samples::{ALICE_ID, ALICE_KEYPAIR, BOB_ID};
 
     #[test]
+    fn only_the_original_axt_genesis_receipt_can_observe_the_pending_fee_policy() {
+        use crate::block::{authenticate_genesis_block_intents, genesis_policies::GenesisPolicies};
+        use iroha_data_model::account::AccountId;
+
+        let mut config = TestChainConfig::new(World::new(), 1_000);
+        config.genesis_parameters.push(Parameter::Custom(
+            crate::runtime::catalog::axt_source_receipts_genesis_parameter_v1().unwrap(),
+        ));
+        let prepared = CertifiedTestChain::prepare(config).unwrap();
+        let block = prepared.genesis.block();
+        let authority = AccountId::new(prepared.genesis.public_key().clone());
+        let source = authenticate_genesis_block_intents(block, &authority).unwrap();
+        let first = source.transaction_for(block, 0).unwrap();
+        let mut policies = Some(source.initial_policies(block).unwrap());
+        let state = &prepared.state;
+        let generation = state.state_view_generation();
+        let (mut overlay, recorder) = state
+            .block_with_recorded_pristine_carrier_stage(
+                block,
+                |overlay| {
+                    GenesisPolicies::install(&mut policies, block, overlay, state, generation)
+                        .map_err(|error| error.to_string())
+                },
+                |error| error,
+            )
+            .unwrap();
+        let missing = |error| {
+            assert!(matches!(error, CutError::Invalid(reason)
+                if reason.contains("committed root fee policy is missing")));
+        };
+        assert!(overlay.world.parameters.get().root_fees().is_none());
+        assert!(overlay.axt_source_receipts_selected().unwrap());
+        // Match the production output phase, which stages the signed membership
+        // before opening the first receipt.
+        overlay
+            .stage_prepaid_ordinary_carrier_membership(block, std::num::NonZeroUsize::MIN)
+            .unwrap();
+        let before = overlay.project_receipt_transition(Some(&first)).unwrap();
+        missing(overlay.project_keyed_state_transition().unwrap_err());
+        missing(overlay.seal_state_transition().unwrap_err());
+        let foundation = overlay.genesis_runtime_foundation.take().unwrap();
+        missing(
+            overlay
+                .project_receipt_transition(Some(&first))
+                .unwrap_err(),
+        );
+        overlay.genesis_runtime_foundation = Some(foundation);
+        let retry = overlay.project_receipt_transition(Some(&first)).unwrap();
+        assert_eq!(before.world_state_root, retry.world_state_root);
+        assert!(overlay.world.parameters.get().root_fees().is_none());
+        drop((overlay, recorder));
+        assert_eq!(state.committed_height(), 0);
+        assert_eq!(state.state_view_generation(), generation);
+        assert_eq!(prepared.kura.blocks_count(), 0);
+    }
+
+    #[test]
     fn only_successful_inputs_under_the_selected_service_open_at_their_own_positions() {
         let _epoch = crossbeam_epoch::pin();
         for selected in [false, true] {
@@ -256,6 +318,7 @@ mod tests {
     fn receipt_effects_bind_the_ordered_events_transfers_quantity_tape_and_result() {
         let _guard = exec_witness::begin_exec_witness_capture().unwrap();
         let mut receipt = SourceReceipt {
+            genesis: None,
             capture: exec_witness::current_exec_witness_capture_identity().unwrap(),
             index: 0,
             call: Hash::new(b"call"),

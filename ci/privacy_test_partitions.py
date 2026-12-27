@@ -9,6 +9,9 @@ import sys
 from pathlib import Path
 
 PARTITIONS = 8
+# The 6,393-test execution archive exceeded a six-hour worker. Avoid empty
+# hash buckets for focused changes by scaling with distinct runnable names.
+OTHER_TESTS_PER_PARTITION = 32
 PRIVACY = "iroha_core_privacy"
 OUTPUT = Path("target/ci/privacy")
 
@@ -76,23 +79,31 @@ def build(packages: list[str]) -> None:
         print(f"{path}: {path.stat().st_size:,} compressed bytes", flush=True)
 
 
+def worker_plan(tests: set[tuple[str, str, str]]) -> list[dict[str, int | str]]:
+    """Use the same native archive partitions for scheduling and receipt verification."""
+    workers = [{"index": i, "partition": f"hash:{i}/{PARTITIONS}"} for i in range(1, PARTITIONS + 1)]
+    other = {name for package, _, name in tests if package != PRIVACY}
+    if other:
+        count = min(PARTITIONS, max(1, len(other) // OTHER_TESTS_PER_PARTITION))
+        workers.extend({"index": f"other-{i}", "partition": f"hash:{i}/{count}" if count > 1 else ""}
+                       for i in range(1, count + 1))
+    return workers
+
+
 def verify(root: Path, packages: set[str]) -> None:
     """Require disjoint, successful receipts that cover the full resolved Cargo test suite."""
-    expected_files = {f"partition-{i}.json" for i in range(1, PARTITIONS + 1)}
-    if {path.name for path in root.glob("partition-*.json")} != expected_files:
-        raise ValueError("missing or unexpected privacy test partition")
     expected = inventory(root / "complete.json", packages)
+    workers = worker_plan(expected)
+    receipts = {f"partition-{worker['index']}.json": worker for worker in workers}
+    if {path.name for path in root.glob("*.json")} != {"complete.json", *receipts}:
+        raise ValueError("missing or unexpected execution test partition")
     seen = set()
-    for name in sorted(expected_files):
-        tests = inventory(root / name, {PRIVACY}, partition=True)
+    for name, worker in receipts.items():
+        allowed = packages - {PRIVACY} if str(worker["index"]).startswith("other-") else {PRIVACY}
+        tests = inventory(root / name, allowed, partition=bool(worker["partition"]))
         if seen.intersection(tests):
-            raise ValueError(f"duplicate privacy tests in {name}")
+            raise ValueError(f"duplicate execution tests in {name}")
         seen.update(tests)
-    other = root / "other.json"
-    if other.is_file() != any(package != PRIVACY for package, _, _ in expected):
-        raise ValueError("missing or unexpected auxiliary test receipt")
-    if other.is_file():
-        seen.update(inventory(other, packages - {PRIVACY}))
     if seen != expected:
         raise ValueError(f"test coverage differs: missing={sorted(expected - seen)}, extra={sorted(seen - expected)}")
     print(f"All {len(seen)} runnable tests covered once")
@@ -114,13 +125,10 @@ if __name__ == "__main__":
     elif args.verify:
         verify(args.verify, set(packages))
     else:
-        workers = [{"index": i, "partition": f"hash:{i}/{PARTITIONS}"} for i in range(1, PARTITIONS + 1)]
+        expected = inventory(args.plan, set(packages)) if args.plan else set()
+        workers = worker_plan(expected)
         if args.plan:
-            expected = inventory(args.plan, set(packages))
-            other = any(package != PRIVACY for package, _, _ in expected)
-            if other:
-                workers.append({"index": "other", "partition": ""})
-            print(f"has_other={str(other).lower()}")
+            print(f"has_other={str(len(workers) > PARTITIONS).lower()}")
             print("matrix=" + json.dumps({"include": workers}))
         else:
             print(json.dumps({"include": workers}))

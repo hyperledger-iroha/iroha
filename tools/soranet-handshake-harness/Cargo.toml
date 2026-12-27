@@ -1,5 +1,8 @@
 [package]
 name = "soranet-handshake-harness"
+description = "Test harness for SoraNet handshakes"
+license.workspace = true
+repository.workspace = true
 autobins = false
 autotests = false
 version = "0.0.0"
@@ -22,9 +25,13 @@ required-features = ["dev-tools"]
 [dependencies]
 clap = { version = "4.5.51", features = ["derive"], optional = true }
 hex = { version = "0.4.3", optional = true }
-norito = { workspace = true, default-features = false, features = ["node-codec"] }
+norito = { workspace = true, default-features = false, features = [
+  "node-codec",
+] }
 tempfile = { version = "3.23.0", optional = true }
-iroha_crypto = { workspace = true, default-features = false, features = ["application"] }
+iroha_crypto = { workspace = true, default-features = false, features = [
+  "application",
+] }
 soranet_pq = { workspace = true, optional = true }
 
 [dev-dependencies]

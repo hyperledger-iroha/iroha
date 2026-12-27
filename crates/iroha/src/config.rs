@@ -690,6 +690,84 @@ mod tests {
         }
     }
     #[test]
+    fn client_reference_template_validates_with_required_inputs_and_matches_defaults() {
+        let sample = config_sample();
+        let identity = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            identity.path(),
+            format!("{}\n", sample["network_id"].as_str().unwrap()),
+        )
+        .unwrap();
+
+        // Single-comment assignments are examples. Double comments are prose.
+        let source = include_str!("../../../specs/references/client.template.toml")
+            .lines()
+            .map(|line| line.strip_prefix("# ").unwrap_or(line))
+            .map(|line| {
+                let Some(key) = line.strip_suffix(" =") else {
+                    return line.to_owned();
+                };
+                let value = match key {
+                    "chain" => &sample[key],
+                    "public_key" | "private_key" => &sample["account"][key],
+                    "web_login" | "password" => &sample["basic_auth"][key],
+                    _ => panic!("unknown client template placeholder {key}"),
+                };
+                format!("{line} {value}")
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut template: toml::Table = toml::from_str(&source).expect("complete client template");
+        let path = template
+            .get_mut("network_id_file")
+            .expect("network identity file");
+        *path = identity.path().to_str().unwrap().into();
+        let load = |table| {
+            ConfigReader::new()
+                .without_env()
+                .with_toml_source(TomlSource::inline(table))
+                .read_and_complete::<user::Root>()
+                .expect("SDK must recognize all template fields")
+                .parse()
+                .expect("template must pass SDK validation")
+        };
+        let explicit = load(template.clone());
+        assert!(explicit.basic_auth.is_some());
+        template.remove("basic_auth");
+        template.remove("http_transport_policy");
+        template.remove("torii_request_timeout_ms");
+        template.remove("transaction");
+        template
+            .get_mut("account")
+            .unwrap()
+            .as_table_mut()
+            .unwrap()
+            .remove("chain_discriminant");
+        let defaults = load(template);
+        assert_eq!(
+            explicit.account_chain_discriminant,
+            defaults.account_chain_discriminant
+        );
+        assert_eq!(
+            explicit.http_transport_policy,
+            defaults.http_transport_policy
+        );
+        assert_eq!(
+            explicit.torii_request_timeout,
+            defaults.torii_request_timeout
+        );
+        assert_eq!(explicit.transaction_ttl, defaults.transaction_ttl);
+        assert_eq!(
+            explicit.transaction_status_timeout,
+            defaults.transaction_status_timeout
+        );
+        assert_eq!(
+            explicit.transaction_add_nonce,
+            defaults.transaction_add_nonce
+        );
+    }
+
+    #[test]
     fn http_transport_policy_is_explicit_and_parses_canonically() {
         for (label, expected) in [
             (None, HttpTransportPolicy::Ordinary),

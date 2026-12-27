@@ -370,13 +370,20 @@ fn private_fee_sponsor_matches_only_payer_owned_local_payment_assets() {
     let source = |account: &AccountId, bucket| {
         AssetId::with_scope(currency.clone(), account.clone(), bucket)
     };
+    let recipient = |payer: &AccountId| {
+        if payer == &*ALICE_ID {
+            BOB_ID.clone()
+        } else {
+            ALICE_ID.clone()
+        }
+    };
     let atomic = |payer: &AccountId, bucket| -> InstructionBox {
         SettleAtomic::new(
             state.network_id,
             SettlementId::new(BOB_ID.clone(), "direct".parse().unwrap()),
             AtomicSettlementMovements::try_from(vec![AtomicSettlementMovement {
                 source: source(payer, bucket),
-                recipient: ALICE_ID.clone(),
+                recipient: recipient(payer),
                 quantity: 1u32.into(),
             }])
             .unwrap(),
@@ -387,7 +394,7 @@ fn private_fee_sponsor_matches_only_payer_owned_local_payment_assets() {
         .into()
     };
     let transfer = |payer: &AccountId, bucket| -> InstructionBox {
-        Transfer::asset_quantity(source(payer, bucket), 1u32, ALICE_ID.clone()).into()
+        Transfer::asset_quantity(source(payer, bucket), 1u32, recipient(payer)).into()
     };
     let mut revision = FeeSponsorProgramRevision {
         program_id: FeeSponsorProgramId::new(ALICE_ID.clone(), "local".parse().unwrap()),

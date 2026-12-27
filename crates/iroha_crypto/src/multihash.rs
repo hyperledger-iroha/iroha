@@ -241,9 +241,11 @@ fn with_key_str<T, B: AsMut<[u8]>>(
     use_payload: impl FnOnce(Algorithm, &[u8]) -> Result<T, ParseError>,
 ) -> Result<T, ParseError> {
     let (expected, encoded) = if let Some((prefix, encoded)) = s.split_once(':') {
-        let algorithm = prefix
-            .parse::<Algorithm>()
-            .map_err(|_| ParseError::Invalid(format!("Unknown algorithm prefix: {prefix}")))?;
+        let algorithm = prefix.parse::<Algorithm>().map_err(|_| {
+            ParseError::Invalid(
+                "Unknown key algorithm prefix. Use the algorithm name or omit the prefix".into(),
+            )
+        })?;
         (Some(algorithm), encoded)
     } else {
         (None, s)
@@ -254,8 +256,18 @@ fn with_key_str<T, B: AsMut<[u8]>>(
         .strip_prefix("0x")
         .or_else(|| encoded.strip_prefix("0X"))
         .unwrap_or(encoded);
-    let pairs =
-        checked_hex_pairs(digits.as_bytes()).map_err(|err| ParseError::Invalid(err.to_string()))?;
+    let pairs = checked_hex_pairs(digits.as_bytes()).map_err(|_| {
+        // Invalid digits and prefixes may come from a private key. Never
+        // interpolate their contents into errors rendered by a config reader.
+        let message = match digits.bytes().position(|c| !c.is_ascii_hexdigit()) {
+            Some(index) if digits.as_bytes()[index].is_ascii_whitespace() => {
+                format!("Key contains whitespace at byte {index}. Remove spaces and line breaks")
+            }
+            Some(index) => format!("Key contains a non-hexadecimal character at byte {index}"),
+            None => "Key has an odd number of hexadecimal digits. Copy the complete key with two digits per byte".into(),
+        };
+        ParseError::Invalid(message)
+    })?;
     let mut storage = allocate(pairs.len());
     let bytes = storage.as_mut();
     decode_hex_pairs(pairs, bytes);
@@ -270,7 +282,9 @@ fn with_key_str<T, B: AsMut<[u8]>>(
             .iter()
             .fold(false, |lower, digit| lower | digit.is_ascii_lowercase())
     {
-        return Err(ParseError::Invalid("Non-canonical multihash hex".into()));
+        return Err(ParseError::Invalid(
+            "Use lowercase hex for the multihash header and uppercase hex for the key payload, without a 0x prefix".into(),
+        ));
     }
     let algorithm = identify(digest_function)?;
     if expected.is_some_and(|prefix| prefix != algorithm) {
@@ -443,7 +457,9 @@ fn decode_multihash(bytes: &[u8]) -> Result<(DigestFunction, &[u8]), ParseError>
         .enumerate()
         .find(|&(_, &byte)| (byte & 0b1000_0000) == 0)
         .ok_or_else(|| {
-            ParseError::Invalid(String::from("Failed to find end of function code varint"))
+            ParseError::Invalid(String::from(
+                "Missing or incomplete multihash algorithm header. Copy the full encoded key",
+            ))
         })?
         .0;
     let (fn_varint, rest) = bytes.split_at(idx_fn_end + 1);
@@ -456,7 +472,9 @@ fn decode_multihash(bytes: &[u8]) -> Result<(DigestFunction, &[u8]), ParseError>
         .iter()
         .enumerate()
         .find(|&(_, &byte)| (byte & 0b1000_0000) == 0)
-        .ok_or_else(|| ParseError::Invalid(String::from("Digest size not found")))?
+        .ok_or_else(|| {
+            ParseError::Invalid(String::from("Missing key length in the multihash header"))
+        })?
         .0;
     let (len_varint, payload) = rest.split_at(idx_len_end + 1);
     let digest_size: u64 = varint::VarUint::new(len_varint)
@@ -464,9 +482,12 @@ fn decode_multihash(bytes: &[u8]) -> Result<(DigestFunction, &[u8]), ParseError>
         .try_into()
         .map_err(|err: varint::ConvertError| ParseError::Invalid(err.to_string()))?;
     if payload.len() as u64 != digest_size {
-        return Err(ParseError::Invalid(String::from(
-            "Digest size not equal to actual length",
-        )));
+        let reason = if (payload.len() as u64) < digest_size {
+            "Key payload is shorter than the length declared in the multihash header"
+        } else {
+            "Key payload is longer than the length declared in the multihash header"
+        };
+        return Err(ParseError::Invalid(reason.into()));
     }
     Ok((digest_function, payload))
 }
@@ -541,7 +562,32 @@ mod tests {
             |_, _| Ok(()),
         );
         assert!(matches!(result, Err(ParseError::Invalid(message))
-            if message == hex::FromHexError::InvalidHexCharacter { c: '!', index: 0 }.to_string()));
+            if message == "Key contains a non-hexadecimal character at byte 0"));
+    }
+
+    #[test]
+    fn key_text_errors_explain_the_format_without_echoing_any_input() {
+        type Decoder = fn(&str) -> Result<(Algorithm, Vec<u8>), ParseError>;
+        let decoders: [(&str, Decoder); 2] = [
+            ("ed0120", decode_public_key_str),
+            ("802620", decode_private_key_str),
+        ];
+        for (header, decode) in decoders {
+            for (input, reason) in [
+                ("sensitive-prefix:00".to_owned(), "algorithm prefix"),
+                (format!("{header}CAFEBABE1"), "odd number"),
+                (format!("{header}CAFE BABE"), "whitespace"),
+                (format!("{header}CAFE!C0D"), "non-hexadecimal"),
+                (format!("{header}CAFEBABE"), "shorter"),
+                (format!("{header}{}", "CAFEBABE".repeat(9)), "longer"),
+                (format!("{header}{}", "cafebabe".repeat(8)), "uppercase hex"),
+            ] {
+                let message = decode(&input).unwrap_err().to_string();
+                assert!(message.contains(reason), "{message}");
+                assert!(!message.contains("sensitive-prefix"));
+                assert!(!message.to_ascii_lowercase().contains("cafe"));
+            }
+        }
     }
 
     #[test]

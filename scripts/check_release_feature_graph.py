@@ -136,7 +136,7 @@ AUTOLOADED_BUILD_CONTROL_PATHSPECS = (
     ":(top,icase)csharp/NuGet.Config",
 )
 TRUSTED_RELEASE_SURFACE_SHA256 = (
-    "7b4231936575867cb763e3c5f6c1701db6315005effc9993be25bb3db6dccfa7"
+    "573f175b1f9ee62607cf9a3d3b3e5d7f99405d33829e3eb9ee08a07efee4c9a2"
 )
 HOSTILE_CARGO_ENVIRONMENT = frozenset(
     {
@@ -228,6 +228,7 @@ SHIPPING_ROOT_FEATURE_ALLOWLIST = {
     # This permits their normal graph; physical-test gates and toolkit-coupled
     # aggregate helper features remain outside the shipping root policy.
     "ivm": frozenset({"cuda", "default", "metal"}),
+    "kotodama_toolchain": frozenset(),
     "sorafs_car": frozenset({"cli", "default", "manifest"}),
     "sorafs_node": frozenset(),
     "sorafs_orchestrator": frozenset(
@@ -452,6 +453,8 @@ def trusted_release_surface_paths(repo: Path) -> tuple[Path, ...]:
             ":(top,glob)IrohaSwift/**",
             ":(top,glob)ci/**",
             ":(top,glob)codec/rans/tables/**",
+            # The CLI owns build.rs and delegates Git metadata to this library.
+            ":(top,glob)crates/build-support/**",
             ":(top,glob)configs/soranexus/taira/**",
             ":(top,glob)configs/sorafs/external_software_signer/**",
             ":(top,glob)configs/sorafs/runtime_provider_broker/**",
@@ -2898,10 +2901,11 @@ def canonical_release_bundle_policy(repo: Path) -> str:
     if (
         bundle_binary_root_assignments
         != ('""', '"$stage_parent/prebuilt-bin"')
+        or bundle_source.count('stage_release_file "$binary_root/') != 8
+        or bundle_source.count('--binary "$compiler_bin=kotodama_toolchain"') != 1
         or bundle_source.count(
-        'stage_release_file "$binary_root/'
-        )
-        != 7
+            'stage_release_file "$binary_root/$compiler_bin" "bin/$compiler_bin" 0755 1'
+        ) != 1
         or bundle_source.count(
             "--prebuilt-bin-dir is required for deterministic release bundles"
         )
@@ -3039,7 +3043,7 @@ def release_bundle_targets(
     output_binaries = tuple(
         dict.fromkeys(
             re.findall(
-                r'(?m)^(?:daemon|governance_dag|cli|utility|sanitizer|signer)_bin="([^"]+)"$',
+                r'(?m)^(?:daemon|governance_dag|cli|utility|compiler|sanitizer|signer)_bin="([^"]+)"$',
                 source,
             )
         )

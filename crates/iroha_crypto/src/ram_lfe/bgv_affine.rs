@@ -290,36 +290,34 @@ impl RamLfeBgvAffinePlanV1 {
         })
     }
 
-    /// Reproduce one public broadcast from the exact fresh input ciphertext.
+    /// Reproduce all 64 public broadcasts in input-slot order.
     ///
     /// The caller binds the input and evaluation key frames to the receipt and
-    /// policy. The selected input slot must be in `0..64`. All 128 slots of the
-    /// result contain that scalar. No private program coefficients are read.
+    /// policy. The iterator shares the encoding and lowered ciphertext across
+    /// broadcasts. Each result repeats one scalar across all 128 slots without
+    /// reading private program coefficients.
     ///
     /// # Errors
-    /// Rejects packed routing, invalid slot indices, foreign profiles,
-    /// mismatched input shapes, missing keys or failed BGV operations.
-    pub fn proof_broadcast(
+    /// Rejects packed routing, foreign profiles, mismatched input shapes,
+    /// missing keys or failed setup. Each item reports any BGV error for its slot.
+    pub fn proof_broadcasts(
         &self,
         profile: &BgvProfile,
         input: &Ciphertext,
         keys: &EvaluationKeys,
-        slot: usize,
-    ) -> Result<Ciphertext, RamLfeBgvAffineErrorV1> {
+    ) -> Result<
+        impl ExactSizeIterator<Item = Result<Ciphertext, RamLfeBgvAffineErrorV1>>,
+        RamLfeBgvAffineErrorV1,
+    > {
         let AffineSchedule::Proof(shape) = &self.schedule else {
             return Err(RamLfeBgvAffineErrorV1::ScheduleMismatch);
         };
-        if slot >= RAM_LFE_V1_INPUT_SLOTS {
-            return Err(BgvError::SlotOutOfRange {
-                index: slot,
-                slots: RAM_LFE_V1_INPUT_SLOTS,
-            }
-            .into());
-        }
         self.check_inputs(profile, input, keys)?;
         let encoding = SlotEncoding::new(profile, self.input.plaintext_precision())?;
         let lowered = self.lowered_input(profile, input)?;
-        Self::broadcast_at_level(profile, &encoding, &lowered, keys, slot, shape)
+        Ok((0..RAM_LFE_V1_INPUT_SLOTS).map(move |slot| {
+            Self::broadcast_at_level(profile, &encoding, &lowered, keys, slot, shape)
+        }))
     }
 
     fn lowered_input<'a>(

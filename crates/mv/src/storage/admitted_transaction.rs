@@ -378,6 +378,21 @@ where
                 .apply_reserved();
             super::advance_unopened(failed, self.parent_applied_transactions);
             *failed = false;
+
+            // Both checkpoints have been consumed, and Unopened never owns
+            // keys or a cleanup guard. As in finish_unopened, avoid passing
+            // the empty journal to the full rollback and key cleanup path.
+            let Self {
+                blocks: _,
+                revert: _,
+                parent_dirty: _,
+                parent_applied_transactions: _,
+                dirty: _,
+                failed: _,
+                allocation: _,
+                changes: _,
+            } = &self;
+            core::mem::forget(self);
             return;
         }
         self.apply_edited_admitted();

@@ -2728,7 +2728,15 @@ fn validate_initial_native_instruction_authority(
         )
         .into());
     }
-    if !(initial_native_instruction_is_explicitly_admitted(instruction)
+    // The validation-fee ledger registers its reference feed and publishes
+    // signed observations after genesis. Core checks CanRegisterOracleFeed,
+    // provider membership, the signer and the observation window. Keep the
+    // other oracle operations and the genesis surface closed.
+    let reference_feed_input = !is_genesis
+        && (any.is::<iroha_data_model::isi::oracle::RegisterOracleFeed>()
+            || any.is::<iroha_data_model::isi::oracle::SubmitOracleObservation>());
+    if !(reference_feed_input
+        || initial_native_instruction_is_explicitly_admitted(instruction)
         || is_genesis && initial_genesis_instruction_is_explicitly_admitted(instruction))
     {
         return Err(ValidationFail::NotPermitted(format!(

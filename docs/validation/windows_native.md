@@ -189,7 +189,7 @@ under the user profile. An ancestor writable by other users disqualifies
 the running image. The 189 cases passed on a SHA-256-identical copy in the
 user's temporary directory.
 
-The complete Windows Node library passed 1,607 tests with three intentional
+The complete Windows Node library passed 1,647 tests with three intentional
 ignores. The writer test invoked the ignored child probe. The other two
 tests passed separately with checksum-verified Windows Kubo 0.42.0
 for IPNS and signed-head publication, restart and tamper detection.
@@ -386,29 +386,30 @@ same daemon test image passed the full selection with the original
 deadlines, including the 60-second token lifetime. The telemetry library
 passed all 146 tests.
 
-All seven groups in the December 25 MSVC build passed the consumer
-runner's required-name and ignore checks. An earlier simultaneous build
-exceeded one Core provider replay deadline. The complete serial run
-passed with the original deadlines. These selections overlap the full
-workspace tests and are counted separately.
+All seven groups passed the consumer runner's required-name and ignore
+checks on December 26. The runner used `c8466f0406` with the daemon test
+fixes below. Two earlier attempts failed in provider owner rotation and
+software token recovery respectively. The complete rerun passed with the
+original deadlines. These selections overlap the full workspace tests and
+are counted separately.
 
 | Group | Suites | Passed |
 | --- | ---: | ---: |
-| Core | 1 | 1,415 |
+| Core | 1 | 1,418 |
 | CLI | 1 | 325 |
-| Network | 2 | 133 |
-| Services | 3 | 584 |
+| Network | 2 | 134 |
+| Services | 3 | 588 |
 | SCCP | 2 | 48 |
 | SDK | 3 | 79 |
-| SoraFS | 11 | 2,843 |
-| Total | 23 | 5,427 |
+| SoraFS | 11 | 2,949 |
+| Total | 23 | 5,541 |
 
 An earlier run verified that all five cases blocked by error 1314 passed
 under the ordinary test account with Windows Developer Mode enabled.
 The same MSVC test executables ran before and after the setting changed.
 Each NTFS copy retained the original SHA-256 digest.
 
-The expanded consumer runner passed all 79 tests on Windows. It accepts
+The expanded consumer runner passed all 80 tests on Windows. It accepts
 the Rust test harness's expected-panic annotation while still requiring a
 passing result for that case. The Linux run under WSL2 passed 70
 and skipped the NTFS junction and long-path tests. The preflight rejects a
@@ -428,8 +429,11 @@ use a representable subsecond tick on Windows.
 
 Windows can run the Soracloud manager with Inrou hosting disabled and no
 local egress state. The manager pins its state directory, refuses residual
-checkpoints and recovers its bounded runtime snapshot through the NTFS
-owner. Linux remains the required host for Inrou execution. Offline
+egress checkpoints and replaces a previous process's published snapshot.
+The Windows fixtures use a private temporary directory and omit the
+guest identity when hosting is disabled. Tests that invoke Unix process
+tools or use Unix error codes run on Unix. All 253 applicable SoraCloud
+runtime tests passed. Linux remains the required host for Inrou execution. Offline
 storage and replay checks must refuse the live Kura store. Their fixtures
 compare every file's observed extent, including the empty lock whose
 byte-range lock prevents a read past EOF on Windows.
@@ -455,13 +459,11 @@ tests passed. The five-target supply chain check requires three packaged
 programs to pass the Windows smoke test and five on each Unix target.
 All 47 combined manifest and supply chain tests passed under WSL.
 
-The December 25 x64 MSVC rebuild includes the Core, NTFS, Kagami, Torii,
-Kotodama and managed deployment changes on `c0b26a3652`. The 269-file
-build patch has SHA-256
-`4f40eb8bda5ed5008e25efc9a98ef08b2204df5ec0acf2d3cfcdfceb347d4611`.
-The clean-source check rejects this uncommitted patch.
-The commit in the Iroha CLI manifest identifies only the base. The three
-CLI builds used separate Cargo invocations matching the
+The December 26 x64 MSVC packages use clean commit
+`c8466f0406e328f27a517b4e329128449e29cd38` on NTFS with LF line endings
+and real symlinks. Cargo.lock has SHA-256
+`ba0401893696d369bc7bae420ff53b09577f5d6537687ca74fad5aa50f8d14f1`.
+The three CLI builds used separate locked Cargo invocations matching the
 [release job](../../.github/workflows/sorafs-cli-release.yml).
 Hash-verified copies of `iroha`, `iroha3d`, `kagami`, `sorafs_cli` and
 `sorafs_fetch` displayed help. The `iroha3d_taira` launcher returned
@@ -477,16 +479,16 @@ SoraFS package executables passed the clean extraction smoke test.
 
 | Unsigned MSVC package | Archive SHA-256 |
 | --- | --- |
-| Iroha CLI | `9eedb2e2ea7275e0517039bd66a9551e86b5b2be5650c3f9099f79859edabd9f` |
-| SoraFS CLI | `8b7f085b848741e4d597225f9c1858a975106bceab4b7a66db28ff4f9f7c7989` |
+| Iroha CLI | `57c1a55385f662cd39030ff328998b68068a80e0fe8a27d0a383a7fe31e68c10` |
+| SoraFS CLI | `a37bc7a0680c4fe773d3af36e29f559ee47498c0b429173442da5026792597c9` |
 
 Every packaged executable matched its build output. The local
-`dist/windows-c0b26a36-qualification/final/` directory contains the build patch, source
-hashes, executable inventory and a Python verifier. The authenticated
+`dist/windows-c8466f04-qualification/` directory contains the source identity,
+test patch, executable inventory and a Python verifier. The authenticated
 release still requires independently trusted tools and a signed aggregate
 manifest.
 
-The staged SoraFS CLI packed the 43,048,310-byte Iroha archive into a CAR
+The staged SoraFS CLI packed the 44,061,826-byte Iroha archive into a CAR
 and built its manifest with an explicit pin retention epoch. Fetch
 refused a local provider without an advert.
 With implicit provider metadata explicitly enabled for this offline check,
@@ -497,7 +499,7 @@ SORA CARS website distribution still needs its own package check.
 The Windows release readers check reparse points and retain native
 file identity through validation. Version checks covered 13 packages
 and automation checks covered three workflows. The combined Windows
-selection passed 733 cases and 107 subtests. The 12 skips cover one
+selection passed 734 cases and 107 subtests. The 12 skips cover one
 Unix FIFO case and 11 physical JavaScript tree checks that require POSIX
 directory descriptors. Windows verifies refusal before opening the tree
 and checks member bounds independently. All 93 JavaScript qualification
@@ -507,7 +509,7 @@ packager passed 33 cases on the native WSL filesystem.
 The Windows stage verified all 31 payload checksums. Syft 1.44.0 and
 Grype 0.112.0 with the December 25 database reported no high or critical
 findings. The source inventory
-contained 2,412 packages and three medium findings, two in `minimatch`
+contained 2,430 packages and three medium findings, two in `minimatch`
 and one in `semver`. The five-package platform scan returned no findings.
 The source scan warned about the unbuilt Swift bridge link and an
 unparseable Swift abseil package URL. The Windows stage supplies no
@@ -558,10 +560,13 @@ key and identity checks passed.
 The Windows snapshot writer publishes `current` through a retained
 same-directory stage. On NTFS a reader can still read the old pointer after
 replacement. The repeated-publication and checkpoint floor cases pass.
-The snapshot ABI and wire reference passes on `c0b26a3652`. Separate
-release guards found 12 changed instruction layouts and 25 unexpected
-storage layouts, all reaching `SccpNetworkV1`. The frozen inventories
-remain unchanged pending [protocol review](../../specs/runtime_upgrades.md#release-additions).
+The compiled layout inventories on `c8466f0406` match all seven reviewed
+storage changes. Of the 460 positions, another 16 keys and 13 values differ.
+Twenty-five of these 29 positions reach `SccpNetworkV1`. The registry
+contains 409 of the 410 frozen instruction IDs. It omits
+`soracloud::SetSoracloudRuntimeState` and changes 19 other layouts.
+The frozen inventories remain unchanged pending
+[protocol review](../../specs/runtime_upgrades.md#release-additions).
 
 Windows now starts the SCCP keeper with a protected, single-link key.
 All 38 keeper tests passed. On the December 23 workspace candidate
@@ -601,7 +606,7 @@ history test failed at body 15 during unsigned request retention. Follow-up
 runs do not replace the full-run results.
 
 The native source-delivery helper passed eight tests. The delivery suites
-using Windows CPython 3.12.10 passed 304 tests and skipped 22 platform-specific
+using Windows CPython 3.12.10 passed 305 tests and skipped 22 platform-specific
 cases. The process supervision suite passed 122 tests. On NTFS,
 opening a newly populated directory for the first time can deliver a pending
 last-write notification. For a known path list the keeper retains those

@@ -17,7 +17,9 @@ import {
 
 const U16_MAX = 0xffffn;
 const U64_MAX = 0xffff_ffff_ffff_ffffn;
-const HASH_LITERAL_PATTERN = /^hash:([0-9A-F]{64})#[0-9A-F]{4}$/u;
+// Torii serializes the observed BlockHeader hash with iroha_crypto::Hash::fmt_hex.
+// The last byte carries Iroha's mandatory low-bit marker.
+const BLOCK_HASH_HEX = /^[0-9a-f]{63}[13579bdf]$/u;
 
 function requirePlainObject(value, context) {
   if (value === null || typeof value !== "object" || Array.isArray(value)) {
@@ -139,25 +141,6 @@ function normalizeDetachedEd25519Signature(value, context) {
     rejectType(`${context} must contain exactly 64 bytes`);
   }
   return bytes;
-}
-
-function normalizedHashHex(value, context) {
-  let normalized;
-  try {
-    normalized = buildCommitContractDeploymentInstruction({
-      expectedDeployNonce: 0,
-      contractAddress: "c0-placeholder",
-      codeHash: value,
-      contractAlias: "placeholder::universal",
-    }).CommitContractDeployment.code_hash;
-  } catch (error) {
-    rejectType(`${context} is not a canonical 32-byte hash: ${error.message}`);
-  }
-  const match = HASH_LITERAL_PATTERN.exec(normalized);
-  if (!match) {
-    rejectType(`${context} did not normalize to a canonical hash literal`);
-  }
-  return match[1].toLowerCase();
 }
 
 async function buildSignedManifestRegistrationStep({
@@ -318,15 +301,9 @@ function validateDeploymentState(
     state.observed_block_hash,
     "deployment state observed_block_hash",
   );
-  if (!HASH_LITERAL_PATTERN.test(observedBlockHash)) {
-    rejectError(
-      "deployment state observed_block_hash must be a canonical Iroha hash literal",
-    );
+  if (!BLOCK_HASH_HEX.test(observedBlockHash)) {
+    rejectError("deployment state observed_block_hash must be a canonical lowercase block hash");
   }
-  const observedBlockHashHex = normalizedHashHex(
-    observedBlockHash,
-    "deployment state observed_block_hash",
-  );
   const ledgerTimeMs = requireCanonicalDecimal(
     state.ledger_time_ms,
     U64_MAX,
@@ -342,7 +319,7 @@ function validateDeploymentState(
         : requireExactString(previous, "previousContractAddress"),
     observedBlockHeight,
     observedBlockHash,
-    observedBlockHashHex,
+    observedBlockHashHex: observedBlockHash,
     ledgerTimeMs,
   });
 }

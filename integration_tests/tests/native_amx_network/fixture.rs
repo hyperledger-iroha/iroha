@@ -873,23 +873,30 @@ async fn restart_service_until(
     running: impl FnOnce() -> bool,
 ) -> Result<()> {
     use eyre::WrapErr as _;
-    let started = tokio::time::Instant::now();
-    let mut stopped = None;
-    let outcome = tokio::time::timeout_at(deadline, async {
-        shutdown.await;
-        stopped = Some(started.elapsed());
-        startup.await
-    })
-    .await;
-    outcome.wrap_err_with(|| match stopped {
-        None => format!("root {root} restart deadline during peer shutdown"),
-        Some(elapsed) => format!(
+    use tokio::time::{Instant, timeout_at};
+
+    // timeout_at polls the inner future first. A ready result on the deadline
+    // must neither launch a new process nor authorize a late observation.
+    let started = Instant::now();
+    let shutdown_error = || format!("root {root} restart deadline during peer shutdown");
+    ensure!(started < deadline, "{}", shutdown_error());
+    timeout_at(deadline, shutdown)
+        .await
+        .wrap_err_with(shutdown_error)?;
+    let stopped = Instant::now();
+    ensure!(stopped < deadline, "{}", shutdown_error());
+    let readiness_error = || {
+        format!(
             "root {root} peer did not reach HTTP readiness within the restart phase (shutdown_ms={}, startup_ms={}, running={})",
-            elapsed.as_millis(),
-            started.elapsed().saturating_sub(elapsed).as_millis(),
+            (stopped - started).as_millis(),
+            stopped.elapsed().as_millis(),
             running()
-        ),
-    })?
+        )
+    };
+    match timeout_at(deadline, startup).await {
+        Ok(Ok(())) if Instant::now() >= deadline => Err(eyre!("{}", readiness_error())),
+        outcome => outcome.wrap_err_with(readiness_error)?,
+    }
 }
 
 // Kura can expose the original tip before replay publishes the applied State.
@@ -1000,6 +1007,38 @@ mod restart_tests {
         )
         .await
         .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_ready_restart_phase_cannot_win_a_tie_with_its_deadline() {
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let error = restart_service_until(
+            1,
+            deadline,
+            tokio::time::sleep_until(deadline),
+            async { panic!("late shutdown must not start a replacement") },
+            || panic!("no replacement to inspect"),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("during peer shutdown"));
+        assert_eq!(Instant::now(), deadline);
+
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let error = restart_service_until(
+            2,
+            deadline,
+            future::ready(()),
+            async {
+                tokio::time::sleep_until(deadline).await;
+                Ok(())
+            },
+            || true,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("startup_ms=1000, running=true"));
+        assert_eq!(Instant::now(), deadline);
     }
 
     #[tokio::test(start_paused = true)]

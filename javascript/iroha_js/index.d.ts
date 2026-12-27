@@ -5809,6 +5809,8 @@ export interface AccountCapabilitiesV1 {
 export interface ToriiNodeCapabilities {
   abiVersion: number;
   dataModelVersion: number;
+  /** Raw advertised schema hash, or null if absent. Submission requires an exact match. */
+  signedTransactionSchemaHashHex: string | null;
   crypto: {
     sm: ToriiNodeSmCapabilities;
     curves: ToriiNodeCurveCapabilities;

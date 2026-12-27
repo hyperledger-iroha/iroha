@@ -946,6 +946,9 @@ patch lengths and checksum in the reserved destination. A size mismatch,
 merged suffix or active codec budget uses the ordinary writer. This
 preserves the original custody and availability checks.
 
+The network proposal builder borrows the FIFO selection for its input
+clock and Merkle root. It copies only the entrypoints into the unsigned
+payload. Admission caches and queue retention handles stay with the queue.
 The borrowed proposal prefix uses the same routing encoder as the full
 execution context. When every route field matches, it encodes one row
 and substitutes each entrypoint's original hash. A different route,
@@ -1006,8 +1009,9 @@ A prepaid map still checks both writers and its original funding before
 opening a child. It advances both generations in the same order. It saves
 the root and buffer lengths on the first edit or before a nested checkpoint.
 An untouched rollback restores the original tags. An untouched apply
-retains the advances and counts one successful child without retiring
-empty tracking buffers. The first attempted edit installs the touch set
+retains the advances and counts one successful child. Only after consuming
+both checkpoints and advancing the counter can it skip empty journal
+cleanup. The first attempted edit installs the touch set
 and cleanup guard before admission can refuse it. Counter exhaustion
 poisons the parent even when both journals stayed unopened.
 Ordinary maps retain the first key for each ordered equivalence class.
@@ -1218,6 +1222,11 @@ in 32-bit words using Horner's rule in radix `105^4`. Each update fits in a
 internal zeros. Leading zero bytes retain their own zero digits. State paths
 made of allowed printable ASCII take one syntax pass before the NFC check.
 
+The quantity write plan keeps up to two writes, their sorted key positions
+and their lifecycle entries inline. Each array retains its exact layout
+charge, including during partial construction. Larger plans use the same
+reservation to back their vectors.
+
 A single transfer resolves its borrowed balance inputs once for all journal
 and tape passes over the same pre-state. The borrow ends before applying
 the movement. Each of the commitment and tape journals sizes its two
@@ -1270,9 +1279,11 @@ the serial traversal. Coverage still comes from the original journal.
 
 After transcript shape and digest checks, the public seal for at least
 128 keys can stream on a worker while the State owner checks call identity,
-context and order. Both threads must be at unmetered codec roots. They
-join even on failure and the ordered census retains first error priority.
-Quota reconciliation and capture still follow both checks.
+context and order. A complete call set can supply the transcript keys
+directly when every call has a capture and every capture has a call.
+After the census the owner can reconcile quotas while the seal finishes.
+Both threads must be at unmetered codec roots and join even on failure.
+Errors retain census, public seal and quota order. Capture follows success.
 Reconciliation counts transcript keys during the unique inventory walk,
 including present empty bundles. The count must equal the map length.
 Removing the independently checked native and mandatory purposes from
@@ -1389,8 +1400,10 @@ already unlinked the name. The namespace rechecks and final durable commit
 still precede success.
 
 An immutable Kura carrier supplies one block hash for its unmetered
-index construction. Only first occurrences update reverse height sets.
-Every signal position remains distinct. Native context encoding writes
+index construction. A new reverse height membership records the first
+occurrence of each hash in the per-height removal list. Replacement drains
+that list before rebuilding the height. Every signal position remains
+distinct. Native context encoding writes
 directly to charged storage. On the live path the optional FASTPQ record
 cannot fit if the four mandatory 32-byte fields per leaf alone exceed its
 cap. The original evidence and tape checks still run. For at least 8,192

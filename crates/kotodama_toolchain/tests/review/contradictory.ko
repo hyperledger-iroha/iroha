@@ -1,5 +1,8 @@
 seiyaku Gate {
-    error enum E { Denied = 1 }
+    error enum E {
+        Denied = 1,
+    }
+
     #[verified]
     view fn age(int years) authorize(anyone) -> int
         requires(years > 0 && years < 0, E::Denied)

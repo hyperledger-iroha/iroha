@@ -27,6 +27,15 @@ pub(super) mod tests;
 pub(super) const ROW_PROOF_BYTES: usize = 16_230_356;
 const N: usize = 32_768;
 
+/// The opener sends one derivation header and then all decryption rows.
+/// No individual part establishes the identifier or the opening.
+pub enum OpeningPart {
+    /// Establish the shared opening and packed commitment for the rows.
+    Derivation(Box<DerivationProof>),
+    /// One position in the verifier's fixed coefficient and limb order.
+    Row(DecryptionRow),
+}
+
 /// Public proof for one position in the verifier-derived stream. The order
 /// and dimension do not come from the producer. Only the complete sequence
 /// together with the derivation establishes the opening relation.
@@ -306,20 +315,21 @@ impl OpeningContext<'_> {
     }
 
     /// Prove the registered single-key decryption and identifier derivation.
-    /// The sink receives one row at a time. Discard all emitted rows on error.
-    /// The full review-ring stream exceeds practical submission limits.
+    /// Send the header before the first row so the verifier can stream them
+    /// directly. The caller must discard all emitted parts on any failure.
+    /// This requires a result from the local policy-bound evaluator.
     ///
     /// # Errors
     /// Rejects substituted material, invalid private witnesses, failed proofs
-    /// and any delivery error. No header is returned for an incomplete stream.
+    /// and any delivery error, including refusal of the header.
     pub fn prove_opening(
         &self,
         key: &IdentifierKey,
         prover: &RamLfeBgvAffineProverV1,
         material: OpeningMaterial<'_>,
         result: &RamLfeBgvAffineResultV1,
-        mut emit: impl FnMut(DecryptionRow) -> Result<(), Error>,
-    ) -> Result<DerivationProof, Error> {
+        mut emit: impl FnMut(OpeningPart) -> Result<(), Error>,
+    ) -> Result<(), Error> {
         self.with_prover(
             key,
             prover,
@@ -327,19 +337,43 @@ impl OpeningContext<'_> {
             result,
             |equations, inputs, derivation| {
                 let binding = Binding::new(&derivation)?;
+                emit(OpeningPart::Derivation(Box::new(derivation)))?;
                 for index in 0..N {
                     let private = inputs.coefficient(index);
                     for position in 0..equations.width() {
-                        emit(binding.prove(&equations.row(index, position), &private)?)?;
+                        emit(OpeningPart::Row(
+                            binding.prove(&equations.row(index, position), &private)?,
+                        ))?;
                     }
                 }
-                Ok(derivation)
+                Ok(())
             },
         )
     }
 
-    /// Verify an entire single-key decryption and identifier derivation.
-    /// Execution, phone ownership and replay consumption are separate.
+    // The pending verifier owns the remaining iterator. A caller cannot
+    // substitute a second stream after its header has been verified.
+    pub(super) fn begin_opening<S: IntoIterator<Item = OpeningPart>>(
+        &self,
+        material: OpeningMaterial<'_>,
+        parts: S,
+    ) -> Result<PendingOpening<S::IntoIter>, Error> {
+        self.check_request()?;
+        let mut parts = parts.into_iter();
+        let OpeningPart::Derivation(header) = parts.next().ok_or(Error::Incomplete)? else {
+            return Err(Error::Rejected);
+        };
+        self.verify_derivation(&header)?;
+        Ok(PendingOpening {
+            equations: material.equations(self)?,
+            binding: Binding::new(&header)?,
+            identifier: header.identifier,
+            parts,
+        })
+    }
+
+    /// Verify a single-key decryption and return the derived identifier only
+    /// at the end of the exact stream. Execution is a separate relation.
     ///
     /// # Errors
     /// Rejects wrong authority, keys, profile, output, expiry, malformed
@@ -347,30 +381,40 @@ impl OpeningContext<'_> {
     pub fn verify_opening(
         &self,
         material: OpeningMaterial<'_>,
-        evidence: &DerivationProof,
-        rows: impl IntoIterator<Item = DecryptionRow>,
-    ) -> Result<(), Error> {
-        self.check(&evidence.key_image)?;
-        let equations = material.equations(self)?;
-        let binding = Binding::new(evidence)?;
-        self.verify_derivation(evidence)?;
-        let mut rows = rows.into_iter();
+        parts: impl IntoIterator<Item = OpeningPart>,
+    ) -> Result<[u8; 48], Error> {
+        self.begin_opening(material, parts)?.finish()
+    }
+}
+
+pub(super) struct PendingOpening<I> {
+    equations: Equations,
+    binding: Binding,
+    identifier: [u8; 48],
+    parts: I,
+}
+
+impl<I: Iterator<Item = OpeningPart>> PendingOpening<I> {
+    pub(super) fn finish(mut self) -> Result<[u8; 48], Error> {
         let mut secret = None;
         for index in 0..N {
             let mut coefficient = None;
-            for position in 0..equations.width() {
-                let part = rows.next().ok_or(Error::Incomplete)?;
+            for position in 0..self.equations.width() {
+                let OpeningPart::Row(part) = self.parts.next().ok_or(Error::Incomplete)? else {
+                    return Err(Error::Rejected);
+                };
                 if *secret.get_or_insert(part.secret) != part.secret
                     || *coefficient.get_or_insert(part.coefficient) != part.coefficient
                 {
                     return Err(Error::Rejected);
                 }
-                binding.verify(&equations.row(index, position), &part)?;
+                self.binding
+                    .verify(&self.equations.row(index, position), &part)?;
             }
         }
-        if rows.next().is_some() {
+        if self.parts.next().is_some() {
             return Err(Error::Rejected);
         }
-        Ok(())
+        Ok(self.identifier)
     }
 }

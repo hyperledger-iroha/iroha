@@ -43,11 +43,13 @@ artifact for the Rust IVM team, Swift bridge owners, and telemetry tooling.
   - e.g. `ivm::vector::metal_status()` -> {enabled, parity, last_error}.
 - Output benchmarking metrics (Merkle tree timings, CRC throughput) via
   telemetry hooks for `ci/xcode-swift-parity`.
-- Metal host prefers the compiled `fastpq.metallib`, but compiles the embedded
-  self-contained Metal source when that build artifact is absent. Device
-  discovery is independent of the library path; explicit invalid library
-  overrides and source/pipeline failures report concrete errors, while callers
-  retain deterministic CPU fallback policy where allowed.
+- IVM checks its embedded `ivm_kernels.metallib` against the pinned digest.
+  [FASTPQ Metal](../crates/fastpq_prover/src/metal_artifact.rs) separately
+  admits the embedded `fastpq.metallib` on `aarch64-apple-darwin` before
+  device selection. Both use offline compilation. Runtime source compilation
+  and library path overrides are unavailable. If admission or pipeline loading
+  fails, optional execution retains the deterministic CPU path and a required
+  hardware check fails.
 
 ### C FFI (`connect_norito_bridge`)
 - The single current `connect_norito_acceleration_config` includes the complete 80-byte process resource-limit record at offset 104; the complete C record is 184 bytes on supported 64-bit targets. The setter returns status (`0` applied requested policy, `-2` malformed without mutation, `-3` wrong record length). All three V1 exports require exact caller lengths and are mandatory native-loader admission symbols. Retired size-less exports and prior layout decoders are removed.

@@ -133,18 +133,12 @@ pub(in crate::state) fn fixture_for(dsid: DataSpaceId) -> Fixture {
     )
     .build(&issuer_account);
     let (mut world, manifest_root) = issuer_world(&issuer, vec![definition], dsid);
-    // Only the component fixture lacks signed genesis. Give artifact lookup
-    // the same explicit Global scope that the certified chain authenticates.
-    let mut parameters = crate::state::parameter_cell_block_for_testing(&world).unwrap();
-    crate::state::set_parameter_cell_for_testing(
-        &mut parameters,
-        crate::sumeragi::lanes::routing::test_support::metadata(
+    // The standalone fixture has no signed genesis to supply the root scope.
+    world
+        .set_parameter_for_testing(crate::sumeragi::lanes::routing::test_support::metadata(
             iroha_data_model::block::consensus::SumeragiRootScope::Global,
-        ),
-        world.sccp_committee_generations.allocation_budget(),
-    )
-    .unwrap();
-    parameters.commit();
+        ))
+        .expect("commit the issuer's global artifact scope");
     world
         .axt_asset_incarnations
         .insert(asset.clone(), incarnation);

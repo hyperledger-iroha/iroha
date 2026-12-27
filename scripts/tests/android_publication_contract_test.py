@@ -89,6 +89,7 @@ with (artifacts/'calls.jsonl').open('a') as log:
 if remote:
  if os.environ.get('FIXTURE_REMOTE_FAIL')=='1':sys.exit(71)
  sys.exit(0)
+if os.environ.get('FIXTURE_JAR_FAIL')=='1' and ':core-jvm:verifyKotodamaJar' in args:sys.exit(75)
 commit=subprocess.check_output(['git','-C',str(root),'rev-parse','HEAD'],text=True).strip()
 build=artifacts/'gradle-build/iroha_kotlin_sdk'
 for module,dependency in [('core-jvm',''),('client-android','core-jvm'),('kagemusha-wallet-android','client-android')]:
@@ -177,7 +178,8 @@ for module in ['core-jvm','client-android','kagemusha-wallet-android']:
         self.assertEqual(
             [argument for argument in calls[0]["args"] if argument.startswith(":")],
             [f":{module}:publishReleasePublicationToMobileSdkRepository"
-             for module in ["core-jvm", "client-android", "kagemusha-wallet-android"]],
+             for module in ["core-jvm", "client-android", "kagemusha-wallet-android"]]
+            + [":core-jvm:verifyKotodamaJar"],
         )
         report = json.loads((self.artifacts / "publication-1.2.3/publish_summary.json").read_text())
         self.assertEqual(report["modules"], ["core-jvm", "client-android", "kagemusha-wallet-android"])
@@ -215,6 +217,14 @@ for module in ['core-jvm','client-android','kagemusha-wallet-android']:
         result = self.run_publisher("--repo-url", "https://maven.example.invalid/releases", FIXTURE_REMOTE_FAIL="1")
         self.assertEqual(result.returncode, 71)
         self.assertTrue((self.artifacts / "maven").is_dir())
+        self.assertFalse((self.artifacts / "publication-1.2.3").exists())
+
+    def test_installed_kotodama_consumer_failure_prevents_remote_submission(self):
+        result = self.run_publisher("--repo-url", "https://maven.example.invalid/releases",
+                                    FIXTURE_JAR_FAIL="1")
+        self.assertEqual(result.returncode, 75, result.stderr)
+        calls = [json.loads(line) for line in (self.artifacts / "calls.jsonl").read_text().splitlines()]
+        self.assertEqual([entry["remote"] for entry in calls], [False])
         self.assertFalse((self.artifacts / "publication-1.2.3").exists())
 
     def test_dirty_or_changed_source_refuses_remote_publication(self):
@@ -281,6 +291,9 @@ for module in ['core-jvm','client-android','kagemusha-wallet-android']:
         workflow = (ROOT / ".github/workflows/mobile_sdk_artifacts.yml").read_text()
         quality = workflow.split("      - name: Test, lint, publish, and build Android SDK artifacts", 1)[1]
         quality = quality.split("      - name: Collect canonical Kotlin runtime SBOMs", 1)[0]
+        self.assertEqual(quality.split().count(":core-jvm:verifyKotodamaJar"), 1)
+        self.assertLess(quality.index(":core-jvm:publishReleasePublicationToMobileSdkRepository"),
+                        quality.index(":core-jvm:verifyKotodamaJar"))
         quickstart = (ROOT / "AGENTS.md").read_text().split("- Android consumers of host JNI:", 1)[1].split("\n", 1)[0]
         for module in ["client-android", "kagemusha-wallet-android"]:
             task = f":{module}:testDebugHostNative"

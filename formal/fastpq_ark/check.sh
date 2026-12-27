@@ -22,7 +22,8 @@ targets=(Fastpq.Security.ConcreteExecution Fastpq.Security.ReceiptGame
          Fastpq.Security.RawProjector Fastpq.Security.ByteVerifier
          Fastpq.Security.ObserverCompiler Fastpq.Security.CompiledVerifier
          Fastpq.Security.ObserverRouting Fastpq.Security.Implementation
-         Fastpq.Security.NoritoScopeOrder)
+         Fastpq.Security.NoritoScopeOrder
+         Fastpq.Security.MirChecked)
 
 # Large imported modules can exhaust the default stack on macOS.
 if [[ $(uname -s) == Darwin && $(ulimit -s) != unlimited ]] && (( $(ulimit -s) < 65520 )); then
@@ -71,9 +72,11 @@ export LEAN_PATH="$work/results:$model/.lake/build/lib/lean:$(cat "$work/arkpath
 lean -o "$work/results/CurveProof.olean" CurveProof.lean
 lean -o "$work/results/Verified.olean" Verified.lean
 lean -o "$work/results/CompiledBounds.olean" CompiledBounds.lean
+lean -o "$work/results/Linked.olean" Linked.lean
 leanchecker -v CurveProof
 leanchecker -v Verified
 leanchecker -v CompiledBounds
+leanchecker -v Linked
 
 # Replay the mathematical dependencies of every published result in an empty
 # kernel. The module checks above alone would trust their imported constants.
@@ -266,8 +269,65 @@ replay_roots Fastpq.Security.NoritoScopeOrder \
   Fastpq.Security.NoritoScope.Order.typed \
   Fastpq.Security.NoritoScope.Order.acceptance \
   Fastpq.Security.NoritoScope.Order.resumed
+replay_roots Fastpq.Security.MirChecked \
+  Fastpq.Security.MirTranslation.Extract.run_eq \
+  Fastpq.Security.RustLib.question_eq \
+  Fastpq.Security.RustLib.question_option \
+  Fastpq.Security.RustLib.okOr_option \
+  Fastpq.Security.RustLib.next_at \
+  Fastpq.Security.RustLib.slots_exact \
+  Fastpq.Security.RustLib.transfer_exact \
+  Fastpq.Security.RustLib.operand_kind \
+  Fastpq.Security.RustLib.wellTyped \
+  Fastpq.Security.RustLib.projection \
+  Fastpq.Security.RustLib.lowered \
+  Fastpq.Security.RustLib.bound_return \
+  Fastpq.Security.RustLib.bound_writes \
+  Fastpq.Security.RustLib.verified_payload \
+  Fastpq.Security.RustLib.retained \
+  Fastpq.Security.RustLib.bound_observed \
+  Fastpq.Security.RustLib.root_receipt \
+  Fastpq.Security.RustLib.body_eq \
+  Fastpq.Security.RustLib.original \
+  Fastpq.Security.RustLib.correspondence \
+  Fastpq.Security.RustLib.toGame \
+  Fastpq.Security.MirChecked.projected \
+  Fastpq.Security.MirChecked.operators \
+  Fastpq.Security.MirChecked.verdict \
+  Fastpq.Security.Native.payload \
+  Fastpq.Security.Native.preflight \
+  Fastpq.Security.Native.boundaries \
+  Fastpq.Security.Native.Abi.allocation \
+  Fastpq.Security.Native.Abi.schema \
+  Fastpq.Security.Native.Abi.defaults \
+  Fastpq.Security.Native.Abi.segmentLimits \
+  Fastpq.Security.Native.Abi.facade \
+  Fastpq.Security.Native.Abi.observer \
+  Fastpq.Security.Native.Abi.returned_eq \
+  Fastpq.Security.ConcreteAir.read_exact \
+  Fastpq.Security.ConcreteAir.built \
+  Fastpq.Security.ConcreteAir.maximum_exact \
+  Fastpq.Security.ConcreteAir.phase_exact \
+  Fastpq.Security.ConcreteAir.loaded \
+  Fastpq.Security.ConcreteAir.register_exact \
+  Fastpq.Security.ConcreteAir.slot_exact \
+  Fastpq.Security.ConcreteAir.residues_exact \
+  Fastpq.Security.ConcreteAir.predicate \
+  Fastpq.Security.ObserverReal.Site.prepare_run \
+  Fastpq.Security.ObserverReal.Wired.value \
+  Fastpq.Security.ObserverReal.Connected.run \
+  Fastpq.Security.ObserverReal.Verified.start \
+  Fastpq.Security.ObserverReal.Verified.middle \
+  Fastpq.Security.ObserverReal.Verified.consistent \
+  Fastpq.Security.ObserverReal.one_request \
+  Fastpq.Security.ObserverReal.sequential \
+  Fastpq.Security.ObserverReal.Generated.sequential
 replay_roots CompiledBounds \
   Fastpq.Security.CompiledBounds.classical \
   Fastpq.Security.CompiledBounds.quantum \
   Fastpq.Security.CompiledBounds.coherent
+replay_roots Linked \
+  Fastpq.Security.Linked.classical \
+  Fastpq.Security.Linked.quantum \
+  Fastpq.Security.Linked.coherent
 echo "Kernel replay of the exported Appendix C proofs passed"

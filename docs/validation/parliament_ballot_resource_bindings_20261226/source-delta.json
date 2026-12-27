@@ -15,7 +15,7 @@
     ],
     "sha256": "031603b02eafd6ae72836e386f17113932856d6b70a2a15a215ecf6b4eefe0ae"
   },
-  "logical_accounting_sha256": "15e37683cb92d348bda353f2299d6496e7bfde3d0db1e55990ea3483cc252cb3",
+  "logical_accounting_sha256": "d78bc67904c064bacf9e9388ec6259f48a9e910f06333f31a5396582e63a694c",
   "previous_update_sha256": "d9ed87cf1ea6cf2972b3f22bb9785d209714cd14f7d6009f2a5ec9a3d6b1d807",
   "production_qualified": false,
   "scope": "Source inventory only. No current binary or timings are represented.",
@@ -33,6 +33,7 @@
     "crates/iroha_parliament_ballot_proof/src/keccak_relation.rs": "81fb0e5713e28eece5e6c4f5be5c6b88f18df6da3121e8ae3ca5823e75352e0e",
     "crates/iroha_parliament_ballot_proof/src/selector.rs": "99db46220dfb09a27b890a3c0f94254fdf7449b41f146a4dc0a425ac0987c240",
     "crates/iroha_parliament_ballot_proof/src/vote.rs": "6f6290d872ed9484379c20cbc2698199d3cd67f827fbb0e728ecf46f235a45cb",
+    "crates/iroha_primitives/Cargo.toml": "2b75217b921cdae004d35d5314c3691f4ab438268eded14c3e530a7697d519c1",
     "crates/iroha_primitives/src/numeric.rs": "5a5be96e3b223b478c7c9e3b9354f40f5c77f6a0032a5bf365c3f54c2c587a1a",
     "crates/iroha_zkp_vole/src/bavc.rs": "adba2d992747c5dd2ed76a38037628a524d6c9446164f410261dd09d2e420e95",
     "crates/iroha_zkp_vole/src/crt/matrix.rs": "3e0bda85fabde8aa7acec9c3391901b8616a9bf9fd1ae8af56f2d661bc488ac9",
@@ -47,17 +48,19 @@
     "crates/iroha_zkp_vole/src/vole.rs": "2d1349a565f778f55601496299727bee7ae83eb89fa60b67456affd6ceb44516",
     "crates/iroha_zkp_vole/src/vole/bits.rs": "3fbb6c2aa1193aa47fb9008f642300257c55860b57ba65436aff81a9b6e77490",
     "crates/iroha_zkp_vole/src/vole/convert.rs": "8eca8f5e1001471354a8a9d9905f6a557bd23eb3ee783c7367f9058e998abeef",
-    "crates/norito/src/core.rs": "aae8c3c5167290149228ee6834ee1fa35261614ceca206b567e51a1bb72d59aa",
+    "crates/norito/src/core.rs": "14b692a979c297210e036edad36eb43458b538c06e6b52fca5d745c4976a177d",
     "crates/norito/src/lib.rs": "f50ceef4c8df6c3a5919c8bfeeddec0969a0ece27e5edee971cedc440212b72a",
+    "crates/norito_derive/Cargo.toml": "02cd2b8916411dad9d7fac0907b8c69556eb58059ad3540ded20342a286731a3",
     "crates/norito_derive/src/lib.rs": "0bd79fed656bd8a6442992a79b3307ec84cd28f00bd741a9151ae0466db9a4ec",
+    "crates/norito_derive_syntax/Cargo.toml": "9985ba7156dd5bcdd87d4028bf30ec215d51dd7e7b36d523c4def2e7de053b74",
     "scripts/check_parliament_ballot_canonical_resources.py": "3a90e0b13bd7432805d404e2bc4567a5db187c10832643bd054c2307efd3b81c",
-    "scripts/check_parliament_ballot_cold.py": "3052acb9835378b2bebb70e985ead83644cddcd60b8b97bf6e8d8f736f5b332d",
+    "scripts/check_parliament_ballot_cold.py": "1a423e0d9803c001893696ec9e34604f1d0eb675d4adc2aab907d8ed7ce8b6d8",
     "scripts/check_parliament_ballot_resource_accounting.py": "beca9538d639b42a9ad483fb7456d7117c0f42f57237b48a75b96aa58f133a8e",
     "scripts/parliament_ballot_arena_backend.py": "1b9403b9b56cab9c8e20542b37559e326506ddc3564ecda76b06831b1dc94cdd",
-    "scripts/parliament_ballot_envelope_accounting.py": "bad7475964848308368d18ff75cf90243bbb2ebd14c9b81721d5770fd4b02cab",
+    "scripts/parliament_ballot_envelope_accounting.py": "f2713adc23d4ec98469da1f5dfeaac9682e4336c9a54ca13f3639c58a3e4cf23",
     "scripts/parliament_ballot_frontend_accounting.py": "e370a2d3222e20d4fec65b31899619204b27b83d894af2cb216384587ee3f1cd",
-    "scripts/parliament_ballot_registration_accounting.py": "88fe3ad80b46cdf3e41142fdf1ab7ea19f6947e6209bdc21a18aa4691e8cdb99",
-    "scripts/parliament_ballot_verifier_schedule.py": "78abe701aa44e4c266a9f9ea06859f24738187f9450c7ccf1215bc16b89aa8b8",
-    "scripts/parliament_ballot_workspace_accounting.py": "e573896f5409389d737951dc69134dcc4879b220c3b3ebe56b653cdb6789874f"
+    "scripts/parliament_ballot_registration_accounting.py": "22bd7b65dd1911de4eddec26a962c41ba86b4b3b73580d3bbdd2aceb15219b5d",
+    "scripts/parliament_ballot_verifier_schedule.py": "5782228ec1c0ea2f7bc2e19bd8e44be750e75ac4df96c4f48c9ed50a47587c01",
+    "scripts/parliament_ballot_workspace_accounting.py": "41a7ed10ee41c2a8d640f8697b2d7fbdcfffe7b39f8515987757485e4fca3947"
   }
 }

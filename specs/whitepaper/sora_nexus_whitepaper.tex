@@ -5431,9 +5431,10 @@ The inner sum retains interference. For example, a Hadamard gate, a
 sign change on the second coordinate and a second Hadamard gate send
 $e_0$ to $e_1$. Omitting the sign change returns $e_0$.
 \texttt{Coherent.measured\_phase} proves both outcomes.
-Given the sample layouts and local gate and label checks,
-\texttt{CompiledBounds.coherent} derives the adaptive bound for these
-circuits with a classical history between requests.
+For each history, \texttt{Linked.coherent} builds the swap and XOR
+gates from the wire routes on occupied coordinates. It gives the same
+adaptive bound when the sample layouts, gates and measurement labels
+agree with those routes.
 
 \newpage
 \subsection{From Norito Bytes to the Verifier Decision}
@@ -5489,20 +5490,82 @@ $77(1+16+2{,}416+2{,}415)=373{,}296$ bytes. Rust accepted the frame at the
 exact budget. Reducing either the inner or the outer allocation limit by
 one byte caused rejection.
 
-\textbf{Control flow.}
-Lean translates 17 register programs from the compiler's intermediate
-representation into decision trees. It proves that execution preserves
-the verdict through all ten challenges, the five final checks and the
-work callback~\cite{fastpqengine,q77tapes}. For the resulting verifier,
-\texttt{CompiledBounds.classical} and \texttt{CompiledBounds.quantum}
-bound acceptance of a false AIR statement by $2^{-157}$ and $2^{-114}$,
-respectively, at $2^{40}$ queries.
+\textbf{Return value.}
+A successful verification returns the row root and a receipt. On either
+outcome, the verifier borrows the result to compute a work report,
+calls the observer and returns the original result. The report can
+discard error detail without changing the caller's verdict.
+\texttt{RustLib.correspondence} proves this for every reporting
+function in the model~\cite{fastpqengine,q77tapes}.
 
-\textbf{Proof boundary.}
-The proof starts at the projected registers and covers normal returns.
-The source checks compare the model with Rust declarations and compiler
-output. The proof relies on the register extractor, library and target
-layout models, the supplied AIR program and native code generation.
+\textbf{Soundness.}
+For a program accepted by the AIR loader, \texttt{Linked.classical} and
+\texttt{Linked.quantum} bound the probability of returning a successful
+result for a false AIR statement. With $2^{40}$ queries the bounds are
+$<2^{-157}$ and $\le 2^{-114}$, respectively.
+
+\newpage
+\subsection{Checking the Rust Implementation}
+\label{sec:fastpq-compiled}
+
+\textbf{Compiler output.}
+Rust 1.99.1 emits a mid-level intermediate representation (MIR).
+The source check selects 17 functions and closures from FASTPQ and
+Norito and records their 336 normal control-flow blocks. Lean reads
+the block labels, registers, call sites, branch targets and return
+writes from the captured text. It then proves that the resulting
+decision trees agree with the register interpreter.
+
+Two operations can preserve the same success bit while handling the
+value differently. Lean checks which operation Rust calls at each of
+48 transfers. It distinguishes borrowing a result, mapping an error
+and moving the original result back to the caller.
+
+The challenge loop pairs five
+mutable slots with successive indices. The first five calls to
+\texttt{next} yield slots 0 through 4. The sixth returns
+\texttt{None}. For every assignment of modeled call results,
+\texttt{MirChecked.projected} proves that erasing the values preserves
+the success or failure decision. With the transcript and final checks
+in place, \texttt{MirChecked.verdict} identifies success with the
+return of a row root and receipt.
+
+\textbf{Native instructions.}
+The AArch64 check reads eight routines from the development build's
+object file. For a frame of $n$ bytes and an allocation budget $a$,
+the payload routine computes
+\[
+  \min\bigl(2^{64}-1,\; n+\min(a,8{,}388{,}608)\bigr).
+\]
+Lean checks both branches and the carry from the addition. It also
+tracks the arguments passed to the limit constructors. For the transfer
+and execution-effect entry points, the wrapper passes all fourteen
+64-bit words of the body result back to the caller after reporting work.
+The proof uses the calling convention, disjoint buffers and normal
+returns from the called routines.
+
+\textbf{Constraint program.}
+The Rust compiler for the hash constraints emits 3,682 instructions.
+The loader checks operand order and the equation selected for each of
+680 slots in each of 512 phases. Lean proves that evaluating this
+program and the 243 sparse-tree constraints gives the ordered residues
+used in the soundness proof. The replay compared every register and all
+680 hash slots with Rust on three field inputs.
+
+\textbf{Observer circuits.}
+The privacy proof models a circuit that can query the oracle. A swap
+can move a value into a blank register. To construct that gate, Lean
+tracks the coordinates with nonzero amplitude just before the swap.
+It extends the required moves on those coordinates to a permutation
+of the full workspace. This preserves interference at later reads.
+The reporting callback in the verifier has no role in this circuit.
+
+\textbf{Scope.}
+The proofs start from the selected MIR blocks and object words.
+They assume the stated call contracts and a successful AIR import.
+They leave compiler and linker correctness for the full binary open.
+Relating every satisfying AIR witness to ledger execution also
+requires a proof of the transaction rules.
 
 \clearpage
 \section{Guide to the Sources}

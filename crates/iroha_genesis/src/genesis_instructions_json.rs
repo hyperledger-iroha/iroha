@@ -186,7 +186,13 @@ fn try_decode_register(inner: Value) -> Result<Option<InstructionBox>, json::Err
             };
             let label = match fields.remove("label") {
                 None | Some(Value::Null) => None,
-                Some(value) => Some(parse_account_alias(value, "Register.Account.label")?),
+                Some(value) => {
+                    // Keep the manifest strict and use AccountAlias's required, nullable
+                    // domain and its canonical AccountAliasDomain tuple representation.
+                    let alias = object_fields(value, "Register.Account.label")?;
+                    ensure_only_keys(&alias, &["label", "domain", "dataspace"])?;
+                    Some(norito::json::value::from_value(Value::Object(alias))?)
+                }
             };
             let uaid: Option<UniversalAccountId> = match fields.remove("uaid") {
                 None | Some(Value::Null) => None,
@@ -777,54 +783,6 @@ fn parse_u64(value: Value, label: &'static str) -> Result<u64, json::Error> {
             "expected numeric {label} value, found {other:?}"
         ))),
     }
-}
-fn parse_account_alias(
-    value: Value,
-    label: &'static str,
-) -> Result<iroha_data_model::account::rekey::AccountAlias, json::Error> {
-    let mut fields = match value {
-        Value::Object(map) => map,
-        other => {
-            return Err(json::Error::Message(format!(
-                "expected object for {label}, found {other:?}"
-            )));
-        }
-    };
-    let alias_label = match fields.remove("label") {
-        Some(Value::String(value)) => value
-            .parse()
-            .map_err(|_| json::Error::Message(format!("invalid {label}.label `{value}`")))?,
-        Some(other) => {
-            return Err(json::Error::Message(format!(
-                "expected string for {label}.label, found {other:?}"
-            )));
-        }
-        None => return Err(json::Error::Message(format!("missing {label}.label"))),
-    };
-    let domain = match fields.remove("domain") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(value)) => Some(value.parse().map_err(|err| {
-            json::Error::Message(format!("invalid {label}.domain `{value}`: {err}"))
-        })?),
-        Some(other) => {
-            return Err(json::Error::Message(format!(
-                "expected string or null for {label}.domain, found {other:?}"
-            )));
-        }
-    };
-    let dataspace = match fields.remove("dataspace") {
-        Some(value) => iroha_model_base::topology::DataSpaceId::new(parse_u64(
-            value,
-            "account alias dataspace",
-        )?),
-        None => return Err(json::Error::Message(format!("missing {label}.dataspace"))),
-    };
-    ensure_no_extra_fields(&fields)?;
-    Ok(iroha_data_model::account::rekey::AccountAlias::new(
-        alias_label,
-        domain,
-        dataspace,
-    ))
 }
 fn parse_numeric(value: Value) -> Result<Numeric, json::Error> {
     match value {

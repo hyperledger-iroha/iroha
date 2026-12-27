@@ -445,13 +445,14 @@ impl From<ExecuteTrigger> for super::InstructionBox {
     }
 }
 isi! {
-    /// Generic instruction for upgrading runtime objects.
-    #[derive(Constructor, Display)]
+    /// Instruction to install a replacement executor.
+    #[derive(Display)]
     #[display("UPGRADE")]
     #[repr(transparent)]
     #[norito_schema(name = "iroha_data_model::isi::transparent::Upgrade")]
     pub struct Upgrade {
-        /// Object to upgrade.
+        /// Executor to install.
+        #[getset(skip)]
         pub executor: Executor,
     }
 }
@@ -889,6 +890,18 @@ impl ExecuteTrigger {
 impl Upgrade {
     /// Norito wire identifier for runtime upgrades.
     pub const WIRE_ID: &'static str = "iroha.upgrade";
+
+    /// Construct an instruction to replace the executor.
+    #[must_use]
+    pub const fn executor(executor: Executor) -> Self {
+        Self { executor }
+    }
+
+    /// Borrow the executor this instruction will install.
+    #[must_use]
+    pub const fn replacement_executor(&self) -> &Executor {
+        &self.executor
+    }
 }
 impl Log {
     /// Norito wire identifier for log instructions.
@@ -1056,7 +1069,7 @@ mod tests {
         assert_exact_json(&SetParameter::new(Parameter::Transaction(
             crate::parameter::TransactionParameter::RequireSequence(true),
         )));
-        assert_exact_json(&Upgrade::new(Executor::new(
+        assert_exact_json(&Upgrade::executor(Executor::new(
             crate::transaction::executable::IvmBytecode::from_compiled(vec![1, 2, 3]),
         )));
         assert_exact_json(&SetKeyValue::account(
@@ -1395,7 +1408,8 @@ mod tests {
         let executor = Executor::new(crate::transaction::executable::IvmBytecode::from_compiled(
             vec![1, 2, 3],
         ));
-        let upgrade = Upgrade::new(executor);
+        let upgrade = Upgrade::executor(executor.clone());
+        assert_eq!(upgrade.replacement_executor(), &executor);
         let upgrade_bytes = upgrade.encode();
         let (decoded, used) = Upgrade::decode_from_slice(&upgrade_bytes).expect("decode upgrade");
         assert_eq!(used, upgrade_bytes.len());
@@ -1425,7 +1439,7 @@ mod tests {
         let executor = Executor::new(crate::transaction::executable::IvmBytecode::from_compiled(
             vec![1, 2, 3],
         ));
-        assert_registry_decodes_name(&registry, Upgrade::WIRE_ID, Upgrade::new(executor));
+        assert_registry_decodes_name(&registry, Upgrade::WIRE_ID, Upgrade::executor(executor));
         assert_registry_decodes_name(
             &registry,
             CustomInstruction::WIRE_ID,

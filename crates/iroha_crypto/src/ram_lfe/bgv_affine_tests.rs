@@ -1092,10 +1092,12 @@ fn affine_proof_broadcasts_match_native_column_evaluation_and_reference() {
     let encoding = SlotEncoding::new(&profile, precision).unwrap();
     let zero = Plaintext::constant(&profile, precision, 0).unwrap();
     let mut sum = Ciphertext::trivial(&profile, &zero, 1).unwrap();
+    let mut broadcasts = plan
+        .proof_broadcasts(&profile, &encrypted, &keys.evaluation)
+        .unwrap();
+    assert_eq!(broadcasts.len(), columns.len());
     for (slot, column) in columns.iter().enumerate() {
-        let broadcast = plan
-            .proof_broadcast(&profile, &encrypted, &keys.evaluation, slot)
-            .unwrap();
+        let broadcast = broadcasts.next().unwrap().unwrap();
         let selected = keys.secret.decrypt(&profile, &broadcast).unwrap();
         assert_eq!(selected.coefficients()[0], u64::from(input.slots()[slot]));
         assert!(selected.coefficients()[1..].iter().all(|&word| word == 0));
@@ -1103,6 +1105,7 @@ fn affine_proof_broadcasts_match_native_column_evaluation_and_reference() {
         let term = profile.mul_plain(&broadcast, &encoded).unwrap();
         sum = profile.add(&sum, &term).unwrap();
     }
+    assert!(broadcasts.next().is_none());
     let mut offset = [0_u64; SLOTS];
     offset[..3].copy_from_slice(&[41, 256, 19]);
     let offset = encoding.encode(&profile, &offset).unwrap();
@@ -1122,7 +1125,7 @@ fn affine_proof_broadcasts_match_native_column_evaluation_and_reference() {
 }
 
 #[test]
-fn affine_proof_rejects_wrong_schedule_slot_shape_and_keys_and_clears_columns() {
+fn affine_proof_rejects_wrong_schedule_shape_and_keys_and_clears_columns() {
     let profile = arithmetic_profile(4);
     let plan = RamLfeBgvAffinePlanV1::plan_proof(&profile).unwrap();
     let packed =
@@ -1130,28 +1133,15 @@ fn affine_proof_rejects_wrong_schedule_slot_shape_and_keys_and_clears_columns() 
     let keys = keys(&profile, &plan);
     let input = RamLfeReferenceInputV1::from_bytes(&[8]).unwrap();
     let cipher = encrypted_input(&profile, &keys, &input);
-    assert_eq!(
-        packed
-            .proof_broadcast(&profile, &cipher, &keys.evaluation, 0)
-            .unwrap_err(),
-        RamLfeBgvAffineErrorV1::ScheduleMismatch
-    );
-    for slot in [RAM_LFE_V1_INPUT_SLOTS, usize::MAX] {
-        assert_eq!(
-            plan.proof_broadcast(&profile, &cipher, &keys.evaluation, slot)
-                .unwrap_err(),
-            RamLfeBgvAffineErrorV1::Bgv(BgvError::SlotOutOfRange {
-                index: slot,
-                slots: 64
-            })
-        );
-    }
+    assert!(matches!(
+        packed.proof_broadcasts(&profile, &cipher, &keys.evaluation),
+        Err(RamLfeBgvAffineErrorV1::ScheduleMismatch)
+    ));
     let lowered = profile.switch_to_level(&cipher, 1).unwrap();
-    assert_eq!(
-        plan.proof_broadcast(&profile, &lowered, &keys.evaluation, 0)
-            .unwrap_err(),
-        RamLfeBgvAffineErrorV1::InputShape
-    );
+    assert!(matches!(
+        plan.proof_broadcasts(&profile, &lowered, &keys.evaluation),
+        Err(RamLfeBgvAffineErrorV1::InputShape)
+    ));
     let empty = fixtures::evaluation_keys(
         &profile,
         &keys.secret,
@@ -1159,11 +1149,10 @@ fn affine_proof_rejects_wrong_schedule_slot_shape_and_keys_and_clears_columns() 
         &mut FixtureEntropy::new([41; 64]),
     )
     .unwrap();
-    assert_eq!(
-        plan.proof_broadcast(&profile, &cipher, &empty, 0)
-            .unwrap_err(),
-        RamLfeBgvAffineErrorV1::Bgv(BgvError::WrongSwitchingKey)
-    );
+    assert!(matches!(
+        plan.proof_broadcasts(&profile, &cipher, &empty),
+        Err(RamLfeBgvAffineErrorV1::Bgv(BgvError::WrongSwitchingKey))
+    ));
     let program = tape([Op::LoadInput(0, 0), Op::Output(0)]);
     let memory = RamLfeInitialMemoryV1::from_lanes(&[0; 32]).unwrap();
     let proof_owner = prepared(&plan, &program);

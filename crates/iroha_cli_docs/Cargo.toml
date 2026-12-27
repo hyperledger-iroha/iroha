@@ -1,5 +1,6 @@
 [package]
 name = "iroha_cli_docs"
+repository.workspace = true
 edition.workspace = true
 version.workspace = true
 authors.workspace = true
@@ -16,4 +17,3 @@ clap = { workspace = true }
 [[bench]]
 name = "render"
 harness = false
-

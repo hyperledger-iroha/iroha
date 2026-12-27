@@ -1,7 +1,7 @@
 //! Shared helper utilities for procedural macro crates.
 //!
-//! The diagnostic [`Emitter`] is always available. Enable the `repr` feature
-//! only for macros that parse `#[repr(...)]` attributes.
+//! The diagnostic [`Emitter`] is always available. Enable `diagnostic-prefix`
+//! to prepend context to diagnostics and `repr` to parse `#[repr(...)]` attributes.
 mod emitter;
 #[cfg(feature = "repr")]
 pub mod repr;

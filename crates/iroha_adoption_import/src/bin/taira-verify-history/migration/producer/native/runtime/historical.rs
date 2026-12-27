@@ -505,6 +505,13 @@ mod tests {
             super::super::verify(&native, &selection, 60, &committee),
             Err(1216)
         );
+        // An archived decision cannot serve as the draft for the next boundary.
+        let consumed = &verified.by_activation[&50].1.change_set;
+        assert_eq!(
+            super::super::boundary::review(&native, consumed, 60),
+            Err(1331)
+        );
+        assert_eq!(super::super::boundary::review("", consumed, 60), Err(1330));
         verified.by_activation.get_mut(&10).unwrap().1.status = ChangeSetStatusV1::Scheduled;
         assert_eq!(closed::terminal_journal(&verified), Err(1268));
         verified.by_activation.remove(&10);

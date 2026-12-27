@@ -34,6 +34,7 @@ const EXECUTION_DOMAIN: &[u8] = b"iroha.ram_lfe.v1.affine_execution.vole.faest_2
 const DERIVATION_WITNESS_BITS: usize = 357_872;
 const DERIVATION_EMITTED: usize = 358_450;
 const DERIVATION_PROOF_BYTES: usize = 1_488_530;
+
 /// Failures do not expose witness material or the index of a failed constraint.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub(super) enum Error {
@@ -135,7 +136,7 @@ impl Purpose {
     }
 }
 
-/// Return the complete schedule in proof stream order. Inspect each row's
+/// Return the four workloads grouped by relation for a complete claim. Inspect each row's
 /// `params.within_proven_hash_bounds()` separately from its encoding cost.
 /// Successful construction alone does not qualify a backend for admission.
 ///

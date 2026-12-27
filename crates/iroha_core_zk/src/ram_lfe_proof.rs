@@ -109,8 +109,9 @@ impl IdentifierKey {
     }
 }
 
-/// Public derivation evidence. Receipt consumption and admission are separate.
+/// Unverified header of an opening stream. It cannot authorize a claim by itself.
 #[derive(Debug)]
+#[cfg_attr(test, derive(Clone))]
 pub struct DerivationProof {
     /// Hiding commitment and receipt binding.
     pub opening: RamLfeOpeningV1,
@@ -140,24 +141,31 @@ pub struct OpeningContext<'a> {
 }
 
 impl OpeningContext<'_> {
-    fn check(&self, image: &[u8; 48]) -> Result<[u8; 48], Error> {
+    fn check_request(&self) -> Result<(), Error> {
         if self.policy.relation != relation_id()?
             || self.policy.function.class != RamLfeClassV1::Affine
             || self.receipt.replay.domain != RamLfeReplayDomainV1::IdentifierClaim
-            || self.policy.prf_key != RamLfePrfKeyCommitmentV1::commit(image)?
         {
             return Err(Error::Policy);
         }
         self.receipt
             .verify_request(self.policy, self.request, self.now_ms)?;
         self.receipt.verify_opening_requester(self.requester)?;
+        Ok(())
+    }
+
+    fn check(&self, image: &[u8; 48]) -> Result<[u8; 48], Error> {
+        self.check_request()?;
+        if self.policy.prf_key != RamLfePrfKeyCommitmentV1::commit(image)? {
+            return Err(Error::Policy);
+        }
         Ok(*self.policy.function.id()?.as_hash())
     }
 
-    /// Verify the evaluator's and opener's streams against one authoritative
-    /// request. Both use the same public key, ring and exact output frame.
-    /// The returned identifier is tied to this opening. Phone ownership,
-    /// replay consumption and client input provenance remain separate.
+    /// Verify both streams against the same policy, request, public key,
+    /// ring and exact output frame. Verify the opening header first, then
+    /// consume the execution stream and the remaining decryption rows.
+    /// Phone ownership, replay consumption and client provenance are separate.
     ///
     /// # Errors
     /// Rejects an unauthorized requester, expired or mismatched statements,
@@ -165,14 +173,17 @@ impl OpeningContext<'_> {
     pub fn verify_execution_and_opening(
         &self,
         material: execution::ExecutionMaterial<'_>,
-        evidence: &DerivationProof,
         execution: impl IntoIterator<Item = execution::ExecutionPart>,
-        decryption: impl IntoIterator<Item = decryption::DecryptionRow>,
+        opening: impl IntoIterator<Item = decryption::OpeningPart>,
     ) -> Result<[u8; 48], Error> {
-        self.check(&evidence.key_image)?;
-        evidence
-            .opening
-            .verify_request(self.policy, self.receipt, self.requester)?;
+        let pending = self.begin_opening(
+            decryption::OpeningMaterial {
+                profile: material.profile,
+                public: material.public,
+                output: material.output,
+            },
+            opening,
+        )?;
         execution::ExecutionContext {
             policy: self.policy,
             receipt: self.receipt,
@@ -180,13 +191,7 @@ impl OpeningContext<'_> {
             now_ms: self.now_ms,
         }
         .verify_execution(material, execution)?;
-        let opening = decryption::OpeningMaterial {
-            profile: material.profile,
-            public: material.public,
-            output: material.output,
-        };
-        self.verify_opening(opening, evidence, decryption)?;
-        Ok(evidence.identifier)
+        pending.finish()
     }
 
     fn derive(

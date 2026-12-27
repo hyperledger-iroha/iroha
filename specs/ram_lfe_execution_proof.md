@@ -154,9 +154,9 @@ The live identifier hashes, account authentication, network transport,
 ledger and proof system have separate security assumptions. These changes
 do not qualify that composition or establish quantum confidentiality.
 
-Execution produces ciphertext. The pinned opening authority signs a separate
-plaintext opening for the current identifier path. This attestation does not
-prove decryption. The experimental verifier checks a `RamLfeOpeningV1` with
+Taira BFV execution produces ciphertext. On the owner HKDF path, the pinned
+opening authority signs a separate opening over the opaque output hash.
+Neither signature proves decryption. The experimental verifier checks a `RamLfeOpeningV1` with
 decryption and PRF proofs outside ledger admission.
 
 The [Core receipt helper](../crates/iroha_core/src/smartcontracts/isi/ram_lfe.rs)
@@ -179,7 +179,7 @@ when an SDK row no longer matches its file.
 | `taira_bfv_execution_metadata` | `crates/iroha_data_model/src/ram_lfe.rs` | Bind the registered BFV commitment to the serving genesis. |
 | `RamLfeBackend::require_production_support` | `crates/iroha_crypto/src/ram_lfe.rs` | Refuses the two BFV backends with the insecure-profile error. Accepts the HKDF backend. |
 | `require_supported_program_policy`, `issue_execution_receipt`, `issue_claim_receipt` | `crates/iroha_torii/src/identifier_resolution.rs` | Refuses both BFV backend fields before private runtime lookup or receipt signing. |
-| `execute_owner_prf` | `crates/iroha_torii/src/identifier_resolution/owner_prf.rs` | Requires signed HKDF and the pinned resolver and opening keys before evaluating the authenticated owner's normalized input. Clears the evaluator input and echoed output, and returns only opaque PRF material. This is cleartext owner evaluation, not encrypted execution. |
+| `execute_owner_prf` | `crates/iroha_torii/src/identifier_resolution/owner_prf.rs` | Requires signed HKDF and the pinned resolver and opening keys before evaluating the authenticated owner's normalized input in cleartext. Clears the request input before handling the result. The output bytes are the opaque PRF digest. |
 | `derive_owner_prf` | `crates/iroha_torii/src/identifier_resolution/owner_prf.rs` | Re-evaluates the exact owner input, checks the original bounded opening lease and signature, and authenticates an independent pinned phone attestor before deriving the identifier. |
 | `owner_prf_opening` | `crates/iroha_torii/src/identifier_resolution/owner_prf.rs` | Checks the opening key and original lease before signing, then rechecks that same lease before delivery. |
 | `PROOF_RELATION_UNAVAILABLE`, `validate_program_policy`, `validate_execution_receipt_at` | `crates/iroha_core/src/smartcontracts/isi/ram_lfe.rs` | Proof-mode policies and receipts are refused before any proof or key is parsed. |
@@ -1457,8 +1457,13 @@ is 48 bytes. The opening commitment binds the receipt and its policy. The
 288-byte statement is specific to the derivation domain.
 
 `OpeningContext::verify_execution_and_opening` checks both ordered streams
-under the same authority, receipt, key and output frame. It returns the
-identifier only after verifying the derivation and all rows. The
+under the same authority, receipt, key and output frame. The local opener
+emits an `OpeningPart::Derivation` header before the first `OpeningPart::Row`.
+The verifier checks the header before reading execution proofs and consumes
+each decryption row once. It returns the identifier only after both exact
+streams end. Missing, repeated or misplaced headers invalidate the stream.
+The prover still requires a local evaluator result. A standalone remote
+opener needs authenticated delivery of that result. The
 [backend workload](../crates/iroha_core_zk/src/ram_lfe_proof/backend.rs)
 fixes the following sizes. Emitted constraints exclude Booleanity.
 
@@ -1470,9 +1475,17 @@ fixes the following sizes. Emitted constraints exclude Booleanity.
 | Identifier | 1 | 357,872 | 358,450 | 1,488,530 |
 
 One claim requires 10,385,082,231,504 proof bytes before framing and
-commitments. This is a codec calculation. The full-degree tests exercise
-individual proofs and reject incomplete streams. They do not measure an
-entire claim. All four relations exceed the
+commitments. This is a codec calculation. The
+[full-degree test](../crates/iroha_core_zk/src/ram_lfe_proof/affine_test.rs)
+checks all 131,072 ciphertext words by signed integer arithmetic, verifies
+all four block proofs of one word and all eight limb proofs of one opening
+coefficient, and checks rejection when both producers stop early. The
+opt-in `complete_affine_claim_stream` test connects both producers to the
+public verifier through synchronous channels and requires all 786,498
+proofs. It avoids persistent storage but still requires the full proving
+and verification work. No complete run has been qualified.
+
+All four relations exceed the
 [backend's published hash ranges](../crates/iroha_zkp_vole/src/params.rs).
 Even the identifier row has hash input lengths of 357,878 and 716,323
 against limits of 4,096 and 8,192. Independent backend qualification and

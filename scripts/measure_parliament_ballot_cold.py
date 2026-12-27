@@ -234,7 +234,7 @@ def charged(root: Path, mode: str) -> None:
     with (root / f"charged-{mode}.jsonl").open("x") as stream:
         for index in range(SAMPLES):
             for case in cases:
-                driver.idle()
+                driver.wait_for_idle()
                 record.write_bytes(case["input"])
                 command = [str(binary), case["row"], case["role"], str(record), *case["flags"]]
                 before = resource.getrusage(resource.RUSAGE_CHILDREN)
@@ -285,6 +285,7 @@ def measure(root: Path) -> None:
     failed, captured = [], {"host.json": hash_file(root / "host.json")}
     for label, command in commands_for(root, source).items():
         try:
+            driver.wait_for_idle()
             driver.run(root / label, command)
             captured.update({name: hash_file(root / name) for name in raw_members(label)})
         except subprocess.CalledProcessError:
