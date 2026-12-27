@@ -277,3 +277,48 @@ fn invalid_identity_emits_only_a_diagnostic() {
     assert!(diagnostic.contains("RegistrableBuilder requires"));
     assert!(!diagnostic.contains("struct NewAsset"));
 }
+
+#[test]
+fn invalid_field_options_emit_diagnostics_without_generating_a_builder() {
+    for (attributes, expected) in [
+        (quote!(#[registrable_builder(skip)]), "must specify `init`"),
+        (
+            quote!(#[registrable_builder(init = 1)]),
+            "`init` requires `skip`",
+        ),
+        (
+            quote!(#[registrable_builder(skip, init = 1, default = 2)]),
+            "cannot specify `default`",
+        ),
+        (
+            quote!(#[registrable_builder(skip, skip, init = 1)]),
+            "duplicate `skip`",
+        ),
+        (
+            quote!(#[registrable_builder(default = 1)] #[registrable_builder(default = 2)]),
+            "duplicate `default`",
+        ),
+        (
+            quote!(#[registrable_builder(skip, init = 1, init = 2)]),
+            "duplicate `init`",
+        ),
+        (
+            quote!(#[registrable_builder()]),
+            "expected `default`, `skip`, or `init`",
+        ),
+        (
+            quote!(#[registrable_builder(skip, initt = 1)]),
+            "Unsupported attribute option",
+        ),
+    ] {
+        let input: DeriveInput = parse_quote! {
+            #[registrable_builder(schema_name = "captured::NewAsset")]
+            struct Asset { id: u64, #attributes amount: u64 }
+        };
+        let mut emitter = Emitter::new();
+        let output = impl_registrable_builder(&mut emitter, &input);
+        assert!(output.is_empty(), "{attributes}");
+        let diagnostic = emitter.finish_token_stream().to_string();
+        assert!(diagnostic.contains(expected), "{attributes}: {diagnostic}");
+    }
+}
