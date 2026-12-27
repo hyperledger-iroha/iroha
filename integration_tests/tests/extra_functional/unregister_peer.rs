@@ -118,9 +118,17 @@ fn observer_asset_setup_claims_a_new_signer_owned_domain() -> Result<()> {
     Ok(())
 }
 
-#[tokio::test]
+#[test]
+fn network_stable_after_peer_registry_and_trust_removal() -> Result<()> {
+    iroha_test_network::run_on_network_test_stack(
+        stringify!(network_stable_after_peer_registry_and_trust_removal),
+        &mut tokio::runtime::Builder::new_current_thread(),
+        run_peer_registry_and_trust_removal,
+    )
+}
+
 #[allow(clippy::too_many_lines)]
-async fn network_stable_after_peer_registry_and_trust_removal() -> Result<()> {
+async fn run_peer_registry_and_trust_removal() -> Result<()> {
     const PIPELINE_TIME: Duration = Duration::from_secs(2);
     // Given a network
     let builder = NetworkBuilder::new()

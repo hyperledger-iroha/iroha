@@ -1129,9 +1129,13 @@ fn build_state_with_triggers(n_time: usize, n_by_call: usize) -> State {
     let kura = iroha_core::kura::Kura::blank_kura_for_testing();
     let _guard = RUNTIME.enter();
     let query_handle = LiveQueryStore::start_test();
-    // Start with an empty world and then register domain/account to act as authority
-    // Use `new_for_testing` to provide a telemetry instance when required
-    let state = State::new_for_testing(World::default(), kura, query_handle);
+    // The isolated fixture has no authenticated genesis policy for registering
+    // accounts. Seed the trigger owner in the initial world like the asset fixtures.
+    let authority_id = bench_account("authority");
+    let authority = Account::new(authority_id.clone()).build(&authority_id);
+    let domain = Domain::new(bench_domain_id()).build(&authority_id);
+    let world = World::with([domain], [authority], []);
+    let state = State::new_for_testing(world, kura, query_handle);
     fn dummy_accepted_transaction(network_id: NetworkId) -> AcceptedTransaction<'static> {
         use std::{borrow::Cow, time::Duration};
         let keypair = KeyPair::random();
@@ -1147,7 +1151,7 @@ fn build_state_with_triggers(n_time: usize, n_by_call: usize) -> State {
             .sign(keypair.private_key());
         AcceptedTransaction::new_unchecked(Cow::Owned(tx))
     }
-    // Create a header for a block to stage registrations
+    // Create a header for a block to stage trigger registrations
     let latest = state
         .view()
         .latest_block()
@@ -1160,15 +1164,6 @@ fn build_state_with_triggers(n_time: usize, n_by_call: usize) -> State {
         .header();
     let mut state_block = state.block(header);
     let mut stx = state_block.transaction();
-    // Authority
-    let domain_id = bench_domain_id();
-    let authority_id = bench_account("authority");
-    Register::domain(Domain::new(domain_id.clone()))
-        .execute(&authority_id, &mut stx)
-        .expect("register domain");
-    Register::account(Account::new(authority_id.clone()))
-        .execute(&authority_id, &mut stx)
-        .expect("register account");
     // Time triggers (PreCommit), minimal action body
     for i in 0..n_time {
         let trig_id: TriggerId = format!("time_{}", i).parse().unwrap();

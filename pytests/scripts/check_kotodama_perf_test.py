@@ -547,6 +547,17 @@ class KotodamaPerfGateTests(unittest.TestCase):
             with self.assertRaisesRegex(PERF.GateError, "coverage is incomplete"):
                 PERF.validate_benchmark_policy()
 
+    def test_trigger_fixture_seeds_authority_before_registering_triggers(self) -> None:
+        """Criterion constructs this fixture even when filtering for typed query pages."""
+        source = PERF.BENCHMARK_SOURCES[2].read_text(encoding="utf-8")
+        setup = source.split("fn build_state_with_triggers(", 1)[1].split("\nfn ", 1)[0]
+        # An isolated benchmark has no authenticated genesis crypto policy for
+        # account registration. Keep both trigger families on their normal path.
+        self.assertNotIn("Register::account(", setup)
+        self.assertIn("Account::new(authority_id.clone()).build(&authority_id)", setup)
+        self.assertLess(setup.index("World::with("), setup.index("state.block("))
+        self.assertEqual(setup.count("Register::trigger("), 2)
+
     def test_typed_query_raw_entity_baseline_drift_is_not_comparable(
         self,
     ) -> None:

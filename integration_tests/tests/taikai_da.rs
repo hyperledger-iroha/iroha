@@ -939,7 +939,8 @@ async fn exercise_pin_restart(network: SerializedNetwork) -> Result<()> {
     for path in live_pin_paths(&spool, &late_scope) {
         assert!(
             !path.try_exists()?,
-            "unexpected late pin evidence at {path:?}"
+            "unexpected late pin evidence at {}",
+            path.display()
         );
     }
     network.shutdown_and_release().await;
