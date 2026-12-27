@@ -432,10 +432,15 @@ jobs:
         run: python3 -I -B scripts/tests/check_privacy_swift_native_contract_test.py
       - name: Rebuild exact-ABI XCFramework under full Xcode
         run: scripts/build_norito_xcframework.sh --lockfile-path "$IROHA_PRIVACY_RELEASE_CARGO_LOCKFILE_PATH"
+        id: norito-bridge
       - name: Privacy Swift SDK parse and native ABI tests
+        env:
+          MOBILE_SDK_PR_LOADER_SHA256: ${{ github.event_name == 'pull_request' && (steps.norito-bridge.outputs.swift_loader_sha256 || 'missing') || '' }}
         run: ci/check_privacy_swift_sdk.sh
       - name: Revalidate frozen Swift inputs and native ABI artifacts
         if: always()
+        env:
+          MOBILE_SDK_PR_LOADER_SHA256: ${{ github.event_name == 'pull_request' && (steps.norito-bridge.outputs.swift_loader_sha256 || 'missing') || '' }}
         run: |
           source ci/privacy_sdk_cargo_lockfile.sh
           privacy_sdk_assert_executable_seal "$MOBILE_SDK_RUSTUP_BINARY" "$PRIVACY_SWIFT_RUSTUP_SEAL" rustup "$MOBILE_SDK_PYTHON_BINARY"

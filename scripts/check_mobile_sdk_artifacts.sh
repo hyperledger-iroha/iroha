@@ -749,6 +749,39 @@ check_android_binary_symbols() {
   fi
 }
 
+# A PR build embeds its own revision, so its three slice hashes differ from
+# the last reviewed release pins. Reproduce the builder's exact projection
+# from authenticated artifacts. Never replace the checkout's Swift loader.
+check_pr_swift_loader() {
+  local artifact_root="$1" manifest="$2" checked_in="$3" projected="$4"
+  local preimage digest commit
+  case "${GITHUB_WORKFLOW:-}/${GITHUB_JOB:-}" in
+    "SoraFS orchestrator SDK parity/sdk-parity"|"Numeric V1 SDK parity/swift"|"Privacy SDK Guard/privacy_swift_sdk_parse") ;;
+    *) echo "unexpected Swift parity job" >&2; return 1 ;;
+  esac
+  if [[ "${GITHUB_ACTIONS:-}" != true || "${GITHUB_EVENT_NAME:-}" != pull_request \
+      || "${MOBILE_SDK_REQUIRE_EXTERNAL_APPLE_ARTIFACT:-}" != 1 \
+      || "$CHECK_ANDROID" != 0 || "$LOCAL_INTEGRATION" != 0 || "$ALLOW_DIRTY_SOURCE" != 0 \
+      || "${MOBILE_SDK_STAGED_BUILD_VALIDATION:-0}" != 0 \
+      || ! "$MOBILE_SDK_PR_LOADER_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+    echo "expected an external, clean PR parity build and its Swift loader digest" >&2
+    return 1
+  fi
+  commit="$(run_isolated_checker_python -c \
+    'import json,sys; print(json.load(open(sys.argv[1]))["source_commit"])' "$manifest")" || return 1
+  [[ "$commit" == "${GITHUB_SHA:-}" ]] || return 1
+  local hash_file='import hashlib,pathlib,sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())'
+  preimage="$(run_isolated_checker_python -c "$hash_file" "$checked_in")" || return 1
+  run_source_authenticated_python "$ROOT_DIR/scripts/update_norito_bridge_swift_pins.py" \
+    --root "$ROOT_DIR" --artifact-dir "$artifact_root" --lockfile-path "$CARGO_LOCKFILE" \
+    --expected-preimage-sha256 "$preimage" --output "$projected" || return 1
+  run_isolated_checker_python "$ROOT_DIR/scripts/check_mobile_sdk_artifact_pin_commit.py" \
+    --root "$ROOT_DIR" --manifest-commit "$commit" --artifact-root "${projected%/*}" \
+    --prospective-loader "$projected" || return 1
+  digest="$(run_isolated_checker_python -c "$hash_file" "$projected")" || return 1
+  [[ "$digest" == "$MOBILE_SDK_PR_LOADER_SHA256" ]]
+}
+
 check_apple() {
   local artifact_root="${MOBILE_SDK_APPLE_ARTIFACT_DIR:-$ROOT_DIR/dist}"
   [[ "$artifact_root" == /* ]] || artifact_root="$ROOT_DIR/$artifact_root"
@@ -767,6 +800,17 @@ check_apple() {
   [[ -L "$manifest_link" ]] || fail "public NoritoBridge manifest must be a relative symlink"
 
   if [[ -f "$manifest" && -f "$loader" ]]; then
+    local stage=""
+    if [[ -n "${MOBILE_SDK_PR_LOADER_SHA256:-}" ]]; then
+      stage="$(mktemp -d "$(cd "$CHECK_TMPDIR" && pwd -P)/.NoritoBridge.publish.XXXXXX")"
+      local projected="$stage/.NoritoBridge.prospective.NativeBridge.swift"
+      if ! check_pr_swift_loader "$artifact_root" "$manifest" "$loader" "$projected"; then
+        rm -rf -- "$stage"
+        fail "Swift loader does not match the authenticated PR build"
+        return
+      fi
+      loader="$projected"
+    fi
     local validation=(
       "$ROOT_DIR/scripts/validate_norito_bridge_xcframework.py"
       --root "$ROOT_DIR"
@@ -790,6 +834,7 @@ check_apple() {
     if ! run_source_authenticated_python "${validation[@]}"; then
       fail "strict NoritoBridge XCFramework validation failed"
     fi
+    if [[ -n "$stage" ]]; then rm -rf -- "$stage"; fi
   fi
 
 }

@@ -327,7 +327,10 @@ jobs:
           echo "IROHA_PRIVACY_RELEASE_CARGO_LOCKFILE_PATH=$release_lock" >> "$GITHUB_ENV"
       - name: Build NoritoBridge XCFramework
         run: scripts/build_norito_xcframework.sh --lockfile-path "$IROHA_PRIVACY_RELEASE_CARGO_LOCKFILE_PATH"
+        id: norito-bridge
       - name: Authenticate the externally provisioned exact-ABI Swift bridge
+        env:
+          MOBILE_SDK_PR_LOADER_SHA256: ${{ github.event_name == 'pull_request' && (steps.norito-bridge.outputs.swift_loader_sha256 || 'missing') || '' }}
         run: |
           if [[ -z "${MOBILE_SDK_APPLE_ARTIFACT_DIR:-}" ]]; then
             echo "an authenticated external ABI-34 Apple artifact handoff is required" >&2

@@ -222,5 +222,129 @@ class AppleWorkflowLockTests(unittest.TestCase):
                 self.assertEqual(materialization_step(workflow), materialization_step())
 
 
+class SwiftParityTests(unittest.TestCase):
+    """Run the parity shell with a fixture projection and the real pin relationship check."""
+
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.base = Path(self.temp.name).resolve()
+        self.artifact = self.base / "external"
+        self.artifact.mkdir()
+        self.manifest = self.artifact / "NoritoBridge.artifacts.json"
+        self.commit = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True,
+        ).strip()
+        self.manifest.write_text('{"source_commit":"' + self.commit + '"}')
+        self.checked = ROOT / "IrohaSwift/Sources/IrohaSwift/NativeBridge.swift"
+        self.projected = self.base / "projection"
+        contents, count = re.subn(
+            rb'("(?:macos-arm64_x86_64|ios-arm64|ios-arm64_x86_64-simulator)": ")[a-f0-9]{64}',
+            lambda match: match[1] + b"1" * 64, self.checked.read_bytes(),
+        )
+        self.assertEqual(count, 3)
+        self.projected.write_bytes(contents)
+        self.digest = hashlib.sha256(contents).hexdigest()
+
+    def check(self, **overrides: str) -> subprocess.CompletedProcess[str]:
+        checker = (ROOT / "scripts/check_mobile_sdk_artifacts.sh").read_text()
+        helper = checker[checker.index("check_pr_swift_loader()"):checker.index("check_apple()")]
+        # The pin owner has its own real-artifact tests. Substitute only its
+        # output and check the complete argument vector at this shell boundary.
+        shell = helper + r"""
+run_isolated_checker_python() { "$PYTHON" -I -S -B "$@"; }
+run_source_authenticated_python() {
+  [[ "$1" == "$ROOT_DIR/scripts/update_norito_bridge_swift_pins.py" &&
+     "$2" == --root && "$3" == "$ROOT_DIR" && "$4" == --artifact-dir && "$5" == "$ARTIFACT" &&
+     "$6" == --lockfile-path && "$7" == "$CARGO_LOCKFILE" &&
+     "$8" == --expected-preimage-sha256 && "$9" == "$PREIMAGE" &&
+     "${10}" == --output && $# == 11 ]] || return 1
+  cp "$FIXTURE" "${11}"
+}
+stage="$(mktemp -d "$ARTIFACT/.NoritoBridge.publish.XXXXXX")"
+check_pr_swift_loader "$ARTIFACT" "$ARTIFACT/NoritoBridge.artifacts.json" \
+  "$CHECKED" "$stage/.NoritoBridge.prospective.NativeBridge.swift"
+"""
+        return subprocess.run(
+            ["/bin/bash", "-eu", "-c", shell], capture_output=True, text=True,
+            env={
+                "PATH": "/usr/bin:/bin", "PYTHON": str(Path(sys.executable).resolve()),
+                "ROOT_DIR": str(ROOT), "ARTIFACT": str(self.artifact),
+                "CHECKED": str(self.checked), "FIXTURE": str(self.projected),
+                "PREIMAGE": hashlib.sha256(self.checked.read_bytes()).hexdigest(),
+                "CARGO_LOCKFILE": str(self.base / "Cargo.lock"),
+                "GITHUB_ACTIONS": "true", "GITHUB_EVENT_NAME": "pull_request",
+                "GITHUB_WORKFLOW": "Numeric V1 SDK parity", "GITHUB_JOB": "swift",
+                "GITHUB_SHA": self.commit, "MOBILE_SDK_REQUIRE_EXTERNAL_APPLE_ARTIFACT": "1",
+                "MOBILE_SDK_PR_LOADER_SHA256": self.digest,
+                "CHECK_ANDROID": "0", "LOCAL_INTEGRATION": "0", "ALLOW_DIRTY_SOURCE": "0",
+                **overrides,
+            },
+        )
+
+    def test_only_clean_pr_builds_export_the_projection_digest(self) -> None:
+        builder = (ROOT / "scripts/build_norito_xcframework.sh").read_text()
+        hasher = builder[builder.index("sha256_file() {"):builder.index("PYTHON_VERSION=")]
+        handoff = builder.split("# Bind later PR parity checks", 1)[1].split("\n", 1)[1]
+        handoff = handoff.split("\nfi\n", 1)[0] + "\nfi\n"
+        for event, dirty, local, export in [
+            ("pull_request", "0", "0", True), ("push", "0", "0", False),
+            ("pull_request", "1", "0", False), ("pull_request", "0", "1", False),
+        ]:
+            output = self.base / "output"
+            output.write_text("")
+            subprocess.run(
+                ["/bin/bash", "-eu", "-c", hasher + handoff], check=True,
+                env={
+                    "PATH": "/usr/bin:/bin", "PYTHON_BINARY": str(Path(sys.executable).resolve()),
+                    "USER_HOME_DIR": str(self.base), "MOBILE_TMPDIR": str(self.base),
+                    "GITHUB_ACTIONS": "true", "GITHUB_EVENT_NAME": event,
+                    "GITHUB_OUTPUT": str(output), "PUBLISH_PROSPECTIVE_LOADER": str(self.projected),
+                    "ALLOW_DIRTY_SOURCE": dirty, "LOCAL_INTEGRATION": local,
+                },
+            )
+            self.assertEqual(output.read_text(), f"swift_loader_sha256={self.digest}\n" if export else "")
+
+    def test_parity_only_jobs_bind_the_build_output(self) -> None:
+        self.assertNotIn("MOBILE_SDK_PR_LOADER_SHA256", WORKFLOW.read_text())
+        for name, job, count in [
+            ("numeric_v1_sdk", "swift", 1),
+            ("sorafs-orchestrator-sdk", "sdk-parity", 1),
+            ("pr_privacy_sdk_guard", "privacy_swift_sdk_parse", 2),
+        ]:
+            workflow = (WORKFLOW.parent / f"{name}.yml").read_text()
+            self.assertEqual(workflow.count("id: norito-bridge"), 1)
+            self.assertEqual(workflow.count(
+                "MOBILE_SDK_PR_LOADER_SHA256: ${{ github.event_name == 'pull_request' && "
+                "(steps.norito-bridge.outputs.swift_loader_sha256 || 'missing') || '' }}"
+            ), count)
+            result = self.check(GITHUB_WORKFLOW=workflow.splitlines()[0].split(": ", 1)[1],
+                                GITHUB_JOB=job)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        builder = (ROOT / "scripts/build_norito_xcframework.sh").read_text()
+        self.assertLess(builder.index('assert_bridge_source_seal "pre-publication artifact verification"'),
+                        builder.index("swift_loader_sha256="))
+
+    def test_rejects_missing_or_mismatched_output_and_wrong_context(self) -> None:
+        for setting, value in [
+            ("MOBILE_SDK_PR_LOADER_SHA256", "missing"),
+            ("MOBILE_SDK_PR_LOADER_SHA256", "0" * 64),
+            ("GITHUB_SHA", "0" * 40), ("GITHUB_EVENT_NAME", "push"),
+            ("GITHUB_WORKFLOW", "Mobile SDK Artifacts"), ("GITHUB_JOB", "apple-mobile-sdk"),
+            ("ALLOW_DIRTY_SOURCE", "1"), ("LOCAL_INTEGRATION", "1"),
+            ("MOBILE_SDK_REQUIRE_EXTERNAL_APPLE_ARTIFACT", "0"),
+            ("MOBILE_SDK_STAGED_BUILD_VALIDATION", "1"),
+        ]:
+            with self.subTest(setting=setting, value=value):
+                self.assertNotEqual(self.check(**{setting: value}).returncode, 0)
+
+    def test_matching_digest_cannot_authorize_unrelated_swift_changes(self) -> None:
+        data = self.projected.read_bytes() + b"// unrelated change\n"
+        self.projected.write_bytes(data)
+        result = self.check(MOBILE_SDK_PR_LOADER_SHA256=hashlib.sha256(data).hexdigest())
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("beyond the three fallback digests", result.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

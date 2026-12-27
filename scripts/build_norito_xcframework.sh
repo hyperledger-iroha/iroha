@@ -2636,6 +2636,14 @@ PY
 echo "[+] Atomically published XCFramework and canonical manifest: $FINAL_XCFRAMEWORK" >&2
 echo "[+] Public manifest link: $FINAL_MANIFEST -> $CANONICAL_MANIFEST_RELATIVE_TARGET" >&2
 
+# Bind later PR parity checks to this build's fully validated projection. The
+# private loader itself is discarded on exit and never enters the Swift package.
+if [[ "${GITHUB_ACTIONS:-}" == true && "${GITHUB_EVENT_NAME:-}" == pull_request \
+    && -n "${GITHUB_OUTPUT:-}" && "$ALLOW_DIRTY_SOURCE" == 0 && "$LOCAL_INTEGRATION" == 0 ]]; then
+  loader_sha256="$(sha256_file "$PUBLISH_PROSPECTIVE_LOADER")"
+  printf 'swift_loader_sha256=%s\n' "$loader_sha256" >> "$GITHUB_OUTPUT"
+fi
+
 if [[ -n "$ARCHIVE_OUTPUT" ]]; then
   ARCHIVE_OWNER="$ROOT_DIR/scripts/archive_norito_xcframework.py"
   if [[ ! -f "$ARCHIVE_OWNER" || -L "$ARCHIVE_OWNER" ]]; then
