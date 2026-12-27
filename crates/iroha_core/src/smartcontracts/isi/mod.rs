@@ -1017,9 +1017,9 @@ fn dispatch_restricted_dataspace_read_successor(
         .and_then(|native| (native.handler)(instruction, authority, state_transaction))
 }
 
-/// The successor shares the typed decoder with its predecessor. Each instruction's
-/// owner checks the entire governed binding group before applying the new rules.
-fn dispatch_sorafs_reliability(
+/// These additions keep the registered typed handler. The selected rules are
+/// checked by the instruction's owner, including the private fee custody guard.
+fn dispatch_shared_native(
     instruction: &InstructionBox,
     authority: &AccountId,
     state_transaction: &mut StateTransaction<'_, '_>,
@@ -1115,7 +1115,16 @@ static ADDITION_HANDLERS: std::sync::LazyLock<
     // handlers, which refuse them: a transfer then requires its certified reservation.
     let native_game_export: InstructionHandler =
         dispatch_instruction::<iroha_data_model::isi::game_partition::ExportGameUnitV1>;
-    let reliability: InstructionHandler = dispatch_sorafs_reliability;
+    let shared_native = |addition: crate::runtime::catalog::additions::Addition| {
+        (
+            addition.module,
+            addition
+                .rebinds
+                .iter()
+                .map(|wire| (*wire, dispatch_shared_native as InstructionHandler))
+                .collect(),
+        )
+    };
     let sccp_risk: InstructionHandler = dispatch_sccp_risk;
     let kaigi_sessions: InstructionHandler = dispatch_kaigi_sessions;
     // Candidate admission, signature checks and escrow stay identical. The bound
@@ -1165,14 +1174,9 @@ static ADDITION_HANDLERS: std::sync::LazyLock<
                 .map(|wire| (*wire, citizen_referenda))
                 .collect(),
         ),
-        (
-            crate::runtime::catalog::additions::SORAFS_RELIABILITY.module,
-            crate::runtime::catalog::additions::SORAFS_RELIABILITY
-                .rebinds
-                .iter()
-                .map(|wire| (*wire, reliability))
-                .collect(),
-        ),
+        shared_native(crate::runtime::catalog::additions::SORAFS_RELIABILITY),
+        shared_native(crate::runtime::catalog::additions::PRIVATE_SPONSORSHIP),
+        shared_native(crate::runtime::catalog::additions::PRIVATE_FEE_CUSTODY),
         (
             crate::runtime::catalog::additions::NPOS_ELECTION.module,
             std::collections::BTreeMap::from([(
@@ -1358,6 +1362,27 @@ mod registry_dispatch_tests {
                     .any(|addition| addition.module == *module),
                 "handlers registered for {module}, which is not an addition of this release"
             );
+        }
+    }
+    #[test]
+    fn private_fee_rebindings_retain_native_dispatch() {
+        use crate::runtime::catalog::additions::{PRIVATE_FEE_CUSTODY, PRIVATE_SPONSORSHIP};
+
+        let registry = iroha_data_model::isi::registry::default();
+        let native_wires: BTreeSet<_> = registered_native_instruction_type_names()
+            .into_iter()
+            .filter_map(|name| registry.wire_id(name))
+            .collect();
+        for addition in [PRIVATE_FEE_CUSTODY, PRIVATE_SPONSORSHIP] {
+            let handlers = &ADDITION_HANDLERS[addition.module];
+            assert_eq!(handlers.len(), addition.rebinds.len());
+            for &wire in addition.rebinds {
+                assert!(
+                    native_wires.contains(wire),
+                    "missing native handler for {wire}"
+                );
+                assert!(handlers.contains_key(wire), "{}: {wire}", addition.module);
+            }
         }
     }
     #[test]
