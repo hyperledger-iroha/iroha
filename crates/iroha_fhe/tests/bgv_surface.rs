@@ -124,6 +124,47 @@ fn production_part(source: &str) -> &str {
         .map_or(source, |end| &source[..end])
 }
 
+/// Taplo can wrap the feature array and add a trailing comma. Keep the exact
+/// path, default-feature policy and feature list when matching the declaration.
+fn has_crypto_fixture_edge(manifest: &str) -> bool {
+    let mut lines = table(manifest, "[dev-dependencies]").lines().map(str::trim);
+    let Some(first) = lines.find(|line| line.starts_with("iroha_fhe = ")) else {
+        return false;
+    };
+    let mut declaration = first.to_owned();
+    while !declaration.ends_with('}') {
+        let Some(next) = lines.next() else {
+            return false;
+        };
+        declaration.push_str(next);
+    }
+    declaration.replace(",]", "]")
+        == r#"iroha_fhe = { path = "../iroha_fhe", default-features = false, features = ["bgv-test-fixtures"] }"#
+}
+
+#[test]
+fn crypto_fixture_edge_requires_the_exact_test_dependency() {
+    let manifest = r#"
+[dev-dependencies]
+iroha_fhe = { path = "../iroha_fhe", default-features = false, features = ["bgv-test-fixtures"] }
+"#;
+    assert!(has_crypto_fixture_edge(manifest));
+    assert!(has_crypto_fixture_edge(&manifest.replace(
+        r#"["bgv-test-fixtures"]"#,
+        "[\n  \"bgv-test-fixtures\",\n]",
+    )));
+    for (from, to) in [
+        ("dev-dependencies", "dependencies"),
+        ("iroha_fhe =", "# iroha_fhe ="),
+        ("../iroha_fhe", "../other"),
+        ("false", "true"),
+        (FIXTURE_FEATURE, "simd"),
+        (FIXTURE_FEATURE, r#"bgv-test-fixtures", "simd"#),
+    ] {
+        assert!(!has_crypto_fixture_edge(&manifest.replace(from, to)));
+    }
+}
+
 #[test]
 fn only_explicit_test_owners_enable_the_fixture_feature() {
     let root = workspace_root();
@@ -156,8 +197,7 @@ fn only_explicit_test_owners_enable_the_fixture_feature() {
             );
         } else if manifest == &root.join("crates/iroha_crypto/Cargo.toml") {
             // The higher-level RAM-LFE composition has exactly one test-only edge.
-            let dev = table(&text, "[dev-dependencies]");
-            assert!(dev.contains("iroha_fhe = { path = \"../iroha_fhe\", default-features = false, features = [\"bgv-test-fixtures\"] }"));
+            assert!(has_crypto_fixture_edge(&text), "{}", manifest.display());
             assert_eq!(text.matches(FIXTURE_FEATURE).count(), 1);
             assert!(!table(&text, "[dependencies]").contains(FIXTURE_FEATURE));
             assert!(!table(&text, "[features]").contains(FIXTURE_FEATURE));
