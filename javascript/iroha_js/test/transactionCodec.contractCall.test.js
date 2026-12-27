@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import {
-  AccountAddress, NetworkId, ToriiBrowserClient, browserSignedTransactionHashHex,
+  NetworkId, ToriiBrowserClient, browserSignedTransactionHashHex,
   browserTransactionPayloadHashHex, finalizeBrowserExecutableBatchTransaction,
   finalizeBrowserInstructionTransaction, validateBrowserExecutableBatchSignable,
   validateBrowserInstructionTransactionSignable,
@@ -80,24 +80,22 @@ test("Torii checks the witness commitment before handing the original bytes to t
   assert.deepEqual(calls, [["/v1/pipeline/transactions", "POST", wire]]);
 });
 
-test("instruction and batch APIs still refuse to sign or finalize standalone calls", (t) => {
+test("instruction and batch APIs still refuse to sign or finalize standalone calls", () => {
   const publicKey = wire.subarray(823);
   const payload = wire.subarray(143, 802);
   const signature = wire.subarray(13, 141).filter((_, index) => index % 2 === 1);
-  const id = AccountIdBytes.singleKey("ed25519", publicKey).bytes;
-  // As in transactionCodec.dense.test.js, supply only the native literal lookup
-  // for this negative test. Signed admission above uses the SDK without doubles.
-  t.mock.method(AccountAddress, "parseEncoded", (literal, prefix) => {
-    assert.equal(literal, "fixture-authority");
-    assert.equal(prefix, 753);
-    return { chainDiscriminant: prefix, address: { toI105: () => literal, canonicalBytes: () => id } };
-  });
+  const id = AccountIdBytes.singleKey("ed25519", publicKey);
+  const authority = id.toI105(fixture.networkPrefix);
+  const parsed = AccountIdBytes.fromI105(authority);
+  assert.equal(parsed.discriminant, 753);
+  assert.deepEqual(parsed.id.bytes, id.bytes);
   const signable = {
     networkId: NetworkId.parse("hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"),
-    networkPrefix: 753, authority: "fixture-authority", signingPublicKey: publicKey,
+    networkPrefix: fixture.networkPrefix, authority, signingPublicKey: publicKey,
     signatureAlgorithm: "ed25519", payloadBytes: payload, payloadHashHex: browserTransactionPayloadHashHex(payload, 753),
   };
   for (const validate of [validateBrowserInstructionTransactionSignable, validateBrowserExecutableBatchSignable]) {
+    assert.throws(() => validate({ ...signable, authority: "fixture-authority" }), /not a canonical I105 account/);
     assert.throws(() => validate(signable), /Executable::Instructions/);
   }
   for (const finalize of [finalizeBrowserInstructionTransaction, finalizeBrowserExecutableBatchTransaction]) {

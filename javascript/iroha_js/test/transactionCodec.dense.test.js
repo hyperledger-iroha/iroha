@@ -2,7 +2,6 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { ed25519 } from "@noble/curves/ed25519.js";
-import { AccountAddress } from "../src/address.js";
 import { AccountIdBytes } from "../src/accountIdCommitment.js";
 import { blake2b256 } from "../src/blake2b.js";
 import { NetworkId } from "../src/networkId.js";
@@ -60,39 +59,17 @@ function transferInput() {
     const quantity = decodeStructFields(fields.quantity, "quantity", ["mantissa", "scale"]);
     assert.equal(quantity.scale.readUInt32LE(0), 0);
     assert.equal(quantity.mantissa.readUInt32LE(0), 1);
-    const input = {
+    assert.equal(AccountIdBytes.singleKey("ed25519", publicKey).toI105(753), current.authority);
+    return {
       networkId, networkPrefix: 753, authority: current.authority,
       sourceAssetHoldingId: `${assetDefinitionAddressFromUuidBytes(source.definition)}#${current.authority}`,
       quantity: quantity.mantissa[4].toString(),
-      destinationAccountId: "fixture-recipient",
+      destinationAccountId: AccountIdBytes.parse(destinationId).toI105(753),
       feePayment: { payer: "authority", chargeLimits: [] },
       metadata: {}, creationTimeMs: current.creation_time_ms,
       ttlMs: current.time_to_live_ms, nonce: current.nonce,
     };
-    return { input, destinationId };
   });
-}
-
-// Account literal admission is Rust-owned even in the current browser builder.
-// This narrow unit-test double supplies only the two fixture-approved identities;
-// every transaction byte and signature is still produced/validated by the real SDK.
-function withFixtureAccountAdmission(t, callback) {
-  const { input, destinationId } = transferInput();
-  const authorityId = Buffer.from(AccountIdBytes.singleKey("ed25519", publicKey).bytes);
-  t.mock.method(AccountAddress, "parseEncoded", (literal, prefix) => {
-    assert.equal(prefix, 753);
-    const id = literal === current.authority ? authorityId :
-      literal === input.destinationAccountId ? destinationId : null;
-    assert.ok(id, "only fixture identities may be admitted by this test double");
-    return {
-      chainDiscriminant: 753,
-      address: {
-        toI105: () => literal,
-        canonicalBytes: () => Uint8Array.from(id),
-      },
-    };
-  });
-  return callback(input);
 }
 
 function signable(payload, layout) {
@@ -124,24 +101,23 @@ test("dense transfer fixture hashes and typed structure validation need no nativ
   assert.throws(() => browserSignedTransactionHashHex(denseSigned, 753, { format: "bare" }));
 });
 
-test("existing transfer builder and external signer reproduce dense fixture with fixture-only account admission", (t) => {
-  withFixtureAccountAdmission(t, (input) => {
-    const payload = buildBrowserTransferPayload(input, denseOptions);
-    assert.deepEqual(payload, densePayload);
-    const signed = signable(payload, "dense");
-    assert.equal(validateBrowserTransferSignable(signed, {}, denseOptions).payloadHashHex, dense.signing_hash);
-    const signature = Buffer.from(ed25519.sign(Buffer.from(dense.signing_hash, "hex"), privateKey));
-    const finalized = finalizeBrowserSignedTransaction(signed, signature, publicKey, denseBareOptions);
-    assert.deepEqual(finalized.signedTransaction, denseSigned);
-    assert.equal(finalized.hashHex, browserSignedTransactionHashHex(denseSigned, 753, denseBareOptions));
-    assert.throws(() => finalizeBrowserSignedTransaction(signed, signature, publicKey, denseOptions), /no governed versioned/);
-    assert.throws(() => validateBrowserTransferSignable(signed), /domain|variant|u32/);
-    assert.deepEqual(buildBrowserTransferPayload(input), currentPayload);
-    const currentSignable = signable(currentPayload, "current");
-    const currentSignature = ed25519.sign(Buffer.from(currentSignable.payloadHashHex, "hex"), privateKey);
-    assert.deepEqual(finalizeBrowserSignedTransaction(currentSignable, currentSignature, publicKey, { format: "bare" }).signedTransaction, currentSigned);
-    assert.deepEqual(finalizeBrowserSignedTransaction(currentSignable, currentSignature, publicKey).signedTransaction, Buffer.concat([Buffer.of(1), currentSigned]));
-  });
+test("existing transfer builder and external signer reproduce dense fixture with canonical I105 accounts", () => {
+  const input = transferInput();
+  const payload = buildBrowserTransferPayload(input, denseOptions);
+  assert.deepEqual(payload, densePayload);
+  const signed = signable(payload, "dense");
+  assert.equal(validateBrowserTransferSignable(signed, {}, denseOptions).payloadHashHex, dense.signing_hash);
+  const signature = Buffer.from(ed25519.sign(Buffer.from(dense.signing_hash, "hex"), privateKey));
+  const finalized = finalizeBrowserSignedTransaction(signed, signature, publicKey, denseBareOptions);
+  assert.deepEqual(finalized.signedTransaction, denseSigned);
+  assert.equal(finalized.hashHex, browserSignedTransactionHashHex(denseSigned, 753, denseBareOptions));
+  assert.throws(() => finalizeBrowserSignedTransaction(signed, signature, publicKey, denseOptions), /no governed versioned/);
+  assert.throws(() => validateBrowserTransferSignable(signed), /domain|variant|u32/);
+  assert.deepEqual(buildBrowserTransferPayload(input), currentPayload);
+  const currentSignable = signable(currentPayload, "current");
+  const currentSignature = ed25519.sign(Buffer.from(currentSignable.payloadHashHex, "hex"), privateKey);
+  assert.deepEqual(finalizeBrowserSignedTransaction(currentSignable, currentSignature, publicKey, { format: "bare" }).signedTransaction, currentSigned);
+  assert.deepEqual(finalizeBrowserSignedTransaction(currentSignable, currentSignature, publicKey).signedTransaction, Buffer.concat([Buffer.of(1), currentSigned]));
 });
 
 test("single-key witnesses bind both layouts to the payload authority", () => {
@@ -177,7 +153,7 @@ test("single-key witnesses bind both layouts to the payload authority", () => {
   }
 });
 
-test("dense transaction options, truncation, suffixes, and noncanonical tags fail closed", (t) => {
+test("dense transaction options, truncation, suffixes, and noncanonical tags fail closed", () => {
   for (const options of [{ layout: "guess" }, { layout: null }, { layout: "dense", extra: true }]) {
     assert.throws(() => browserTransactionPayloadHashHex(densePayload, 753, options));
   }
@@ -186,41 +162,42 @@ test("dense transaction options, truncation, suffixes, and noncanonical tags fai
   for (const signed of [denseSigned.subarray(0, -1), Buffer.concat([denseSigned, Buffer.of(0)])]) {
     assert.throws(() => browserSignedTransactionHashHex(signed, 753, denseBareOptions));
   }
-  withFixtureAccountAdmission(t, (input) => {
-    // Replace Network's canonical tag 00 by the overlong varint 80 00 and
-    // increase its enclosing field length; checksums cannot mask this bare error.
-    const nonminimalTag = Buffer.concat([Buffer.of(densePayload[0] + 1, 0x80, 0), densePayload.subarray(2)]);
-    const oversizedTag = Buffer.concat([Buffer.of(densePayload[0] + 4, 0xff, 0xff, 0xff, 0xff, 0x1f), densePayload.subarray(2)]);
-    for (const payload of [densePayload.subarray(0, -1), Buffer.concat([densePayload, Buffer.of(0)]), nonminimalTag, oversizedTag]) {
-      assert.throws(() => validateBrowserTransferSignable(signable(payload, "dense"), {}, denseOptions));
-    }
-    assert.throws(() => buildBrowserTransferPayload(input, { layout: "dense", format: "bare" }));
-    assert.deepEqual(buildBrowserTransferPayload(input), currentPayload, "failure restores current layout context");
-  });
+  const input = transferInput();
+  // Replace Network's canonical tag 00 by the overlong varint 80 00 and
+  // increase its enclosing field length; checksums cannot mask this bare error.
+  const nonminimalTag = Buffer.concat([Buffer.of(densePayload[0] + 1, 0x80, 0), densePayload.subarray(2)]);
+  const oversizedTag = Buffer.concat([Buffer.of(densePayload[0] + 4, 0xff, 0xff, 0xff, 0xff, 0x1f), densePayload.subarray(2)]);
+  for (const payload of [densePayload.subarray(0, -1), Buffer.concat([densePayload, Buffer.of(0)]), nonminimalTag, oversizedTag]) {
+    assert.throws(() => validateBrowserTransferSignable(signable(payload, "dense"), {}, denseOptions));
+  }
+  assert.throws(
+    () => buildBrowserTransferPayload({ ...input, destinationAccountId: "fixture-recipient" }, denseOptions),
+    { code: "invalid_account" },
+  );
+  assert.throws(() => buildBrowserTransferPayload(input, { layout: "dense", format: "bare" }));
+  assert.deepEqual(buildBrowserTransferPayload(input), currentPayload, "failure restores current layout context");
 });
 
-
-test("dense transfer retains fee scalar widths, data space scope, and metadata values", (t) => {
-  withFixtureAccountAdmission(t, (input) => {
-    const assetDefinitionId = input.sourceAssetHoldingId.split("#")[0];
-    const chargeLimits = [
-      { kind: "nexus", assetDefinitionId, maxAmount: "1.25" },
-      { kind: "pipelineGas", assetDefinitionId, maxAmount: "65536" },
-    ];
-    for (const feePayment of [
-      { payer: "authority", chargeLimits, gasLimit: 9000n },
-      { payer: "sponsor", programId: `${input.authority}/fixture`, programRevision: 300n, chargeLimits, gasLimit: 9000n },
-    ]) {
-      const payload = buildBrowserTransferPayload({
-        ...input, sourceAssetHoldingId: `${input.sourceAssetHoldingId}#dataspace:128`,
-        quantity: "10.25", nonce: null, feePayment,
-        metadata: { message: "a".repeat(128), record: { count: 128, ok: true } },
-      }, denseOptions);
-      const signed = signable(payload, "dense");
-      validateBrowserTransferSignable(signed, { networkId, networkPrefix: 753, authority: current.authority, signingPublicKey: publicKey }, denseOptions);
-      const signature = ed25519.sign(Buffer.from(signed.payloadHashHex, "hex"), privateKey);
-      const finalized = finalizeBrowserSignedTransaction(signed, signature, publicKey, denseBareOptions);
-      assert.equal(browserSignedTransactionHashHex(finalized.signedTransaction, 753, denseBareOptions), finalized.hashHex);
-    }
-  });
+test("dense transfer retains fee scalar widths, data space scope, and metadata values", () => {
+  const input = transferInput();
+  const assetDefinitionId = input.sourceAssetHoldingId.split("#")[0];
+  const chargeLimits = [
+    { kind: "nexus", assetDefinitionId, maxAmount: "1.25" },
+    { kind: "pipelineGas", assetDefinitionId, maxAmount: "65536" },
+  ];
+  for (const feePayment of [
+    { payer: "authority", chargeLimits, gasLimit: 9000n },
+    { payer: "sponsor", programId: `${input.authority}/fixture`, programRevision: 300n, chargeLimits, gasLimit: 9000n },
+  ]) {
+    const payload = buildBrowserTransferPayload({
+      ...input, sourceAssetHoldingId: `${input.sourceAssetHoldingId}#dataspace:128`,
+      quantity: "10.25", nonce: null, feePayment,
+      metadata: { message: "a".repeat(128), record: { count: 128, ok: true } },
+    }, denseOptions);
+    const signed = signable(payload, "dense");
+    validateBrowserTransferSignable(signed, { networkId, networkPrefix: 753, authority: current.authority, signingPublicKey: publicKey }, denseOptions);
+    const signature = ed25519.sign(Buffer.from(signed.payloadHashHex, "hex"), privateKey);
+    const finalized = finalizeBrowserSignedTransaction(signed, signature, publicKey, denseBareOptions);
+    assert.equal(browserSignedTransactionHashHex(finalized.signedTransaction, 753, denseBareOptions), finalized.hashHex);
+  }
 });
