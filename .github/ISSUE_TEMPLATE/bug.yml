@@ -1,17 +1,16 @@
 name: "\U0001F41E Bug report:"
 description: Submit a bug you found in Iroha
 title: "[BUG] "
-labels: [ "Bug" ]
+type: Bug
 body:
   - type: markdown
     attributes:
       value: |
         Thanks for taking the time to fill out this form! You may refer to the [contributing guide](https://github.com/hyperledger-iroha/iroha/blob/main/CONTRIBUTING.md#reporting-bugs) for further details on filling bug reports.
 
-        Please be aware that SDK issues belong to other repositories:
-         - JavaScript: [`iroha-javascript`](https://github.com/hyperledger-iroha/iroha-javascript)
-         - Java/Kotlin: [`iroha-java`](https://github.com/hyperledger-iroha/iroha-java)
-         - Python: [`iroha-python`](https://github.com/hyperledger-iroha/iroha-python)
+        Report bugs in Iroha 3 and the SDKs in this repository here. For a separately maintained SDK, use its own issue tracker, such as [iroha-javascript](https://github.com/hyperledger-iroha/iroha-javascript/issues), [iroha-java](https://github.com/hyperledger-iroha/iroha-java/issues) or [iroha-python](https://github.com/hyperledger-iroha/iroha-python/issues).
+
+        Remove private keys, tokens and personal data from examples and logs.
   - type: input
     id: env
     attributes:
@@ -21,16 +20,15 @@ body:
         Did you build Iroha from the source code or pulled it from [Docker Hub](https://hub.docker.com/) or [Nix](https://search.nixos.org/packages) packages?
       placeholder: Ubuntu, Docker Hub
     validations:
-      required: true       
+      required: true
   - type: input
     id: commit-hash
     attributes:
-      label: GIT commit hash
+      label: Iroha or SDK version
       description: |
-        What is the commit hash of your Iroha version?
-        You can use the `git rev-parse --short HEAD` command to retrieve it.
-        Note that older versions may have more bugs.
-      placeholder: 4936869d
+        Give the release or commit hash (`git rev-parse --short HEAD` in a source checkout).
+        For SDK reports, include the package name, SDK version and peer version.
+      placeholder: Iroha 3, source revision 4936869d
     validations:
       required: true
   - type: textarea
@@ -77,21 +75,8 @@ body:
     attributes:
       label: Logs
       description: |
-        Provide an output log in JSON format, so we could determine what caused the issue faster.
-        To configure a file path and level for logs, check the [reference documentation](https://docs.iroha.tech/reference/torii-endpoints.html#configuration-retrieve) or [peer configuration](https://docs.iroha.tech/reference/peer-config/params.html#logger).
-        **Please** leave JSON [syntax highlighting](https://help.github.com/en/github/writing-on-github/creating-and-highlighting-code-blocks#syntax-highlighting) and [collapsed sections](https://docs.github.com/en/get-started/writing-on-github/working-with-advanced-formatting/organizing-information-with-collapsed-sections) (`<details>` tag) enabled.
-        If the log indentation is broken, use the [js-beautify](https://beautifier.io/) service to format it.
-      value: |
-        <details>
-          <summary>Log contents</summary>
-          
-          ```json
-          Replace this text with a JSON log,
-          so it doesn't grow too large and has highlighting.
-          ```
-        </details>
-    validations:
-      required: true
+        Include the relevant log entries if available. Remove credentials and personal data before posting.
+      render: json
   - type: input
     id: who-can-help
     attributes:
