@@ -190,6 +190,16 @@ async fn trust_gossip_opt_out_blocks_trust_frames() {
         Ok(ok) => ok,
         Err(error) => panic!("network must start after TCP-bind preflight: {error:?}"),
     };
+    // Subscription queues a registration with the actor. Give it the whole
+    // handshake to process that request before the first best-effort post.
+    let (tx_a, mut rx_a) = mpsc::channel(8);
+    let (tx_b, mut rx_b) = mpsc::channel(8);
+    net_a
+        .subscribe_to_peers_messages(tx_a)
+        .expect("register subscriber");
+    net_b
+        .subscribe_to_peers_messages(tx_b)
+        .expect("register subscriber");
     let peer_a = Peer::new(addr_a.clone(), kp_a.public_key().clone());
     let peer_b = Peer::new(addr_b.clone(), kp_b.public_key().clone());
     // Dial in one direction only (A -> B) to avoid flakiness from simultaneous connection
@@ -232,14 +242,6 @@ async fn trust_gossip_opt_out_blocks_trust_frames() {
     {
         panic!("authenticated fixture connection must complete before its deadline");
     }
-    let (tx_a, mut rx_a) = mpsc::channel(8);
-    let (tx_b, mut rx_b) = mpsc::channel(8);
-    net_a
-        .subscribe_to_peers_messages(tx_a)
-        .expect("register subscriber");
-    net_b
-        .subscribe_to_peers_messages(tx_b)
-        .expect("register subscriber");
     net_b.post(Post {
         data: MultiTopic {
             chan: 2,
@@ -336,6 +338,12 @@ async fn trust_gossip_enabled_flows_through() {
         Ok(ok) => ok,
         Err(error) => panic!("network must start after TCP-bind preflight: {error:?}"),
     };
+    // Subscription queues a registration with the actor. Give it the whole
+    // handshake to process that request before the first best-effort post.
+    let (tx_b, mut rx_b) = mpsc::channel(4);
+    net_b
+        .subscribe_to_peers_messages(tx_b)
+        .expect("register subscriber");
     let peer_a = Peer::new(addr_a.clone(), kp_a.public_key().clone());
     let peer_b = Peer::new(addr_b.clone(), kp_b.public_key().clone());
     // Dial in one direction only (A -> B) to avoid flakiness from simultaneous connection
@@ -378,10 +386,6 @@ async fn trust_gossip_enabled_flows_through() {
     {
         panic!("authenticated fixture connection must complete before its deadline");
     }
-    let (tx_b, mut rx_b) = mpsc::channel(4);
-    net_b
-        .subscribe_to_peers_messages(tx_b)
-        .expect("register subscriber");
     net_a.post(Post {
         data: MultiTopic {
             chan: 2,

@@ -7089,44 +7089,57 @@ pub(crate) mod tests {
     #[test]
     #[allow(clippy::too_many_lines)]
     fn exiting_and_exited_validator_block_capacity_while_custody_exists() {
+        // Release each large StateBlock stack frame before opening the next height.
+        #[inline(never)]
+        fn at_height<R>(
+            state: &State,
+            height: u64,
+            time_ms: u64,
+            run: impl FnOnce(&mut crate::state::StateBlock<'_>) -> R,
+        ) -> R {
+            let block = new_block_with_height_and_time(height, time_ms);
+            let mut state_block = state.block(block.as_ref().header());
+            let result = run(&mut state_block);
+            state_block.commit_empty_block_for_testing().unwrap();
+            result
+        }
+
         let mut state = setup_state();
         set_epoch_length(&mut state, 3);
-        let block = new_block_with_height_and_time(1, 0);
-        let mut state_block = state.block(block.as_ref().header());
-        let mut stx = state_block.transaction_for_callback_testing();
-        stx.nexus.staking.max_validators = nonzero!(1u32);
-        let (validator, _delegator, _escrow, asset_def_id) = prepare_accounts(&mut stx);
         let lane_id = LaneId::new(10);
-        RegisterPublicLaneValidator {
-            monetary_plan: fixture_registration_plan(
-                &stx,
+        let (validator, asset_def_id) = at_height(&state, 1, 0, |state_block| {
+            let mut stx = state_block.transaction_for_callback_testing();
+            stx.nexus.staking.max_validators = nonzero!(1u32);
+            let (validator, _delegator, _escrow, asset_def_id) = prepare_accounts(&mut stx);
+            RegisterPublicLaneValidator {
+                monetary_plan: fixture_registration_plan(
+                    &stx,
+                    lane_id,
+                    &validator,
+                    Quantity::from(1_000_u64),
+                ),
                 lane_id,
-                &validator,
-                Quantity::from(1_000_u64),
-            ),
-            lane_id,
-            peer_id: validator_peer_id(&validator),
-            validator: validator.clone(),
-            stake_account: validator.clone(),
-            initial_stake: Quantity::from(1_000_u64),
-            metadata: Metadata::default(),
-        }
-        .execute(&validator, &mut stx)
-        .expect("register validator");
-        let release_at_ms = stx.block_unix_timestamp_ms().saturating_add(50);
-        ExitPublicLaneValidator {
-            lane_id,
-            validator: validator.clone(),
-            release_at_ms,
-        }
-        .execute(&validator, &mut stx)
-        .expect("mark validator exiting");
-        stx.apply();
-        state_block.commit_empty_block_for_testing().unwrap();
+                peer_id: validator_peer_id(&validator),
+                validator: validator.clone(),
+                stake_account: validator.clone(),
+                initial_stake: Quantity::from(1_000_u64),
+                metadata: Metadata::default(),
+            }
+            .execute(&validator, &mut stx)
+            .expect("register validator");
+            let release_at_ms = stx.block_unix_timestamp_ms().saturating_add(50);
+            ExitPublicLaneValidator {
+                lane_id,
+                validator: validator.clone(),
+                release_at_ms,
+            }
+            .execute(&validator, &mut stx)
+            .expect("mark validator exiting");
+            stx.apply();
+            (validator, asset_def_id)
+        });
         // Prepare a replacement validator with bonded stake and a registered peer.
-        let block2 = new_block_with_height_and_time(2, 10);
-        let mut state_block = state.block(block2.as_ref().header());
-        let replacement = {
+        let replacement = at_height(&state, 2, 10, |state_block| {
             let mut stx = state_block.transaction_for_callback_testing();
             let (replacement, _kp) = gen_account_in("nexus");
             Register::account(Account::new(replacement.clone()))
@@ -7145,12 +7158,9 @@ pub(crate) mod tests {
             .unwrap();
             stx.apply();
             replacement
-        };
-        state_block.commit_empty_block_for_testing().unwrap();
+        });
         // Capacity is still consumed while the original validator is exiting.
-        let block3 = new_block_with_height_and_time(3, 10);
-        let mut state_block = state.block(block3.as_ref().header());
-        {
+        at_height(&state, 3, 10, |state_block| {
             let mut stx = state_block.transaction_for_callback_testing();
             stx.nexus.staking.max_validators = nonzero!(1u32);
 
@@ -7177,20 +7187,13 @@ pub(crate) mod tests {
                 Error::InvariantViolation(msg) if msg.contains("maximum validator capacity")
             ));
             drop(stx);
-        }
-        state_block.commit_empty_block_for_testing().unwrap();
+        });
         // The release timestamp only finalizes lifecycle status; bonded custody
         // continues to consume the bounded validator slot.
         for height in 4..7 {
-            let filler = new_block_with_height_and_time(height, height * 5);
-            state
-                .block(filler.as_ref().header())
-                .commit_empty_block_for_testing()
-                .expect("commit each intermediate height before the exit boundary");
+            at_height(&state, height, height * 5, |_| {});
         }
-        let block4 = new_block_with_height_and_time(7, 60);
-        let mut state_block = state.block(block4.as_ref().header());
-        {
+        at_height(&state, 7, 60, |state_block| {
             let mut stx = state_block.transaction_for_callback_testing();
             stx.nexus.staking.max_validators = nonzero!(1u32);
 
@@ -7220,8 +7223,7 @@ pub(crate) mod tests {
                     if message.contains("maximum validator capacity")
             ));
             stx.apply();
-        }
-        state_block.commit_empty_block_for_testing().unwrap();
+        });
         let view = state.view();
         let roster = view
             .world

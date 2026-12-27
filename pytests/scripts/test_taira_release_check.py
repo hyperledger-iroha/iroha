@@ -603,7 +603,8 @@ class BeaconGateTests(unittest.TestCase):
         self.assertRegex(mask(parent.read_text()), r'#\[cfg\(test\)\]\s+mod tests;')
         declared = re.findall(r'#\[test\]\s*fn\s+(\w+)\s*\(', mask(source.read_text()))
         prefix = 'sumeragi_amx::native::leg_decode::tests::'
-        self.assertEqual(len(declared), 10)
+        self.assertEqual(len(declared), 11)
+        self.assertIn('funded_native_leg_preserves_the_exact_assessment_in_the_effects_commitment', declared)
         for scope in gate.QUALIFICATION_SCOPES:
             selected = [name for _, names in gate.qualification_stages(scope)['data-model']
                         for name in names if name.startswith(prefix)]

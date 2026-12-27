@@ -934,7 +934,8 @@ fn a_closed_window_is_reported_and_a_retired_pin_is_not() {
     assert_eq!(chain.commit(vec![early]), [false]);
     signed(&worker, &scope);
 
-    // Once it has retired the pin, the old ticket calls for no action.
+    // Block-start maintenance retires the pin before the signed instruction runs.
+    // A repeat retirement must match its reason and epoch to be idempotent.
     let retention_ms = {
         let view = chain.state().view();
         let pin = view
@@ -944,8 +945,24 @@ fn a_closed_window_is_reported_and_a_retired_pin_is_not() {
             .unwrap();
         pin.policy.retention_epoch * 1_000
     };
+    let retire = RetirePinManifest {
+        reason: Some("consensus retention expired".to_owned()),
+        ..retire
+    };
     let retired = chain.sign(&key(2), [retire.into()], retention_ms);
     assert_eq!(chain.commit(vec![retired]), [true]);
+    {
+        let view = chain.state().view();
+        let pin = view
+            .world()
+            .pin_manifests()
+            .get(&original.manifest_digest)
+            .unwrap();
+        assert_eq!(
+            pin.retirement_reason.as_deref(),
+            Some("consensus retention expired")
+        );
+    }
     assert!(matches!(
         worker.prepare(&scope, TICKET.into()).unwrap(),
         Preparation::Skipped

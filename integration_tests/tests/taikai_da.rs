@@ -664,11 +664,16 @@ async fn open_mirrored_stream(
 
 #[tokio::test]
 async fn taikai_two_operators_recover_from_surviving_custody_after_ingress_loss() -> Result<()> {
+    let builder = streaming_network()?;
     let Some(network) =
-        start_network_async_or_skip(streaming_network()?, "taikai_two_operators").await?
+        Box::pin(start_network_async_or_skip(builder, "taikai_two_operators")).await?
     else {
         return Ok(());
     };
+    Box::pin(exercise_two_operators(network)).await
+}
+
+async fn exercise_two_operators(network: SerializedNetwork) -> Result<()> {
     let (stream, first, second) = open_mirrored_stream(&network).await?;
     let primary = &network.peers()[0];
     let secondary = &network.peers()[1];
@@ -728,9 +733,14 @@ async fn taikai_two_operators_recover_from_surviving_custody_after_ingress_loss(
 #[tokio::test]
 #[ignore = "requires iroha, taikai_viewer, Python with pytest and blake3, and FFmpeg with libx264"]
 async fn taikai_mirrored_cmaf_playback_after_ingress_loss() -> Result<()> {
-    let network = start_network_async_or_skip(streaming_network()?, "taikai_mirrored_cmaf")
+    let builder = streaming_network()?;
+    let network = Box::pin(start_network_async_or_skip(builder, "taikai_mirrored_cmaf"))
         .await?
         .ok_or_else(|| eyre!("mirrored playback requires a live four-peer network"))?;
+    Box::pin(exercise_mirrored_cmaf(network)).await
+}
+
+async fn exercise_mirrored_cmaf(network: SerializedNetwork) -> Result<()> {
     let (stream, first, second) = open_mirrored_stream(&network).await?;
     let primary = &network.peers()[0];
     let secondary = &network.peers()[1];
@@ -831,6 +841,10 @@ async fn taikai_restart_recovers_a_paid_pin_before_a_competing_checkpoint() -> R
     else {
         return Ok(());
     };
+    Box::pin(exercise_pin_restart(network)).await
+}
+
+async fn exercise_pin_restart(network: SerializedNetwork) -> Result<()> {
     let (stream, opening_height) = open_stream(&network).await?;
     let [first, closing] = live_pair(&network, stream, 0, |_| {})?;
     let (first, receipt, scope) = prepare_live_fragment(&network, first).await?;

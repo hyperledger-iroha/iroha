@@ -567,12 +567,18 @@ fn a_failed_guest_keeps_its_reason_while_it_shuts_down() -> Result<()> {
 fn a_guest_that_shuts_down_sends_its_last_report_after_its_end() -> Result<()> {
     let temp = canonical_runtime_fixture_tempdir()?;
     let sink = Arc::new(RecordingRuntimeMutationSink::default());
-    let (manager, bundle) = serving_host_fixture(&temp, Arc::clone(&sink))?;
+    let (mut manager, bundle) = serving_host_fixture(&temp, Arc::clone(&sink))?;
     reconcile_replica(&manager, &bundle)?;
     let order = manager.launch_orders.lock().pop().expect("launch order");
     let endpoint = HealthEndpoint::start()?;
     let (_, child_pid, requests) =
         insert_slow_worker(&manager, &order, &endpoint, Duration::from_secs(600))?;
+    // End the assignment on the ledger while the guest still uses the reporter.
+    *Arc::get_mut(&mut manager.state)
+        .expect("unique test state")
+        .world
+        .soracloud_inrou_host_capabilities_mut_for_testing() = Default::default();
+    push_committed_test_block_hash(&mut manager.state, 3)?;
     let last_reports = || {
         sink.submitted_service_lease_usage()
             .iter()
@@ -1579,11 +1585,28 @@ fn a_contradictory_ledger_row_fails_only_its_own_service() -> Result<()> {
     let order = manager.launch_orders.lock().pop().expect("launch order");
     let endpoint = HealthEndpoint::start()?;
     let child_pid = insert_worker(&manager, &order, &endpoint, None)?;
-    let second = insert_second_inrou_service(&mut manager, &bundle, |deployment| {
+    let second = insert_second_inrou_service(&mut manager, &bundle, |_| ())?;
+    let prepared = manager.runtime_reconcile_plan(&manager.state.view(), true)?;
+    assert!(prepared.snapshot.services.contains_key(&second));
+    assert!(prepared.snapshot.service_failures.is_empty());
+
+    // Change only the row so the prepared plan still passes the block identity check.
+    insert_second_inrou_service(&mut manager, &bundle, |deployment| {
         deployment.current_service_manifest_hash = Hash::new(b"another manifest");
     })?;
 
     let view = manager.state.view();
+    let stale = manager
+        .reconcile_hosted_http_workers(&view, &prepared.snapshot)
+        .expect_err("a prepared plan must still match its authoritative deployment");
+    assert!(
+        stale.to_string().contains(&format!(
+            "validate authoritative Inrou deployment `{second}`"
+        )),
+        "{stale:#}"
+    );
+
+    // A fresh projection checks the active bundle before it creates the service plan.
     let plan = manager.runtime_reconcile_plan(&view, true)?;
     assert_eq!(plan.targets.len(), 1);
     assert_eq!(plan.targets[0].reporter, order.reporter);
@@ -1593,7 +1616,9 @@ fn a_contradictory_ledger_row_fails_only_its_own_service() -> Result<()> {
     );
     let reason = &plan.snapshot.service_failures[&second];
     assert!(
-        reason.contains("validate authoritative Inrou deployment"),
+        reason.contains(&format!(
+            "validate active bundle binding for service `{second}`"
+        )),
         "{reason}"
     );
     assert!(!plan.snapshot.services.contains_key(&second));
@@ -1684,7 +1709,9 @@ fn a_contradictory_usage_counter_fails_only_its_own_service() -> Result<()> {
 fn a_shutdown_ends_the_preparation_of_a_pass_without_a_failure() -> Result<()> {
     let temp = canonical_runtime_fixture_tempdir()?;
     let sink = Arc::new(RecordingRuntimeMutationSink::default());
-    let (manager, _bundle) = inrou_handoff_fixture(&temp, Arc::clone(&sink))?;
+    let (mut manager, _bundle) = inrou_handoff_fixture(&temp, Arc::clone(&sink))?;
+    // A started host withdraws its plans if the VM is unavailable during shutdown.
+    manager.inrou_startup_checked_config = Some(manager.config.clone());
     fs::create_dir_all(manager.artifacts_root())?;
     manager.shutdown_signal.send();
     let view = manager.state.view();
@@ -1711,7 +1738,9 @@ fn a_shutdown_ends_the_preparation_of_a_pass_without_a_failure() -> Result<()> {
 fn a_shutdown_ends_a_pass_that_is_checking_its_artifact_cache() -> Result<()> {
     let temp = canonical_runtime_fixture_tempdir()?;
     let sink = Arc::new(RecordingRuntimeMutationSink::default());
-    let (manager, _bundle) = serving_host_fixture(&temp, Arc::clone(&sink))?;
+    let (mut manager, _bundle) = serving_host_fixture(&temp, Arc::clone(&sink))?;
+    // A started host withdraws its plans if the VM is unavailable during shutdown.
+    manager.inrou_startup_checked_config = Some(manager.config.clone());
     let cached = |manager: &SoracloudRuntimeManager| -> Result<bool> {
         let plan = manager.runtime_reconcile_plan(&manager.state.view(), true)?;
         Ok(plan

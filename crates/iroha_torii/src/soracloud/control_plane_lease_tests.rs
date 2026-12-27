@@ -189,7 +189,7 @@ fn control_plane_snapshot_lists_every_admitted_version_of_a_service() -> Result<
         revisions.insert((service, version.to_owned()), bundle.clone());
     }
     let app = mk_app_state_for_tests_with_world(world);
-    let snapshot = control_plane_snapshot(&app, None, 0)?;
+    let snapshot = control_plane_snapshot(&app, None, 1)?;
     let [service] = snapshot.services.as_slice() else {
         panic!("one service expected: {:?}", snapshot.service_errors);
     };
