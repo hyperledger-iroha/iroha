@@ -45,6 +45,7 @@ def test_actual_candidate_sources_have_the_complete_reviewed_projection(captured
     rows = {row.name: row for row in projected.members}
     for name in ("anonymous-ballot.d.ts", "kagemusha-wallet-read.d.ts", "sccp-read.d.ts",
                  "src/anonymousBallot.js", "src/kagemushaWalletRead.js", "src/sccpRead.js",
+                 "src/governanceReadsV1.js",
                  "src/offchainSigning.js", "src/toriiErrorEnvelope.js", "stock-settlement.d.ts",
                  "src/accountControllerRead.js", "src/authorityWitness.js", "src/multisigSpecResponse.js",
                  "src/nativePayment.js", "src/paymentQr.js", "src/stockAdmission.js", "src/stockReplay.js",
