@@ -112,6 +112,23 @@ class TrackedInventory(Base):
         in_scope = {identifier for identifier, row in compiled.items() if C.route_in_scope(INVENTORY["routes"], row["path"])}
         self.assertEqual(in_scope, listed)
 
+    def test_parliament_attempt_list_is_an_authenticated_account_read(self) -> None:
+        identifier = "governance.parliament.attempt.list"
+        route, = (row for row in INVENTORY["routes"]["list"] if row["id"] == identifier)
+        self.assertEqual(route["product"], "voting")
+        self.assertEqual(route["operations"], [])
+        self.assertEqual(route["handler"], {
+            "path": "crates/iroha_torii/src/gov/account_reads.rs",
+            "symbol": "fn handle_parliament_attempts(",
+        })
+        for catalog in (source(C.ROUTE_TSV), self.catalog):
+            if catalog is not None:
+                row = C.tsv_rows(catalog)[identifier]
+                self.assertEqual((row["method"], row["path"]), ("GET", "/v1/gov/parliament/attempts"))
+                self.assertEqual(row["authentication"], "canonical_account_signature")
+                self.assertEqual(row["admission"], "authenticated_account")
+                self.assertEqual(row["effect"], "read")
+
     def test_transparent_balance_commitment_is_a_private_test_network_read(self) -> None:
         identifier = "private_settlement.test_network.transparent_balance_commitment"
         expected = {
@@ -1670,7 +1687,7 @@ class Authority(Base):
     def test_recorded_checks_of_the_reported_rows_are_listed(self) -> None:
         def symbols(identifier: str) -> set[str]:
             return {check["symbol"] for check in operation(INVENTORY, identifier)["authority"]}
-        self.assertIn("!= *authority", symbols("governance::UpdatePlainConviction"))
+        self.assertIn("update_plain_conviction", symbols("governance::UpdatePlainConviction"))
         self.assertIn("!= *authority", symbols("governance::CastZkBallot"))
         for identifier in ("kaigi::RecordKaigiUsage", "kaigi::SetKaigiRelayManifest", "kaigi::ReportKaigiRelayHealth", "kaigi::EndKaigi"):
             self.assertIn("accounts_share_active_lineage", symbols(identifier), identifier)
@@ -1926,28 +1943,37 @@ class PlainBallotAndRestoreGuards(Base):
         return {site["path"]: text[:match.start()] + text[match.end():]}
 
     def test_both_plain_ballots_name_exact_permission_citizen_and_shared_owner_guards(self) -> None:
-        for op in self.guarded_ballots():
+        for op, helper in zip(self.guarded_ballots(), ("cast_plain_ballot", "update_plain_conviction")):
             guards = [item for item in op["authority"] if item.get("scope") == "file"]
             symbols = " ".join(item["symbol"] for item in guards)
             for name in ("CanSubmitGovernanceBallot", "ensure_exact_governance_ballot_permission",
-                         "ensure_citizen_for_ballot", "if ballot.owner != *authority"):
+                         "ensure_citizen_for_ballot", "if ballot.owner != *authority",
+                         f"{helper}( self, PlainBallotRight::ExactPermission",
+                         "citizen_referendum::dispatch", "stx.world.citizen_referenda.get(",
+                         f"super::world::isi::{helper}(", "PlainBallotRight::Citizenship",
+                         "citizen_referendum::is_citizen(", "ensure_lock_is_not_too_long("):
                 self.assertIn(name, symbols, op["id"])
             self.assertTrue(all(item.get("what") for item in guards))
-        direct = operation(INVENTORY, "governance::UpdatePlainConviction")["authority"]
-        self.assertTrue(any(item["symbol"] == "!= *authority" for item in direct))
-        self.assertTrue(any('"owner must equal authority"' in item["symbol"] for item in direct))
+        update = operation(INVENTORY, "governance::UpdatePlainConviction")["authority"]
+        self.assertTrue(any("if update.owner != *authority" in item["symbol"]
+                            and '"owner must equal authority"' in item["symbol"] for item in update))
+        self.assertTrue(any("locks.locks.get(authority)" in item["symbol"] for item in update))
         self.assert_clean(run("check_anchors", self.anchors(operations=self.guarded_ballots())))
 
-    def test_removing_each_shared_plain_ballot_guard_is_detected_for_both_operations(self) -> None:
-        guards = [item for item in self.guarded_ballots()[0]["authority"]
-                  if item.get("scope") == "file" and item["symbol"] != "fn execute_plain_ballot_position("]
-        self.assertEqual(len(guards), 4)
-        for guard in guards:
+    def test_removing_each_plain_ballot_guard_is_detected_for_every_caller(self) -> None:
+        ballots = self.guarded_ballots()
+        guards = [item for op in ballots for item in op["authority"] if item.get("scope") == "file"]
+        distinct = {(item["path"], item["symbol"]): item for item in guards}
+        # Eight shared checks, three dispatch sites per action and two update-only checks.
+        self.assertEqual(len(guards) - len(distinct), 8)
+        self.assertEqual(len(distinct), 16)
+        for guard in distinct.values():
             with self.subTest(guard=guard["symbol"]):
-                errors = run("check_anchors", self.anchors(operations=self.guarded_ballots()),
+                errors = run("check_anchors", self.anchors(operations=ballots),
                              overrides=self.removed_symbol(guard))
-                for identifier in self.BALLOTS:
-                    self.assert_fails(errors, f"operations[{identifier}].authority[")
+                for op in ballots:
+                    if guard in op["authority"]:
+                        self.assert_fails(errors, f"operations[{op['id']}].authority[")
 
     def test_restore_lists_all_twenty_two_axt_guards_and_committed_height_policy(self) -> None:
         guards = self.guarded_restore()

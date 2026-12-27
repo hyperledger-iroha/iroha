@@ -15692,6 +15692,8 @@
    "tasks": ["C.6", "C.7", "C.9"],
    "summary": "SoraCloud FHE parameter sets, policies, jobs, proofs and host protocol types with their tests and fixtures.",
    "files": [
+    {"path": "crates/iroha_data_model/src/isi/installed_soracloud.rs", "patterns": ["fhe"]},
+    {"path": "crates/iroha_data_model/src/isi/installed_soracloud/tests.rs", "patterns": ["fhe"], "cfg": ["test"], "test_only": true},
     {"path": "crates/iroha_data_model/src/isi/soracloud.rs", "patterns": ["bfv", "fhe"]},
     {"path": "crates/iroha_data_model/src/isi/soracloud/captured_soracloud_schema_tests.rs", "patterns": ["fhe"], "cfg": ["test"], "test_only": true},
     {"path": "crates/iroha_data_model/src/soracloud.rs", "patterns": ["bfv", "fhe", "ram_lfe", "rns"]},
@@ -15834,6 +15836,7 @@
    "summary": "Core SoraCloud FHE execution and admission, including Taira policy governance, ciphertext envelopes and mandatory proof checks.",
    "files": [
     {"path": "crates/iroha_core/src/block/soracloud_validation_tests.rs", "patterns": ["fhe"], "cfg": ["test"], "test_only": true},
+    {"path": "crates/iroha_core/src/runtime/layout_upgrade/evidence/tests.rs", "patterns": ["fhe"], "cfg": ["test"], "test_only": true},
     {"path": "crates/iroha_core/src/smartcontracts/isi/soracloud.rs", "patterns": ["basis_conversion", "bfv", "fhe", "ram_lfe", "rns"]},
     {
      "path": "crates/iroha_core/src/smartcontracts/isi/soracloud_full_bootstrap_preflight_tests.rs",

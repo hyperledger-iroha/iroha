@@ -32526,7 +32526,7 @@
               }
             },
             {
-              "path": "crates/iroha_core/src/sumeragi/epoch_election/phragmen.rs",
+              "path": "crates/iroha_core/src/sumeragi/epoch_election.rs",
               "sites": {
                 "cap < 4": 1
               }

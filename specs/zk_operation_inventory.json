@@ -905,7 +905,6 @@
   "authority_words": ["authority", "authorization"],
   "authority_passthrough": [
    {"symbol": "account", "what": "Existence lookup of the signing account; it grants nothing."},
-   {"symbol": "get", "what": "Lookup of the signer's own record (its lock or citizen entry)."},
    {"symbol": "store_relay_health", "what": "Writes the signer into the relay's feedback row after the host check."},
    {"symbol": "persisted_kaigi_rekey_graph", "what": "Loads the account-id rekey graph used by the lineage comparison that follows."},
    {"symbol": "private_settlement_abort_receipt_v1", "what": "Writes the sponsor into the abort receipt after the sponsor check."},
@@ -1012,6 +1011,10 @@
     "scope": "partial",
     "pattern": "Ballot|Conviction|Parliament",
     "reason": "Voting operations. Proposal instructions and citizen registration carry no ballot."
+   },
+   "citizen_referendum": {
+    "scope": "out",
+    "reason": "CreateCitizenReferendumV1 opens a public question and carries no ballot or proof. The governance ballot and conviction update entries cover voting on that question."
    },
    "nexus": {
     "scope": "partial",
@@ -5619,8 +5622,8 @@
      {"path": "IrohaSwift/Sources/IrohaSwift/ToriiParliamentAPIV1.swift", "via": ["wire_id"]}
     ],
     "javascript": [
-     {"path": "javascript/iroha_js/index.d.ts", "via": ["wire_id"]},
-     {"path": "javascript/iroha_js/src/parliamentApiV1.js", "via": ["wire_id"]}
+     {"path": "javascript/iroha_js/index.d.ts", "via": ["type_name", "wire_id"]},
+     {"path": "javascript/iroha_js/src/parliamentApiV1.js", "via": ["type_name", "wire_id"]}
     ],
     "python": [
      {"path": "python/iroha_torii_client/parliament_api.py", "via": ["type_name", "wire_id"]}
@@ -5651,7 +5654,9 @@
    },
    "owner_tasks": ["P.8"],
    "note": "Carries Parliament private ballots (timed OVN, threshold BLS release); Core replays every pulse, roster, corpus, release and certificate. specs/parliament_private_ballot_design.md section 12.1 retires timed OVN for the anonymous ballot: its client routes are already removed, while this handler, `iroha_core_timed_ovn` and the node TLE release runtime remain. The anonymous-ballot layer (crates/iroha_parliament_ballot; PARLIAMENT_BALLOT_QUALIFICATION_V1 = None) reaches Core only through the anonymous family's reducer and its credential registration (operation anonymous_ballot::RegisterParliamentCredentialV1), which no selection activates at this revision.",
-   "native_bridges": [],
+   "native_bridges": [
+    {"path": "crates/iroha_js_codec/src/governance_instructions.rs", "via": ["type_name"]}
+   ],
    "torii": ["crates/iroha_torii/src/gov.rs"]
   },
   {
@@ -5830,18 +5835,54 @@
      "path": "crates/iroha_core/src/smartcontracts/isi/world.rs",
      "symbol": "fn execute_plain_ballot_position(",
      "scope": "file",
-     "what": "The shared plain-ballot executor that holds the exact scoped permission, citizen and lock-owner checks."
+     "what": "The shared executor checks the selected voting right and the lock owner."
     },
     {
      "path": "crates/iroha_core/src/smartcontracts/isi/world.rs",
-     "symbol": "execute_plain_ballot_position",
-     "what": "Delegate: the exact scoped permission, citizen and lock-owner checks of a plain ballot position."
+     "symbol": "cast_plain_ballot",
+     "what": "Delegate with the signer's account and the exact permission requirement."
     },
     {
      "path": "crates/iroha_core/src/smartcontracts/isi/world.rs",
-     "symbol": "ensure_exact_governance_ballot_permission( authority, &ballot.referendum_id, state_transaction, )?;",
-     "what": "Require the signer's exact CanSubmitGovernanceBallot permission for this ballot referendum before executing its position.",
-     "scope": "file"
+     "symbol": "cast_plain_ballot( self, PlainBallotRight::ExactPermission, authority, state_transaction, )",
+     "scope": "file",
+     "what": "The ordinary handler requires permission for the selected referendum."
+    },
+    {
+     "path": "crates/iroha_core/src/smartcontracts/isi/mod.rs",
+     "symbol": "citizen_referendum::dispatch(instruction, authority, state_transaction).or_else(|| {",
+     "scope": "file",
+     "what": "The selected citizen voting handler defers other selectors to the ordinary handler."
+    },
+    {
+     "path": "crates/iroha_core/src/smartcontracts/isi/citizen_referendum.rs",
+     "symbol": "stx.world.citizen_referenda.get(&ballot.referendum_id)?; return Some(super::world::isi::cast_plain_ballot( ballot.clone(), super::world::isi::PlainBallotRight::Citizenship, authority, stx, ))",
+     "scope": "file",
+     "what": "Only a selector in the citizen referendum table uses citizenship as the voting right."
+    },
+    {
+     "path": "crates/iroha_core/src/smartcontracts/isi/world.rs",
+     "symbol": "execute_plain_ballot_position( &(ballot), PlainBallotAction::Cast, right, signed_instruction, authority, state_transaction, )",
+     "scope": "file",
+     "what": "Pass the selected right and signer to the shared executor."
+    },
+    {
+     "path": "crates/iroha_core/src/smartcontracts/isi/world.rs",
+     "symbol": "PlainBallotRight::ExactPermission => ensure_exact_governance_ballot_permission( authority, &ballot.referendum_id, state_transaction, )?,",
+     "scope": "file",
+     "what": "Require the signer's exact CanSubmitGovernanceBallot permission on the ordinary path."
+    },
+    {
+     "path": "crates/iroha_core/src/smartcontracts/isi/world.rs",
+     "symbol": "PlainBallotRight::Citizenship => { if !crate::smartcontracts::isi::citizen_referendum::is_citizen( &state_transaction.world, &state_transaction.gov, authority, ) {",
+     "scope": "file",
+     "what": "Require the signer's citizenship bond on the citizen referendum path."
+    },
+    {
+     "path": "crates/iroha_core/src/smartcontracts/isi/world.rs",
+     "symbol": "if right == PlainBallotRight::Citizenship { crate::smartcontracts::isi::citizen_referendum::ensure_lock_is_not_too_long( &ballot.referendum_id, ballot.duration_blocks, authority, state_transaction, )?;",
+     "scope": "file",
+     "what": "Apply the citizen referendum lock duration limit to the signer."
     },
     {
      "path": "crates/iroha_core/src/smartcontracts/isi/world.rs",
@@ -5928,25 +5969,66 @@
      "path": "crates/iroha_core/src/smartcontracts/isi/world.rs",
      "symbol": "fn execute_plain_ballot_position(",
      "scope": "file",
-     "what": "The shared plain-ballot executor that holds the exact scoped permission, citizen and lock-owner checks."
-    },
-    {"path": "crates/iroha_core/src/smartcontracts/isi/world.rs", "symbol": "!= *authority", "what": "`owner` must equal the signer."},
-    {
-     "path": "crates/iroha_core/src/smartcontracts/isi/world.rs",
-     "symbol": "execute_plain_ballot_position",
-     "what": "Delegate: the exact scoped permission, citizen and lock-owner checks of a plain ballot position."
+     "what": "The shared executor checks the selected voting right and the lock owner."
     },
     {
      "path": "crates/iroha_core/src/smartcontracts/isi/world.rs",
-     "symbol": "\"owner must equal authority\".into(),",
+     "symbol": "update_plain_conviction",
+     "what": "Delegate with the signer's account and the exact permission requirement."
+    },
+    {
+     "path": "crates/iroha_core/src/smartcontracts/isi/world.rs",
+     "symbol": "update_plain_conviction( self, PlainBallotRight::ExactPermission, authority, state_transaction, )",
      "scope": "file",
-     "what": "The rejection of a conviction update whose `owner` is not the signer."
+     "what": "The ordinary handler requires permission for the selected referendum."
+    },
+    {
+     "path": "crates/iroha_core/src/smartcontracts/isi/mod.rs",
+     "symbol": "citizen_referendum::dispatch(instruction, authority, state_transaction).or_else(|| {",
+     "scope": "file",
+     "what": "The selected citizen voting handler defers other selectors to the ordinary handler."
+    },
+    {
+     "path": "crates/iroha_core/src/smartcontracts/isi/citizen_referendum.rs",
+     "symbol": "stx.world.citizen_referenda.get(&update.referendum_id)?; Some(super::world::isi::update_plain_conviction( update.clone(), super::world::isi::PlainBallotRight::Citizenship, authority, stx, ))",
+     "scope": "file",
+     "what": "Only a selector in the citizen referendum table uses citizenship as the voting right."
     },
     {
      "path": "crates/iroha_core/src/smartcontracts/isi/world.rs",
-     "symbol": "ensure_exact_governance_ballot_permission( authority, &ballot.referendum_id, state_transaction, )?;",
-     "what": "Require the signer's exact CanSubmitGovernanceBallot permission for this ballot referendum before executing its position.",
-     "scope": "file"
+     "symbol": "execute_plain_ballot_position( &(ballot), PlainBallotAction::UpdateConviction, right, signed_instruction, authority, state_transaction, )",
+     "scope": "file",
+     "what": "Pass the selected right and signer to the shared executor."
+    },
+    {
+     "path": "crates/iroha_core/src/smartcontracts/isi/world.rs",
+     "symbol": "if update.owner != *authority { return Err(InstructionExecutionError::InvariantViolation( \"owner must equal authority\".into(), )); }",
+     "scope": "file",
+     "what": "Reject a conviction update when its owner differs from the signer."
+    },
+    {
+     "path": "crates/iroha_core/src/smartcontracts/isi/world.rs",
+     "symbol": ".get(&update.referendum_id) .and_then(|locks| locks.locks.get(authority))",
+     "scope": "file",
+     "what": "Read the retained ballot for the same referendum and signer."
+    },
+    {
+     "path": "crates/iroha_core/src/smartcontracts/isi/world.rs",
+     "symbol": "PlainBallotRight::ExactPermission => ensure_exact_governance_ballot_permission( authority, &ballot.referendum_id, state_transaction, )?,",
+     "scope": "file",
+     "what": "Require the signer's exact CanSubmitGovernanceBallot permission on the ordinary path."
+    },
+    {
+     "path": "crates/iroha_core/src/smartcontracts/isi/world.rs",
+     "symbol": "PlainBallotRight::Citizenship => { if !crate::smartcontracts::isi::citizen_referendum::is_citizen( &state_transaction.world, &state_transaction.gov, authority, ) {",
+     "scope": "file",
+     "what": "Require the signer's citizenship bond on the citizen referendum path."
+    },
+    {
+     "path": "crates/iroha_core/src/smartcontracts/isi/world.rs",
+     "symbol": "if right == PlainBallotRight::Citizenship { crate::smartcontracts::isi::citizen_referendum::ensure_lock_is_not_too_long( &ballot.referendum_id, ballot.duration_blocks, authority, state_transaction, )?;",
+     "scope": "file",
+     "what": "Apply the citizen referendum lock duration limit to the signer."
     },
     {
      "path": "crates/iroha_core/src/smartcontracts/isi/world.rs",
@@ -9584,6 +9666,29 @@
     }
    },
    {
+    "id": "governance.parliament.attempt.list",
+    "method": "GET",
+    "path": "/v1/gov/parliament/attempts",
+    "surface": "public",
+    "effect": "read",
+    "sdk": "true",
+    "product": "voting",
+    "does": "Page through Parliament attempts with the signed caller's participation details.",
+    "operations": [],
+    "handler": {"path": "crates/iroha_torii/src/gov/account_reads.rs", "symbol": "fn handle_parliament_attempts("},
+    "sdk_literal": "/v1/gov/parliament/attempts",
+    "sdk_files": {
+     "rust": [],
+     "kotlin_java_android": [],
+     "swift": [],
+     "javascript": [
+      {"path": "javascript/iroha_js/src/governanceReadsV1.js", "via": ["route_path"]}
+     ],
+     "python": [],
+     "csharp": []
+    }
+   },
+   {
     "id": "governance.parliament.attempt.plan",
     "method": "GET",
     "path": "/v1/gov/parliament/attempts/{governance_attempt_id}/plan",
@@ -10118,6 +10223,7 @@
      ],
      "javascript": [
       {"path": "javascript/iroha_js/src/nexusApp.js", "via": ["route_path"]},
+      {"path": "javascript/iroha_js/src/noritoRpcClient.js", "via": ["route_path"]},
       {"path": "javascript/iroha_js/src/toriiBrowserClient.js", "via": ["route_path"]},
       {"path": "javascript/iroha_js/src/toriiClient.js", "via": ["route_path"]}
      ],
@@ -14485,6 +14591,9 @@
     "symbols": ["get_private_settlement_context_async"]
    },
    {"family": "rust", "path": "crates/iroha/src/client/taira_affine.rs", "product": "ram_lfe", "symbols": ["post_taira_ram_lfe_affine"]},
+   {"family": "rust", "path": "crates/iroha/src/http.rs", "product": "voting", "symbols": ["isolated_ballot_transport"]},
+   {"family": "rust", "path": "crates/iroha/src/http_default.rs", "product": "voting", "symbols": ["isolated_ballot_transport"]},
+   {"family": "rust", "path": "crates/iroha/src/http_default/scoped_tls.rs", "product": "voting", "symbols": ["isolated_ballot_transport"]},
    {"family": "rust", "path": "crates/iroha/src/kaigi.rs", "product": "soracloud_fhe", "symbols": ["decrypt"]},
    {
     "family": "rust",
@@ -15468,6 +15577,7 @@
      "buildFinalizeElectionTransaction",
      "buildParliamentAttemptDraftRequestV1",
      "buildParliamentTransitionDraftRequestV1",
+     "buildParliamentTransitionInstruction",
      "buildSubmitBallotInstruction",
      "buildSubmitBallotTransaction",
      "draftAnonymousParliamentInstructionV1",
@@ -15478,6 +15588,7 @@
      "draftParliamentTransitionV1",
      "getElectionTally",
      "getParliamentAttemptV1",
+     "listParliamentAttemptsV1",
      "normalizeParliamentAttemptDraftResponseV1",
      "normalizeParliamentAttemptReadResponseV1",
      "normalizeParliamentTransitionDraftResponseV1",
@@ -15855,6 +15966,7 @@
     "symbols": [
      "buildParliamentAttemptDraftRequestV1",
      "buildParliamentTransitionDraftRequestV1",
+     "buildParliamentTransitionInstruction",
      "checkAnonymousParliamentDraft",
      "normalizeParliamentAttemptDraftResponseV1",
      "normalizeParliamentAttemptReadResponseV1",
@@ -16075,7 +16187,8 @@
      "draftParliamentAttemptV1",
      "draftParliamentTransitionV1",
      "getElectionTally",
-     "getParliamentAttemptV1"
+     "getParliamentAttemptV1",
+     "listParliamentAttemptsV1"
     ]
    },
    {
