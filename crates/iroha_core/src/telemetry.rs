@@ -77,7 +77,8 @@ pub use iroha_telemetry::metrics::musubi::{
 };
 pub use iroha_telemetry::metrics::{
     GOVERNANCE_MANIFEST_RECENT_CAP, Metrics, SorafsGatewayRequestMetricLabels,
-    SorafsGatewayResponseMetricLabels, SorafsReserveFinalizedProjection,
+    SorafsGatewayResponseMetricLabels, SorafsReserveFinalizedProjection, ToriiWebSocketGuard,
+    ToriiWebSocketStream,
 };
 use iroha_telemetry::privacy::{
     PrivacyBucketConfig, PrivacyEventError, PrivacyShareError, SoranetSecureAggregator,
@@ -4876,6 +4877,14 @@ impl Telemetry {
         cluster: &str, event: &str, stream: &str, alias_namespace: &str, alias_name: &str,
         window_start_sequence: u64, window_end_sequence: u64, manifest_digest_hex: &str,
     );]
+    }
+    /// Track a successful ledger WebSocket upgrade when metrics collection is enabled.
+    pub fn track_torii_websocket(
+        &self,
+        stream: ToriiWebSocketStream,
+    ) -> Option<ToriiWebSocketGuard> {
+        self.enabled
+            .then(|| self.metrics.track_torii_websocket(stream))
     }
     telemetry_enabled_metric_methods! {
     /// Increment Torii active connection gauge for the provided scheme label.
@@ -10509,6 +10518,50 @@ mod tests {
                 );
             }
         }
+    }
+    #[test]
+    fn torii_websocket_gauges_track_upgrades_and_release_on_cancellation() {
+        use std::{future::Future, task::Context};
+
+        let metrics = Arc::new(Metrics::default());
+        let disabled = Telemetry::new(Arc::clone(&metrics), false);
+        assert!(
+            disabled
+                .track_torii_websocket(ToriiWebSocketStream::Events)
+                .is_none()
+        );
+        let telemetry = Telemetry::new(Arc::clone(&metrics), true);
+        let check = |blocks: usize, events: usize| {
+            let rendered = metrics.try_to_string().expect("render WebSocket metrics");
+            let mut samples: Vec<_> = rendered
+                .lines()
+                .filter(|line| line.starts_with("torii_websocket_connections_active{"))
+                .collect();
+            samples.sort_unstable();
+            assert_eq!(
+                samples,
+                [
+                    format!("torii_websocket_connections_active{{stream=\"blocks\"}} {blocks}"),
+                    format!("torii_websocket_connections_active{{stream=\"events\"}} {events}"),
+                ]
+            );
+        };
+        check(0, 0);
+        let blocks = telemetry.track_torii_websocket(ToriiWebSocketStream::Blocks);
+        let events = telemetry.track_torii_websocket(ToriiWebSocketStream::Events);
+        let mut pending = Box::pin(async {
+            let _guard = telemetry.track_torii_websocket(ToriiWebSocketStream::Events);
+            std::future::pending::<()>().await;
+        });
+        let mut context = Context::from_waker(std::task::Waker::noop());
+        assert!(pending.as_mut().poll(&mut context).is_pending());
+        check(1, 2);
+        drop(pending);
+        check(1, 1);
+        drop(blocks);
+        check(0, 1);
+        drop(events);
+        check(0, 0);
     }
     #[test]
     #[allow(clippy::too_many_lines)]

@@ -369,6 +369,7 @@ query_snapshot_lane_remaining_items	query_snapshot_lane_remaining_items	Snapshot
 query_snapshot_lane_cursors_total	query_snapshot_lane_cursors_total	Snapshot query lane cursors emitted by mode	unregistered
 torii_connect_sessions_total	torii_connect_sessions_total	Torii Connect total WS sessions	registered
 torii_connect_sessions_active	torii_connect_sessions_active	Torii Connect active session objects	registered
+torii_websocket_connections_active	torii_websocket_connections_active	Active Torii WebSocket connections by stream (blocks or events)	registered
 torii_pre_auth_reject_total	torii_pre_auth_reject_total	Torii pre-auth rejected connections	registered
 torii_operator_auth_total	torii_operator_auth_total	Torii operator auth events by action, result, and reason	registered
 torii_operator_auth_lockout_total	torii_operator_auth_lockout_total	Torii operator auth lockouts by action and reason	registered

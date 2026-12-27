@@ -235,6 +235,8 @@ use iroha_config::{
 };
 #[cfg(test)]
 use iroha_core::alias::{AliasAttester, AliasService};
+#[cfg(feature = "app_api")]
+use iroha_core::telemetry::ToriiWebSocketStream;
 use iroha_core::telemetry::{SorafsGatewayRequestMetricLabels, SorafsGatewayResponseMetricLabels};
 #[cfg(test)]
 use iroha_core::tx::SignatureRejectionCode;
@@ -25185,6 +25187,12 @@ async fn handler_subscription_ws(
     Ok(core::future::ready(ws.on_upgrade(move |ws| async move {
         let _ = Box::pin(crate::panic_recovery::catch_async_recoverable(async move {
             let _preauth_guard = preauth_guard;
+            let _websocket = app
+                .telemetry
+                .with_metrics(|telemetry| {
+                    telemetry.track_torii_websocket(ToriiWebSocketStream::Events)
+                })
+                .flatten();
             let stream = routing::event::handle_negotiated_event_stream(
                 events_rx,
                 ws,
@@ -25230,6 +25238,12 @@ async fn handler_blocks_stream_ws(
     Ok(core::future::ready(ws.on_upgrade(move |ws| async move {
         let _ = crate::panic_recovery::catch_async_recoverable(async move {
             let _preauth_guard = preauth_guard;
+            let _websocket = app
+                .telemetry
+                .with_metrics(|telemetry| {
+                    telemetry.track_torii_websocket(ToriiWebSocketStream::Blocks)
+                })
+                .flatten();
             let stream = routing::block::handle_blocks_stream(
                 kura,
                 Arc::clone(&app.state),
