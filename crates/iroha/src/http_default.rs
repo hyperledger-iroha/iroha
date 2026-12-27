@@ -29,8 +29,10 @@ fn request_header(name: &str, value: &str) -> Result<(HeaderName, HeaderValue)> 
     // I105 includes non-ASCII characters. Torii decodes this field as UTF-8.
     let value = if name == crate::client::HEADER_ACCOUNT {
         HeaderValue::from_bytes(value.as_bytes())
-    } else {
+    } else if value.is_ascii() {
         HeaderValue::from_str(value)
+    } else {
+        return Err(eyre!("Failed to parse header value for {name}"));
     }
     .wrap_err_with(|| format!("Failed to parse header value for {name}"))?;
     Ok((name, value))
