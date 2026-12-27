@@ -182,6 +182,15 @@ expect_failure_containing \
 mkdir -p "$TEST_ROOT/hostile-path" "$TEST_ROOT/forged-sdk"
 ln -s "$PYTHON312" "$TEST_ROOT/python312-link"
 
+# The checker fixtures must also honor the workflow's pin before trying
+# any local installation. Invalid overrides must not fall through to one.
+for invalid_python in python3.12 "$TEST_ROOT/python312-link" "/.$PYTHON312"; do
+  expect_failure_containing \
+    "noncanonical self-test Python" \
+    "MOBILE_SDK_PYTHON_BINARY" \
+    env MOBILE_SDK_PYTHON_BINARY="$invalid_python" /bin/bash "$MOBILE_CHECKER_TEST"
+done
+
 expect_success \
   "default package Python selection under a forged SDKROOT" \
   env \
