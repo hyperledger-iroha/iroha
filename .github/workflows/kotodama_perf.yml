@@ -338,6 +338,9 @@ jobs:
           git -C candidate rev-parse --verify HEAD > "$evidence/candidate-head.txt"
           git -C baseline rev-parse --verify HEAD > "$evidence/baseline-head.txt"
           cp -- "$RUNNER_TEMP/frozen-query-artifact.json" "$evidence/frozen-query-artifact.json"
+          decoder=smartcontracts/isi/query/fast_iter_decode.rs
+          cp -- "baseline/crates/iroha_core/src/$decoder" "$evidence/baseline-decoder-original.rs"
+          cp -- "$RUNNER_TEMP/kotodama-baseline-queries.core/$decoder" "$evidence/baseline-decoder-effective.rs"
           cp -- baseline/crates/iroha_core/benches/queries.rs "$evidence/baseline-queries-original.rs"
           cp -- "$RUNNER_TEMP/kotodama-baseline-queries.rs" "$evidence/baseline-queries-effective.rs"
           python3 - <<'PY'

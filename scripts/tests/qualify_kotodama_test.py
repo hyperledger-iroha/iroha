@@ -63,6 +63,36 @@ def transcript():
 
 
 class Qualification(unittest.TestCase):
+    def test_proof_must_identify_the_actual_compiler_and_driver_source(self):
+        with TemporaryDirectory() as temp, patch.object(gate.subprocess, "run"):
+            root = Path(temp)
+            compiler = root / "koto"
+            compiler.write_bytes(b"koto")
+            source = root / "integration_tests/tests/threshold_escrow/drain.ko"
+            source.parent.mkdir(parents=True)
+            source.write_bytes(b"Drain")
+            report = proof()
+            # Fixed Iroha hashes. The compiler vector also requires the low-bit marker.
+            report["subject"].update(
+                source="drain.ko",
+                source_hash="2f17ea49209008884f7fc33389de312aaa28907f16fccc064440190632cd99f5",
+                compiler="503235fbe578ffe811de38931c23472ff4bf86cf11731db61439ab8797a9b8f3",
+            )
+            with patch.object(gate, "ROOT", root):
+                for field in [None, "compiler", "source", "source_hash"]:
+                    with self.subTest(field=field):
+                        output = root / str(field)
+                        output.mkdir()
+                        candidate = {**report, "subject": report["subject"].copy()}
+                        if field:
+                            candidate["subject"][field] = "other.ko" if field == "source" else "ab" * 32
+                        (output / "driver.proof.json").write_text(json.dumps(candidate))
+                        if field:
+                            with self.assertRaisesRegex(ValueError, "proof inputs"):
+                                gate.prove(compiler, output, {})
+                        else:
+                            self.assertEqual(gate.prove(compiler, output, {}), IMAGE)
+
     def test_acceptance_binaries_require_the_bundle_deploy_profile(self):
         with TemporaryDirectory() as temp:
             target = Path(temp).resolve()

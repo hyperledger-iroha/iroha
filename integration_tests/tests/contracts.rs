@@ -3090,8 +3090,18 @@ async fn dynamic_and_helper_hidden_contract_writes_serialize_on_four_peers() -> 
     );
     Ok(())
 }
-#[tokio::test]
-async fn typed_core_query_pagination_is_deterministic_on_four_peers() -> Result<()> {
+
+#[test]
+fn typed_core_query_pagination_is_deterministic_on_four_peers() -> Result<()> {
+    let context = stringify!(typed_core_query_pagination_is_deterministic_on_four_peers);
+    iroha_test_network::run_on_network_test_stack(
+        context,
+        &mut tokio::runtime::Builder::new_current_thread(),
+        move || run_typed_core_query_pagination(context),
+    )
+}
+
+async fn run_typed_core_query_pagination(context: &'static str) -> Result<()> {
     const CURSOR_PAGE_LIMIT: i64 = 3;
     let seeded_accounts = (0..6)
         .map(|index| {
@@ -3160,7 +3170,6 @@ async fn typed_core_query_pagination_is_deterministic_on_four_peers() -> Result<
             .with_genesis_instruction(Mint::asset_quantity(index + 1, asset_id))
             .with_genesis_instruction(Register::nft(Nft::new(nft_id, Metadata::default())));
     }
-    let context = stringify!(typed_core_query_pagination_is_deterministic_on_four_peers);
     let network = sandbox::start_network_async_or_skip(builder, context).await?;
     let Some(network) = sandbox::enforce_network_start_requirement(network, context)? else {
         return Ok(());
@@ -3536,29 +3545,11 @@ fn run_contract_v1_four_peer_native_finality_restart(
     registered_in_genesis: bool,
     context: &'static str,
 ) -> Result<()> {
-    // Genesis construction needs the same native test stack as the other
-    // four-validator corridors. This does not change the IVM stack limit.
-    const TEST_STACK_BYTES: usize = 64 * 1024 * 1024;
-    let worker = std::thread::Builder::new()
-        .name(context.to_owned())
-        .stack_size(TEST_STACK_BYTES)
-        .spawn(move || {
-            tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(4)
-                .thread_stack_size(TEST_STACK_BYTES)
-                .enable_all()
-                .build()
-                .expect("build four-validator contract runtime")
-                .block_on(contract_v1_four_peer_native_finality_restart_impl(
-                    registered_in_genesis,
-                    context,
-                ))
-        })
-        .expect("spawn four-validator contract test");
-    match worker.join() {
-        Ok(result) => result,
-        Err(panic) => std::panic::resume_unwind(panic),
-    }
+    iroha_test_network::run_on_network_test_stack(
+        context,
+        tokio::runtime::Builder::new_multi_thread().worker_threads(4),
+        move || contract_v1_four_peer_native_finality_restart_impl(registered_in_genesis, context),
+    )
 }
 
 async fn contract_v1_four_peer_native_finality_restart_impl(
