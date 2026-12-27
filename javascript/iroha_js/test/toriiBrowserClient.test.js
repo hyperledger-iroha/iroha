@@ -877,7 +877,7 @@ test("ToriiBrowserClient preserves exact direct asset homes and rejects malforme
     fetchImpl: async () => jsonResponse({ next_cursor: null, items: [row] }),
   }).explorerAssetDefinitions.list({ limit: 1 });
 
-  for (const home of ["1", "9007199254740993", "8648377547929788715", "18446744073709551615"]) {
+  for (const home of ["1", "9007199254740993", "4611686018427387905", "18446744073709551615"]) {
     const page = await read({ ...item, owning_dataspace: home });
     assert.equal(page.items[0].owning_dataspace, home);
     assert.equal(typeof page.items[0].owning_dataspace, "string");

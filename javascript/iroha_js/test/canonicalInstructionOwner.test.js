@@ -215,8 +215,8 @@ test("public ballot durations stay exact through frame and archive owners alongs
 test("all retail instruction variants retain exact JSON across frame and archive owners", () => {
   const fixtures = [
     {
-      value: { ActivateRetailDailyLimitV1: { policy: { physical_dataspace: 8648377547929788715n, revision: 1 } } },
-      exact: '{"ActivateRetailDailyLimitV1":{"policy":{"physical_dataspace":8648377547929788715,"revision":1}}}',
+      value: { ActivateRetailDailyLimitV1: { policy: { physical_dataspace: 4611686018427387905n, revision: 1 } } },
+      exact: '{"ActivateRetailDailyLimitV1":{"policy":{"physical_dataspace":4611686018427387905,"revision":1}}}',
     },
     {
       value: { BindRetailIdentityV1: { attestation: { body: { physical_dataspace: 18446744073709551615n, policy_revision: 1 } } } },

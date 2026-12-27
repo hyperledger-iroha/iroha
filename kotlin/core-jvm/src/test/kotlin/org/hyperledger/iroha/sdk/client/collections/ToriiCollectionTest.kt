@@ -113,7 +113,7 @@ class ToriiCollectionTest {
 
     @Test
     fun directAssetDefinitionHomesPreserveExactUnsignedIdentityAndPartialRows() {
-        for (home in listOf("1", "9007199254740993", "8648377547929788715", "18446744073709551615")) {
+        for (home in listOf("1", "9007199254740993", "4611686018427387905", "18446744073709551615")) {
             val row = AssetDefinitionRow(Json.parse("""{"id":"asset","owning_domain":null,"owning_dataspace":"$home"}""") as JsonObject)
             assertEquals(home, row.owningDataspace)
             assertNull(row.owningDomain)

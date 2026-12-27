@@ -2925,11 +2925,11 @@ mod tests {
         let direct = ExplorerAssetDefinitionDto::from_definition_with_asset_count(
             &definition,
             7,
-            Some(DataSpaceId::new(8_648_377_547_929_788_715)),
+            Some(DataSpaceId::new(4_611_686_018_427_387_905)),
         );
         assert_eq!(
             direct.owning_dataspace.as_deref(),
-            Some("8648377547929788715")
+            Some("4611686018427387905")
         );
         assert!(direct.owning_domain.is_none());
         assert!(std::ptr::eq(dto.metadata, definition.metadata()));

@@ -38153,7 +38153,7 @@ mod explorer_lookup_tests {
 
     routing_test! { sync direct_dataspace_definition_visibility_uses_immutable_home
         let (owner, _) = checked_explorer_lookup_account(0x33, "direct definition visibility owner");
-        let home = DataSpaceId::new(8_648_377_547_929_788_715);
+        let home = DataSpaceId::new(4_611_686_018_427_387_905);
         let other = DataSpaceId::new(8);
         let definition_id = AssetDefinitionId::derive_from_components(
             DomainId::try_new("cash", "public").expect("id seed"),

@@ -15485,7 +15485,7 @@ mod tests {
     }
     #[test]
     fn direct_dataspace_registration_uses_explicit_home_without_alias_resolution() {
-        let dataspace = DataSpaceId::new(8_648_377_547_929_788_715);
+        let dataspace = DataSpaceId::new(4_611_686_018_427_387_905);
         let id = AssetDefinitionId::derive_from_components(
             DomainId::try_new("unrelated", "universal").expect("id seed"),
             "kina".parse().expect("name"),

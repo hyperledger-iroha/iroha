@@ -4188,7 +4188,7 @@ test("getUaidPortfolio preserves raw u64 data space IDs and scoped holdings", as
   for (const [token, expected] of [
     ["9007199254740991", Number.MAX_SAFE_INTEGER],
     ["9007199254740992", 9007199254740992n],
-    ["8648377547929788715", 8648377547929788715n],
+    ["4611686018427387905", 4611686018427387905n],
     ["18446744073709551615", 18446744073709551615n],
   ]) {
     const fixture = canonicalUaidPortfolioFixture();
@@ -4219,12 +4219,12 @@ test("getUaidPortfolio rejects invalid u64 IDs and exact large holding-scope mis
     }) });
     return client.getUaidPortfolio(fixture.uaid);
   };
-  for (const token of ["-1", "18446744073709551616", '"8648377547929788715"', "1.5", "null"]) {
+  for (const token of ["-1", "18446744073709551616", '"4611686018427387905"', "1.5", "null"]) {
     await assert.rejects(() => read(token), undefined, token);
   }
   const asset = fixture.dataspaces[0].accounts[0].assets[0];
-  asset.asset_id = `${asset.asset_definition_id}#${FIXTURE_ALICE_ID}#dataspace:8648377547929788716`;
-  await assert.rejects(() => read("8648377547929788715"), /dataspace scope does not match/u);
+  asset.asset_id = `${asset.asset_definition_id}#${FIXTURE_ALICE_ID}#dataspace:4611686018427387906`;
+  await assert.rejects(() => read("4611686018427387905"), /dataspace scope does not match/u);
 });
 
 test("getUaidPortfolio rejects noncanonical UAID spellings before dispatch", async () => {
@@ -4366,7 +4366,7 @@ test("getUaidBindings preserves raw u64 dataspace tokens through the response bo
     ["0", 0],
     ["9007199254740991", Number.MAX_SAFE_INTEGER],
     ["9007199254740992", 9007199254740992n],
-    ["8648377547929788715", 8648377547929788715n],
+    ["4611686018427387905", 4611686018427387905n],
     ["18446744073709551615", 18446744073709551615n],
   ]) {
     const textBody = JSON.stringify(fixture).replace('"__DATASPACE_ID__"', token);
@@ -4388,8 +4388,8 @@ test("getUaidBindings rejects invalid u64 tokens and duplicate dataspace fields"
   fixture.dataspaces = [fixture.dataspaces[0]];
   fixture.dataspaces[0].dataspace_id = "__DATASPACE_ID__";
   for (const token of [
-    "-1", "18446744073709551616", '"8648377547929788715"', "1.5", "1e3",
-    '0,"dataspace_id":8648377547929788715',
+    "-1", "18446744073709551616", '"4611686018427387905"', "1.5", "1e3",
+    '0,"dataspace_id":4611686018427387905',
   ]) {
     const textBody = JSON.stringify(fixture).replace('"__DATASPACE_ID__"', token);
     const client = new ToriiClient(BASE_URL, { fetchImpl: async () => createResponse({
@@ -4426,7 +4426,7 @@ test("uaidManifests preserves raw u64 fields through collection queries", async 
     ["0", 0],
     ["9007199254740991", Number.MAX_SAFE_INTEGER],
     ["9007199254740992", 9007199254740992n],
-    ["8648377547929788715", 8648377547929788715n],
+    ["4611686018427387905", 4611686018427387905n],
     ["18446744073709551615", 18446744073709551615n],
   ]) {
     const fixture = canonicalUaidManifestsFixture();
@@ -4475,7 +4475,7 @@ test("uaidManifests rejects out-of-range and noninteger u64 response fields", as
     ["lifecycle", "revocation", "epoch"],
   ];
   for (const path of paths) {
-    for (const token of ["-1", "18446744073709551616", '"8648377547929788715"', "1.5", "true"]) {
+    for (const token of ["-1", "18446744073709551616", '"4611686018427387905"', "1.5", "true"]) {
       const fixture = canonicalUaidManifestsFixture();
       const row = fixture.items[0];
       row.status = "Revoked";
@@ -4545,8 +4545,8 @@ test("uaidManifests preserves exact projections and aggregate results", async ()
   for (const [query, textBody, expected] of [
     [
       { select: ["dataspace_id", "manifest"] },
-      '{"items":[{"dataspace_id":8648377547929788715,"manifest":{"issued_ms":18446744073709551615}}],"next_cursor":null}',
-      { dataspace_id: 8648377547929788715n, manifest: { issued_ms: 18446744073709551615n } },
+      '{"items":[{"dataspace_id":4611686018427387905,"manifest":{"issued_ms":18446744073709551615}}],"next_cursor":null}',
+      { dataspace_id: 4611686018427387905n, manifest: { issued_ms: 18446744073709551615n } },
     ],
     [
       { aggregate: { metrics: [{ alias: "mean_space", fn: "avg", field: "dataspace_id" }] } },
@@ -4679,7 +4679,7 @@ test("publishSpaceDirectoryManifest posts exact manifest fields", async () => {
 
 test("publishSpaceDirectoryManifest emits full u64 fields as exact raw JSON integers", async () => {
   const manifest = cloneFixture(toriiFixtures.uaid.manifests.manifests[0].manifest);
-  manifest.dataspace = 8648377547929788715n;
+  manifest.dataspace = 4611686018427387905n;
   manifest.issued_ms = 9007199254740992n;
   manifest.activation_epoch = 9007199254740991;
   manifest.expiry_epoch = 18446744073709551615n;
@@ -4696,14 +4696,14 @@ test("publishSpaceDirectoryManifest emits full u64 fields as exact raw JSON inte
     authority: FIXTURE_AUTHORITY_ID, manifest,
   }, { canonicalAuth: APPLICATION_CANONICAL_AUTH });
   for (const [key, value] of Object.entries({
-    dataspace: 8648377547929788715n, issued_ms: 9007199254740992n,
+    dataspace: 4611686018427387905n, issued_ms: 9007199254740992n,
     activation_epoch: 9007199254740991, expiry_epoch: 18446744073709551615n,
   })) {
     assert.ok(body.includes(`"${key}":${value.toString()}`), key);
     assert.ok(!body.includes(`"${key}":"${value.toString()}"`), key);
   }
-  assert.equal((body.match(/"dataspace":8648377547929788715/gu) ?? []).length, 2);
-  assert.equal(manifest.dataspace, 8648377547929788715n);
+  assert.equal((body.match(/"dataspace":4611686018427387905/gu) ?? []).length, 2);
+  assert.equal(manifest.dataspace, 4611686018427387905n);
 });
 
 test("publishSpaceDirectoryManifest rejects invalid u64 inputs before dispatch", async () => {
@@ -4713,7 +4713,7 @@ test("publishSpaceDirectoryManifest rejects invalid u64 inputs before dispatch",
     throw new Error("invalid u64 input must not dispatch");
   } });
   for (const key of ["dataspace", "issued_ms", "activation_epoch", "expiry_epoch", "scope"]) {
-    for (const value of [-1n, 18446744073709551616n, Number.MAX_SAFE_INTEGER + 1, "8648377547929788715", 1.5]) {
+    for (const value of [-1n, 18446744073709551616n, Number.MAX_SAFE_INTEGER + 1, "4611686018427387905", 1.5]) {
       const manifest = cloneFixture(toriiFixtures.uaid.manifests.manifests[0].manifest);
       if (key === "scope") manifest.entries[0].scope.dataspace = value;
       else manifest[key] = value;
