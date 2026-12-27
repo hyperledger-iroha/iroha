@@ -190,6 +190,9 @@ pub struct ReleaseCatalog {
     keyed_genesis: Option<KeyedGenesisFoundation>,
     /// What the release adds after the baseline, in activation order.
     pub additions: Vec<AdditionDefinitions>,
+    /// Standalone signing-key owners by services profile, each with its exact predecessor
+    /// storage. The ordered owner in `additions` still describes the game-inclusive path.
+    signing_key_compositions: BTreeMap<DefinitionId, (Vec<DefinitionId>, AdditionDefinitions)>,
     /// How each cell an addition adds is installed, by storage definition.
     cell_installers: BTreeMap<DefinitionId, CellInstaller>,
     /// The native code of every migration definition this release compiles: one definition per
@@ -707,6 +710,7 @@ impl ReleaseCatalog {
             keyed_storage: Vec::new(),
             keyed_genesis: None,
             additions: Vec::new(),
+            signing_key_compositions: BTreeMap::new(),
             cell_installers: BTreeMap::new(),
             migrations: BTreeMap::new(),
             stock: stock_replay::StockReplay::default(),
@@ -911,9 +915,8 @@ impl ReleaseCatalog {
         };
         let baseline_storage = catalog.baseline.installed_storage.clone();
         let mut storage_so_far = baseline_storage.clone();
-        let mut interfaces_so_far = interfaces;
+        let mut interfaces_so_far = interfaces.clone();
         for addition in additions {
-            let independent_interfaces;
             let game_storage;
             let game_interfaces;
             let independent = addition.module == additions::SORAFS_REPAIR.module
@@ -959,36 +962,14 @@ impl ReleaseCatalog {
                         .chain(game.storage.values().copied())
                         .collect(),
                 );
-                game_interfaces = catalog
-                    .baseline
-                    .bindings
+                game_interfaces = interfaces
                     .iter()
-                    .map(|binding| {
-                        let wire = payloads
-                            .keys()
-                            .copied()
-                            .find(|wire| *wire == binding.wire_id)
-                            .expect("baseline binding has a registered wire ID");
-                        (wire, binding.interface)
-                    })
+                    .map(|(wire, id)| (*wire, *id))
                     .chain(game.interfaces.iter().map(|(wire, id)| (*wire, *id)))
                     .collect();
                 (&game_storage, &game_interfaces)
             } else if independent {
-                independent_interfaces = catalog
-                    .baseline
-                    .bindings
-                    .iter()
-                    .map(|binding| {
-                        let wire = payloads
-                            .keys()
-                            .copied()
-                            .find(|wire| *wire == binding.wire_id)
-                            .expect("baseline binding has a registered wire ID");
-                        (wire, binding.interface)
-                    })
-                    .collect();
-                (&baseline_storage, &independent_interfaces)
+                (&baseline_storage, &interfaces)
             } else {
                 (&storage_so_far, &interfaces_so_far)
             };
@@ -1000,6 +981,21 @@ impl ReleaseCatalog {
                 storage_dependencies,
                 interface_dependencies,
             )?;
+            if addition.module == additions::ACCOUNT_SIGNING_KEYS.module {
+                // Same handler, tables and wire interface, with only baseline dependencies.
+                // Publish before composing services so they also cover this implementation.
+                let standalone = catalog.publish_addition(
+                    addition,
+                    &shared,
+                    &canonical_fields,
+                    &payloads,
+                    &baseline_storage,
+                    &interfaces,
+                )?;
+                catalog
+                    .signing_key_compositions
+                    .insert(services_profile, (baseline_storage.clone(), standalone));
+            }
             if !independent {
                 storage_so_far.extend(published.storage.values().copied());
                 storage_so_far.sort_unstable();
@@ -1734,7 +1730,12 @@ impl ReleaseCatalog {
             .iter()
             .find(|addition| addition.module == module)
             .ok_or_else(|| fail("not an addition of this release".to_owned()))?;
-        let addition = if module == additions::KAGEMUSHA_SPARTAN.module {
+        let addition = if module == additions::ACCOUNT_SIGNING_KEYS.module {
+            self.signing_key_compositions
+                .get(&current.services_profile)
+                .filter(|(storage, _)| storage == &current.installed_storage)
+                .map_or(addition, |(_, standalone)| standalone)
+        } else if module == additions::KAGEMUSHA_SPARTAN.module {
             self.spartan_for_selection(current)?
         } else if module == additions::SCCP_RISK.module {
             self.sccp_risk_for(current)?

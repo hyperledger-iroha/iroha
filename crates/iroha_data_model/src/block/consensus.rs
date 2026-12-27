@@ -70,8 +70,8 @@ pub const MAX_EXECUTED_BLOCK_WIRE_BYTES: u64 = 256 * 1024 * 1024;
 /// Keeping the bytes here lets configuration-independent genesis builders emit
 /// a valid signed template without introducing a data-model/config cycle.
 pub const RECOMMENDED_NEXUS_AMX_CONTEXT_HASH: [u8; 32] = [
-    219, 169, 225, 70, 208, 82, 201, 12, 160, 109, 0, 174, 208, 58, 86, 51, 138, 66, 190, 128, 175,
-    60, 249, 158, 107, 35, 63, 89, 76, 57, 209, 51,
+    15, 82, 66, 69, 164, 22, 169, 4, 76, 41, 6, 188, 175, 184, 120, 198, 150, 214, 32, 18, 190,
+    233, 85, 53, 120, 119, 203, 158, 135, 217, 78, 23,
 ];
 /// Canonical V1 boot execution-policy identity emitted by the recommended genesis template.
 ///

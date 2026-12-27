@@ -20847,7 +20847,9 @@ fn parliament_derived_read_indexes_v1<'a>(
 }
 #[path = "state/network_xor.rs"]
 mod network_xor;
-pub(crate) use network_xor::{validate_network_xor_asset, validate_xor_custody_shape};
+pub(crate) use network_xor::{
+    validate_network_xor_asset, validate_xor_custody_shape, validate_xor_definition_shape,
+};
 #[cfg(test)]
 #[path = "state/custody_fixture.rs"]
 mod custody_fixture;

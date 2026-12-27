@@ -774,13 +774,14 @@ fn require_cut(
 /// B is the baseline, S the signed SCCP foundation (`runtime_sccp_foundation_v1`), G game
 /// partitions, K account signing keys, and A SoraFS authority. This release compiles no
 /// authority services for the accounting that S selects, so S+A is not a path either.
-/// The endorsed-proposal addition is a required interface predecessor but adds no storage.
+/// The endorsed-proposal addition precedes G but adds no storage. K can also be selected
+/// independently or after anonymous Parliament (P), which owns five additional tables.
 /// Repair changes only the kernel, so its corresponding paths have the same schema. Neither
 /// Ironwood+A nor lifecycle+A is inferred. No subset/powerset of compiled tables is accepted.
 ///
-/// R is citizen referenda. A root can select it at any of the other paths, so each of them has
-/// a successor with R. The schema folds the installed storage and not the order in which it was
-/// installed: `B+R` is also the root that `runtime_citizen_referenda_foundation_v1` founds,
+/// R is citizen referenda. Each historical path has a successor with R. The schema depends
+/// only on the commitment profile and the installed storage, regardless of installation order.
+/// `B+R` is also the root that `runtime_citizen_referenda_foundation_v1` founds,
 /// `S+R` the one that `runtime_sccp_citizen_referenda_foundation_v1` founds, and `B+A+R` the one
 /// that selected R before A.
 fn native_world_schema_selections_v1() -> Result<
@@ -792,7 +793,7 @@ fn native_world_schema_selections_v1() -> Result<
 > {
     use crate::runtime::catalog::additions::{
         ACCOUNT_SIGNING_KEYS, CITIZEN_REFERENDA, ENDORSED_RUNTIME_UPGRADE_PROPOSAL,
-        GAME_PARTITIONS, SORAFS_AUTHORITY,
+        GAME_PARTITIONS, PARLIAMENT_ANONYMOUS, SORAFS_AUTHORITY,
     };
     use iroha_data_model::runtime::definition::{
         DefinitionDescriptorV1, DefinitionId, RootSelectionV1,
@@ -901,7 +902,7 @@ fn native_world_schema_selections_v1() -> Result<
         ironwood.selection.clone(),
         catalog.definitions.clone(),
     ));
-    let mut selections = Vec::with_capacity(2 * paths.len());
+    let mut selections = Vec::with_capacity(2 * paths.len() + 4);
     let mut successors = Vec::with_capacity(paths.len());
     for (name, selection, definitions) in paths {
         let (with_referenda, _) = advance(&selection, &definitions, CITIZEN_REFERENDA.module)?;
@@ -909,6 +910,24 @@ fn native_world_schema_selections_v1() -> Result<
         successors.push((format!("{name}+R"), with_referenda));
     }
     selections.append(&mut successors);
+    // Qualify only the exact new paths. Neither the signed SCCP foundation nor the R
+    // successors above imply any further combination with independent K or P.
+    let (keys, key_definitions) =
+        advance(&catalog.baseline, &published, ACCOUNT_SIGNING_KEYS.module)?;
+    let (authority, _) = advance(&keys, &key_definitions, SORAFS_AUTHORITY.module)?;
+    let (parliament, parliament_definitions) =
+        advance(&catalog.baseline, &published, PARLIAMENT_ANONYMOUS.module)?;
+    let (parliament_keys, _) = advance(
+        &parliament,
+        &parliament_definitions,
+        ACCOUNT_SIGNING_KEYS.module,
+    )?;
+    selections.extend([
+        ("B+K".to_owned(), keys),
+        ("B+K+A".to_owned(), authority),
+        ("B+P".to_owned(), parliament),
+        ("B+P+K".to_owned(), parliament_keys),
+    ]);
     Ok(selections)
 }
 

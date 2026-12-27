@@ -604,6 +604,7 @@ fn private_sponsor_quotes_disclose_one_decision_and_preserve_global_snapshots() 
             )]),
             authority_balances: BTreeMap::new(),
             authority_charge_assets: BTreeMap::new(),
+            swap_input: None,
         },
     };
     let global =

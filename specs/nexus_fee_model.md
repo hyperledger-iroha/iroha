@@ -297,6 +297,23 @@ Reservations are released on every queue exit: routing or push failure,
 rejection, expiry/culling, proposal removal, queue clearing, and commit.
 Rechecks subtract existing reservations before admitting another transaction.
 
+When a direct authority call lacks the quoted XOR maximum, the active
+`dlmm_router::dlmm.universal` instance can supply XOR within the same
+transaction. Admission checks the reviewed router code hash, lifecycle,
+unpaused state, network XOR definition, input balance and permissions.
+Only `route_swap` with `input_is_base = 0` and `route_exact_in_quote` qualify.
+All fee components must resolve to one global network XOR balance. The
+signed limits and actual opening balance remain unchanged. A new router
+image requires review and a matching runtime pin.
+
+For such a call the queue holds the signed input once and permits one
+pending sale relying on proceeds per authority. After the router credits
+the trader, normal fee settlement must succeed and leave at least the
+opening XOR balance. A shortfall rejects the business overlay. The usual
+rejection fee attempt can use only pre-swap funds and may itself fail
+if those funds are insufficient. The queue limit bounds concurrent
+requests locally and does not guarantee payment for rejected work.
+
 Execution is ordered as reserve, execute the business payload, then settle:
 
 - Admission, routing, configuration, and internal execution failures do not
