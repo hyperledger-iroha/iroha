@@ -1,13 +1,13 @@
 # Bring citizen referenda and court disputes to Taira
 
-Draft of 2026-12-25. Nobody has run these steps. **Every step marked "Owner OK"
+Updated 2026-12-27. **Every step marked "Owner OK"
 touches a validator or a live ledger and needs the owner's explicit approval
 at that moment.** An approval of this document, or of an earlier step, does not
 count. [Deploy Taira](taira_release.md) describes the deployment command itself.
 
 ## What each feature needs
 
-| Feature | New release on the validators | Activation of `iroha.governance.referenda.v1` | Something else |
+| Feature | New release on the validators | Activation of a citizen referendum module | Something else |
 | --- | --- | --- | --- |
 | The six signed reads ([API](../../specs/governance_api.md)) | yes | no | |
 | Become a citizen, leave, release the bond | only for the reads | no | the bond |
@@ -19,7 +19,44 @@ count. [Deploy Taira](taira_release.md) describes the deployment command itself.
 A network that runs the release without the activation answers the referenda read
 with `creation.refusal: "FEATURE_NOT_ACTIVE"`.
 
-## The networks today
+## Preserve the public 2536 ledger
+
+As of 2026-12-27 the official endpoint serves the 2536 genesis. Compare both account
+capabilities and block one with the [owner decision](../../specs/runtime/owner-authorization-parliament-bootstrap-2536-20261226.json).
+At height 2164 the four validators agreed on the predecessor in that decision. An
+operator check of the installed configurations found the citizenship escrow explicitly
+set and both ballot roles omitted on every validator. Their shared default has a
+published signing key. Treat the original citizen ballot addition as unsafe on this root.
+
+At height 2165 signed reads confirmed the sample escrow and a voting asset of
+`5PgFjEiWr1iqE2a7Wp1R2gB4eVEB`. It was absent from the complete public definition
+list on each validator. All four returned 404 for its detail and 200 for the
+citizenship asset `6TEAJqbb8oEPmLncoNiMRbLEK6tw` (test XOR, scale 9).
+Verify both the asset and the custody choice when reviewing the proposal.
+
+Use **path A with `iroha.governance.referenda.keyless.v1`**. This candidate changes the
+selected implementation, leaving the committed governance configuration and previous
+referendum records intact. It denominates new citizen ballots in the existing citizenship asset and creates
+distinct protocol accounts for ballot escrow and slashing.
+It cannot recover stakes deposited under an earlier policy. Check the installed
+implementation, the selected roles and any outstanding obligations before opening voting.
+The wallet obtains both roles of an existing ballot from its frozen policy. The governance
+capabilities route returns only the escrow for new citizen ballots.
+
+1. Confirm the retained history and upgrade policy. Qualify the release, reproduce the
+   immutable definition closure and authenticated draft, and verify support on all four peers.
+   Keep a reviewed recovery plan that preserves the retained tip. Never use a genesis reset.
+2. Follow the [2536 bootstrap](../../specs/runtime/taira_parliament_bootstrap_v1.md). It
+   installs anonymous Parliament alone. Obtain independent signatures from all four scheduled
+   validators for one reviewed plan. The first committed schedule spends the authorization
+   even on lapse. Check the expiry, 100-block and 24-hour notice, one-hour approval cushion,
+   support attestations and the single effective height. Require the activated receipt.
+3. Re-read the selection and policy. The block-1860 proposer can open the separate
+   anonymous runtime-upgrade attempt. Parliament must approve the keyless module.
+   Confirm the enacted result, attestations and activation before reporting referenda live.
+   A release, an unsigned draft and a scheduled change each fall short of activation.
+
+## Historical observations before the endpoint moved
 
 Public, unsigned reads on 2026-12-25, except where a line says signed. Repeat them
 before any decision.
@@ -66,8 +103,8 @@ Every path has to answer these points. Point 3 is about the court only.
    not activate referenda while it names a published key.
    - A new network: `--citizen-referenda` gives it two fresh accounts whose keys are
      discarded, and the reset tooling refuses a referenda genesis without them.
-   - A running network has no written procedure to change this setting. `[gov]` is part of
-     the execution policy digest, so all validators must change together.
+   - On an existing network without citizen referenda, select the governed keyless
+     implementation. Changing `[gov]` would change the execution policy digest.
 3. **The first court member must be in genesis.** Only an account that already holds
    `CanResolveEscrowDispute` can grant it. No Parliament proposal grants it. A running
    network without a holder can never get one by transaction. It needs a new runtime
@@ -83,7 +120,8 @@ Every path has to answer these points. Point 3 is about the court only.
 4. **The voting asset needs a fixed decimal scale.** Otherwise every attempt to create a
    referendum is refused, although the read says that creation is available. An asset gets
    its scale when it is registered. `--citizen-referenda` refuses to seat such a network. On a
-   running network, read the definition of its `gov.voting_asset_id` first.
+   running network, verify the selected asset from signed capabilities. Before
+   proposing keyless activation, verify the registered citizenship asset and scale.
 5. **Voting windows and ballot places.** See [the next section](#ballot-places).
 6. **Local proof.** The [four-validator lifecycle test](../../integration_tests/README.md#citizens-referenda-and-the-escrow-court)
    must pass on the exact release commit.
@@ -139,8 +177,8 @@ Choices:
 | --- | --- | --- | --- |
 | Keeps the ledger | yes | yes | no |
 | Gives a court member | no | no | yes, with the seating option |
-| Fixes the ballot escrow | no | no | yes, with the seating option |
-| Missing today | ballot qualification, first installation of the anonymous ballot, a proposer | certificate, authorization, CLI, campaign | the deployment command cannot pass the seating options, amended owner exception |
+| Fixes the ballot escrow | yes, for new citizen ballots with the keyless module | no | yes, with the seating option |
+| Missing today | qualified release, certified bootstrap and binding decision on 2536 | certificate, authorization, CLI, campaign | the deployment command cannot pass the seating options, amended owner exception |
 | Main risk | opens binding ballots before their security review ends | a one-time power outside Parliament | all accounts, balances and citizens of the replaced network are lost |
 
 Only path C can deliver every feature of the first table with the rules that exist.
@@ -165,8 +203,11 @@ of the deployment command applies.
 
 ## Path A: Parliament approves the addition
 
-`PARLIAMENT_BALLOT_QUALIFICATION_V1` is `None`, so binding ballots are refused. This
-document does not change that.
+The activated 2536 certificate authorizes anonymous runtime-upgrade attempts only.
+It binds the authorization, plan and proposer to the committed selection. The global
+`PARLIAMENT_BALLOT_QUALIFICATION_V1` remains `None`. Other binding ballot purposes
+remain unavailable. The following general qualification process applies outside
+the certificate's narrow scope.
 
 **What only the owner can do.** A new protocol release sets three values together: the
 record digest in
@@ -176,30 +217,23 @@ and the owner key and the signed artifacts in
 artifacts are the schemas, implementation, evidence and security review. A partial set
 is refused. Signing it states that the ballot's security review is complete.
 
-**What is missing after that.**
-
-- The network must have installed `iroha.governance.parliament.anonymous.v1`. That is
-  itself a governed change. The one shortcut, the
-  [bootstrap certificate](../../specs/runtime/taira_parliament_bootstrap_v1.md), is
-  compiled for the original network only. No founding recipe contains the family. On
-  every other network this path is circular.
-- The network needs a committed `runtime_upgrade_policy_v1` and an account with
-  `CanProposeRuntimeChangeSet`. A generated Taira genesis has neither.
-- Nobody has checked that the addition composes with the anonymous family.
-
-**Steps once all of that exists.** Operator reads also need
-`--operator-private-key-file`.
+On 2536 the committed upgrade policy and the activated certificate are required.
+On other networks verify the installed anonymous family, policy and
+`CanProposeRuntimeChangeSet` before proceeding. Operator reads need the dedicated
+operator signer. The following draft assumes a root without citizen referenda.
 
 1. Draft the change. HEIGHT must leave room for the approval, the notice and four
    attestations:
 
    ```sh
    iroha --config CLIENT.toml ops runtime upgrade draft \
-     --addition iroha.governance.referenda.v1 \
+     --addition iroha.governance.referenda.keyless.v1 \
      --effective-height HEIGHT --qualification HEX > change_set.json
    ```
 
-2. **Owner OK.** `iroha … ops runtime upgrade propose --file change_set.json`.
+2. Verify the exact change against the selected root and all four validator drafts.
+   On 2536 the certificate authorizes the named proposer only through the anonymous
+   attempt. It grants no direct proposal permission.
 3. **Owner OK.** Run the Parliament attempt with
    `iroha gov anonymous-parliament runtime-upgrade`. Seated citizens act for themselves.
 4. **Owner OK, on each validator.** `iroha … ops runtime upgrade attest --id ID`.

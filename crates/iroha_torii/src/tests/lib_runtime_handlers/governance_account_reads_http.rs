@@ -98,6 +98,18 @@ mod governance_account_reads_http {
             plain_voting_enabled: bool,
             ballot_capacity: Option<FastpqSourcePolicyV1>,
         ) -> Self {
+            Self::start_with_module(
+                citizen_referenda.then_some("iroha.governance.referenda.v1"),
+                plain_voting_enabled,
+                ballot_capacity,
+            )
+        }
+
+        fn start_with_module(
+            module: Option<&'static str>,
+            plain_voting_enabled: bool,
+            ballot_capacity: Option<FastpqSourcePolicyV1>,
+        ) -> Self {
             let [ann, ben, judge, outsider, treasury] = [31, 32, 33, 34, 35].map(key);
             let domain = DomainId::try_new("civic", "universal").expect("domain ID");
             let asset = AssetDefinitionId::derive_from_components(
@@ -105,6 +117,7 @@ mod governance_account_reads_http {
                 "vote".parse().expect("asset name"),
             );
             let people = [&ann, &ben, &judge, &outsider];
+            let keyless = module == Some("iroha.governance.referenda.keyless.v1");
             let world = World::with_assets(
                 [Domain::new(domain).build(&id(&ann))],
                 people
@@ -115,7 +128,11 @@ mod governance_account_reads_http {
                 [AssetDefinition::new(
                     asset.clone(),
                     "Vote",
-                    NumericSpec::integer(),
+                    if keyless {
+                        NumericSpec::fractional(9)
+                    } else {
+                        NumericSpec::integer()
+                    },
                     AssetBalancePolicy::Global,
                     None,
                 )
@@ -128,9 +145,8 @@ mod governance_account_reads_http {
                 }),
                 [],
             );
-            if citizen_referenda {
-                activate_additions_for_testing(&world, "iroha.governance.referenda.v1")
-                    .expect("select citizen referenda");
+            if let Some(module) = module {
+                activate_additions_for_testing(&world, module).expect("select citizen referenda");
             }
             let mut config = TestChainConfig::new(world, 1_000);
             config.chain_id = CHAIN.into();
@@ -147,7 +163,11 @@ mod governance_account_reads_http {
                     .into(),
             );
             config.governance = Some(iroha_config::parameters::actual::Governance {
-                voting_asset_id: asset.clone(),
+                voting_asset_id: if keyless {
+                    iroha_config::parameters::actual::Governance::default().voting_asset_id
+                } else {
+                    asset.clone()
+                },
                 citizenship_asset_id: asset.clone(),
                 citizenship_bond_amount: BOND.into(),
                 citizenship_escrow_account: id(&treasury),
@@ -429,6 +449,48 @@ mod governance_account_reads_http {
             duration_blocks,
             direction,
         }
+    }
+
+    #[tokio::test]
+    async fn governance_supply_enrichment_uses_the_same_escrow_as_the_signed_ballot_policy() {
+        use iroha_config::profile::{KeylessRole, ProfileId, keyless_role_account};
+        let mut civic =
+            Civic::start_with_module(Some("iroha.governance.referenda.keyless.v1"), true, None);
+        let ann = civic.ann.clone();
+        civic.join(&ann);
+        let escrow = keyless_role_account(ProfileId::SoraNexusV1, KeylessRole::BondEscrow);
+        let sink = keyless_role_account(ProfileId::SoraNexusV1, KeylessRole::SlashReceiver);
+        assert_ne!(escrow, sink);
+        let (status, caps) = civic.send_request("/v1/gov/capabilities", Some(&ann)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            caps["voting_asset_id"].as_str(),
+            Some(civic.asset.to_string().as_str())
+        );
+        assert_eq!(caps["voting_asset_id"], caps["citizenship_asset_id"]);
+        assert_eq!(
+            caps["bond_escrow_account"].as_str(),
+            Some(escrow.to_string().as_str())
+        );
+        assert_eq!(
+            caps["citizenship_escrow_account"].as_str(),
+            Some(id(&key(35)).to_string().as_str())
+        );
+        let page = civic.read(REFERENDA, &ann).await;
+        let creation = &page["creation"];
+        assert_eq!(creation["available"].as_bool(), Some(true));
+        let start = number(&creation["earliest_start_height"]);
+        let end = start + number(&creation["minimum_window_blocks"]) + 1;
+        assert!(civic.send(&ann, create(start, end)));
+        let page = civic.read(REFERENDA, &ann).await;
+        let policy = &row(&page)["policy"];
+        assert_eq!(policy["asset_definition_id"], caps["voting_asset_id"]);
+        assert_eq!(policy["asset_scale"].as_u64(), Some(9));
+        assert_eq!(policy["bond_escrow_account"], caps["bond_escrow_account"]);
+        assert_eq!(
+            policy["slash_receiver_account"].as_str(),
+            Some(sink.to_string().as_str())
+        );
     }
 
     #[tokio::test]
