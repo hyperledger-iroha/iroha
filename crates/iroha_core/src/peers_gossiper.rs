@@ -1647,7 +1647,7 @@ mod tests {
             let boundary = start + period;
             let before = boundary
                 .checked_sub(Duration::from_nanos(1))
-                .expect("the first boundary is at least one nanosecond after the start");
+                .expect("the decay period is longer than one nanosecond");
             assert_eq!(TrustBook::decay_entry(&mut entry, period, before), 0);
             assert_eq!(entry.score, -8);
             assert_eq!(entry.last_updated, start);
@@ -1661,14 +1661,15 @@ mod tests {
         let start = Instant::now();
         let period = Duration::from_nanos(2);
         let steps = u64::from(u32::MAX) + 2;
-        let now = start + Duration::from_nanos(2 * steps + 1);
+        let boundary = start + Duration::from_nanos(2 * steps);
+        let now = boundary + Duration::from_nanos(1);
         let mut entry = TrustEntry {
             score: -8,
             last_updated: start,
         };
         assert_eq!(TrustBook::decay_entry(&mut entry, period, now), steps);
         assert_eq!(entry.score, 0);
-        assert_eq!(entry.last_updated, start + Duration::from_nanos(2 * steps));
+        assert_eq!(entry.last_updated, boundary);
         entry.score = -8;
         assert_eq!(TrustBook::decay_entry(&mut entry, period, now), 0);
         assert_eq!(entry.score, -8);

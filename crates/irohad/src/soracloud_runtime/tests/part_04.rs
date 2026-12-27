@@ -745,7 +745,7 @@ fn startup_discards_what_an_earlier_process_published() -> Result<()> {
     let path = temp_dir.path().join("runtime_snapshot.json");
     let start = || {
         let manager = Arc::new(SoracloudRuntimeManager::new(
-            test_runtime_manager_config(temp_dir.path().to_path_buf()),
+            test_reconciling_runtime_config(temp_dir.path().to_path_buf()),
             test_state(),
         ));
         (manager.initialize_for_startup(), manager)
