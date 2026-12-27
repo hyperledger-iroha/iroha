@@ -12,7 +12,7 @@ import { createNativeRuntime } from "../src/nativeRuntime.js";
 import { parseStrictLosslessIntegerJson } from "../src/strictLosslessJson.js";
 import { hasNoritoBinding, makeNativeTest, noritoRequiredMethods } from "./helpers/native.js";
 
-const DATA_SPACE_ID = "8648377547929788715";
+const DATA_SPACE_ID = "4611686018427387905";
 const ASSET_DEFINITION_ID = "62Fk4FPcMuLvW5QjDGNF2a4jAmjM";
 const builderTest = makeNativeTest(test, { require: noritoRequiredMethods });
 const ACCOUNT = hasNoritoBinding()
@@ -108,9 +108,9 @@ test("first-release revision and PGK minor-unit scale reject before native encod
 
 builderTest("retail activation keeps the exact large dataspace integer and closed policy", () => {
   const source = buildActivateRetailDailyLimitV1InstructionJson(activation());
-  assert.match(source, /"physical_dataspace":8648377547929788715/u);
+  assert.match(source, /"physical_dataspace":4611686018427387905/u);
   const body = decode(source).ActivateRetailDailyLimitV1;
-  assert.equal(body.policy.physical_dataspace, 8648377547929788715n);
+  assert.equal(body.policy.physical_dataspace, 4611686018427387905n);
   assert.equal(body.policy.revision, 1);
   assert.equal(body.definition.spec.scale, 2);
   assert.deepEqual(body.policy.institutional_exceptions, []);
@@ -135,7 +135,7 @@ builderTest("retail activation keeps the exact large dataspace integer and close
 builderTest("retail binding retains signed body bytes and exact identity commitment", () => {
   const source = buildBindRetailIdentityV1InstructionJson(binding());
   const body = decode(source).BindRetailIdentityV1.attestation.body;
-  assert.equal(body.physical_dataspace, 8648377547929788715n);
+  assert.equal(body.physical_dataspace, 4611686018427387905n);
   assert.deepEqual(body.identity.digest, digest(0xA1));
   assert.deepEqual(body.uniqueness_evidence_digest, digest(0xB2));
 
@@ -209,9 +209,9 @@ test("retail wire schemas and native decoding preserve exact integer values", ()
   ]);
   const decoded = api.noritoDecodeInstruction(Buffer.of(1), 753);
   assert.equal(decoded.ActivateRetailDailyLimitV1.policy.physical_dataspace,
-    8648377547929788715n);
+    4611686018427387905n);
   assert.equal(api.noritoDecodeInstructionBoxArchive(Buffer.of(1), 753).ActivateRetailDailyLimitV1.policy.physical_dataspace,
-    8648377547929788715n);
+    4611686018427387905n);
   assert.equal(api.noritoDecodeInstruction(Buffer.of(1), 753, { parseJson: false }), json);
   assert.deepEqual(api.noritoEncodeInstruction(decoded, 753), Buffer.of(1));
   assert.equal(encodedJson, json);

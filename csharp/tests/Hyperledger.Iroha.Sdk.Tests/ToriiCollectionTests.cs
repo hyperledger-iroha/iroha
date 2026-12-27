@@ -469,13 +469,13 @@ public sealed class ToriiCollectionTests
     {
         using var handler = new RecordingHandler(_ => Page("""
             {"items":[{"id":"66owaQmAQMuHxPzxUN3bqZ6FJfDa","owning_domain":null,
-              "owning_dataspace":"8648377547929788715"}],"next_cursor":null}
+              "owning_dataspace":"4611686018427387905"}],"next_cursor":null}
             """));
         using var client = new ToriiClient(new Uri("https://torii.example"), new HttpClient(handler));
         var definition = Assert.Single(
             (await client.AssetDefinitions.GetPageAsync(cancellationToken: TestContext.Current.CancellationToken)).Items);
 
-        Assert.Equal(8648377547929788715UL, definition.OwningDataspace);
+        Assert.Equal(4611686018427387905UL, definition.OwningDataspace);
         Assert.Null(definition.OwningDomain);
     }
 

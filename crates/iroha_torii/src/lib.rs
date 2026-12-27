@@ -17742,7 +17742,7 @@ mod direct_dataspace_definition_query_scope_tests {
             DomainId::try_new("cash", "universal").expect("id seed"),
             "kina".parse().expect("name"),
         );
-        let home = DataSpaceId::new(8_648_377_547_929_788_715);
+        let home = DataSpaceId::new(4_611_686_018_427_387_905);
         assert_eq!(
             resolve_asset_definition_scope_in_world(&world.view(), &id),
             None

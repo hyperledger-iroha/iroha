@@ -111,7 +111,7 @@ test("ToriiClient rejects every noncanonical canonical-auth credential before fe
     "Operator-1@banka.retailnet",
     "operator-1@BANKA.RETAILNET",
     "opérator-1@banka.retailnet",
-    "operator-1%40hbl.retailnet",
+    "operator-1%40banka.retailnet",
     Buffer.from(AUTH_ALIAS, "utf8").toString("base64"),
   ];
 

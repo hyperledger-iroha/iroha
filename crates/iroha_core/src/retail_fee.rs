@@ -1,4 +1,4 @@
-//! Consensus-owned Bokolo monthly accounting, native collection and fee assessments.
+//! Consensus-owned monthly retail accounting, native collection and fee assessments.
 mod amx;
 mod native_maintenance;
 mod reward_history;

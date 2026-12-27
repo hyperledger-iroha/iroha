@@ -1501,14 +1501,14 @@ mod tests {
     fn direct_home_filter_preserves_large_exact_dataspace_identity() {
         let query = standalone_scan(
             &DEFINITIONS,
-            ListQuery::new().filter(field("owning_dataspace").eq("8648377547929788715")),
+            ListQuery::new().filter(field("owning_dataspace").eq("4611686018427387905")),
             [1; 32],
         )
         .expect("direct home query");
         let page = query.page(norito::json!({
             "items": [
-                {"id":"direct", "owning_domain":null, "owning_dataspace":"8648377547929788715"},
-                {"id":"adjacent", "owning_domain":null, "owning_dataspace":"8648377547929788716"},
+                {"id":"direct", "owning_domain":null, "owning_dataspace":"4611686018427387905"},
+                {"id":"adjacent", "owning_domain":null, "owning_dataspace":"4611686018427387906"},
                 {"id":"domain", "owning_domain":"treasury.paynet", "owning_dataspace":null}
             ],
             "pagination":{"next_cursor":null}

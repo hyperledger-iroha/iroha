@@ -1161,7 +1161,7 @@ final class ToriiCollectionClientTests: XCTestCase {
 
     func testDirectAssetDefinitionHomesPreserveExactUnsignedIdentity() throws {
         let decoder = JSONDecoder()
-        for home in ["1", "9007199254740993", "8648377547929788715", "18446744073709551615"] {
+        for home in ["1", "9007199254740993", "4611686018427387905", "18446744073709551615"] {
             let definition = try decoder.decode(ToriiAssetDefinition.self, from: Data(#"{"id":"62Fk4FPcMuLvW5QjDGNF2a4jAmjM","owning_domain":null,"owning_dataspace":"\#(home)"}"#.utf8))
             XCTAssertEqual(definition.owningDataspace, home)
             XCTAssertNil(definition.owningDomain)
