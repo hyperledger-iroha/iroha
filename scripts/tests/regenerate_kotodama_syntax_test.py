@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+from dataclasses import replace
 from pathlib import Path
 import shutil
 import sys
@@ -296,6 +297,26 @@ def test_repository_generated_outputs_are_current_and_complete() -> None:
     assert MODULE.apply_outputs(MODULE.REPOSITORY_ROOT, outputs, check=True) == 0
 
 
+def test_sdk_validator_rows_keep_source_order_and_escaping() -> None:
+    root = MODULE.REPOSITORY_ROOT
+    policy = MODULE.load_policy(root)
+    changed = replace(
+        policy,
+        forbidden_source_identifiers=("Zed", 'A"B', "誓約"),
+        dynamic_access_hints=replace(policy.dynamic_access_hints, max_keys=37),
+    )
+    outputs = MODULE.render_outputs(root, changed)
+    for path, limit in (
+        (MODULE.PYTHON_MANIFEST_PATH, "_KOTODAMA_V1_DYNAMIC_ACCESS_MAX_KEYS = 37"),
+        (MODULE.KOTLIN_MANIFEST_PATH, "maxDynamicAccessKeys = BigInteger.valueOf(37)"),
+        (MODULE.SWIFT_MANIFEST_PATH, "maximumDynamicAccessKeys: UInt32 = 37"),
+        (MODULE.CSHARP_MANIFEST_PATH, "MaxDynamicAccessKeys = 37;"),
+    ):
+        body = _marked_body(outputs[path], MODULE.VALIDATOR_MARKER_NAME)
+        assert '        "Zed",\n        "A\\"B",\n        "誓約",' in body
+        assert limit in body
+
+
 def test_javascript_runtime_and_declaration_policy_are_generated_from_one_mapping() -> (
     None
 ):
@@ -462,16 +483,14 @@ def test_sdk_validator_policy_forbids_exact_amount_globally() -> None:
     )[1].split("]);", 1)[0]
     assert '"Amount",' not in public_declarations
 
-    python = MODULE._python_validator_policy(policy, grammar)
+    validators = MODULE._manifest_validator_policies(policy, grammar)
+    python = validators[MODULE.PYTHON_MANIFEST_PATH]
     for spelling in policy.retired_numeric_type_spellings:
         assert f'"{spelling}",' in python
     assert '"Amount",' in python
     assert '"amount",' in python
 
-    for rendered in (
-        MODULE._kotlin_validator_policy(policy, grammar),
-        MODULE._swift_validator_policy(policy, grammar),
-        MODULE._csharp_validator_policy(policy, grammar),
-    ):
+    for path in (MODULE.KOTLIN_MANIFEST_PATH, MODULE.SWIFT_MANIFEST_PATH, MODULE.CSHARP_MANIFEST_PATH):
+        rendered = validators[path]
         assert '"Amount",' in rendered
         assert '"amount",' in rendered

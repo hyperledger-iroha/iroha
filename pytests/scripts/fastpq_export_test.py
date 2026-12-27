@@ -83,7 +83,7 @@ def test_supplementary_exports_cover_audit():
         "Fastpq.Security.MirChecked",
         "Fastpq.Security.ExecutionPath",
         "Fastpq.Security.AdmittedGame",
-        "Fastpq.Security.Payment",
+        "Fastpq.Security.ReturnedPayment",
     ]
     modules = ("CompiledBounds", "Linked", "Machine", "Authorized", "Authenticated")
     for module, call in zip(modules, calls[-5:], strict=True):
@@ -97,5 +97,132 @@ def test_supplementary_exports_cover_audit():
     audit = (CHECK.parents[1] / "lean/tools/FastpqSecurityAudit.lean").read_text(encoding="utf-8")
     extra = audit.split("-- Acceptance for all allowed callback orders", 1)[1]
     expected = ["Fastpq.Security." + n for n in re.findall(r"^#print axioms ([\w.]+)$", extra, re.M)]
-    assert len(expected) == len(set(expected)) == 530
+    assert len(expected) == len(set(expected)) == 931
     assert [name for call in calls[1:-5] for name in call[2:]] == expected
+
+
+def test_checked_payment_exports_every_joint_theorem():
+    """Keep the signed-input game and both bounds in the empty-kernel replay."""
+    source = CHECK.with_name("CheckedPayment.lean").read_text(encoding="utf-8")
+    runner = CHECK.with_name("check_payment.sh").read_text(encoding="utf-8")
+    names = re.findall(r"^theorem (\w+) ", source, re.M)
+    assert names == ["executed", "witness", "linked", "subset", "play_le", "classical", "quantum"]
+    roots = ["Fastpq.Security.CheckedPayment." + name for name in names]
+    for check in ("#check", "#print axioms"):
+        assert re.findall(rf"^{check} ([\w.]+)$", source, re.M) == roots
+    assert f"for name in {' '.join(names)}; do" in runner
+    assert 'roots+=("Fastpq.Security.CheckedPayment.$name")' in runner
+    commands = [
+        'leanexport CheckedPayment -- "${roots[@]}" > "$evidence"',
+        'python3 -B "$here/check_export.py" "$evidence" "${roots[@]}"',
+        'leanchecker --from-export "$evidence"',
+    ]
+    positions = [runner.index(command) for command in commands]
+    assert positions == sorted(positions)
+
+
+def test_retained_payment_exports_and_import_order():
+    """Build each dependency before use and replay every single-heap root."""
+    runner = CHECK.with_name("check_payment.sh").read_text(encoding="utf-8")
+    source = CHECK.with_name("RetainedPayment.lean").read_text(encoding="utf-8")
+    modules = runner.split("modules=(", 1)[1].split(")", 1)[0].split()
+    tools = CHECK.parents[1] / "lean/tools"
+    seen = set()
+    for name in modules:
+        body = (tools / f"Fastpq{name}.lean").read_text(encoding="utf-8")
+        assert set(re.findall(r"^import Fastpq(\w+)$", body, re.M)) <= seen
+        assert name not in seen
+        seen.add(name)
+    assert set(re.findall(r"^import Fastpq(\w+)$", source, re.M)) <= seen
+    names = re.findall(r"^theorem (\w+) ", source, re.M)
+    assert names == ["projected", "authorized", "storage"]
+    roots = ["Fastpq.Security.RetainedPayment." + name for name in names]
+    for check in ("#check", "#print axioms"):
+        assert re.findall(rf"^{check} ([\w.]+)$", source, re.M) == roots
+    tail = runner.split('mv "$evidence" "$work/results/CheckedPayment.ndjson"', 1)[1]
+    commands = [
+        'leanchecker -v RetainedPayment',
+        f"for name in {' '.join(names)}; do",
+        'roots+=("Fastpq.Security.RetainedPayment.$name")',
+        'leanexport RetainedPayment -- "${roots[@]}" > "$evidence"',
+        'python3 -B "$here/check_export.py" "$evidence" "${roots[@]}"',
+        'leanchecker --from-export "$evidence"',
+        'mv "$evidence" "$work/results/RetainedPayment.ndjson"',
+    ]
+    positions = [tail.index(command) for command in commands]
+    assert positions == sorted(positions)
+
+
+def test_constructed_payment_uses_checked_imports_and_exports_every_root():
+    """Check the producer and Fiat dependencies and the final root list."""
+    runner = CHECK.with_name("check_payment.sh").read_text(encoding="utf-8")
+    source = CHECK.with_name("ConstructedPayment.lean").read_text(encoding="utf-8")
+    modules = runner.split("modules=(", 1)[1].split(")", 1)[0].split()
+    assert set(re.findall(r"^import Fastpq(\w+)$", source, re.M)) <= set(modules)
+    assert 'fastpq_fiat_source.py" --check' in runner
+    assert 'fastpq_local_records.py" --compare' in runner
+    names = re.findall(r"^theorem (\w+) ", source, re.M)
+    assert names == ["exact_result", "returned", "authorized", "storage"]
+    roots = ["Fastpq.Security.ConstructedPayment." + name for name in names]
+    for check in ("#check", "#print axioms"):
+        assert re.findall(rf"^{check} ([\w.]+)$", source, re.M) == roots
+    tail = runner.split('mv "$evidence" "$work/results/RetainedPayment.ndjson"', 1)[1]
+    commands = [
+        'leanchecker -v ConstructedPayment',
+        f"for name in {' '.join(names)}; do",
+        'roots+=("Fastpq.Security.ConstructedPayment.$name")',
+        'leanexport ConstructedPayment -- "${roots[@]}" > "$evidence"',
+        'python3 -B "$here/check_export.py" "$evidence" "${roots[@]}"',
+        'leanchecker --from-export "$evidence"',
+        'mv "$evidence" "$work/results/ConstructedPayment.ndjson"',
+    ]
+    positions = [tail.index(command) for command in commands]
+    assert positions == sorted(positions)
+
+
+def test_file_backed_callers_and_manifest_payment_are_exported():
+    """The ledger and probability claims must pass the same kernel gate."""
+    runner = CHECK.with_name("check_payment.sh").read_text(encoding="utf-8")
+    modules = runner.split("modules=(", 1)[1].split(")", 1)[0].split()
+    assert {"BundleAdmission", "BundleCapture", "StrictSource", "PlanResidual", "ManifestIdentity"} <= set(modules)
+    assert {"IteratorBatch", "IteratorSource", "IteratorOrigin", "IteratorLayout",
+            "IteratorLoop", "LedgerReveal", "LedgerSource", "IteratorRoute"} <= set(modules)
+    assert 'lean "$src/tools/FastpqLedgerRevealReplay.lean"' in runner
+    assert 'lean "$src/tools/FastpqIteratorWireReplay.lean"' in runner
+    assert 'fastpq_iterator_preflight.py"' in runner
+    assert 'fastpq_strict_source.py" --check' in runner
+    assert 'fastpq_manifest_replay.py" --compare' in runner
+    assert 'lean "$src/tools/FastpqResidualReplay.lean"' in runner
+    previous = "ConstructedPayment"
+    for module, expected in (
+        ("ManifestPayment", [
+            "exact_result", "checked", "authorized", "manifest", "witness",
+            "returned", "subset", "play_le", "classical", "quantum",
+        ]),
+        ("BundlePayment", ["projected", "witness", "subset", "play_le", "classical", "quantum"]),
+        ("IteratorPayment", [
+            "projected", "authorized", "witness", "batch_admitted", "batch_witness",
+            "subset", "play_le", "classical", "quantum",
+        ]),
+    ):
+        source = CHECK.with_name(f"{module}.lean").read_text(encoding="utf-8")
+        assert f"import {previous}\n" in source
+        assert set(re.findall(r"^import Fastpq(\w+)$", source, re.M)) <= set(modules)
+        names = re.findall(r"^theorem (\w+) ", source, re.M)
+        assert names == expected
+        roots = [f"Fastpq.Security.{module}.{name}" for name in names]
+        for check in ("#check", "#print axioms"):
+            assert re.findall(rf"^{check} ([\w.]+)$", source, re.M) == roots
+        tail = runner.split(f'mv "$evidence" "$work/results/{previous}.ndjson"', 1)[1]
+        commands = [
+            f'leanchecker -v {module}',
+            f"for name in {' '.join(names)}; do",
+            f'roots+=("Fastpq.Security.{module}.$name")',
+            f'leanexport {module} -- "${{roots[@]}}" > "$evidence"',
+            'python3 -B "$here/check_export.py" "$evidence" "${roots[@]}"',
+            'leanchecker --from-export "$evidence"',
+            f'mv "$evidence" "$work/results/{module}.ndjson"',
+        ]
+        positions = [tail.index(command) for command in commands]
+        assert positions == sorted(positions)
+        previous = module

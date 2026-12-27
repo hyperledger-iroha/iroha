@@ -1481,6 +1481,44 @@ fn a_run_returns_only_an_exact_suffix_and_cannot_retract_committed_data() {
 }
 
 #[test]
+fn grouped_successors_release_each_permit_and_charge_independently() {
+    let p = pool_with_maximum(8, 8192);
+    let source = p.bind(peer(1).id()).unwrap();
+    let i = Class::Low.index();
+    let size = 4096;
+    let charge = size + ENVELOPE_BYTES;
+    let check = |n| {
+        assert_eq!(used(&source.partition.counts[i]), n);
+        for budget in [
+            &p.class_bytes[i],
+            &p.frames.low,
+            &p.frames.low_decode_scratch,
+            &p.dispatch.low,
+        ] {
+            assert_eq!(used(budget), n * charge);
+        }
+    };
+    assert!(source.run_successors(0).is_none());
+    assert!(source.run_successors(p.max_plaintext[i] + 1).is_none());
+    check(0);
+    let [first, second, third] = source.run_successors(size).unwrap();
+    check(3);
+    drop(second);
+    check(2);
+    // Only two slots are free. Failed admission cannot strand any ownership.
+    assert!(source.run_successors(size).is_none());
+    check(2);
+    drop(third);
+    check(1);
+    let next = source.run_successors(size).unwrap();
+    check(4);
+    drop(first);
+    check(3);
+    drop(next);
+    check(0);
+}
+
+#[test]
 fn incomplete_second_pair_rolls_back_every_lease() {
     let p = pool_with_maximum(8, 8192);
     let mut ledger = Ledger::new(p.bind(peer(1).id()).unwrap());

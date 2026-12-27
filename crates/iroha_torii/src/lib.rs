@@ -52,6 +52,10 @@ mod private_dataspaces;
 mod private_root_export;
 #[doc(hidden)]
 pub mod profile_stats;
+// The HTTP benchmark uses a custom harness, so run its sampling tests here.
+#[cfg(all(test, feature = "telemetry"))]
+#[path = "../benches/torii_http_stack/attribution.rs"]
+mod http_latency_attribution_tests;
 #[cfg(feature = "app_api")]
 mod provider_discovery;
 #[cfg(feature = "push")]
@@ -4110,18 +4114,12 @@ fn request_has_canonical_websocket_handshake<B>(req: &axum::http::Request<B>) ->
 }
 /// Held admission permit and telemetry accounting for one active request or upgraded connection.
 pub(crate) struct PreAuthRequestGuard {
+    // Release the same gauge we charged before returning admission capacity.
+    // No actor handle or second scheme lookup is needed when the body drops.
+    _active_connection: Option<iroha_core::telemetry::ToriiActiveConnection>,
     _permit: limits::PreAuthPermit,
     /// Present for a route that keeps its connection until the client or Torii ends the stream.
     _stream: Option<SocketPermit>,
-    telemetry: routing::MaybeTelemetry,
-    scheme: ConnScheme,
-}
-impl Drop for PreAuthRequestGuard {
-    fn drop(&mut self) {
-        let scheme = self.scheme;
-        self.telemetry
-            .with_metrics(|telemetry| telemetry.dec_torii_active_conn(scheme.label()));
-    }
 }
 /// Single-owner handoff for retaining a pre-authentication permit through WebSocket upgrade.
 /// The upgrade task takes it before `on_upgrade`. If the handler declines the
@@ -4180,13 +4178,14 @@ impl AppState {
                     .ok_or(limits::RejectReason::StreamCap)
             })
             .transpose()?;
-        let telemetry = self.telemetry.clone();
-        telemetry.with_metrics(|telemetry| telemetry.inc_torii_active_conn(scheme.label()));
+        let active_connection = self
+            .telemetry
+            .with_metrics(|telemetry| telemetry.track_torii_active_conn(scheme.label()))
+            .flatten();
         Ok(PreAuthRequestGuard {
+            _active_connection: active_connection,
             _permit: permit,
             _stream: stream,
-            telemetry,
-            scheme,
         })
     }
     fn record_preauth_reject(&self, reason: limits::RejectReason) {
@@ -4600,20 +4599,13 @@ fn single_valid_incoming_request_id(headers: &HeaderMap) -> Option<&HeaderValue>
     }
     valid_incoming_request_id(value.to_str().ok()?).then_some(value)
 }
-async fn attach_request_id(
-    mut req: axum::http::Request<Body>,
-    next: Next,
-) -> Result<axum::response::Response, Infallible> {
+fn install_request_id(req: &mut axum::http::Request<Body>) -> HeaderValue {
     let request_id = single_valid_incoming_request_id(req.headers())
         .cloned()
         .unwrap_or_else(generate_request_id);
     req.extensions_mut()
         .insert(RequestCorrelationId(request_id.clone()));
-    let mut response = next.run(req).await;
-    response
-        .headers_mut()
-        .insert(HeaderName::from_static(REQUEST_ID_HEADER), request_id);
-    Ok(response)
+    request_id
 }
 async fn inject_loopback_connect_info_when_missing(
     mut req: axum::http::Request<Body>,
@@ -4793,6 +4785,7 @@ fn evaluate_api_token(
             ApiTokenEvaluation::Authenticated,
         )
 }
+#[cfg(feature = "app_api")]
 fn api_token_rejection(app: &AppState, headers: &HeaderMap) -> Option<Response> {
     if app.state.authenticated_root_scope().is_none() {
         return Some(root_scope_unavailable_response(headers));
@@ -5066,10 +5059,16 @@ async fn enforce_api_token(
 ) -> Result<axum::response::Response, Infallible> {
     // Pre-genesis and incomplete recovery do not establish public listener authority.
     // P2P bootstrap is independent; even diagnostics wait for an authenticated scope.
-    if app.state.authenticated_root_scope().is_none() {
+    let Some(scope) = app.state.authenticated_root_scope() else {
         return Ok(root_scope_unavailable_response(req.headers()));
-    }
-    if !app.is_private_root() && is_public_sorafs_gateway_route(&req) {
+    };
+    // Successors preserve authenticated scope. A global listener with no
+    // token policy needs neither exemption checks nor another native-tip read.
+    if matches!(
+        scope,
+        iroha_data_model::block::consensus::SumeragiRootScope::Global
+    ) && (!app.require_api_token || is_public_sorafs_gateway_route(&req))
+    {
         return Ok(next.run(req).await);
     }
     // A signerless ballot is admitted by its own stamp and proof on a global root. The
@@ -5079,47 +5078,40 @@ async fn enforce_api_token(
     if !app.is_private_root() && is_anonymous_ballot_submission_route(&req) {
         return Ok(next.run(req).await);
     }
-    let api_token_required = app.requires_api_token();
-    if let Some(mut response) = api_token_rejection(&app, req.headers()) {
-        if api_token_required {
-            response.headers_mut().insert(
-                axum::http::header::CACHE_CONTROL,
-                HeaderValue::from_static("private, no-store"),
-            );
-        }
-        return Ok(response);
-    }
-    let mut response = next.run(req).await;
-    if api_token_required {
-        response.headers_mut().insert(
-            axum::http::header::CACHE_CONTROL,
-            HeaderValue::from_static("private, no-store"),
-        );
-    }
+    // Private roots and the remaining token-protected global routes always
+    // require a token. Apply the same cache boundary to rejection and success.
+    let mut response =
+        match api_token_rejection_with_policy(true, &app.api_token_digests, req.headers()) {
+            Some(rejection) => rejection,
+            None => next.run(req).await,
+        };
+    response.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
+    );
     Ok(response)
 }
 /// Prevent a shared intermediary from replaying responses protected by the
 /// deployment API token. The exact public `SoraFS` local-gateway allowlist keeps
 /// its immutable content responses anonymously cacheable only on a global root.
-async fn enforce_required_api_token_private_no_store(
-    State(app): State<SharedAppState>,
-    req: axum::http::Request<Body>,
-    next: Next,
-) -> Result<axum::response::Response, Infallible> {
-    let public_sorafs_gateway_path = is_public_sorafs_gateway_path(&req);
-    let mut response = next.run(req).await;
-    let public_sorafs_gateway = public_sorafs_gateway_path
-        || response
+fn apply_listener_cache_policy(
+    app: &AppState,
+    public_sorafs_gateway_path: bool,
+    response: &mut AxResponse,
+) {
+    // Check scope here even on early responses that never reached token admission.
+    let token_protected = app.require_api_token
+        && !public_sorafs_gateway_path
+        && !response
             .extensions()
             .get::<MatchedRouteMetadata>()
             .is_some_and(is_public_sorafs_gateway_metadata);
-    if app.is_private_root() || (app.requires_api_token() && !public_sorafs_gateway) {
+    if token_protected || app.is_private_root() {
         response.headers_mut().insert(
             axum::http::header::CACHE_CONTROL,
             HeaderValue::from_static("private, no-store"),
         );
     }
-    Ok(response)
 }
 #[cfg(feature = "app_api")]
 const fn canonical_base64_max_len(decoded_len: usize) -> usize {
@@ -5520,28 +5512,44 @@ fn emergency_fast_route_is_available(route: &MatchedRouteMetadata) -> bool {
         || route_id == "http.route_not_found"
         || route_id == "http.method_not_allowed"
 }
-async fn enforce_emergency_fast_surface(
-    State(app): State<SharedAppState>,
-    req: axum::http::Request<Body>,
+/// Install the outer request context and finalize every response in one pass.
+/// Each Axum `from_fn` otherwise clones the remaining service and boxes a new
+/// continuation. Keep the early Fast-mode response inside the same boundary.
+async fn with_http_request_context(
+    State((app, index)): State<(SharedAppState, MountedRouteIndex)>,
+    mut req: axum::http::Request<Body>,
     next: Next,
 ) -> Result<AxResponse, Infallible> {
-    if !app.kura.emergency_fast_startup_enabled()
-        || req
-            .extensions()
-            .get::<MatchedRouteMetadata>()
-            .is_some_and(emergency_fast_route_is_available)
+    // Capture the path before attaching the host-selected fallback. The final
+    // cache decision also considers the trusted route selected below.
+    let public_path = app.require_api_token && is_public_sorafs_gateway_path(&req);
+    let request_id = install_request_id(&mut req);
+    mark_host_selected_sorafs_route(&app, &mut req);
+    let metadata = install_matched_route_metadata(&index, &mut req);
+    let mut response = if app.kura.emergency_fast_startup_enabled()
+        && !emergency_fast_route_is_available(&metadata)
     {
-        return Ok(next.run(req).await);
-    }
-    let format = early_rejection_response_format(req.headers());
-    Ok(utils::respond_with_status_and_format(
-        StatusCode::SERVICE_UNAVAILABLE,
-        &(ErrorEnvelope::new(
-            "emergency_fast_surface_unavailable",
-            "This API needs persisted block data, derived state, or a mutable runtime that emergency Fast mode deliberately leaves offline. Use health, liveness, readiness, peer, or configuration diagnostics, or restart in Strict mode.",
-        )),
-        format,
-    ))
+        // Fast has no mutable runtime. Refuse before tracing, authentication
+        // or body extraction as in the diagnostic-only route policy.
+        let format = early_rejection_response_format(req.headers());
+        utils::respond_with_status_and_format(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &(ErrorEnvelope::new(
+                "emergency_fast_surface_unavailable",
+                "This API needs persisted block data, derived state, or a mutable runtime that emergency Fast mode deliberately leaves offline. Use health, liveness, readiness, peer, or configuration diagnostics, or restart in Strict mode.",
+            )),
+            format,
+        )
+    } else {
+        next.run(req).await
+    };
+    response.extensions_mut().insert(metadata);
+    apply_catalog_cache_policy(&mut response);
+    response
+        .headers_mut()
+        .insert(HeaderName::from_static(REQUEST_ID_HEADER), request_id);
+    apply_listener_cache_policy(&app, public_path, &mut response);
+    Ok(response)
 }
 async fn coalesce_accept_headers(
     mut req: axum::http::Request<Body>,
@@ -6682,16 +6690,12 @@ impl HostSelectedSorafsRoute {
 /// The catalog layer only consumes this marker when Axum selected no ordinary
 /// path route, so a crafted Host header cannot change an API route's security
 /// classification.
-async fn mark_host_selected_sorafs_route(
-    State(app): State<SharedAppState>,
-    mut req: axum::http::Request<Body>,
-    next: Next,
-) -> Result<axum::response::Response, Infallible> {
+fn mark_host_selected_sorafs_route(app: &SharedAppState, req: &mut axum::http::Request<Body>) {
     if req
         .extensions()
         .get::<axum::extract::MatchedPath>()
         .is_none()
-        && sorafs::public_gateway::request_host_selects_site(&app, req.headers())
+        && sorafs::public_gateway::request_host_selects_site(app, req.headers())
     {
         let route = if req.uri().path() == "/" {
             HostSelectedSorafsRoute::Root
@@ -6700,7 +6704,6 @@ async fn mark_host_selected_sorafs_route(
         };
         req.extensions_mut().insert(route);
     }
-    Ok(next.run(req).await)
 }
 
 async fn handler_route_not_found_or_sorafs_site(
@@ -6822,11 +6825,10 @@ async fn catch_handler_panics(
 /// `/v1/operator/auth/credentials/{credential_id}`), never the concrete request URI.
 /// The metadata is copied to the response so outer middleware can observe it
 /// without buffering or reconstructing the consumed request.
-async fn attach_matched_route_metadata(
-    State(index): State<MountedRouteIndex>,
-    mut req: axum::http::Request<Body>,
-    next: Next,
-) -> Result<axum::response::Response, Infallible> {
+fn install_matched_route_metadata(
+    index: &MountedRouteIndex,
+    req: &mut axum::http::Request<Body>,
+) -> MatchedRouteMetadata {
     let matched_path = req
         .extensions()
         .get::<axum::extract::MatchedPath>()
@@ -6843,17 +6845,11 @@ async fn attach_matched_route_metadata(
         };
     }
     req.extensions_mut().insert(metadata.clone());
-    let mut response = next.run(req).await;
-    response.extensions_mut().insert(metadata);
-    Ok(response)
+    metadata
 }
 /// Enforce catalog-derived private response caching after the trusted matched-route metadata has
 /// been copied onto the response.
-async fn enforce_catalog_private_no_store(
-    req: axum::http::Request<Body>,
-    next: Next,
-) -> Result<axum::response::Response, Infallible> {
-    let mut response = next.run(req).await;
+fn apply_catalog_cache_policy(response: &mut AxResponse) {
     if response
         .extensions()
         .get::<MatchedRouteMetadata>()
@@ -6864,7 +6860,6 @@ async fn enforce_catalog_private_no_store(
             HeaderValue::from_static("private, no-store"),
         );
     }
-    Ok(response)
 }
 fn route_surface_label(metadata: &MatchedRouteMetadata) -> &'static str {
     match metadata.surface() {
@@ -43571,42 +43566,11 @@ ingress,
             |cors| tower::util::Either::Left(tenant_gateway::OwnResponsesCorsLayer(cors)),
         );
         let global_layers = tower::ServiceBuilder::new()
-            // The deployment-wide API-token policy is runtime configuration rather
-            // than catalog metadata, so this outer boundary must overwrite cache
-            // directives on every protected response, including failures returned
-            // before the authentication middleware runs. The exact public SoraFS
-            // local-gateway allowlist remains anonymously cacheable.
+            // Metadata and correlation wrap all responses, including early
+            // failures. Apply both cache policies after handler headers.
             .layer(axum::middleware::from_fn_with_state(
-                app_state.clone(),
-                enforce_required_api_token_private_no_store,
-            ))
-            // Correlation IDs wrap every response, including CORS, pre-authentication,
-            // request-size, rate-limit, timeout, and panic failures.
-            .layer(axum::middleware::from_fn(attach_request_id))
-            // Catalog-derived cache enforcement wraps matched-route attachment so it can
-            // overwrite every inner response, including early middleware failures and
-            // every catalog-marked credential response.
-            .layer(axum::middleware::from_fn(enforce_catalog_private_no_store))
-            // Host-selected SoraFS sites are virtual routes rather than broad
-            // path-catalog wildcards. Install their bounded marker outside route
-            // metadata attachment so authentication and observability see the
-            // selected public operation before the fallback handler runs.
-            .layer(axum::middleware::from_fn_with_state(
-                app_state.clone(),
-                mark_host_selected_sorafs_route,
-            ))
-            // Matched-route metadata must wrap metrics and tracing so neither ever
-            // needs to use a raw URL as a fallback label.
-            .layer(axum::middleware::from_fn_with_state(
-                route_index,
-                attach_matched_route_metadata,
-            ))
-            // Fast restores no derived World indexes and has no mutable runtime.
-            // Keep its HTTP surface diagnostic-only before authentication, body
-            // extraction, query execution, or optional service code can run.
-            .layer(axum::middleware::from_fn_with_state(
-                app_state.clone(),
-                enforce_emergency_fast_surface,
+                (app_state.clone(), route_index),
+                with_http_request_context,
             ))
             // The trace span wraps every inner middleware and carries the request ID
             // and route metadata installed by the outer layers above.
@@ -46436,8 +46400,7 @@ mod global_layer_stack_tests {
             .layer(axum::middleware::from_fn(attach_request_id))
     }
 
-    /// The composition `compose_api_router` uses: the same middleware, outermost first,
-    /// in one `ServiceBuilder` applied by a single `Router::layer`.
+    /// Exercise this subset of the HTTP policies in one `ServiceBuilder`, outermost first.
     fn stacked(cors_layer: Option<CorsLayer>) -> Router {
         let cors_layer = cors_layer.map_or_else(
             || tower::util::Either::Right(tower::layer::util::Identity::new()),

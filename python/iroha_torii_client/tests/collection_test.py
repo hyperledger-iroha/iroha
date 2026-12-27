@@ -20,13 +20,14 @@ if str(PACKAGE_ROOT) not in sys.path:
 from client_test_support import CANONICAL_OWNER  # noqa: E402
 from iroha_torii_client import (  # noqa: E402  (import depends on sys.path mutation)
     Account,
-    AccountControllerRead,
     AccountAsset,
+    AccountControllerRead,
     AggregateMetric,
     AggregateSpec,
     AssetDefinition,
     AssetHolder,
     CommittedTransaction,
+    Domain,
     F,
     HistoryCollection,
     ListQuery,
@@ -494,6 +495,30 @@ _TRANSACTION_ROW = {
     "asset_definition_ids": ["62Fk4FPcMuLvW5QjDGNF2a4jAmjM"],
     "metadata": {"memo": "rent"},
 }
+
+
+@pytest.mark.parametrize(
+    ("model", "payload", "message"),
+    [
+        (Domain, {"id": "d", "logo": 1}, "domain row `logo` must be a string or null"),
+        (Nft, {"id": "n", "metadata": []}, "NFT row `metadata` must be a JSON object"),
+        (RwaLot, {"id": "r", "is_frozen": 0}, "RWA lot row `is_frozen` must be a boolean"),
+        (
+            AssetDefinition,
+            {"id": "a", "alias_binding": {"bound_at_ms": True}},
+            "asset definition `alias_binding` `bound_at_ms` must be an integer",
+        ),
+        (
+            CommittedTransaction,
+            {**_TRANSACTION_ROW, "timestamp_ms": 1 << 64},
+            "transaction row `timestamp_ms` must be an unsigned 64-bit integer",
+        ),
+    ],
+)
+def test_invalid_fields_identify_the_row_and_field(model: Any, payload: dict, message: str) -> None:
+    with pytest.raises(ValueError) as error:
+        model.from_json(payload)
+    assert str(error.value) == message
 
 
 def test_holders_and_transactions_rows_are_typed() -> None:

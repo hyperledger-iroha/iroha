@@ -51,14 +51,111 @@ the denominator.
 [Authenticated.lean](Authenticated.lean) adds the canonical signed payment,
 uncached Ed25519 check, captured block, archive and selected segment.
 [Payment](../lean/Fastpq/Security/Payment.lean) supplies the nine-field reader,
-typed writer, frame charge and unsigned replay parser. General text validation,
+typed writer, frame charge and unsigned replay parser.
+[FundedPayment](../lean/Fastpq/Security/FundedPayment.lean) binds the signed limits,
+fee calculation, balances and reserves to the same network, block and route.
+A deferred read cannot count as fee admission. General text validation,
 signature verification and ledger state remain inputs.
 `Authenticated.resource_event` equates the loaded effect event with a serial
 decision that visits the groups and siblings before committing each round.
+[PaymentOrigin](../lean/Fastpq/Security/PaymentOrigin.lean) checks that the
+signed bytes appear in the ordered block inputs, the signed entry hash is
+unique and the replay cutoff matches the candidate height.
+[BlockReader](../lean/Fastpq/Security/BlockReader.lean) derives those
+inputs from the gated block slots and ties the selected position to the
+prepared owner, route and archived entry. An accepted walk rules out
+overflow at all seven counter updates and five report additions.
+`ReturnedPayment.accepts_eq` proves that checking the 112 bytes returned
+to the caller preserves the loaded decision for every history.
 `Authenticated.subset` projects a win to the same machine experiment.
 This bounds accepting a false AIR statement under the extra checks.
 It gives no probability bound for signature forgery or incorrect
 external state.
+
+[CheckedPayment](CheckedPayment.lean) starts with a signed wire and a
+ledger context. It recovers the transaction and transfer, checks the
+signing digest and Ed25519 equation, and uses the external entry digest
+for the replay index. It requires a readable caller result after all
+seven cleanup calls and the physical observer. `executed` derives transfer
+authority and the two state writes. `witness` relates every satisfying
+witness to that same submission. `subset` projects a false acceptance
+to the machine game on the same oracle table. The classical and quantum
+bounds follow for a valid frame and the loaded AIR.
+
+[RetainedPayment](RetainedPayment.lean) constructs all 39 retained
+vector headers, derives the cleanup permissions from one live table
+and recovers the original payment result. `authorized` shows that the
+signing key also passes the five-limb arithmetic check. `storage`
+links the decoded bytes to the releases and the observer's copy of the
+work report. The constructor assumes valid allocator placements and
+uses the supplied frame for bytes outside the header slots.
+
+[ConstructedPayment](ConstructedPayment.lean) starts from the signed
+transaction and the verifier decision. For profiles shorter than
+$2^{60}$ bytes, it constructs a serial frame and a disjoint allocation
+layout for every accepted proof. The seven cleanup calls succeed and
+the observer receives the same report as the caller. The authorization
+theorem uses the translated 64-bit Fiat field routines to check the
+key and binds the witness to the two ledger writes. The allocation
+layout proves existence in the model. The native allocator can choose
+other addresses, covered by `LocalReceipt.issued` when they satisfy
+its layout and grant conditions.
+
+[ManifestPayment](ManifestPayment.lean) uses the strict point expressions
+extracted from Rust and reconstructs the complete source manifest.
+The entry digest includes the calls that have no quantity effects.
+A successful check determines the ledger authority, fee check, two
+writes and manifest. The additional AIR witness gives correspondence
+to the same signed submission. The classical and quantum bounds apply
+to the event that this joint conclusion fails on acceptance. The
+probability proofs require a loaded AIR. The profile size bound applies
+only to the separate serial return construction.
+
+[BundlePayment](BundlePayment.lean) lifts both bounds to the two
+captured call paths for every allowed slide. A successful invocation
+determines the proof slice and the segment policy used in the
+probability game. The verifier uses instructions from the mapped file
+for the selected wrappers. It retains the typed public relation and
+verifier body, external calls and the caller preconditions described in
+[the Lean proof guide](../lean/README.md).
+
+[IteratorPayment](IteratorPayment.lean) starts the effect path with a
+canonical outer frame and a publication history. The chosen frame must
+occur at the same ordinal as the signed effect. The joint witness theorem
+also recovers its row root in the ordered result of the modeled loop.
+The probability event concerns one selected payment. It does not sum
+risks across a bundle. The proof assumes prepared typed relations, a
+consistent starting world, sealed carrier identities, a valid memory
+layout and, for linked iteration, the specified symbol resolutions.
+
+Run the additional checks from the repository root. In a full checkout
+the script compiles Rust's opening planner and compares all 19 vectors
+on 44 sets of 77 positions, compares the serial tape and buffer
+layouts, checks the strict point and Cargo-locked Fiat translations and
+compares 72 source frames against the compiled data model. Set
+`FASTPQ_MANIFEST_EXPECTED` to a retained oracle TSV to check those
+frames in the standalone proof package.
+Use Python 3.11 or later (`PYTHON`, default `python3.12`) with the
+locked crates cached. The second command uses the work directory
+populated by `check.sh`. It exports seven roots to
+`results/CheckedPayment.ndjson`, three to
+`results/RetainedPayment.ndjson`, four to
+`results/ConstructedPayment.ndjson`, ten to
+`results/ManifestPayment.ndjson`, six to `results/BundlePayment.ndjson`
+and nine to `results/IteratorPayment.ndjson`. Each file goes through the axiom
+allowlist and a separate replay in an empty kernel.
+
+```sh
+bash formal/fastpq_ark/check_payment.sh --standalone
+bash formal/fastpq_ark/check_payment.sh "$work"
+```
+
+The cryptographic functions are executable specifications. Establishing
+that all optimized Rust kernels and dispatch paths implement them is
+open. The proof still relies on the state observations, live heap grants,
+the ABI, bounded external writes and normal returns. The separate
+allocation accounting theorem checks the correspondence between the
+decoder's destination vectors and the descriptors seen at destruction.
 
 | Theorem in `Fastpq.Security.Linked` | Result at the q77 query budget of $2^{40}$ |
 | --- | --- |
@@ -70,7 +167,7 @@ The script prints theorem types and audits their axioms. Its exports
 include the supporting results from [ExecutionPath](../lean/Fastpq/Security/ExecutionPath.lean),
 [AdmittedGame](../lean/Fastpq/Security/AdmittedGame.lean),
 [NativeAdmission](../lean/Fastpq/Security/NativeAdmission.lean) and
-[Payment](../lean/Fastpq/Security/Payment.lean), together
+[ReturnedPayment](../lean/Fastpq/Security/ReturnedPayment.lean), together
 with the `CompiledBounds`, `Linked`, `Machine`, `Authorized` and
 `Authenticated` results. [check_export.py](check_export.py) checks each name
 component and permits only `propext`, `Classical.choice` and `Quot.sound`.
@@ -151,7 +248,21 @@ capture. [Linker](../lean/Fastpq/Security/Linker.lean) reconstructs the
 460 words through the first returns of 16 routines. It resolves 37 calls
 to local symbols and named import stubs. [ExecutionPath](../lean/Fastpq/Security/ExecutionPath.lean)
 connects the linked wrappers to the MIR decision and gives the extra
-conditions for actual vector capacity. The results rely on the capture,
+conditions for actual vector capacity.
+[BodyLink](../lean/Fastpq/Security/BodyLink.lean) checks the next three
+functions at both entries, including code beyond the first return.
+[ReportVerifier](../lean/Fastpq/Security/ReportVerifier.lean) runs the branch
+projection, the reporting instructions and the loaded wrapper.
+`CounterWalk.counted` uses the accepted schedule and the linked work
+updates to compute both source tuples. `ReturnedPayment.transferred`
+runs the successful Rust branches, replays the report copies, checks
+the five local releases and follows the result to caller memory.
+The experiment instantiates an explicit heap and stack. The general
+cleanup theorem `ReturnCleanup.replay_eq` requires live disjoint owners,
+the supported transcript phase and reference count, and frame conditions
+for the outer destructors and observer. `ReportPayment.from_leaves`
+also permits other disjoint placements for the initial report copies.
+The results rely on the capture,
 the target layout, live disjoint buffers, the modeled ABI and synchronous
 normal returns. They leave general compiler and linker correctness,
 dynamic resolution and the remaining native routines open.

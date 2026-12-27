@@ -1561,6 +1561,11 @@ original observation budget. DAMX110 checks repeated queue refusal before any
 possible admission and after an ambiguous send. The delivery proof tracks
 selected identities and native execution. Dispatch counts and HTTP response
 classification are checked by the Rust controls.
+The AMX workflow reserves five journal increments before each dispatch.
+`retransmission_needs_sequence_space_through_finality` checks refusal after
+exact absence without losing the original identity. Private Prepare and
+recovery use separate accounts. The delivery hypothesis still requires
+funds for the selected signer and capacity for the next durable write.
 
 The decision replay compares Rust and Lean with an independent enumeration of required heights on 7,872 histories. It checks the restore coverage verdict and the exact list of retained epochs across gaps, changes of witness, settled votes and saturating deadlines. It also runs the original Prepare capacity check and hold method against the Lean guards on 144 cases around the 4,096-row limit. `prepare_space_iff` and `hold_space_iff` characterize exactly when the incoming certificate frees a slot. A deadline at the watermark or an open Yes stays protected. DM61 restores the premature full-table refusal.
 
@@ -1855,8 +1860,8 @@ borrow, work and error callbacks through the selected Result helpers.
 [Linker](Fastpq/Security/Linker.lean) relocates the original words, decodes
 the arm64 calls from the linked text and checks their callee identities.
 [`Link.mir_eq`](Fastpq/Security/ExecutionPath.lean) relates the recovered
-wrapper program to the captured MIR decision. The verifier closure runs
-in the typed library model. [Machine](../fastpq_ark/Machine.lean)
+wrapper program to the captured MIR decision. This first result uses
+the typed library model for the closure. [Machine](../fastpq_ark/Machine.lean)
 specializes both soundness games to this decision for caller-supplied limits.
 [LinkedSemantics](Fastpq/Security/LinkedSemantics.lean) computes each branch
 destination from the linked word and relocated program counter. It dispatches
@@ -1874,7 +1879,278 @@ each string table and connects each selected call to its fetched target.
 The file replay scans all 134,686 text relocations for omitted entries.
 With the original archive and bundle in `FASTPQ_TEST_RLIB` and
 `FASTPQ_TEST_BUNDLE`, run
-`python3.12 -B -m pytest -q pytests/scripts/fastpq_{relocation_bytes,symbol_names}_test.py`.
+`python3.12 -B -m pytest -q pytests/scripts/fastpq_{relocation_bytes,symbol_names,inner_image,counter_image}_test.py`.
+
+[BodyLink](Fastpq/Security/BodyLink.lean) follows the call from word 14 of
+each committed wrapper. The closure calls `verify_decoded` at word 108
+and that function calls `verify_bound` at word 50. The six complete bodies
+contain 3,100 arm64 words and 376 calls. [TextLink](Fastpq/Security/TextLink.lean)
+proves the byte patch and preservation rules used at each call.
+[BodyMachine](Fastpq/Security/BodyMachine.lean) follows the branch table
+through all five FRI iterations and checks the live result tags.
+[ReportVerifier](Fastpq/Security/ReportVerifier.lean) runs the projected
+branches and the linked work report in the loaded wrapper. Its
+`mir_agreement` holds for every call history. An accepted walk has 77
+queries and five rounds. [ReportBounds](Fastpq/Security/ReportBounds.lean)
+derives at most 385 fold checks and 5,983 hashes from that walk, ruling out
+all five overflow branches. The log length identity still uses a typed log.
+
+[BodyArguments](Fastpq/Security/BodyArguments.lean) follows the arguments
+through the entry and the 137-word decoded object.
+[ReportTry](Fastpq/Security/ReportTry.lean) reads the two linked
+`Result::branch` helpers and follows their successful tuple copies.
+[ReportExecution](Fastpq/Security/ReportExecution.lean) runs the continuation
+from instruction 991 through the tag store at 1103.
+[ReportMemory](Fastpq/Security/ReportMemory.lean) checks permissions and
+initialization for the 72-byte and 104-byte copies. The 112 bytes at
+the destination encode the root and nine work counters.
+[CounterWalk](Fastpq/Security/CounterWalk.lean) counts the parent jobs at
+each Merkle level and the incoming checks at each round. The single-leaf
+terminal plan uses one parent and no siblings. On every accepted walk,
+`counted` derives both source tuples using the linked arithmetic and the
+verifier schedule. [CounterReturn](Fastpq/Security/CounterReturn.lean)
+supplies them to the two branch helpers. This projection models the writes
+between blocks and assumes the decoded fields, live slots, ABI and normal
+returns. `ReportPayment.from_leaves` covers arbitrary disjoint writable
+destinations for the report. Rejections use the typed error payload.
+
+[ReportExit](Fastpq/Security/ReportExit.lean) follows the seven cleanup
+calls, restores the saved registers and checks the final caller copy.
+[ReturnCleanup](Fastpq/Security/ReturnCleanup.lean) executes five of those
+calls on the report memory. `replay_eq` checks the descriptors against the
+owner table. It needs disjoint regions, a nonfinal reference decrement and
+frame conditions on the two outer calls and the observer. The experiment
+uses a concrete heap. For a 77-element vector with 80 slots of capacity,
+a grant for only 77 slots fails. `ReturnedPayment.transferred` composes
+the counts, result branches, report, cleanup and caller read. Imported
+routines such as `memcpy` and the allocator use their memory contracts.
+
+[FastpqReturnExecution](tools/FastpqReturnExecution.lean) allows arbitrary
+heap grants, saved registers and caller buffers that satisfy its frame
+conditions. `ReturnExecution.accepts` proves that the caller obtains a
+result exactly when the verifier accepts and all five local releases
+succeed. A failed release leaves no result in this model.
+[FastpqCounterLink](tools/FastpqCounterLink.lean) and
+[FastpqDropLink](tools/FastpqDropLink.lean) check the call relocations
+in the counter and cleanup routines under a common address slide.
+They use the captured symbol targets. Check these three modules separately
+with `lake env lean tools/FastpqReturnExecution.lean`,
+`lake env lean tools/FastpqCounterLink.lean` and
+`lake env lean tools/FastpqDropLink.lean`.
+
+[FastpqPrefixRelease](tools/FastpqPrefixRelease.lean) follows the first
+outer drop, the binding in `verify_decoded`. It reads the pointer after
+the transcript release and checks it against the original transcript
+pointer. The last strong release drops the boxed bytes, clears the two
+200-byte states and drops the implicit weak reference. The 448-byte
+allocation is released only if that was the last weak reference.
+`PrefixRelease.replay_eq` composes this check with the five local drops
+and the caller copy. It takes the live heap grants at each use, the
+memory effects of imported functions and a stable descriptor as inputs.
+In this projection the decoded proof destructor and observer have frame conditions.
+Run `lake env lean tools/FastpqPrefixRelease.lean` separately.
+Check the ten linked bodies from the repository root with
+`python3.12 -B scripts/formal/fastpq_prefix_image.py --check "$FASTPQ_TEST_RLIB" "$FASTPQ_TEST_BUNDLE"`.
+
+[DecodedLink](tools/FastpqDecodedLink.lean) checks the object bytes,
+symbols and relocations of the decoded proof destructor. It follows
+six imports to the binder request. [DecodedRecipe](tools/FastpqDecodedRecipe.lean)
+recovers the 29 outer vector descriptors. Five FRI rounds add ten
+child descriptors. [DecodedHeap](tools/FastpqDecodedHeap.lean) checks
+the length, capacity, alignment and live grant at each call. Dropping
+the parent first makes the child descriptors unreadable.
+[DecodedStorage](tools/FastpqDecodedStorage.lean) proves the 20 proof
+destinations permute the serial decoder's allocations. The 19 vectors
+in the opening plans have a separate allocation policy.
+[HeapBuild](tools/FastpqHeapBuild.lean) derives each length and
+capacity from the proof and the folded positions. Norito reserves the
+whole decoded vector. The planner keeps exact index reservations and
+grows sibling buffers one push at a time.
+[HeapGrowth](tools/FastpqHeapGrowth.lean) follows the initialized slots
+through growth. A refused push drops the prefix and releases the old
+capacity. It models one vector with the allocator responses as inputs.
+[DecodeObject](tools/FastpqDecodeObject.lean) resolves 62 calls in
+40 arm64 windows and recovers 41 copies in execution order.
+[HeapEntry](tools/FastpqHeapEntry.lean) proves that all nine capacity
+tests select the success path for valid placements. The byte and
+halfword status tags and the intervening validators still have to
+indicate success. The model assumes the calls preserve live inputs.
+
+[HeapReceipt](tools/FastpqHeapReceipt.lean) constructs the headers at
+their producer slots and computes all cleanup permissions from one
+table. The stack copy identifies the rounds allocation. Its later
+release proves that both earlier cleanup phases preserved the ten
+child descriptors. This derives the correspondence required by
+`PaymentDecision.storage` for the constructed image. The allocator
+supplies addresses, live grants and disjointness. The initial memory
+supplies non-header bytes. The 664,664-byte bound covers decoder
+vectors and span tables. It excludes allocations by the opening planner.
+[HeapAdmission](tools/FastpqHeapAdmission.lean) characterizes a successful
+receipt in both directions after wire decoding. For the converse, a
+positive decision, report copy, the first six cleanup calls and the live
+allocation checks suffice to derive the last traversal. The same module
+proves key and signature validity from ledger admission alone.
+
+[PhaseImage](tools/FastpqPhaseImage.lean) follows the tenth challenge
+from each verifier entry through the transcript receiver, the phase
+discriminant and the normal 40-byte copy. It checks the immediate
+operands and compares the resulting tag with the local release model.
+[PlanObject](tools/FastpqPlanObject.lean) relocates 36 calls in the
+opening-plan constructors. [PlanEntry](tools/FastpqPlanEntry.lean)
+recovers all 39 descriptors from the constructor temporaries by way
+of the decoder copies. [PlanCollect](tools/FastpqPlanCollect.lean)
+models the ordered five-element collection, growth from four to
+eight slots, partial failures and successful array conversion. The
+compiled iterator specialization, scratch snapshots and external
+allocation calls still require correspondence proofs.
+[PlanResidual](tools/FastpqPlanResidual.lean) follows an ordinary
+constructor error through the initialized records and the backing
+allocation. It accounts separately for failure to allocate four
+slots or to grow to eight. The earlier 27 descriptors survive at
+the point where the caller receives the error.
+
+[BundleLoad](tools/FastpqBundleLoad.lean) maps the retained text of
+the development Mach-O file. [BundleCall](tools/FastpqBundleCall.lean)
+follows two direct calls to local entry points, including the register
+values for the slice and the copies of the relation and the limits.
+[BundleMachine](tools/FastpqBundleMachine.lean) runs the wrapper with
+instruction fetches from that mapping. [BundleVerify](tools/FastpqBundleVerify.lean)
+reads the proof and nine little-endian words from caller memory.
+The allocation ceiling comes from the verifier argument.
+[BundleAdmission](tools/FastpqBundleAdmission.lean) combines the
+result with signed admission.
+[BundleCapture](tools/FastpqBundleCapture.lean) proves the converse
+for proof pointers above the stack scratch region. Each successful
+call identifies the original proof bytes, all nine limit words and
+the verifier's allocation ceiling uniquely.
+[BundleSelection](tools/FastpqBundleSelection.lean) reconstructs
+the execution-effect context from the segment number passed in the
+caller register. It checks the narrowing to 32 bits, root count,
+index range and 256 KiB frame limit. The nested source leaf uses its
+payload without the 40-byte header. Successful payment admission
+recovers the same leaf, batch, effect number and tape record from
+the ledger selection. The iterator, slice provider and
+successful validation steps supply the caller inputs. The proof uses
+the typed relation, the model of the verifier body and the original
+external-call contracts.
+
+[HeapGrants](tools/FastpqHeapGrants.lean) checks fresh allocations in
+any order and identifies the surviving table on refusal.
+[LocalExit](tools/FastpqLocalExit.lean) derives the four local frees,
+the strong count transition from two to one and the final Arc drop.
+[LocalReceipt](tools/FastpqLocalReceipt.lean) proves exact agreement
+with the decision when the address and permissions checks pass.
+[Constructed](tools/FastpqConstructed.lean) supplies those checks for
+a concrete layout on each successful decision with a profile shorter
+than $2^{60}$ bytes. It uses the admitted statement's size bound and
+the actual encoded prefix length. [LocalPrefix](tools/FastpqLocalPrefix.lean)
+proves that the last strong release still sees the entire encoded
+prefix and that these bytes determine the original sealed statement
+and caller context. The table models retained allocations and omits
+temporary storage used to build them.
+
+[FiatPoint](tools/FastpqFiatPoint.lean) replaces both key checks in
+the signed payment gate with the translated Fiat arithmetic.
+`admit_eq` preserves rejection and the full admitted evidence.
+[StrictSource](tools/FastpqStrictSource.lean) elaborates five Rust
+bodies from the strict key check over these operations. Its local
+grammar covers the branch, mask, exponent and return expressions
+used in those bodies.
+
+[ManifestCodec](tools/FastpqManifestCodec.lean) reconstructs the
+ordinary serial inventory digest and the 164-byte complete frame.
+[ManifestTree](tools/FastpqManifestTree.lean) proves order and capacity
+for the 64-slot application Merkle frontier. [ManifestIdentity](tools/FastpqManifestIdentity.lean)
+proves that the entry and leaf frames and the entire unhashed inventory
+determine their inputs. [ManifestEvidence](tools/FastpqManifestEvidence.lean)
+identifies the submitted payload hash in the corresponding sparse
+leaf and full inventory. The manifest replay compares 72 frames from
+the compiled data model on each selected toolchain.
+Regenerate the comparison with the following commands from the root
+after caching the locked Cargo dependencies. The plan check also
+requires the development object and linked bundle.
+
+```sh
+python3.12 -B scripts/formal/fastpq_fiat_source.py --check
+python3.12 -B scripts/formal/fastpq_strict_source.py --check
+python3.12 -B scripts/formal/fastpq_bundle_load.py --check "$FASTPQ_TEST_RLIB" "$FASTPQ_TEST_BUNDLE"
+python3.12 -B scripts/formal/fastpq_plan_moves.py --check "$FASTPQ_TEST_RLIB" "$FASTPQ_TEST_BUNDLE"
+python3.12 -B scripts/formal/fastpq_phase_image.py --check "$FASTPQ_TEST_RLIB" "$FASTPQ_TEST_BUNDLE"
+bash formal/fastpq_ark/check_payment.sh --standalone
+```
+
+[ConstructedPayment](../fastpq_ark/ConstructedPayment.lean) composes
+this admission and the serial frame with the joint witness theorem.
+[ManifestPayment](../fastpq_ark/ManifestPayment.lean) specializes it
+to the source-derived key check and serial manifest and proves the two
+probability bounds for this event. Source extraction, grammar semantics,
+native signature verification, allocator behavior and error unwinding
+remain separate proof obligations.
+
+[IteratorWire](tools/FastpqIteratorWire.lean) checks both outer schemas,
+including version, lengths, root markers, query budget and per-frame
+and total proof sizes. `IteratorMemory.recovered` installs the initialized
+ranges at any permitted addresses. [IteratorLayout](tools/FastpqIteratorLayout.lean)
+constructs one such arena for representable limits with proofs at most
+2³² bytes. The allocation contract still needs a concrete allocator.
+
+[IteratorLink](tools/FastpqIteratorLink.lean) follows four calls through
+the two imports. [IteratorRoute](tools/FastpqIteratorRoute.lean) requires
+a resolver for the separately linked objects. The iterator and slice
+borrow use 72 captured arm64 words. [IteratorLoop](tools/FastpqIteratorLoop.lean)
+proves exhaustion, root order, exact byte totals and the decision for each
+child over stable memory. The outer loop and verifier body use their
+Lean semantics. The compiler, system loader and runtime remain open.
+
+[IteratorSource](tools/FastpqIteratorSource.lean) evaluates the extracted
+Rust expressions for nonzero-sized elements, checked increments and
+vector access. [LedgerSource](tools/FastpqLedgerSource.lean) reads the
+projected carrier history and membership cut.
+[LedgerReplay](tools/FastpqLedgerReplay.lean) derives freshness for
+append and tip replacement. [LedgerReveal](tools/FastpqLedgerReveal.lean)
+computes the commitment and alias for the covered signed transfer.
+[IteratorOrigin](tools/FastpqIteratorOrigin.lean) joins those checks to
+the publication history. Block hashes, outer identities, pre-block
+records and world state still need a storage proof.
+[IteratorBatch](tools/FastpqIteratorBatch.lean) and
+[IteratorPayment](../fastpq_ark/IteratorPayment.lean) tie the same signed
+effect to the outer wire, the selected call and its returned root.
+
+To replay the captures, use the arm64 development libraries from the
+reviewed build. Set `FASTPQ_ITERATOR_FIXTURES` to the directory of the
+eight saved wire frames, or `FASTPQ_ITERATOR_NORITO` to the Norito rlib
+to compile fresh ones with the payment runner.
+
+```sh
+python3.12 -B scripts/formal/fastpq_iterator_code.py --check "$FASTPQ_ITERATOR_AHO" "$FASTPQ_ITERATOR_BIGINT"
+python3.12 -B scripts/formal/fastpq_iterator_link.py --check "$FASTPQ_TEST_RLIB" "$FASTPQ_TEST_BUNDLE"
+python3.12 -B scripts/formal/fastpq_iterator_source.py --check
+python3.12 -B scripts/formal/fastpq_ledger_replay.py --check
+bash formal/fastpq_ark/check_payment.sh --standalone
+```
+
+[DecodedReturn](tools/FastpqDecodedReturn.lean) threads the report memory
+through all seven calls and the physical observer. [SingleHeap](tools/FastpqSingleHeap.lean)
+derives the three sets of permissions from one live allocation table.
+The transcript borrows a counter permission. The decoded proof cannot
+reuse a released allocation, the Arc or its nonempty payload.
+[ReportObserver](tools/FastpqReportObserver.lean) proves the physical
+observer overwrites an expired save slot. Only the live wrapper bytes
+must survive the callback. [ObservedPayment](tools/FastpqObservedPayment.lean)
+traces the same 72 work bytes into the event and the 112-byte caller result.
+Dynamic registry and callback effects must stay within the modeled
+regions and return normally.
+
+[FastpqReportLink](tools/FastpqReportLink.lean) reconstructs the 90 words
+of these two tuple helpers. It reads six raw relocation records, resolves
+their external symbol and checks the destinations under any common slide.
+Run `lake env lean tools/FastpqReportLink.lean` from this project.
+Recheck the two compiled copies from the repository root with
+`python3.12 -B scripts/formal/fastpq_inner_image.py "$FASTPQ_TEST_RLIB" "$FASTPQ_TEST_BUNDLE"`.
+Check the 202 instructions in the five work routines and the 185 words
+in 19 cleanup bodies with
+`python3.12 -B scripts/formal/fastpq_counter_image.py --check "$FASTPQ_TEST_RLIB" "$FASTPQ_TEST_BUNDLE"`.
+
 [NativeLoading](Fastpq/Security/NativeLoading.lean) checks all 15 imported
 calls through their stubs, lazy pointer slots and symbol records. A page
 slide must leave room for the retained sections. The dynamic resolver
@@ -1907,6 +2183,15 @@ into its groups, siblings and final consumption check. On failure it
 identifies the first refusal, accounts for the retained charges and
 tracks release of the typed backings owned by the parent. No terminal
 vector is visited after a round fails.
+[ChildStorage](Fastpq/Security/ChildStorage.lean) also follows the child's
+temporary spans and initialized values. [RuntimeLayout](Fastpq/Security/RuntimeLayout.lean)
+uses the measured 64-bit Rust layouts. For a preflighted proof every
+request fits the layout guards. The row buffer requests 186,032 bytes.
+All span and output requests together use at most 664,664 bytes,
+including spare capacity. This is a cumulative sum over the plan.
+It excludes allocator overhead and other verifier storage.
+`NativePayment.allocation` shows that grants outside this range cannot
+change serial success.
 
 [`LedgerRows.correspondence`](Fastpq/Security/LedgerExecution.lean) takes
 a satisfying witness for a prepared pair and an execution of that pair.
@@ -1965,8 +2250,36 @@ joins these checks for the same witness. [Authenticated](../fastpq_ark/Authentic
 checks the signed payment and completed nested visits in both games.
 `Payment.every_witness` joins the signature inputs and the archived
 call hash to the same witness that passes ledger admission.
-The composite gate specifies the independent checks required of the
-caller. It is not an extra Rust verifier API.
+[ValidationFee](Fastpq/Security/ValidationFee.lean) evaluates ordinary
+authority-paid fee admission against the supplied ledger and registry
+reads. The 607-byte transfer costs 501 metered bytes for fee calculation
+and occupies a 646-byte signed frame. The Rust oracle and Lean reader
+check these counts separately. [FundedPayment](Fastpq/Security/FundedPayment.lean)
+uses the block time for the retail deadline, keeping arrival time for
+freshness. Its `every_witness` theorem requires the same source, captured
+policy and signed fee limits. It stops at admission, before fee collection.
+The tests in [FastpqValidationFeeTests](tools/FastpqValidationFeeTests.lean)
+exercise the read outcomes, decimal limits, fixed rates and direct funding.
+[PaymentOrigin](Fastpq/Security/PaymentOrigin.lean) specializes the
+admission environment to the block time, genesis, account and replay
+records. `committed_cut` distinguishes appending a block from replacing
+the tip. `every_witness` requires the original signed bytes in the
+block input projection and a unique signed entry hash. Run
+`lake env lean tools/FastpqPaymentOriginTests.lean` to check those rules.
+[BlockReader](Fastpq/Security/BlockReader.lean) derives that projection
+from the authenticated block slots, compact payloads, owner addresses,
+gate results and frozen routes. At network position `i`, the signed
+ordinal counts ordinary transactions and reveals strictly before `i`.
+Only these carriers consume signed heights. The inventory must begin
+with the entire ordered network prefix and have distinct hashes, including
+the trailing entries. `TransferBridge.reader_witness` joins the selected
+transfer to the registered numeric instruction model. The authenticated
+block observations, hash functions and state reads remain inputs.
+Run `lake env lean tools/FastpqBlockReaderTests.lean` for the compact
+reader, position and binding examples. From the repository root run
+`python3.12 -B scripts/formal/fastpq_block_replay.py` to compare both
+height arrays against the two extracted Rust functions on a 64-bit host.
+This replay uses prepared inputs and ordered keys.
 Run `python3.12 -B scripts/formal/fastpq_effect_frame_replay.py` to compare
 the compiled outer frames with Lean. For the transaction hash input
 comparisons, set `CARGO_TARGET_DIR` to a target with a debug Norito
@@ -1975,9 +2288,70 @@ The [payload replay](../../pytests/scripts/fastpq_payload_wire_test.py)
 uses the compiled data model to verify signatures and compare six payments
 with the Lean reader, including scoped balances and both fee kinds.
 
+[HashWriter.streaming](tools/FastpqHashWriter.lean) proves that chunked
+writes give the one-shot digest, including a final full block. The Rust
+byte counter fits for inputs shorter than 2⁶⁴ bytes.
+[BlakeCore.compress_eq](tools/FastpqBlakeCore.lean) relates the vector
+and scalar BLAKE2b schedules.
+[PaymentDigest.every_witness](tools/FastpqDigest.lean) specializes the
+block reader to both marked 256-bit digests and the personalized 384-bit
+account commitment. It recovers the key, signature call and entry hash
+for the selected transfer. This separate proof keeps the Ed25519 decoder
+and verifier as inputs. The exported bounds use the general hash interface.
+The following test builds the three modules and checks both digests and
+the account identifier against the Rust payments.
+
 ```sh
 cargo build --locked --profile test -p iroha_data_model --lib
 python3.12 -B -m pytest -q pytests/scripts/fastpq_payload_wire_test.py
+```
+
+[PaymentReturn.returned](tools/FastpqPaymentReturn.lean) characterizes
+the caller's output with the six drops checked on the report memory.
+`included` projects any successful result to the exported acceptance
+event. Given admission and a satisfying witness for the same submission,
+`every_witness` ties that result to the concrete hashes, transaction
+position, transfer authority, balance writes and fee checks. Run the
+specialization separately in the Lean project.
+
+```sh
+(
+  set -eu
+  build=$(mktemp -d)
+  export LEAN_PATH="$build:$(lake env printenv LEAN_PATH)"
+  for f in FastpqHashWriter FastpqBlakeCore FastpqDigest FastpqPrefixRelease FastpqPaymentReturn; do
+    lean --root=tools -o "$build/$f.olean" "tools/$f.lean"
+  done
+  leanchecker FastpqPaymentReturn
+)
+```
+
+[PaymentInput](tools/FastpqPaymentInput.lean) obtains the transaction
+and transfer from the signed bytes. The admission gate installs the
+BLAKE2b functions and [SignatureInput](tools/FastpqSignatureInput.lean)
+for the strict key check, SHA-512 transcript and Ed25519 equation.
+`PaymentInput.exact_gate` proves equivalence to the block checks on that
+recovered evidence. [PaymentDecision](tools/FastpqPaymentDecision.lean)
+requires a successful cleanup trace before the result is readable.
+[CheckedPayment](../fastpq_ark/CheckedPayment.lean) composes the checks
+and proves the two false-acceptance bounds. The ledger check remains
+essential to the authorization conclusion.
+[RetainedPayment](../fastpq_ark/RetainedPayment.lean) specializes that
+result to one ownership table. [StrictFieldPoint](tools/FastpqStrictFieldPoint.lean)
+connects the 64-bit five-limb arithmetic model to the strict key check
+on the very same signed bytes. The proof starts at the transcribed
+arithmetic equations. The Rust comparison checks the pinned Fiat
+code and Iroha field operations on public fixtures.
+
+From the repository root, run the standalone kernel checks, then
+compare the two native images and the signed transaction paths.
+
+```sh
+bash formal/fastpq_ark/check_payment.sh --standalone
+python3.12 -B scripts/formal/fastpq_decoded_image.py --check "$FASTPQ_TEST_RLIB" "$FASTPQ_TEST_BUNDLE"
+python3.12 -B scripts/formal/fastpq_decode_moves.py --check "$FASTPQ_TEST_RLIB" "$FASTPQ_TEST_BUNDLE"
+python3.12 -B scripts/formal/fastpq_observer_image.py --check "$FASTPQ_TEST_RLIB" "$FASTPQ_TEST_BUNDLE"
+python3.12 -B -m pytest -q pytests/scripts/fastpq_{decoded_image,decode_moves,observer_image,signature_input,strict_field,opening_heap,export}_test.py
 ```
 
 [FastpqTransferBridge](tools/FastpqTransferBridge.lean) reruns the registered
@@ -2000,7 +2374,8 @@ with the ISI library.
 
 ```sh
 cd formal/lean
-lake build Iroha.Isi.Asset.NumericTransfer Fastpq.Security.Payment
+lake build Iroha.Isi.Asset.NumericTransfer Fastpq.Security.ReturnedPayment
+lake env lean tools/FastpqValidationFeeTests.lean
 lake env lean tools/FastpqLoadedCalls.lean
 lake env lean tools/FastpqTransferBridge.lean
 ```
@@ -2196,8 +2571,9 @@ dependencies in an empty kernel.
 * The runtime uses allocator and visitor responses, live owners and
   coherent atomic observations. TODO: relate the history to native memory
   execution, including leaf callbacks, temporary buffers, heap ownership and unwinding.
-* The single-transfer check needs the strict key decoder, hash and Ed25519
-  implementations, JSON depth, general text services, state lookups, finalized
+* The single-transfer proof needs a refinement of the optimized Rust
+  cryptographic kernels, subgroup predicate and platform dispatch. It uses
+  JSON depth, general text services, state lookups, finalized
   block and preverified original data. TODO: prove the Rust wire decoder and
   encoder refine the payment model, including resource refusal and fee admission. It uses a supplied projection from captured effects to resolved
   records, encoders, paths and leaf commitments. TODO: prove these Rust

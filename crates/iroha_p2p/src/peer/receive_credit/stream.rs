@@ -159,9 +159,8 @@ impl Writing {
             spare_raw,
             offset: 0,
             class: Some(class),
-            tail: (queued.phase == Phase::GrantedRun
-                && queued.header.plaintext >= u64::from(record::GOSSIP_TAIL_MIN))
-            .then(|| Tail::from(queued.header)),
+            tail: (queued.phase == Phase::GrantedRun && queued.header.allows_tail_length())
+                .then(|| Tail::from(queued.header)),
             ownership: Some(queued.ownership),
             bytes: Some(bytes),
         })
@@ -510,7 +509,7 @@ pub(in crate::peer) struct CreditStream<E: Enc, T: Pload + ClassifyTopic> {
     isolated_requests: u8,
     /// Next exact successor and number of remaining consecutive grants.
     advance: Option<(Header, usize)>,
-    /// One cleared raw record under the Low writer charge, only while an
+    /// One small cleared raw record under the Low writer charge, only while an
     /// authenticated successor is outstanding and the Low writer is idle.
     advance_storage: Option<FlushedData>,
     /// At most one timer on an otherwise idle delayed stream. No per-step allocation.
@@ -698,7 +697,8 @@ impl<E: Enc, T: Pload + ClassifyTopic> CreditStream<E, T> {
         if let Err(e) = run::check_receive_credit_len::<E>(length, self.maximum[i]) {
             return Err((e, post));
         }
-        if length > self.caps.for_topic(payload.topic()) {
+        let topic = payload.topic();
+        if length > self.caps.for_topic(topic) {
             return Err((Error::InboundTopicCapExceeded, post));
         }
         let Some(next) = self.next[i].checked_add(1) else {
@@ -710,15 +710,16 @@ impl<E: Enc, T: Pload + ClassifyTopic> CreditStream<E, T> {
         };
         let immediate =
             self.queued[i].is_empty() && self.writing.as_ref().and_then(|w| w.class) != Some(class);
-        let small_gossip = class == Class::Low
+        let run_eligible = immediate
+            && class == Class::Low
             && length <= record::GOSSIP_ADVANCE_MAX as usize
-            && payload.topic() == crate::network::message::Topic::TxGossip;
+            && topic == crate::network::message::Topic::TxGossip;
         let (body, ownership) = if immediate {
             // A mismatched Low post must release the idle writer charge
             // before reserving a new one. Other classes have separate budgets.
             let storage = if class == Class::Low {
                 self.advance_storage.take().filter(|_| {
-                    small_gossip && self.advance.is_some_and(|(next, _)| next == header)
+                    run_eligible && self.advance.is_some_and(|(next, _)| next == header)
                 })
             } else {
                 None
@@ -737,10 +738,10 @@ impl<E: Enc, T: Pload + ClassifyTopic> CreditStream<E, T> {
         let mut phase = Phase::Waiting;
         if class == Class::Low {
             let advance = self.advance.take();
-            if !small_gossip || !immediate || self.last_gossip_len != length {
+            if !run_eligible || self.last_gossip_len != length {
                 self.isolated_requests = 0;
             }
-            if small_gossip && immediate {
+            if run_eligible {
                 if let Some((next_header, remaining)) = advance
                     && next_header == header
                 {
@@ -756,7 +757,7 @@ impl<E: Enc, T: Pload + ClassifyTopic> CreditStream<E, T> {
                     self.isolated_requests = (self.isolated_requests + 1).min(2);
                 }
             }
-            self.last_gossip_len = if small_gossip { length } else { 0 };
+            self.last_gossip_len = if run_eligible { length } else { 0 };
         }
         self.pending_tail = None;
         self.queued[i].push_back(Queued {
@@ -817,12 +818,12 @@ impl<E: Enc, T: Pload + ClassifyTopic> CreditStream<E, T> {
                         let backlog = self.queued[i].len() > 1;
                         // Before a ready Data turn, only a bulk head and bulk
                         // requests justify putting extra controls on the wire.
-                        // Without Data, keep grouping above the advance limit.
+                        // Without Data, keep grouping above the small gossip limit.
                         let data_ready = queues[i].1;
                         let group_min = if data_ready {
                             BULK_LOW_MIN as u64
                         } else {
-                            u64::from(record::GOSSIP_ADVANCE_MAX) + 1
+                            u64::from(record::SMALL_GOSSIP_MAX) + 1
                         };
                         let can_group = backlog
                             && i == Class::Low.index()
@@ -1109,9 +1110,7 @@ impl<E: Enc, T: Pload + ClassifyTopic> CreditStream<E, T> {
                         grant.decode_buffer = std::mem::take(&mut reservation.decode_buffer);
                     }
                 }
-                if reservation.scope == GrantScope::Run
-                    && header.plaintext >= u64::from(record::GOSSIP_TAIL_MIN)
-                {
+                if reservation.scope == GrantScope::Run && header.allows_tail_length() {
                     self.expected_tail = Some(Tail::from(header));
                 }
                 let grant = self.reading.reservation.take().ok_or(Error::Format)?;
@@ -1259,10 +1258,11 @@ impl<E: Enc, T: Pload + ClassifyTopic> CreditStream<E, T> {
                     self.queued[class.index()][0].body = prepared;
                 } else if class == Class::Low
                     && let Some((next, _)) = self.advance
+                    && next.plaintext <= u64::from(record::SMALL_GOSSIP_MAX)
                     && storage.record.len() as u64 > next.plaintext
                 {
                     // Only a raw record exceeds the canonical length.
-                    // Never park a second allocation for an idle stream.
+                    // Never park a large or second allocation for an idle stream.
                     storage.record.clear();
                     storage.spare_raw = Vec::new();
                     self.advance_storage = Some(storage);

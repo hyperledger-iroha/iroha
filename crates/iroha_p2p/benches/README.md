@@ -105,14 +105,14 @@ warm-up rounds exchange real requests and grants, so timed samples exercise
 the established stream's compression policy. Cold starts can differ.
 Two consecutive Low grant waits of at least 20 ms lower the minimum frame
 size for compression to 4 KiB. Two isolated ordinary requests for equal-size
-public gossip up to 16 KiB including framing qualify the next matching
-request for a run of up to four messages. With spare receiver capacity,
-single batches numbered 0, 4, 8, … can obtain a grant for the next three
-as well. Use a multiple of four for `--samples` to cover whole runs.
-Measure renewals separately from posts spending existing grants. Each
-renewal exchanges controls, while the following isolated posts can reuse
-the previous raw allocation for the duration of the grant. The writer
-can reuse one control buffer across renewals.
+public gossip up to 512 KiB including framing qualify the next matching
+request for a run of up to four messages. With Core limits and free receiver
+capacity, the 64 KiB workload can renew every fourth single batch and the
+256 KiB workload every second batch. Use a multiple of four for `--samples`
+to cover whole runs. Measure renewals separately from posts spending
+existing grants. Each renewal exchanges controls. Only frames up to 16 KiB
+can reuse a raw allocation between isolated posts. The writer can reuse
+one control buffer across renewals.
 A length change, a heartbeat, a backlog or a smaller grant can interrupt
 this pattern. Only a delayed stream can send an authenticated marker after
 20 ms without another write following a 4–16 KiB run record. Include packet

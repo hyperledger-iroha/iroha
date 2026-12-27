@@ -46,6 +46,7 @@ struct Policy { sponsor_vault_custody_account_id: u32, fee_asset_id: u32 }
 struct Parameters(Option<Policy>);
 impl Parameters {
     fn get_before_block(&self) -> &Self { self }
+    fn get(&self) -> &Self { panic!("a debit must not read the current credit policy") }
     fn root_fees(&self) -> Option<&Policy> { self.0.as_ref() }
 }
 struct Role<'a>(&'a [Permission]);
@@ -74,6 +75,11 @@ struct StateTransaction<'a, 'b> { world: WorldTransaction<'a, 'b> }
 mod executor { pub mod root_fees {
     pub fn private_sponsorship_enabled(w: &crate::WorldTransaction<'_, '_>) -> bool { w.private }
 }}
+mod runtime { pub mod catalog { pub mod private_sponsorship {
+    pub fn custody_protected(_: &crate::WorldTransaction<'_, '_>) -> bool {
+        panic!("a debit must not use the credit guard")
+    }
+}}}
 mod smartcontracts { pub mod isi {
     use crate::*;
     mod asset {

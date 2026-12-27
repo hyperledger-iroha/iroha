@@ -5508,63 +5508,59 @@ $<2^{-157}$ and $\le 2^{-114}$, respectively.
 \label{sec:fastpq-compiled}
 
 \textbf{Compiler output.}
-Rust 1.99.1 emits a mid-level intermediate representation (MIR).
-The source check selects 17 functions and closures from FASTPQ and
-Norito and records their 336 normal control-flow blocks. Lean reads
-the block labels, registers, call sites, branch targets and return
-writes. It checks which operation Rust calls at each of 48 transfers.
-Borrowing a result, mapping an error and returning the original result
-can all preserve the same success bit.
-
-The challenge loop pairs five mutable slots with successive indices.
-The first five calls to \texttt{next} yield slots 0 through 4.
-The sixth returns \texttt{None}. For every assignment of modeled call
-results, \texttt{MirChecked.projected} proves that erasing the values
-preserves the decision.
+Lean checks 336 normal control-flow blocks and 48 transfers in
+Rust 1.99.1's intermediate representation (MIR) for 17 functions and
+closures. The challenge loop yields slots 0 through 4, then
+\texttt{None}. Given the same call results, the branch tests alone
+determine the decision.
 
 \textbf{Linking.}
-Lean follows 16 arm64 routines from the development object to a
-\mbox{Mach-O} test bundle. It reads the captured relocation records,
-matches 24 symbol names across the two files and reconstructs all
-460 instruction words. Each of the 37 relocated calls from address
-$b$ to $t$ stores the signed 26-bit displacement $(t-b)/4$.
-For the 15 imported calls, Lean follows the stubs to the pointer
-slots that the dynamic linker must fill.
+Lean checks 460 arm64 words, 16 routines, 24 symbols and 37
+relocated calls in a development \mbox{Mach-O} file. Both callers reach
+the verifier at every permitted load address. If two Rust imports
+resolve to the separate library, Lean follows 72 more words from
+iteration to the slice borrow. Descriptor $i$ starts at byte $24i$.
 
-For example, the transfer wrapper begins at byte 151,508. Its call at
-word index 25 lies at byte 151,608. The target is the committed verifier
-at byte 843,664. The linker encodes
+The transfer wrapper starts at byte 151,508. Its call at word 25
+lies at byte 151,608 and targets byte 843,664. The linker stores
 \[
   (843{,}664-151{,}608)/4=173{,}014
 \]
-in the low 26 bits of \texttt{0x9402a3d6}. Adding four times this
-displacement to the call address recovers the target.
+in the low 26 bits of \texttt{0x9402a3d6}. Moving both addresses
+by the same amount preserves the displacement.
 
-\textbf{Calling convention.}
+\textbf{Inside the verifier.}
+The six bodies contain 3,100 arm64 words and 376 calls. Lean counts
+one parent per Merkle job and one fold check per incoming value.
+The limits of 5,983 hashes and 385 fold checks prevent overflow.
+
 For a frame of $n$ bytes and an allocation budget $a$, the payload
 routine computes
 \[
   \min\bigl(2^{64}-1,\;n+\min(a,8{,}388{,}608)\bigr).
 \]
-The model follows the limit arguments, stack frames and all fourteen
-64-bit result words through the reporting call. For both entry points,
-\texttt{Link.LoadedImage.mir\_agreement} equates the wrapper decision
-with the captured MIR verdict. It uses the typed verifier body,
-the arm64 calling convention, disjoint live buffers and normal returns.
-The reporting callback is separate from the circuit in Theorem~4.
+The caller passes nine limits and an allocation ceiling. The verifier
+copies 72~bytes of counts, then 104~bytes for the root and counts.
+The tag adds eight bytes. Caller and observer see the same counts.
 
-\textbf{Allocation.}
-The serial decoder charges a shared counter once per request.
-For two 32-byte elements it charges 64 bytes and reserves four
-slots, or 128 bytes, in an empty vector. If the second read fails,
-Rust drops the first element and frees the buffer. The charge stands.
-Lean follows the same rule through the groups and siblings of
-each FRI round. Both vectors must finish before the decoder appends
-the round. A failure skips the terminal vector.
+\textbf{Allocation and release.}
+Lean tracks 39 vectors, 20 in the proof and 19 in the opening plans.
+It follows 29 headers through 41 copies and ten more through five
+rounds. On error the collector drops each completed round's buffers
+in order, then frees its 384-byte buffer if it allocated one.
 
-Two workers can each exhaust one counter and then fail on the other.
-For every finite schedule in the model, each counter increases by
-exactly its successful debits. A retry never counts twice.
+The verifier releases the composition pairs, selectors, query indices
+and coefficients in order. The 77 indices occupy $77\cdot4=308$ bytes.
+The transcript drops one of two references to the prefix. The binding
+drops the last, freeing the encoded bytes and the 448-byte allocation.
+
+For two 32-byte elements Norito charges 64 bytes and reserves four
+slots. If the second read fails, it drops the first element and
+frees the buffer. The charge stands. The largest proof vector needs
+$77\cdot2{,}416=186{,}032$ bytes. The 20 proof vectors and their temporary
+span tables use at most 664,664 bytes. Opening plans allocate separately.
+
+Shared counters record only successful debits, even after retries.
 
 \newpage
 \subsection{From Ledger Updates to Witness Rows}
@@ -5701,70 +5697,70 @@ instruction and its position in the finalized block.
 \label{sec:fastpq-signed-transfer}
 
 \textbf{What the signer approves.}
-Consider an external transaction with one transfer, one Ed25519
-signature and fees paid by the signer. Let $P$ be the canonical
-payload bytes and $H$ the marked 32-byte Iroha hash. The signature
-and the ledger refer to the same payment through two different hashes.
+Consider one transfer with an Ed25519 signature and signer-paid fees.
+Let $P$ be the canonical payload. Iroha's $H$ sets the low bit of the
+last byte of a 32-byte BLAKE2b digest.
 \[
   m=H(P),\qquad
   e=H(\underbrace{00\,00\,00\,00}_{\text{external tag}}
        \parallel\mathrm{len}(|P|)\parallel P).
 \]
-Here $\mathrm{len}$ writes the compact Norito length. The node
-checks the signature on $m$ and looks up $e$ in the replay index.
-Neither hash includes the signature bytes.
+Here $\mathrm{len}$ writes the compact Norito length. The node checks
+the signature on $m$ and looks up $e$ in the replay index. Lean checks
+$S$ and the Ed25519 equation using \mbox{$\mathrm{SHA512}(R\parallel A\parallel m)$}.
+Lean evaluates the Rust branches for the strict key check on $A$
+using nine translated 64-bit Fiat Crypto routines.
 
-In the 607-byte transfer example, Lean reads a 64-byte signature,
-a 411-byte payload and a 32-byte public key. Replacing the version
-byte with the 40-byte header gives a 646-byte frame. The input to
-$H$ for $e$ starts with \texttt{00 00 00 00 9b 03}. The length is
-$27+3\cdot128=411$. The signature verifies on $m$ and fails on $e$.
+The 607-byte example contains a 64-byte signature, a 411-byte
+payload and a 32-byte public key. The input to $H$ for $e$ starts
+with \texttt{00 00 00 00 9b 03}. The last two bytes encode
+\mbox{$27+3\cdot128=411$}.
+The signature verifies on $m$ and fails on $e$.
 
-Lean reads all nine payload fields. For this transfer, the decoded
-values uniquely determine $P$, including the amount, fee limits and
-replay metadata. The signer's account identifier starts with bytes
-4 and 1, followed by a 48-byte commitment to the controller encoding.
-The key used to verify $m$ must reproduce that identifier.
+\textbf{Two byte counts.}
+Replacing the version byte with a 40-byte header gives a
+\mbox{646-byte} signed frame. The fee meter counts the framed payload
+and key witness, \mbox{$411+40+50=501$ bytes}. Lean decodes all nine
+payload fields and derives the signer's identifier from the key.
 
-Admission checks the network, time limits and account status.
-It rejects a previously committed $e$. A required sequence number
-must exceed any recorded value. A signer acting under a grant must
-also pass the source rule in Section~\ref{sec:fastpq-authority}.
+The transfer must predate the block. Lean locates its signed bytes
+and reconstructs the replay index from the published carriers.
+A transfer at height~4 cannot recur in block~5. A replacement for
+block~4 checks heights 1 through~3. The node checks network,
+account, sequence and fees. Delegates must pass the source rule
+in Section~\ref{sec:fastpq-authority}.
 
 \textbf{Which effect reaches the verifier?}
-The manifest numbers leaves from zero, skipping calls without
-quantity effects. If only calls 2 and 5 produce effects, leaf 1
-belongs to call 5.
-
-Lean locates the leaf in the ordered inventory, checks its entry
-hash against $e$ and retrieves the original effects from the archive.
-The selected effect must agree with the signer, resolved asset keys,
-amount and both writes. For a batch of $n$ effects with boundary
-roots $R_0,\ldots,R_n$, segment $i$ uses $(R_i,R_{i+1})$.
-Equality of the framed caller contexts fixes the batch bytes and $i$.
-The proof recovers each field from its length prefix.
+The manifest numbers calls with quantity effects from zero.
+If only calls 2 and 5 change balances, leaf 1 belongs to call~5.
+The entry digest covers every call. The tree covers both leaves
+in order. Lean reconstructs the 164-byte manifest. On the effect
+path, \texttt{BundleSelection} shows that the caller and the ledger
+select the same leaf and effect number.
 
 \textbf{The joint result.}
-\texttt{Payment.every\_witness} binds the signed bytes to the same
-debit and credit for every satisfying witness that passes these checks
-and $G$. At $2^{40}$ queries, the probability that the
-checks and modeled verifier accept without such a witness is below
-$2^{-157}$ classically and at most $2^{-114}$ in the quantum
-experiment. The event requires all nested decoder visits to finish.
-These bounds concern false acceptance by FASTPQ and exclude
-signature forgery.
+\texttt{ManifestPayment.witness} extends \texttt{CheckedPayment.witness}.
+For an admitted payment, $e$ binds the payload to the leaf.
+Every satisfying witness for that submission agrees with the
+authorized debit and credit. \texttt{BundlePayment} reads the proof
+and limits from either caller.
 
-The proof uses the finalized state, cryptographic primitives,
-general text validation, inner ledger codecs and path assignments
-as inputs. The machine proofs cover the captured routines. General
-compiler and linker correctness, native loading and the full Rust
-runtime remain open.
+\texttt{IteratorPayment} starts with the outer effect bundle. Lean
+matches the selected proof to its returned root and sums work
+in frame order. With the AIR loaded and $2^{40}$ queries, acceptance
+of the selected payment without a corresponding witness has probability
+below $2^{-157}$ classically and at most $2^{-114}$ in the quantum
+experiment. These bounds exclude signature forgery.
+
+The model takes finalized state, authenticated carrier identities,
+typed relations and inner encodings as inputs. Full compilation,
+linking, loading and native execution remain open.
 
 \clearpage
 \section{Guide to the Sources}
 The source links point to Iroha revision \texttt{c8466f0406e3}.
-Appendix~C checks the Rust sources at \texttt{0da3277da8d7} and the
-compiler output captured at \texttt{808e759c1895}. The project documentation
+Appendix~C uses the archived source changes over \texttt{1d2221496371}
+and compiler output from \texttt{808e759c1895}. The project documentation
 covers client integration and operation~\cite{iroha3docs}.
 
 \begin{center}

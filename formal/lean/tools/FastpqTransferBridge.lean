@@ -1,5 +1,5 @@
 import Iroha.Isi.Asset.NumericTransfer
-import Fastpq.Security.Payment
+import Fastpq.Security.BlockReader
 
 /-! Independent replay of the registered ordinary transfer handler beside
 the two-update AIR. The caller supplies the authenticated initial World,
@@ -543,5 +543,124 @@ theorem payment_witness {profile : Verifier.Profile Base Extension}
 
 #check payment_witness
 #print axioms payment_witness
+
+/-- Match the independently priced signed call with the concrete plan.
+The header supplies creation time. The original policy supplies custody.
+The checks refer to the same selected entry and its routed data space. -/
+theorem funded_payment_witness {profile : Verifier.Profile Base Extension}
+    {program : AirEvaluator.Program n} {sheet : ConcreteAir.Sheet}
+    {src : StatementBinding.Source} {r : Columns}
+    (air : Witness profile program sheet src.fixed.statement r)
+    {u : Public} {c a s t q w e} (ok : check c a s t q w e src.fixed = true)
+    (eligiblePlan : eligible u a s t q w)
+    (ident : src.identity = u.identity) (caller : src.caller = some u.context)
+    (roots : src.fixed.statement.roots = u.roots)
+    (d : AuthenticatedExecution.Evidence) (raw : NoritoProof.Bytes)
+    (text : Payment.Text) (metadata : d.tx.payload.metadata.all (Payment.accepts text) = true)
+    (wire : SignedWire.read (Payment.environment raw d.env) raw = some d.tx)
+    (block : AuthenticatedExecution.custody d = true)
+    (action : d.action = ⟨asset s,t.id,q⟩)
+    (signed : TransactionAuth.check (Payment.environment raw d.env) d.tx d.block.source.network
+      d.origin.leaf.entry.hash a.id ⟨asset s,t.id,q⟩ = true)
+    (record : ∀ p v, (inspect a s t q).run w = .ok (p,v) → selected d u c w a p e)
+    (f : FundedPayment.Context)
+    (network : f.fees.network = d.block.source.network)
+    (height : f.fees.height = d.block.source.height)
+    (clock : f.blockTime d.block.hash = some f.fees.timeMs)
+    (route : f.fees.route = some d.origin.tape.entry.dataSpace)
+    (privateFees : u.fee.enabled = f.fees.privateSponsorship)
+    (vault : u.fee.pair = FundedPayment.vault f)
+    (quoted : ValidationFee.admit f.fees d.tx = .accepted) :
+    ∃ p v x y, Admitted c a s t q w e p v x y ∧
+      FundedPayment.Corresponds f text raw d (request u c w a p e) profile program sheet src r := by
+  obtain ⟨p,v,x,y,ad,wit⟩ :=
+    payment_witness air ok eligiblePlan ident caller roots d raw text metadata wire block
+      action signed record
+  obtain ⟨gate,rows⟩ := Payment.every_witness.mpr wit
+  have bound : FundedPayment.Bound f d (request u c w a p e) :=
+    ⟨network,height,clock,route,privateFees,vault⟩
+  exact ⟨p,v,x,y,ad,FundedPayment.every_witness.mp
+    ⟨⟨gate,(FundedPayment.link_iff ..).mpr bound,quoted⟩,rows⟩⟩
+
+#check funded_payment_witness
+#print axioms funded_payment_witness
+
+/-- Check the selected transfer against the gated block row, published
+membership index and live account tables. The signature check and the
+fee quote use the candidate header's creation time. -/
+theorem origin_witness {profile : Verifier.Profile Base Extension}
+    {program : AirEvaluator.Program n} {sheet : ConcreteAir.Sheet}
+    {src : StatementBinding.Source} {r : Columns}
+    (air : Witness profile program sheet src.fixed.statement r)
+    {u : Public} {c a s t q w e} (ok : check c a s t q w e src.fixed = true)
+    (eligiblePlan : eligible u a s t q w)
+    (ident : src.identity = u.identity) (caller : src.caller = some u.context)
+    (roots : src.fixed.statement.roots = u.roots)
+    (d : AuthenticatedExecution.Evidence) (raw : NoritoProof.Bytes)
+    (text : Payment.Text) (metadata : d.tx.payload.metadata.all (Payment.accepts text) = true)
+    (wire : SignedWire.read (Payment.environment raw d.env) raw = some d.tx)
+    (o : PaymentOrigin.Context) (source : PaymentOrigin.check o raw d = true)
+    (block : AuthenticatedExecution.custody (PaymentOrigin.specialize o d) = true)
+    (action : d.action = ⟨asset s,t.id,q⟩)
+    (signed : TransactionAuth.check (Payment.environment raw (PaymentOrigin.environment o d.env))
+      d.tx d.block.source.network d.origin.leaf.entry.hash a.id ⟨asset s,t.id,q⟩ = true)
+    (record : ∀ p v, (inspect a s t q).run w = .ok (p,v) → selected d u c w a p e)
+    (network : o.funded.fees.network = d.block.source.network)
+    (height : o.funded.fees.height = d.block.source.height)
+    (clock : o.funded.blockTime d.block.hash = some o.funded.fees.timeMs)
+    (route : o.funded.fees.route = some d.origin.tape.entry.dataSpace)
+    (privateFees : u.fee.enabled = o.funded.fees.privateSponsorship)
+    (vault : u.fee.pair = FundedPayment.vault o.funded)
+    (quoted : ValidationFee.admit o.funded.fees d.tx = .accepted) :
+    ∃ p v x y, Admitted c a s t q w e p v x y ∧
+      PaymentOrigin.Corresponds o text raw d (request u c w a p e) profile program sheet src r := by
+  obtain ⟨p,v,x,y,ad,wit⟩ :=
+    funded_payment_witness air ok eligiblePlan ident caller roots (PaymentOrigin.specialize o d)
+      raw text metadata wire block action signed record o.funded network height clock route
+      privateFees vault quoted
+  obtain ⟨gate,rows⟩ := FundedPayment.every_witness.mpr wit
+  exact ⟨p,v,x,y,ad,PaymentOrigin.every_witness.mp ⟨⟨source,gate⟩,rows⟩⟩
+
+#check origin_witness
+#print axioms origin_witness
+
+/-- The numeric plan uses the ordinary signed transaction at the archived
+source position, with the frozen route and the matching prepared owner. -/
+theorem reader_witness {profile : Verifier.Profile Base Extension}
+    {program : AirEvaluator.Program n} {sheet : ConcreteAir.Sheet}
+    {src : StatementBinding.Source} {r : Columns}
+    (air : Witness profile program sheet src.fixed.statement r)
+    {u : Public} {c a s t q w e} (ok : check c a s t q w e src.fixed = true)
+    (eligiblePlan : eligible u a s t q w)
+    (ident : src.identity = u.identity) (caller : src.caller = some u.context)
+    (roots : src.fixed.statement.roots = u.roots)
+    (d : AuthenticatedExecution.Evidence) (raw : NoritoProof.Bytes)
+    (text : Payment.Text) (metadata : d.tx.payload.metadata.all (Payment.accepts text) = true)
+    (wire : SignedWire.read (Payment.environment raw d.env) raw = some d.tx)
+    (o : BlockReader.Context)
+    (source : PaymentOrigin.check (BlockReader.specialize o) raw d = true)
+    (bound : BlockReader.binding o d = true)
+    (block : AuthenticatedExecution.custody (PaymentOrigin.specialize o.origin d) = true)
+    (action : d.action = ⟨asset s,t.id,q⟩)
+    (signed : TransactionAuth.check (Payment.environment raw (PaymentOrigin.environment o.origin d.env))
+      d.tx d.block.source.network d.origin.leaf.entry.hash a.id ⟨asset s,t.id,q⟩ = true)
+    (record : ∀ p v, (inspect a s t q).run w = .ok (p,v) → selected d u c w a p e)
+    (network : o.origin.funded.fees.network = d.block.source.network)
+    (height : o.origin.funded.fees.height = d.block.source.height)
+    (clock : o.origin.funded.blockTime d.block.hash = some o.origin.funded.fees.timeMs)
+    (route : o.origin.funded.fees.route = some d.origin.tape.entry.dataSpace)
+    (privateFees : u.fee.enabled = o.origin.funded.fees.privateSponsorship)
+    (vault : u.fee.pair = FundedPayment.vault o.origin.funded)
+    (quoted : ValidationFee.admit o.origin.funded.fees d.tx = .accepted) :
+    ∃ p v x y, Admitted c a s t q w e p v x y ∧
+      BlockReader.Corresponds o text raw d (request u c w a p e) profile program sheet src r := by
+  obtain ⟨p,v,x,y,ad,h⟩ :=
+    origin_witness air ok eligiblePlan ident caller roots d raw text metadata wire
+      (BlockReader.specialize o) source block action signed record network height clock route
+      privateFees vault quoted
+  exact ⟨p,v,x,y,ad,BlockReader.promote bound h⟩
+
+#check reader_witness
+#print axioms reader_witness
 
 end Fastpq.Security.TransferBridge

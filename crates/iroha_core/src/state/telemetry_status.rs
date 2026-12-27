@@ -1,6 +1,6 @@
 //! Bounded, generation-consistent journal witnesses for classified status.
 
-use super::{BlockHeader, Hash, HashOf, State, is_stable_state_view_generation};
+use super::{BlockHeader, Hash, HashOf, State, StateViewError, is_stable_state_view_generation};
 #[cfg(any(test, feature = "telemetry"))]
 use iroha_config::parameters::actual::LaneRoutingPolicy;
 
@@ -78,6 +78,75 @@ pub fn write_telemetry_journal_row(
 }
 
 impl State {
+    /// Sample the three World cells used by the status prelude and runtime validation.
+    /// An unclassified height needs the full catch-up path. A refused reader keeps
+    /// its exact release source and never falls through to a second acquisition.
+    pub(crate) fn try_classified_status_prelude<R>(
+        &self,
+        classified_height: usize,
+        sample: impl FnOnce(
+            usize,
+            &crate::sumeragi::schedule::RetainedConsensusSchedule,
+            &crate::Peers,
+        ) -> R,
+    ) -> Result<Option<(TelemetryStatusTarget, R)>, StateViewError> {
+        let publication = self.view_publication_release();
+        let before = self.state_view_generation();
+        if !before.is_multiple_of(2) {
+            return Err(StateViewError::Busy(publication));
+        }
+        // Keep the same original reader fences as a full capture. Only the
+        // World tables unrelated to membership, mode and catalog are omitted.
+        let mut hashes = self.block_hashes.reader_release_batch();
+        let mut header = self.latest_block_header.defer_notifications();
+        let mut manifests = self.lane_manifests.defer_notifications();
+        let mut nexus = self.nexus.defer_notifications();
+        let mut membership = self.transactions.reader_release_batch();
+        let mut prepared = self.pipeline_ivm_prepared_cache.defer_notifications();
+        let mut crypto = self.crypto.defer_notifications();
+        let journal = self.block_hashes.try_view_retaining(&mut hashes)?;
+        if journal.len() != classified_height {
+            return Ok(None);
+        }
+        drop(header.try_read_or_wait()?);
+        let runtime = self.canonical_runtime.view();
+        let parameters = self.world.parameters.view();
+        let peers = self.world.peers.view();
+        let schedule = self.world.consensus_schedule.view();
+        let baseline = manifests.try_read_or_wait()?.clone();
+        let configured = nexus.try_read_or_wait()?;
+        let projection = Self::project_canonical_runtime_from_inputs(
+            runtime.get(),
+            parameters.get(),
+            &baseline,
+            &configured,
+        );
+        let target = TelemetryStatusTarget {
+            height: journal.len(),
+            tip: journal.last().copied(),
+            #[cfg(any(test, feature = "telemetry"))]
+            routing_policy: configured.routing_policy.clone(),
+        };
+        drop(configured);
+        let transactions = self.transactions.try_view_retaining(&mut membership)?;
+        drop(prepared.try_read_or_wait()?);
+        drop(crypto.try_read_or_wait()?);
+        if !is_stable_state_view_generation(before, self.state_view_generation()) {
+            return Err(StateViewError::Busy(publication));
+        }
+        drop(projection?);
+        drop(transactions);
+        drop(journal);
+        // Wake any waiting writers before the callback takes telemetry locks.
+        drop((
+            hashes, header, manifests, nexus, membership, prepared, crypto,
+        ));
+        Ok(Some((
+            target,
+            sample(classified_height, schedule.get(), peers.get()),
+        )))
+    }
+
     /// Copy only one applied target and Nexus policy under the publication generation.
     pub(crate) fn telemetry_status_target(
         &self,
@@ -195,6 +264,44 @@ mod tests {
         }
         journal.commit();
     }
+
+    #[tokio::test]
+    async fn classified_prelude_preserves_busy_sources_and_rejects_invalid_runtime() {
+        let state = state();
+        append(&state, [hash(1)]);
+        let capture = || state.try_classified_status_prelude(1, |_, _, _| ());
+        state.with_held_view_publication_for_reader_test(|original| {
+            assert!(matches!(capture(), Err(StateViewError::Busy(wait)) if wait == original));
+        });
+        state.with_held_header_for_reader_test(|original| {
+            assert!(matches!(capture(), Err(StateViewError::Busy(wait)) if wait == original));
+        });
+        let held = state.nexus.write();
+        let original = state.nexus.observe_release();
+        assert!(matches!(capture(), Err(StateViewError::Busy(wait)) if wait == original));
+        drop(held);
+        let (target, ()) = capture().unwrap().expect("current classified height");
+        assert_eq!((target.height, target.tip), (1, Some(hash(1))));
+        assert!(state.latest_block_header.try_write().is_some());
+        assert!(state.nexus.try_write().is_some());
+        assert!(state.block_hashes.writer_available());
+        assert!(
+            state
+                .try_classified_status_prelude(0, |_, _, _| panic!("requires catch-up"))
+                .unwrap()
+                .is_none()
+        );
+
+        // An unchanged height is not evidence for the current runtime.
+        let mut runtime = state.canonical_runtime.block();
+        runtime.get_mut().version = 0;
+        runtime.commit();
+        assert!(matches!(
+            state.try_classified_status_prelude(1, |_, _, _| panic!("invalid runtime")),
+            Err(StateViewError::Runtime(_))
+        ));
+    }
+
     #[tokio::test]
     async fn status_source_busy_is_distinct_from_changed_or_invalid_journal() {
         use crate::telemetry::StatusSnapshotError;

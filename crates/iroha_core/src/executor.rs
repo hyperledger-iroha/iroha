@@ -5165,6 +5165,15 @@ fn compact_nexus_fee_amount(terms: [(&Quantity, u64); 4]) -> Option<Quantity> {
     Quantity::from_canonical_numeric(Numeric::try_new(total, scale).ok()?).ok()
 }
 
+/// With no variable terms the exact charge is the existing canonical base.
+/// Count conversions are still required before either schedule can be priced.
+fn fixed_nexus_fee(policy: &RootFeePolicy) -> Option<&Quantity> {
+    (policy.per_byte_fee.is_zero()
+        && policy.per_instruction_fee.is_zero()
+        && policy.per_gas_unit_fee.is_zero())
+    .then_some(&policy.base_fee)
+}
+
 pub(crate) fn compute_nexus_fee_amount(
     cfg: &iroha_data_model::block::consensus::RootFeePolicy,
     tx_bytes_len: usize,
@@ -5177,6 +5186,9 @@ pub(crate) fn compute_nexus_fee_amount(
     let instr_u64 = u64::try_from(instruction_count).map_err(|_| {
         ValidationFail::InternalError("instruction count too large for fee accounting".to_owned())
     })?;
+    if let Some(base) = fixed_nexus_fee(cfg) {
+        return Ok(base.clone());
+    }
     let terms = [
         (&cfg.base_fee, 1),
         (&cfg.per_byte_fee, tx_bytes_u64),
@@ -5514,6 +5526,20 @@ fn resolve_pipeline_gas_quote_asset(
     };
     Ok((asset_definition_id, definition, rate.units_per_gas))
 }
+/// The Nexus asset is global or in the exact validated private scope.
+/// Pipeline gas has its own definition-based balance selection.
+fn nexus_fee_asset(
+    definition: AssetDefinitionId,
+    payer: AccountId,
+    private_scope: Option<DataSpaceId>,
+) -> AssetId {
+    AssetId::with_scope(
+        definition,
+        payer,
+        private_scope.map_or(AssetBalanceScope::Global, AssetBalanceScope::Dataspace),
+    )
+}
+
 fn authority_fee_asset_id(
     world: &impl WorldReadOnly,
     authority: &AccountId,
@@ -5522,12 +5548,10 @@ fn authority_fee_asset_id(
     charge: &FeeChargeBound,
 ) -> Result<AssetId, crate::execution_attempt::ExecutionAttemptError<NexusFeeAdmissionError>> {
     if charge.kind == FeeChargeKind::Nexus {
-        let scope =
-            private_fee_scope.map_or(AssetBalanceScope::Global, AssetBalanceScope::Dataspace);
-        return Ok(AssetId::with_scope(
+        return Ok(nexus_fee_asset(
             charge.asset_definition_id.clone(),
             authority.clone(),
-            scope,
+            private_fee_scope,
         ));
     }
     let definition = world
@@ -5584,9 +5608,10 @@ struct SwapOutputFloor {
 impl SwapOutputFloor {
     fn check(self, world: &impl WorldReadOnly) -> Result<(), ValidationFail> {
         let closing = world.assets().get(&self.asset);
-        if closing.map_or(!self.opening.is_zero(), |balance| {
-            balance.as_ref() < &self.opening
-        }) {
+        if closing.map_or_else(
+            || !self.opening.is_zero(),
+            |balance| balance.as_ref() < &self.opening,
+        ) {
             return Err(ValidationFail::NotPermitted(
                 "swap output does not cover the network fee".to_owned(),
             ));
@@ -5676,6 +5701,63 @@ fn check_private_fee_payer(
     Ok(())
 }
 
+/// Check the live balance, net of the one custody floor shared by every
+/// component charging this asset. Only a lone global XOR deficit can use a swap.
+fn check_authority_fee_balance<'world>(
+    world: &'world impl WorldReadOnly,
+    payload: &TransactionPayload,
+    payer_asset: &AssetId,
+    required: &Quantity,
+    only_global_xor: bool,
+    observation_time_ms: u64,
+    next_block_height: u64,
+) -> Result<
+    (Cow<'world, Quantity>, Option<SwapInputReservation>),
+    crate::execution_attempt::ExecutionAttemptError<NexusFeeAdmissionError>,
+> {
+    let reserved =
+        crate::smartcontracts::isi::staking::public_lane_reserve_floor(world, payer_asset)
+            .map_err(|error| {
+                error.map_rejection(|reason| {
+                    NexusFeeAdmissionError::ConfigInvalid(reason.to_string())
+                })
+            })?;
+    let balance = world.assets().get(payer_asset).map_or_else(
+        || Cow::Owned(Quantity::zero()),
+        |balance| Cow::Borrowed(balance.as_ref()),
+    );
+    let available = if reserved.is_zero() {
+        balance
+    } else {
+        Cow::Owned(balance.checked_sub(&reserved).map_err(|_| {
+            NexusFeeAdmissionError::ConfigInvalid(format!(
+                "fee balance `{payer_asset}` cannot cover its custody reserves"
+            ))
+        })?)
+    };
+    let mut swap_input = None;
+    let short = fee_exceeds_limit(required, &available);
+    if short && only_global_xor {
+        swap_input = swap_output::eligible(
+            world,
+            payload,
+            payer_asset.definition(),
+            observation_time_ms,
+            next_block_height,
+        )?;
+    }
+    if short && swap_input.is_none() {
+        return Err(NexusFeeAdmissionError::rejected(
+            FeeRejectionCode::AuthorityPayerInsufficient,
+            format!(
+                "fee balance `{payer_asset}` for authority `{}` is insufficient: requires {required}, available {available}",
+                payload.authority
+            ),
+        ).into());
+    }
+    Ok((available, swap_input))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn evaluate_nexus_fee_admission_payload<'world>(
     world: &'world impl WorldReadOnly,
@@ -5692,6 +5774,40 @@ fn evaluate_nexus_fee_admission_payload<'world>(
     ValidatedFeeAdmission<'world>,
     crate::execution_attempt::ExecutionAttemptError<NexusFeeAdmissionError>,
 > {
+    project_fee_admission(
+        world,
+        nexus,
+        captured_fees,
+        pipeline,
+        zk_gas,
+        subject,
+        observation_time_ms,
+        next_block_height,
+        route_dataspace_id,
+        validate_charge_limits,
+        None,
+        std::convert::identity,
+    )
+}
+
+/// Execution needs neither a reservation quote nor a rejection tail for a
+/// funded authority paying Nexus fees alone. Other consumers require the
+/// complete admission, including the opening balance for conditional swaps.
+#[allow(clippy::too_many_arguments)]
+fn project_fee_admission<'world, R>(
+    world: &'world impl WorldReadOnly,
+    nexus: &iroha_config::parameters::actual::Nexus,
+    captured_fees: &RootFeePolicy,
+    pipeline: &Pipeline,
+    zk_gas: &ConfidentialGas,
+    subject: FeeQuoteSubject<'_>,
+    observation_time_ms: u64,
+    next_block_height: u64,
+    route_dataspace_id: Option<DataSpaceId>,
+    validate_charge_limits: bool,
+    funded_nexus: Option<fn() -> R>,
+    project: impl FnOnce(ValidatedFeeAdmission<'world>) -> R,
+) -> Result<R, crate::execution_attempt::ExecutionAttemptError<NexusFeeAdmissionError>> {
     let payload = subject.payload();
     let fees = root_fees::effective_for_input(
         world,
@@ -5719,22 +5835,74 @@ fn evaluate_nexus_fee_admission_payload<'world>(
         controller_record::quoted_controller_record_gas(world, subject, observation_time_ms)
             .map_err(|error| NexusFeeAdmissionError::ConfigInvalid(error.to_string()))?;
     let gas_used = gas_used.saturating_add(record_gas);
-    let mut charges = FeeComponents::new();
-    let fee = fees
-        .amount(tx_bytes_len, instruction_count, gas_used)
-        .map_err(validation_fail_to_nexus_fee_admission_error)?;
+    let fee = if let Some(base) = fixed_nexus_fee(captured_fees)
+        && u64::try_from(tx_bytes_len).is_ok()
+        && u64::try_from(instruction_count).is_ok()
+    {
+        Cow::Borrowed(base)
+    } else {
+        Cow::Owned(
+            fees.amount(tx_bytes_len, instruction_count, gas_used)
+                .map_err(validation_fail_to_nexus_fee_admission_error)?,
+        )
+    };
     let asset_definition_id = fees.currency()?;
+    let intent = &payload.fee_payment;
+    let pipeline_gas = pipeline_gas_component_enabled(captured_fees, pipeline) && gas_used > 0;
+    // One charge cannot share a balance with a second component. Check the
+    // same signed cap and live custody floor directly, without resolving,
+    // grouping or sorting any buckets. A shortfall still requires the full
+    // conditional quote and its swap floor.
+    if !pipeline_gas && !fee.is_zero() && intent.sponsor_program().is_none() {
+        if validate_charge_limits {
+            validate_signed_charge_limit(intent, FeeChargeKind::Nexus, &asset_definition_id, &fee)?;
+        }
+        let asset = nexus_fee_asset(
+            asset_definition_id.clone(),
+            payload.authority.clone(),
+            private_fee_scope,
+        );
+        let (available, swap_input) = check_authority_fee_balance(
+            world,
+            payload,
+            &asset,
+            &fee,
+            private_fee_scope.is_none(),
+            observation_time_ms,
+            next_block_height,
+        )?;
+        if swap_input.is_none()
+            && let Some(funded) = funded_nexus
+        {
+            return Ok(funded());
+        }
+        return Ok(project(ValidatedFeeAdmission {
+            charges: FeeComponents::from_iter([FeeChargeBound {
+                kind: FeeChargeKind::Nexus,
+                asset_definition_id,
+                max_bound: fee.into_owned(),
+            }]),
+            debit_source: FeeDebitSource::Account(payload.authority.clone()),
+            program_revision: None,
+            capacities: BTreeMap::new(),
+            authority_buckets: FeeComponents::from_iter([AuthorityFeeBucket {
+                asset,
+                kinds: FeeComponents::from_iter([FeeChargeKind::Nexus]),
+                amount: available,
+            }]),
+            swap_input,
+        }));
+    }
+
+    let mut charges = FeeComponents::new();
     if !fee.is_zero() {
         charges.push(FeeChargeBound {
             kind: FeeChargeKind::Nexus,
             asset_definition_id,
-            max_bound: fee,
+            max_bound: fee.into_owned(),
         });
     }
-    if !pipeline.gas.accepted_assets.is_empty()
-        && captured_fees.per_gas_unit_fee.is_zero()
-        && gas_used > 0
-    {
+    if pipeline_gas {
         let (asset_definition_id, _definition, units_per_gas) =
             resolve_pipeline_gas_quote_asset(world, pipeline, payload, validate_charge_limits)?;
         let max_bound = Quantity::from(u128::from(gas_used) * u128::from(units_per_gas));
@@ -5747,7 +5915,6 @@ fn evaluate_nexus_fee_admission_payload<'world>(
         }
     }
     charges.sort_by_key(|charge| charge.kind);
-    let intent = &payload.fee_payment;
     if validate_charge_limits {
         validate_signed_charge_limits(intent, &charges)?;
     }
@@ -5792,61 +5959,30 @@ fn evaluate_nexus_fee_admission_payload<'world>(
             for bucket in requirements {
                 let payer_asset = &bucket.asset;
                 let required = bucket.amount.as_ref();
-                let reserved = crate::smartcontracts::isi::staking::public_lane_reserve_floor(
+                let (available, swap) = check_authority_fee_balance(
                     world,
+                    payload,
                     payer_asset,
-                )
-                .map_err(|error| {
-                    error.map_rejection(|reason| {
-                        NexusFeeAdmissionError::ConfigInvalid(reason.to_string())
-                    })
-                })?;
-                let balance = world.assets().get(payer_asset).map_or_else(
-                    || Cow::Owned(Quantity::zero()),
-                    |balance| Cow::Borrowed(balance.as_ref()),
-                );
-                let available = if reserved.is_zero() {
-                    balance
-                } else {
-                    Cow::Owned(balance.checked_sub(&reserved).map_err(|_| {
-                        NexusFeeAdmissionError::ConfigInvalid(format!(
-                            "fee balance `{payer_asset}` cannot cover its custody reserves"
-                        ))
-                    })?)
-                };
-                let short = fee_exceeds_limit(required, &available);
-                if short && only_global_xor {
-                    swap_input = swap_output::eligible(
-                        world,
-                        payload,
-                        payer_asset.definition(),
-                        observation_time_ms,
-                        next_block_height,
-                    )?;
-                }
-                if short && swap_input.is_none() {
-                    return Err(NexusFeeAdmissionError::rejected(
-                        FeeRejectionCode::AuthorityPayerInsufficient,
-                        format!(
-                            "fee balance `{payer_asset}` for authority `{}` is insufficient: requires {required}, available {available}",
-                            payload.authority
-                        ),
-                    ).into());
-                }
+                    required,
+                    only_global_xor,
+                    observation_time_ms,
+                    next_block_height,
+                )?;
+                swap_input = swap;
                 authority_buckets.push(AuthorityFeeBucket {
                     asset: bucket.asset,
                     kinds: bucket.kinds,
                     amount: available,
                 });
             }
-            Ok(ValidatedFeeAdmission {
+            Ok(project(ValidatedFeeAdmission {
                 charges,
                 debit_source: FeeDebitSource::Account(payload.authority.clone()),
                 program_revision: None,
                 capacities: BTreeMap::new(),
                 authority_buckets,
                 swap_input,
-            })
+            }))
         }
         Some((program_id, program_revision)) => {
             let resolved = resolve_fee_sponsor_program(
@@ -5865,14 +6001,14 @@ fn evaluate_nexus_fee_admission_payload<'world>(
                 next_block_height,
                 &charges,
             )?;
-            Ok(ValidatedFeeAdmission {
+            Ok(project(ValidatedFeeAdmission {
                 charges,
                 debit_source: FeeDebitSource::SponsorProgram(program_id.clone()),
                 program_revision: Some(program_revision),
                 capacities,
                 authority_buckets: FeeComponents::new(),
                 swap_input: None,
-            })
+            }))
         }
     }
 }
@@ -6301,7 +6437,7 @@ pub(crate) fn validate_transaction_fee_admission(
     {
         return Ok(());
     }
-    evaluate_nexus_fee_admission_payload(
+    project_fee_admission(
         &state_transaction.world,
         &state_transaction.nexus,
         root_fees::execution_policy(state_transaction)
@@ -6313,8 +6449,9 @@ pub(crate) fn validate_transaction_fee_admission(
         state_transaction.block_height(),
         state_transaction.current_dataspace_id,
         true,
+        Some(|| ()),
+        |_| (),
     )
-    .map(|_| ())
     .map_err(|error| {
         state_transaction.attempt_error_to_validation_fail(
             error.map_rejection(nexus_fee_admission_error_to_validation_fail),
@@ -7103,11 +7240,7 @@ impl Executor {
             NexusFeePayer::Payer => "payer",
             NexusFeePayer::Sponsor => "sponsor",
         };
-        let payer_asset = AssetId::with_scope(
-            asset_def,
-            payer,
-            private_scope.map_or(AssetBalanceScope::Global, AssetBalanceScope::Dataspace),
-        );
+        let payer_asset = nexus_fee_asset(asset_def, payer, private_scope);
         let previous_tx_dataspace_id = state_transaction.current_dataspace_id;
         let previous_world_dataspace_id = state_transaction.world.current_dataspace_id;
         state_transaction.current_dataspace_id =
@@ -8602,7 +8735,7 @@ impl Executor {
         let (fee_quote, swap_floor) = if skip_nexus_fee {
             (None, None)
         } else {
-            evaluate_nexus_fee_admission_payload(
+            project_fee_admission(
                 &state_transaction.world,
                 &state_transaction.nexus,
                 root_fees::execution_policy(state_transaction)
@@ -8614,11 +8747,12 @@ impl Executor {
                 state_transaction.block_height(),
                 state_transaction.current_dataspace_id,
                 true,
+                Some(|| (None, None)),
+                |admission| {
+                    let floor = admission.swap_floor(&state_transaction.world);
+                    (admission.into_rejection_tail_quote(), floor)
+                },
             )
-            .map(|admission| {
-                let floor = admission.swap_floor(&state_transaction.world);
-                (admission.into_rejection_tail_quote(), floor)
-            })
             .map_err(|error| {
                 state_transaction.attempt_error_to_validation_fail(
                     error.map_rejection(nexus_fee_admission_error_to_validation_fail),

@@ -77,6 +77,32 @@ where
     })
 }
 
+// ExactPrepare has no top-ups. Each signer must still have its entire H1
+// balance at its only debit. The signed schedule charges one base unit, one
+// for the single instruction, one per gas unit and nothing per byte.
+fn check_exact_bank_charge(
+    before: &Quantity,
+    funded: u32,
+    successful: bool,
+    gas: u64,
+    charged: &Quantity,
+) -> Result<()> {
+    ensure!(
+        successful,
+        "rejected carrier charged an exact-funded bank signer"
+    );
+    ensure!(
+        before == &Quantity::from(funded),
+        "duplicate bank signer charge"
+    );
+    let expected = Quantity::from(gas).checked_add(&Quantity::from(2_u32))?;
+    ensure!(
+        charged == &expected,
+        "bank charge differs from the signed schedule"
+    );
+    Ok(())
+}
+
 pub async fn audit(root: &Root, height: u64, deadline: tokio::time::Instant) -> Result<FeeCut> {
     ensure!(
         (2..=128).contains(&height),
@@ -195,6 +221,29 @@ pub async fn audit(root: &Root, height: u64, deadline: tokio::time::Instant) -> 
                     let balance = balances
                         .get_mut(owner)
                         .ok_or_else(|| eyre!("fee receipt debits an unseeded fixture account"))?;
+                    if matches!(root.fees, BankFeeProfile::ExactPrepare) {
+                        let primary = owner == &account(&relay(root.index));
+                        if primary || owner == &account(&recovery(root.index)) {
+                            let Executable::Instructions(isi) = signed.instructions() else {
+                                return Err(eyre!("bank signer must pay for one AMX instruction"));
+                            };
+                            ensure!(isi.len() == 1);
+                            let funded = if primary {
+                                ensure!(isi[0].as_any().is::<PrepareAmxV1>());
+                                root.fees.primary_funding()
+                            } else {
+                                // The recovery account check above already requires Settle.
+                                root.fees.recovery_funding()
+                            };
+                            let gas = iroha_core::gas::meter_instructions(
+                                isi.as_ref(),
+                                &iroha_core::gas::DEFAULT_ZK_GAS,
+                            ).map_err(|e| eyre!("bank carrier metering failed: {e:?}"))?;
+                            check_exact_bank_charge(
+                                balance, funded, original.output.result().is_ok(), gas, &fee.fee_amount,
+                            )?;
+                        }
+                    }
                     *balance = balance.checked_sub(&fee.fee_amount)?;
                     burned = burned.checked_add(&fee.fee_amount)?;
                 }
@@ -472,6 +521,22 @@ mod definition_tests {
     use reqwest::StatusCode;
     use std::future::ready;
     use tokio::time::Instant;
+
+    #[test]
+    fn exact_bank_signers_each_pay_once_for_a_successful_metered_carrier() -> Result<()> {
+        let profile = BankFeeProfile::ExactPrepare;
+        let fee = Quantity::from(130_u32);
+        for funded in [profile.primary_funding(), profile.recovery_funding()] {
+            let initial = Quantity::from(funded);
+            let after = initial.checked_sub(&fee)?;
+            check_exact_bank_charge(&initial, funded, true, 128, &fee)?;
+            assert!(check_exact_bank_charge(&initial, funded, false, 128, &fee).is_err());
+            assert!(check_exact_bank_charge(&after, funded, false, 128, &fee).is_err());
+            assert!(check_exact_bank_charge(&after, funded, true, 128, &fee).is_err());
+            assert!(check_exact_bank_charge(&initial, funded, true, 129, &fee).is_err());
+        }
+        Ok(())
+    }
 
     #[tokio::test(start_paused = true)]
     async fn world_cut_skips_lagging_state_and_preserves_exact_or_newer_height() {

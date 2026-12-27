@@ -716,6 +716,11 @@ Direct authority admission borrows the charge and the currently spendable
 balance from the active World overlay. Combining charges, deducting a
 reserve and exporting a quote still produce owned quantities. Settlement
 checks the actual debit against the signed asset and amount limit again.
+For a single unsponsored Nexus debit, execution checks the signed limit
+and live custody floor directly. A fully funded debit needs no reservation
+quote or gas rejection tail. A funding shortfall still goes through the
+applicable eligibility checks. A flat schedule uses the canonical base
+amount after checking the byte and instruction counts.
 
 For the four nonnegative Nexus fee terms, settlement can align the rates
 to their greatest decimal scale and evaluate the dot product with counts
@@ -1022,6 +1027,10 @@ Both expose the same preimages and no-op touches. The guard covers key
 cloning, promotion and destruction. Prepaid touches retain their original
 funding.
 
+On a read-only cell, apply can retire the borrow and flags without moving
+the empty undo slot. An edited cell still hands its original value to the
+block only if no earlier sibling already supplied the block preimage.
+
 The balance and asset definition stores keep replacements for up to four
 present rows per child in key order. The first edit reserves three entries
 for the payer, recipient and fee debit. A fourth entry for a separate fee
@@ -1091,7 +1100,9 @@ refusal, a codec charge or a later change to the account remains observable.
 Zero and credit-exempt legs retain their original debit-first checks.
 
 For a present balance the write port uses one live read for physical
-presence and the permit preimage. It still consumes the exact ordered
+presence and the permit preimage. A first buffered replacement borrows
+the parent value for that check and stores the new value directly.
+Repeated replacements observe the latest private value. Each consumes the exact ordered
 quantity transition before changing the journal. An absent balance leaves
 the permit untouched until the zero creation event and holder indexes are
 in place. A missing or mismatched permit latches a raw write and refuses
@@ -1169,6 +1180,10 @@ back to the debited bucket. Movement preparation reserves space for up to
 two balances and one activity row per leg. It sorts the balance keys and
 retains one running balance per distinct key through the last movement.
 Membership and daily activity reads still occur in their original order.
+For a singleton transfer the UID preflight uses the immediately preceding
+checked debit and credit for the holding limit. A self-transfer contributes
+only its final credited balance. Both scratch reservations still precede
+the policy checks. Consumption reconstructs the movement from live balances.
 The executor drops the window on success or error. A separate 16 MiB
 process budget covers window backing and position indexes. Failure to
 reserve that scratch leaves the original State admission path available.
@@ -1223,9 +1238,15 @@ internal zeros. Leading zero bytes retain their own zero digits. State paths
 made of allowed printable ASCII take one syntax pass before the NFC check.
 
 The quantity write plan keeps up to two writes, their sorted key positions
-and their lifecycle entries inline. Each array retains its exact layout
-charge, including during partial construction. Larger plans use the same
-reservation to back their vectors.
+and their lifecycle entries inline. One reservation retains the sum of
+all three inline layouts through partial construction and final disposal.
+Each heap allocation still carries its own charge. Two entries need one
+key comparison, with ties retaining their execution order.
+
+The quantity archive's optional append index stores a 16-bit hash tag and
+a one-based position in each 32-bit slot. A tag mismatch skips a row read.
+Every tag match requires full key equality. The original probe bound and
+sorted projection still apply.
 
 A single transfer resolves its borrowed balance inputs once for all journal
 and tape passes over the same pre-state. The borrow ends before applying

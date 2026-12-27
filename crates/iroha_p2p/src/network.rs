@@ -605,6 +605,37 @@ impl<T> RelayMessage<T> {
     fn is_relay_signed(&self) -> bool {
         !self.origin_signature.is_empty()
     }
+
+    /// Count the actual hand-off shape, including an empty signature on a
+    /// link-local hop. The fixed relay fields need no element-wise encoding.
+    pub(crate) fn checked_post_payload_len(&self) -> Result<usize, ncore::Error>
+    where
+        T: Pload,
+    {
+        let key_len = |peer: &PeerId| {
+            let (algorithm, bytes) = peer.public_key().try_to_bytes().ok()?;
+            iroha_crypto::validate_public_key_structure(algorithm, bytes).ok()?;
+            Some(bytes.len())
+        };
+        let origin = key_len(&self.origin).ok_or(ncore::Error::LengthMismatch)?;
+        let target = match &self.target {
+            RelayTarget::Direct(peer) => Some(key_len(peer).ok_or(ncore::Error::LengthMismatch)?),
+            RelayTarget::Broadcast => None,
+        };
+        let flags = ncore::default_encode_flags();
+        let _flags = ncore::DecodeFlagsGuard::enter(flags);
+        // Preserve the enclosing derived value's depth when counting the
+        // application payload. A length hint cannot authorize admission.
+        let _relay = ncore::EncodeValueDepthGuard::enter()?;
+        relay_message_wire_payload_len(
+            origin,
+            target,
+            self.origin_signature.len(),
+            ncore::encoded_payload_len(&self.payload)?,
+            flags,
+        )
+        .ok_or(ncore::Error::LengthMismatch)
+    }
 }
 impl<T: Encode> RelayMessage<T> {
     /// Build a relayable frame signed by `key_pair` (fixtures only; production
@@ -14678,7 +14709,7 @@ impl<T: Pload + message::ClassifyTopic + Sync, E: Enc> NetworkBase<T, E> {
                 }
                 frame
             };
-            match ref_peer.handle.post_recover(frame) {
+            match ref_peer.handle.post_relay_recover(frame) {
                 Ok(()) => {
                     self.deferred_send_queue.note_served(peer_id, topic);
                     if let Some(blocked) = blocked_safety.take() {
@@ -15030,7 +15061,7 @@ impl<T: Pload + message::ClassifyTopic + Sync, E: Enc> NetworkBase<T, E> {
         let conn_id = ref_peer.conn_id;
         let mut frame = frame;
         self.sign_frame_for_hop(&mut frame, peer_id, ref_peer.relay_role);
-        let (retry_frame, outcome) = match ref_peer.handle.post_recover(frame) {
+        let (retry_frame, outcome) = match ref_peer.handle.post_relay_recover(frame) {
             Ok(()) => {
                 if is_consensus {
                     iroha_logger::debug!(

@@ -255,7 +255,9 @@ In the healthy case, Bank B preinstalls both signing controllers. The primary
 account starts with exactly one Prepare fee (130 units under the fixture's
 signed schedule), and its recovery account starts with 10,000 units. The audit
 requires the certified absence of Bank B's primary fee balance and an exact
-Settle burn from the separate recovery account. No top-up is submitted.
+Settle burn from the separate recovery account. Each signer pays once for
+its successful instruction. The audit meters both carriers and rejects any
+additional debit, including a paid rejection. No top-up is submitted.
 The case restarts all twelve validators and the relay journals at the
 final quiescent tips, rechecks the exact settlement carriers and requires no
 successor blocks. The final polling round starts after the entire quiet interval

@@ -20595,20 +20595,29 @@ pub(crate) fn fee_sponsor_activation_index_storage(
 ) -> Storage<(u64, FeeSponsorProgramId), ()> {
     fn schedules(
         programs: &impl StorageReadOnly<FeeSponsorProgramId, FeeSponsorProgram>,
-    ) -> BTreeMap<(u64, FeeSponsorProgramId), ()> {
+    ) -> BTreeSet<(u64, FeeSponsorProgramId)> {
         programs
             .iter()
             .filter_map(|(id, program)| {
                 program
                     .scheduled_activation
-                    .map(|a| ((a.activate_at_height, id.clone()), ()))
+                    .map(|a| (a.activate_at_height, id.clone()))
             })
             .collect()
     }
-    rebuild_derived_storage_with_previous(
-        schedules(&programs.view()),
-        schedules(&programs.block_and_revert()),
-    )
+    let current = schedules(&programs.view());
+    let previous = schedules(&programs.block_and_revert());
+    // Replay only membership changes so the undo log restores the predecessor.
+    let index: Storage<_, ()> = previous.iter().cloned().map(|key| (key, ())).collect();
+    let mut block = index.block();
+    for key in previous.difference(&current) {
+        block.remove(key.clone());
+    }
+    for key in current.difference(&previous) {
+        block.insert(key.clone(), ());
+    }
+    block.commit();
+    index
 }
 
 impl WorldTransaction<'_, '_> {
@@ -34656,7 +34665,7 @@ impl State {
             let baseline = releases.manifests.try_read_or_wait()?.clone();
             let projection = Self::project_canonical_runtime_from_inputs(
                 canonical_runtime.get(),
-                &world,
+                world.parameters(),
                 &baseline,
                 &*releases.nexus.try_read_or_wait()?,
             );

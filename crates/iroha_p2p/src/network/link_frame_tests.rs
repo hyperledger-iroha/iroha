@@ -184,7 +184,7 @@ async fn direct_delivery_reuses_the_endpoint_until_the_address_book_overrides_it
         }
         let via = peer.clone();
         let origin = peer.id().clone();
-        let expected_address = address.as_ref().unwrap_or(peer.address());
+        let expected_address = address.as_ref().unwrap_or_else(|| peer.address());
         let expected_key = if via.address() == expected_address {
             via.id()
         } else {

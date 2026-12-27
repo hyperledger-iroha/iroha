@@ -18,6 +18,23 @@ fn assert_float_metric_eq(actual: f64, expected: f64, context: &str) {
     );
 }
 #[test]
+fn active_connection_releases_the_original_series_even_after_removal() {
+    let metrics = Metrics::default();
+    let labels = &["http"];
+    let active = &metrics.torii_active_connections_total;
+    let original = active.with_label_values(labels);
+    let first = metrics.track_torii_active_conn("http");
+    let second = metrics.track_torii_active_conn("http");
+    assert_eq!(original.get(), 2);
+    active.remove_label_values(labels).unwrap();
+    let replacement = active.with_label_values(labels);
+    drop(first);
+    assert_eq!(original.get(), 1);
+    drop(second);
+    assert_eq!(original.get(), 0);
+    assert_eq!(replacement.get(), 0);
+}
+#[test]
 fn quantity_micro_projection_preserves_fractional_xor() {
     let value = "0.0015"
         .parse::<iroha_data_model::prelude::Quantity>()

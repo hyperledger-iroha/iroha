@@ -53,22 +53,22 @@ impl Worker {
     }
 
     fn run(mut self) {
-        // Keep the batch open until the blocking pool actually assigns a
-        // worker. Only this worker can detach it while the queue is active.
-        let batch = self.queue.lock().waiting.take();
-        if let Some(batch) = batch {
-            batch.publish();
-        }
+        // Drain one follow-up batch in place. Yield the blocking pool to other
+        // queued jobs after that even if requests keep arriving.
         let mut queue = self.queue.lock();
+        for _ in 0..2 {
+            // Detach only when the physical worker is ready to sample. This
+            // also covers requests admitted while the pool is saturated.
+            let Some(batch) = queue.waiting.take() else {
+                break;
+            };
+            drop(queue);
+            batch.publish();
+            queue = self.queue.lock();
+        }
         if queue.waiting.is_some() {
             drop(queue);
-            // Give notified tasks a scheduling turn before the next gather.
-            // Immediately looping here splits bursts into smaller batches and
-            // competes with HTTP writes. Keep exclusive ownership through the
-            // handoff, independent of the progress of any individual waiter.
-            drop(panic_recovery::spawn_joined_recoverable(async move {
-                self.spawn();
-            }));
+            self.spawn();
         } else {
             queue.active = false;
             self.armed = false;
@@ -245,16 +245,15 @@ mod tests {
     }
 
     #[test]
-    fn worker_yields_to_queued_blocking_work_between_collections() {
+    fn worker_drains_one_follow_up_then_yields_to_queued_blocking_work() {
         let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_time()
             .max_blocking_threads(1)
             .build()
             .unwrap();
         runtime.block_on(async {
             let scrapes = MetricsScrapes::default();
             let release_first = hold_collector(&scrapes).await;
-            let (order, mut seen) = tokio::sync::mpsc::unbounded_channel();
+            let (order, seen) = mpsc::channel();
             let (release_second, blocked) = mpsc::channel();
             let started = order.clone();
             let mut second = std::pin::pin!(scrapes.render(move || {
@@ -270,33 +269,16 @@ mod tests {
             release_first.send(()).unwrap();
             // Intentionally leave all HTTP futures unpolled until all three
             // jobs have started on the only blocking thread.
-            assert_eq!(
-                tokio::time::timeout(Duration::from_secs(30), seen.recv())
-                    .await
-                    .unwrap()
-                    .unwrap(),
-                "other"
-            );
-            assert_eq!(
-                tokio::time::timeout(Duration::from_secs(30), seen.recv())
-                    .await
-                    .unwrap()
-                    .unwrap(),
-                "second"
-            );
+            let observe = || seen.recv_timeout(Duration::from_secs(30)).unwrap();
+            assert_eq!(observe(), "second");
             let mut third = std::pin::pin!(scrapes.render(move || {
                 order.send("third").unwrap();
                 Ok("third".into())
             }));
             assert!(futures::poll!(&mut third).is_pending());
             release_second.send(()).unwrap();
-            assert_eq!(
-                tokio::time::timeout(Duration::from_secs(30), seen.recv())
-                    .await
-                    .unwrap()
-                    .unwrap(),
-                "third"
-            );
+            assert_eq!(observe(), "other");
+            assert_eq!(observe(), "third");
             panic_recovery::join_recoverable(other).await.unwrap();
             assert_eq!(second.await.unwrap(), "second");
             assert_eq!(third.await.unwrap(), "third");

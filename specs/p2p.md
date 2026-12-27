@@ -26,7 +26,7 @@ and the Connected handoff share the original authentication deadline. Geometry
 uses canonical `GeometryOfferV1` records.
 Each offer binds six semantic class ordinals, counts, byte partitions, native
 frame maxima, Norito writer flags, the eight-record credit window, the
-public transaction zstd size range, the 16 KiB per-record limit for a
+public transaction zstd size range, the 512 KiB per-record limit for a
 gossip run and the maximum run length of four records.
 The pool identity commits to the receiver's per-class unspent grant limits
 and per-source advance ceiling. The window and the gossip bounds must
@@ -81,10 +81,14 @@ consumer work, including retained gossip and supervised proxy work.
 
 Each direction admits up to eight outstanding Requests per semantic class.
 Sequence numbers start at one, increase without gaps and stop before `u64::MAX`.
-At peer admission the sender counts the canonical payload once. It computes
-the post queue charge including the outer envelope and keeps the inner frame
-length with the post. The stream checks that length against the negotiated
-and topic limits, then checks the actual encoded length before sealing.
+At peer admission the sender counts the canonical payload once. For ordinary
+relay posts and retries it counts the application field and computes the
+envelope size from the validated key lengths, target variant and actual
+signature length after hop signing. Nested or metered encoding counts every
+field through Norito. The post queue charge includes the outer envelope.
+The sender keeps the inner frame length with the post. The stream checks
+that length against the negotiated and topic limits, then checks the actual
+encoded length before sealing.
 The sender may send the following Requests while waiting for the first
 Grant. The window includes the Data record being
 flushed. Only the head can occupy the class's encoded writer partition. The
@@ -93,8 +97,8 @@ directly behind the Data header and nonce slot in the final record buffer.
 An exact authenticated Grant permits in-place sealing. Successful flush
 acknowledges that post. An already queued successor in the same class with
 the same canonical length can then reuse the cleared allocation and writer
-charge. An isolated public gossip run can also reuse one raw allocation
-while it holds an authenticated successor grant, as described below.
+charge. An isolated public gossip run of frames up to 16 KiB can also
+reuse one raw allocation while it holds an authenticated successor grant.
 Each post gets its own header, nonce and tag. Otherwise the writer releases
 both storage and charge before another encoding.
 
@@ -190,7 +194,7 @@ codec state survives a call.
 ### Credit for a run of isolated messages
 
 After two isolated ordinary requests for public `TxGossip` of the same
-canonical length `L ≤ 16 KiB`, the sender may request credit for the next
+canonical length `L ≤ 512 KiB`, the sender may request credit for the next
 matching post and up to three successors. This rule keeps renewal points
 independent of grant timing. A run request and its advances do not add
 to the count. A Low backlog, a change of length, an ineligible Low post
@@ -208,14 +212,20 @@ below `u64::MAX`. Only a matching RequestRun permits multiple grants.
 Every granted Data record must decode as public `TxGossip`, even after
 an ordinary Grant in response to RequestRun.
 
-The receiver funds `s` first. Only a sole Low request can grow into a pair
-and then a group of four. For a grant of `k` records, every record needs
-independent count, byte, scratch and dispatch reservations. The entire
-grant must fit the existing window. The combined optional charge satisfies
+The receiver funds `s` first. Only a sole Low request can grow into a group
+of four or a pair. For a full run the receiver takes one source permit per
+successor and reserves the three equal charges together in each count,
+class, frame, scratch and dispatch budget. It splits those charges into
+independently releasable leases before publishing the grant. If the group
+cannot be funded, it returns all partial charges before trying a single
+successor. The original head stays funded throughout. The entire grant
+must fit the existing window. For `k` records the optional charge satisfies
 `(k − 1)(L + E) ≤ floor((B − (M + E)) / N)`. This keeps one maximum frame
-of Low byte capacity outside the advances across all sources. If the
-fourth reservation fails, the third is released immediately. The receiver
-never waits for optional capacity.
+of Low byte capacity outside the advances across all sources. The receiver
+never waits for optional capacity. For example, with 52 MiB of Low capacity,
+a 17 MiB maximum and 97 sources, the per-source allowance for advances
+is about 369 KiB. This can cover three 64 KiB successors or one 256 KiB
+successor. A 384 KiB request can receive only a single grant.
 
 An isolated, matching successor may send Data directly. An actual Low
 request for an advanced sequence relinquishes all advances starting there,
@@ -226,18 +236,21 @@ to FIFO delivery. A later request or Return cannot move the boundary back.
 Credit never expires by time. Closing the stream releases unspent grants
 and leaves delivered owners intact.
 
-After flushing an isolated raw record, the sender may keep its cleared
-buffer under the existing Low writer charge while the next grant remains
-available. Only an exact public gossip successor can reuse it. A mismatched
-Low post releases the buffer and charge before preparing its record.
+After flushing an isolated raw record of at most 16 KiB, the sender may
+keep its cleared buffer under the existing Low writer charge while the
+next grant remains available. Only an exact public gossip successor can
+reuse it. A mismatched Low post releases the buffer and charge before
+preparing its record.
 Returning the advance, spending the last grant or closing the stream ends
-this reuse. The sender keeps no extra compressed allocation for an idle run.
+this reuse. An idle run retains no compressed allocation. Above 16 KiB
+the writer releases both allocations and its charge at an isolated flush,
+even if the receiver has reserved capacity for another record.
 
 ### Idle tail marker
 
 On a delayed stream, after flushing a GrantPair or GrantRun Data record
-of at least 4 KiB, a sender with no backlog may send one empty authenticated
-Tail after 20 ms of write inactivity. A new post or another scheduled write
+of 4 to 16 KiB inclusive, a sender with no backlog may send one empty
+authenticated Tail after 20 ms of write inactivity. A new post or scheduled write
 cancels a pending marker. Data delivery and flush acknowledgement never
 wait for the timer. This gives TCP a later segment that can expose a
 missing final segment on a quiet connection. It also costs an extra record

@@ -3592,6 +3592,17 @@ pub mod handles {
         /// Mandatory pre-grant semantic source ownership, retained through flush.
         pub(super) post_admission: post_admission::Admission,
     }
+    impl<T: Pload + crate::network::message::ClassifyTopic>
+        PeerHandle<crate::network::RelayMessage<T>>
+    {
+        /// Count the exact relay shape after hop signing, including on deferred retries.
+        pub(crate) fn post_relay_recover(
+            &self,
+            msg: crate::network::RelayMessage<T>,
+        ) -> Result<(), RecoverPostError<crate::network::RelayMessage<T>>> {
+            self.post_recover_inner(msg, None, None, run::checked_relay_message_lengths)
+        }
+    }
     impl<T: Pload> PeerHandle<T> {
         /// Bind a logical actor fixture to this exact handle's cancellation watch.
         #[cfg(test)]
@@ -3613,14 +3624,11 @@ pub mod handles {
             self.post_recover(msg).map_err(|error| error.kind())
         }
         /// Post a message, returning its ownership when bounded admission fails.
-        ///
-        /// Deferred-send retry paths use this entrypoint so a failed post never
-        /// needs to clone a potentially large relay payload.
         pub(crate) fn post_recover(&self, msg: T) -> Result<(), RecoverPostError<T>>
         where
             T: crate::network::message::ClassifyTopic,
         {
-            self.post_recover_inner(msg, None, None)
+            self.post_recover_inner(msg, None, None, run::checked_data_message_lengths)
         }
         /// Post a message and return a completion receiver that becomes ready
         /// only after the peer writer has written and flushed the complete
@@ -3645,7 +3653,12 @@ pub mod handles {
             T: crate::network::message::ClassifyTopic,
         {
             let (flush_ack, receiver) = oneshot::channel();
-            self.post_recover_inner(msg, Some(flush_ack), notice)?;
+            self.post_recover_inner(
+                msg,
+                Some(flush_ack),
+                notice,
+                run::checked_data_message_lengths,
+            )?;
             Ok(receiver)
         }
         fn post_recover_inner(
@@ -3653,6 +3666,7 @@ pub mod handles {
             msg: T,
             flush_ack: Option<oneshot::Sender<()>>,
             notice: Option<crate::network::WriterFlushNotice>,
+            measure: impl FnOnce(&T) -> Result<DataMessageLengths, ncore::Error>,
         ) -> Result<(), RecoverPostError<T>>
         where
             T: crate::network::message::ClassifyTopic,
@@ -3669,7 +3683,7 @@ pub mod handles {
                 crate::network::is_reliable_progress_route(topic, msg.subscriber_route());
             let class = msg.admission_class();
             let sender = &self.senders.classes[class.index()];
-            let lengths = match run::checked_data_message_lengths(&msg) {
+            let lengths = match measure(&msg) {
                 Ok(lengths) => lengths,
                 Err(error) => {
                     iroha_logger::warn!(?topic, %error, "Failed to count outbound peer post");
@@ -4588,6 +4602,25 @@ mod run {
         Ok(DataMessageLengths {
             post,
             payload_frame: payload_frame_len,
+        })
+    }
+    pub(super) fn checked_relay_message_lengths<T: Pload>(
+        frame: &crate::network::RelayMessage<T>,
+    ) -> Result<DataMessageLengths, ncore::Error> {
+        use crate::network::RelayMessage;
+        // When a caller meters codec work, let the codec charge each field.
+        if !ncore::unmetered_encode_root() {
+            return checked_data_message_lengths(frame);
+        }
+        let len = frame.checked_post_payload_len()?;
+        let payload_frame = norito_frame_prefix_len::<RelayMessage<T>>()
+            .and_then(|prefix| prefix.checked_add(len))
+            .ok_or(ncore::Error::LengthMismatch)?;
+        let post = checked_data_message_wire_len_from_payload_len::<RelayMessage<T>>(len)
+            .ok_or(ncore::Error::LengthMismatch)?;
+        Ok(DataMessageLengths {
+            post,
+            payload_frame,
         })
     }
     /// Return the complete Norito frame length of one P2P data envelope.
@@ -5608,7 +5641,7 @@ mod run {
         }
         struct TestOutboundReceivers<T> {
             termination_receiver: watch::Receiver<bool>,
-            _classes:
+            classes:
                 [post_channel::Receiver<RetainedPost<T>>; crate::TransportAdmissionClass::COUNT],
         }
         impl<T> TestOutboundReceivers<T> {
@@ -5653,9 +5686,59 @@ mod run {
                 },
                 TestOutboundReceivers {
                     termination_receiver,
-                    _classes: classes,
+                    classes,
                 },
             )
+        }
+        #[test]
+        fn relay_posts_charge_the_actual_outer_and_inner_frames() {
+            use crate::network::{RelayMessage, link_record_for_test, signed_link_record_for_test};
+
+            let node = |algorithm| KeyPair::try_from_seed(vec![0x2a; 32], algorithm).unwrap();
+            let bls = node(Algorithm::BlsNormal);
+            let ml = node(Algorithm::MlDsa);
+            for (key, other) in [(&bls, &ml), (&ml, &bls)] {
+                let origin = PeerId::from(key.public_key().clone());
+                let peer = PeerId::from(other.public_key().clone());
+                for target in [None, Some(peer.clone())] {
+                    for (len, signed) in [0, 118, 119, 120, 4096, 16_373, 16_374, 16_375, 16_376]
+                        .into_iter()
+                        .map(|len| (len, false))
+                        .chain([(4096, true)])
+                    {
+                        let payload = Blob(vec![0x7e; len]);
+                        let wire = if signed {
+                            signed_link_record_for_test(key, target.clone(), payload)
+                        } else {
+                            link_record_for_test(origin.clone(), target.clone(), payload)
+                        }
+                        .unwrap();
+                        let frame = ncore::decode_from_bytes::<RelayMessage<Blob>>(&wire).unwrap();
+                        let post = materialized_data_message_wire_len(frame.clone()).unwrap();
+                        let charge = crate::frame_queue_charge(post).unwrap();
+                        let budgets = OutboundPostByteBudgets::new(1, charge, 1, 1).unwrap();
+                        let (handle, mut mailbox) =
+                            test_outbound_mailbox_for_peer(1, &budgets, &peer);
+                        // A surrounding fixed-width context must not change the posted layout.
+                        let _flags = ncore::DecodeFlagsGuard::enter(0);
+                        let generic = checked_data_message_lengths(&frame).unwrap();
+                        assert_eq!((generic.post, generic.payload_frame), (post, wire.len()));
+                        {
+                            let _parent = ncore::EncodeValueDepthGuard::enter().unwrap();
+                            let nested = checked_relay_message_lengths(&frame).unwrap();
+                            assert_eq!((nested.post, nested.payload_frame), (post, wire.len()));
+                        }
+                        assert!(handle.post_relay_recover(frame).is_ok());
+                        assert_eq!(budgets.retained_low_total(), charge);
+                        let retained = mailbox.classes[crate::TransportAdmissionClass::Low.index()]
+                            .try_recv()
+                            .unwrap();
+                        assert_eq!(retained.payload_frame_len, wire.len());
+                        drop(retained);
+                        assert_eq!(budgets.retained_low_total(), 0);
+                    }
+                }
+            }
         }
         fn routed_post_charge(message: &RoutedMsg) -> usize {
             crate::frame_queue_charge(

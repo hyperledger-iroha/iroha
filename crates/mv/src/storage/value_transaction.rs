@@ -63,18 +63,10 @@ impl<'store, K: Key, V: Value> Block<'store, K, V> {
 }
 
 impl<K: Key, V: Value> Drop for ValueTransaction<'_, '_, K, V> {
+    #[inline]
     fn drop(&mut self) {
         if !self.pending.is_empty() {
-            let parent = self
-                .base
-                .as_mut()
-                .expect("live child")
-                .parent
-                .as_mut()
-                .expect("unmaterialized child");
-            let mut guard = ParentFailure::new(&mut parent.failed);
-            guard.begin_cleanup();
-            self.pending.clear();
+            self.discard_pending();
         }
         if let Some(scratch) = self.scratch.take() {
             scratch.0 = std::mem::take(&mut self.pending);
@@ -83,6 +75,22 @@ impl<K: Key, V: Value> Drop for ValueTransaction<'_, '_, K, V> {
 }
 
 impl<'block, 'store, K: Key, V: Value> ValueTransaction<'block, 'store, K, V> {
+    // Applied children have already drained their rows. Keep potentially
+    // panicking key and value destruction off the scratch return path.
+    #[inline(never)]
+    fn discard_pending(&mut self) {
+        let parent = self
+            .base
+            .as_mut()
+            .expect("live child")
+            .parent
+            .as_mut()
+            .expect("unmaterialized child");
+        let mut guard = ParentFailure::new(&mut parent.failed);
+        guard.begin_cleanup();
+        self.pending.clear();
+    }
+
     fn base(&self) -> &DeferredTransaction<'block, 'store, K, V> {
         assert!(
             !self.failed,
@@ -109,27 +117,84 @@ impl<'block, 'store, K: Key, V: Value> ValueTransaction<'block, 'store, K, V> {
     /// Edit a present entry. First access copies only its own value. An absent
     /// lookup neither touches the key nor changes the rollback owner.
     pub fn get_mut(&mut self, key: &K) -> Option<&mut V> {
-        if self.base().journal.is_some() {
-            return self.materialize().get_mut(key);
-        }
-        let position = match self.pending.binary_search_by(|(k, _)| k.cmp(key)) {
-            Ok(i) => return Some(&mut self.pending[i].1),
-            Err(i) => i,
+        self.edit_present(key, (), |(), _| (None, ()))
+            .ok()
+            .map(|(value, ())| value)
+    }
+
+    /// Replace an existing value, observing the exact live pair immediately
+    /// before the write. A missing key returns the input without calling
+    /// `observe` or recording a touch. The observer's result (for example,
+    /// a write permit) is returned only after installing the new value.
+    ///
+    /// A first buffered replacement leaves the original in the parent, so
+    /// there is no need to clone it into a slot just to overwrite that copy.
+    pub fn replace_present_with<R>(
+        &mut self,
+        key: &K,
+        value: V,
+        observe: impl FnOnce(&V, &V) -> R,
+    ) -> Result<R, V> {
+        self.edit_present(key, value, |after, before| {
+            let result = observe(before, &after);
+            (Some(after), result)
+        })
+        .map(|(_, result)| result)
+    }
+
+    // None requests mutable access without replacement. Only this case
+    // needs an initial copy on the first edit of a buffered key.
+    #[inline]
+    fn edit_present<T, R>(
+        &mut self,
+        key: &K,
+        input: T,
+        edit: impl FnOnce(T, &V) -> (Option<V>, R),
+    ) -> Result<(&mut V, R), T> {
+        let slot = if self.base().journal.is_some() {
+            self.base
+                .as_mut()
+                .expect("live child")
+                .journal_mut()
+                .get_mut(key)
+        } else {
+            match self.pending.binary_search_by(|(k, _)| k.cmp(key)) {
+                Ok(i) => Some(&mut self.pending[i].1),
+                Err(position) => {
+                    let Some(current) = self.base.as_ref().expect("live child").get(key) else {
+                        return Err(input);
+                    };
+                    if self.pending.len() < LIMIT {
+                        self.failed = true;
+                        if self.pending.is_empty() {
+                            self.pending.reserve_exact(INITIAL);
+                        } else if self.pending.len() == INITIAL {
+                            self.pending.reserve_exact(1);
+                        }
+                        let key = key.clone();
+                        let (replacement, result) = edit(input, current);
+                        let value = replacement.unwrap_or_else(|| current.clone());
+                        self.pending.insert(position, (key, value));
+                        self.failed = false;
+                        return Ok((&mut self.pending[position].1, result));
+                    }
+                    self.materialize();
+                    self.base
+                        .as_mut()
+                        .expect("live child")
+                        .journal_mut()
+                        .get_mut(key)
+                }
+            }
         };
-        let current = self.base.as_ref().expect("live child").get(key)?;
-        if self.pending.len() == LIMIT {
-            return self.materialize().get_mut(key);
-        }
+        let Some(slot) = slot else { return Err(input) };
         self.failed = true;
-        if self.pending.is_empty() {
-            self.pending.reserve_exact(INITIAL);
-        } else if self.pending.len() == INITIAL {
-            self.pending.reserve_exact(1);
+        let (replacement, result) = edit(input, slot);
+        if let Some(value) = replacement {
+            *slot = value;
         }
-        self.pending
-            .insert(position, (key.clone(), current.clone()));
         self.failed = false;
-        Some(&mut self.pending[position].1)
+        Ok((slot, result))
     }
 
     /// Insert under the ordinary current and undo checkpoints.
@@ -318,6 +383,57 @@ mod tests {
     use super::*;
     use crate::storage::Storage;
     use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    #[test]
+    fn observed_replacements_borrow_the_parent_then_follow_private_rows_and_promotion() {
+        let storage = Storage::from_iter((0u64..6).map(|i| (i, vec![i])));
+        let mut block = storage.block();
+        let original = block.get(&2).unwrap().as_ptr();
+        let mut child = block.value_transaction();
+        let missing = child.replace_present_with(&9, vec![9], |_, _| panic!("absent"));
+        assert_eq!(missing, Err(vec![9]));
+        assert_eq!(child.touched_entries().count(), 0);
+        for (index, key) in [2, 1, 4, 0, 2, 3, 2, 5].into_iter().enumerate() {
+            let previous = child.get(&key).unwrap()[0];
+            let after = 10 + index as u64;
+            let pair = child
+                .replace_present_with(&key, vec![after], |before, next| {
+                    if index == 0 {
+                        assert_eq!(before.as_ptr(), original);
+                    }
+                    (before[0], next[0])
+                })
+                .unwrap();
+            assert_eq!(pair, (previous, after));
+            assert_eq!(child.get(&key), Some(&vec![after]));
+            assert_eq!(child.get_before_transaction(&key), Some(&vec![key]));
+            assert_eq!(child.base().journal.is_some(), index >= 5);
+        }
+        assert_eq!(child.touched_entries().count(), 6);
+        child.apply();
+        assert_eq!(block.get(&2), Some(&vec![16]));
+        assert_eq!(block.get_before_block(&2), Some(&vec![2]));
+        assert_eq!(block.write_observation(), (false, 1));
+    }
+
+    #[test]
+    fn observed_replacement_unwind_cannot_apply_partial_edits() {
+        for count in [0, 1, 5] {
+            let storage = Storage::from_iter((0u64..5).map(|i| (i, i)));
+            let mut block = storage.block();
+            let mut child = block.value_transaction();
+            for i in 0..count {
+                *child.get_mut(&i).unwrap() += 10;
+            }
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                let _ = child.replace_present_with(&0, 50, |_, _| panic!("observer"));
+            }));
+            assert!(result.is_err());
+            assert!(catch_unwind(AssertUnwindSafe(|| child.apply())).is_err());
+            assert_eq!(block.write_observation(), (false, 0));
+            assert_eq!(block.get(&0), Some(&0));
+        }
+    }
 
     #[test]
     fn replacements_retain_both_checks_until_a_journal_opens() {

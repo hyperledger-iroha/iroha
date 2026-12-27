@@ -11,16 +11,31 @@ below this projection. The extra lookup of a reopened ambiguous Settle uses the
 same search and prefix steps. An identical send does not change the identity
 ordinal, and the extra lookup cannot take the replacement step.
 
-A durable write requires room in the journal sequence. Dispatch checks capacity
-for its intent and immediate outcome before preparing the send. This check
-does not reserve space for later recovery. A refused write preserves the last
-durable state and cannot count as successful persistence for fair delivery.
+A durable write requires room in the journal sequence. Before preparing an AMX
+send, including retransmission, the engine requires five remaining increments
+for intent, response or interruption, possible pipeline observation, one
+concurrent cancellation and finality. Each successful write consumes one
+increment and protects outstanding recovery writes in the resulting state.
+Refusal preserves the last durable state. It cannot count as successful
+persistence for fair delivery. Another send needs its own capacity check.
+
+For a private destination the original plan fixes one of two distinct accounts.
+Prepare uses the primary account. Settle and Global handoff use the dedicated
+recovery account. The durable binding precedes scanning. Isolation protects
+recovery from depletion by Prepare, but sufficient recovery funds and a valid
+destination fee authorization remain hypotheses.
 
 The archive is the immutable authenticated destination history. A row models the checked
 external transaction preimage and its execution proof. `prior` is proof history of selected
 identities. The workflow journal may consume additional ordinals before selection. -/
 
 -- Rust: crates/irohad/src/amx_relay.rs::const MAX_CARRIER_IDENTITIES:
+-- Rust: crates/irohad/src/amx_relay.rs::fn validate_route_set(
+-- Rust: crates/irohad/src/amx_relay.rs::fn recovery_instruction(
+-- Rust: crates/iroha_config/src/parameters/actual/amx_relay.rs::pub fn validate_fee_authorization(
+-- Rust: crates/iroha_config/src/parameters/actual/amx_relay.rs::pub fn validate_recovery_isolation(
+-- Rust: crates/irohad/src/amx_relay/funding.rs::pub(super) fn check_private_policy(
+-- Rust: crates/irohad/src/amx_relay/funding.rs::pub(super) fn bind_accounts(
 -- Rust: crates/irohad/src/amx_relay.rs::fn build_transaction<'a>(
 -- Rust: crates/irohad/src/amx_relay.rs::async fn deliver(
 -- Rust: crates/irohad/src/amx_relay.rs::fn uncertain_settlement(
@@ -44,8 +59,10 @@ identities. The workflow journal may consume additional ordinals before selectio
 -- Rust: crates/irohad/src/amx_relay/pending_custody.rs::fn rebind_after_durable_rejected_attempt(
 -- Rust: crates/irohad/src/amx_relay/pending_custody.rs::fn publish_body(
 -- Rust: crates/iroha_payment/src/workflow/journal.rs::impl TransactionOperationV1 {
--- Rust: crates/iroha_payment/src/workflow/engine.rs::fn sequence_after(
+-- Rust: crates/iroha_payment/src/workflow/engine.rs::fn recovery_writes(
+-- Rust: crates/iroha_payment/src/workflow/engine.rs::fn next_sequence(
 -- Rust: crates/iroha_payment/src/workflow/engine.rs::fn commit(
+-- Rust: crates/iroha_payment/src/workflow/engine.rs::fn cancel_stored(
 -- Rust: crates/iroha_payment/src/workflow/engine.rs::async fn advance_transaction(
 -- Rust: crates/iroha_payment/src/workflow/engine.rs::async fn dispatch_persisted(
 -- Rust: crates/iroha_data_model/src/sumeragi_finality.rs::pub fn into_genesis_verifier(

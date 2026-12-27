@@ -29994,11 +29994,13 @@
         "reason": "Compression eligibility and successor grants affect only P2P gossip delivery. The transport frame limits apply independently.",
         "symbols": [
           "GOSSIP_ZSTD_LIMITS",
-          "GOSSIP_ADVANCE_MAX"
+          "GOSSIP_ADVANCE_MAX",
+          "SMALL_GOSSIP_MAX"
         ],
         "exprs": {
           "GOSSIP_ZSTD_LIMITS": "[4 * 1024, 1024 * 1024]",
-          "GOSSIP_ADVANCE_MAX": "16 * 1024"
+          "GOSSIP_ADVANCE_MAX": "512 * 1024",
+          "SMALL_GOSSIP_MAX": "16 * 1024"
         }
       },
       {
@@ -34184,7 +34186,7 @@
               "sites": {
                 "count < 128": 1,
                 "count.min(32_768)": 1,
-                "Err(Some(slot)) if self.len() < slots.capacity() / 2": 1
+                "Err(Some((slot, tag))) if self.len() < slots.capacity() / 2": 1
               }
             },
             {
@@ -34215,12 +34217,13 @@
           ]
         },
         {
-          "reason": "The first two port index entries fit inline. Both representations reserve the complete index layout and enforce identical write plan limits.",
+          "reason": "The first two port index entries fit inline and need at most one key comparison. Larger indexes use the general sort. Both representations reserve the complete index layout, break ties by occurrence and enforce identical write plan limits.",
           "files": [
             {
               "path": "crates/iroha_core/src/state/fastpq_quantity_write_plan.rs",
               "sites": {
-                "count > 2": 1
+                "count > 2": 1,
+                "ports > 2": 1
               }
             }
           ]

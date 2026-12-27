@@ -148,6 +148,44 @@ async fn already_queued_status_reads_share_only_their_original_classification() 
 }
 
 #[tokio::test(start_paused = true)]
+async fn warm_status_samples_fresh_mode_without_opening_unrelated_world_tables() {
+    let sut = SystemUnderTest::new_native();
+    let accounts = &sut.state.world.accounts;
+    let cold = accounts.observe_reader_release();
+    let (first, height) = sut
+        .telemetry
+        .status_snapshot(&BuildStatus::default())
+        .await
+        .unwrap()
+        .into_parts();
+    let warm = accounts.observe_reader_release();
+    assert_ne!(
+        warm, cold,
+        "initial classification must open the full World"
+    );
+    sut.telemetry.metrics.set_sumeragi_mode_tag("stale");
+    let (second, current) = sut
+        .telemetry
+        .status_snapshot(&BuildStatus::default())
+        .await
+        .unwrap()
+        .into_parts();
+    assert_eq!(height, current);
+    assert_eq!(
+        first.sumeragi.unwrap().mode_tag,
+        second.sumeragi.unwrap().mode_tag
+    );
+    assert_eq!(warm, accounts.observe_reader_release());
+
+    // A scrape still needs the full World for domain and execution gauges.
+    let slots = &sut.telemetry.metrics.sumeragi_global_work_input_slots;
+    slots.set(u64::MAX);
+    sut.telemetry.synchronize_metrics().await.unwrap();
+    assert_ne!(slots.get(), u64::MAX);
+    assert_ne!(warm, accounts.observe_reader_release());
+}
+
+#[tokio::test(start_paused = true)]
 async fn only_a_metrics_sync_samples_prometheus_network_counters() {
     let sut = SystemUnderTest::new();
     let gauge = &sut.telemetry.metrics.p2p_dropped_posts;

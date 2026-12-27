@@ -9,8 +9,11 @@ const AAD_DOMAIN: &[u8] = b"iroha:p2p:receive-credit-record:v1|";
 // The negotiated range covers both sender policies. A receiver cannot
 // observe the sender's grant timing. Its size and savings checks are exact.
 pub(super) const GOSSIP_ZSTD_LIMITS: [u32; 2] = [4 * 1024, 1024 * 1024];
-/// Maximum canonical length for a solicited equal-size successor grant.
-pub(super) const GOSSIP_ADVANCE_MAX: u32 = 16 * 1024;
+/// Negotiated ceiling for a solicited equal-size successor grant. The
+/// receiver's per-source headroom can reduce the run to one record.
+pub(super) const GOSSIP_ADVANCE_MAX: u32 = 512 * 1024;
+/// Small public gossip records can retain raw storage and use idle tail markers.
+pub(super) const SMALL_GOSSIP_MAX: u32 = 16 * 1024;
 /// One real post and at most three equal-size successors.
 pub(super) const GOSSIP_RUN: usize = 4;
 const _: () = assert!(GOSSIP_RUN == 4 && GOSSIP_RUN <= super::CREDIT_WINDOW);
@@ -220,14 +223,17 @@ impl Header {
             Kind::Tail
                 if self.class()? != Class::Low
                     || self.sequence == u64::MAX
-                    || !(u64::from(GOSSIP_TAIL_MIN)..=u64::from(GOSSIP_ADVANCE_MAX))
-                        .contains(&self.plaintext) =>
+                    || !self.allows_tail_length() =>
             {
                 return Err(Error::Format);
             }
             _ => {}
         }
         Ok(())
+    }
+    /// Large runs only save control exchanges. Idle markers stay small.
+    pub(super) fn allows_tail_length(&self) -> bool {
+        (u64::from(GOSSIP_TAIL_MIN)..=u64::from(SMALL_GOSSIP_MAX)).contains(&self.plaintext)
     }
     /// A request needs room for a pair. A Return names the first unused slot.
     pub(super) fn check_advance(&self) -> Result<(), Error> {
@@ -721,7 +727,7 @@ mod header_tests {
     use super::*;
 
     #[test]
-    fn run_controls_require_small_low_frames_and_usable_sequences() {
+    fn run_controls_require_bounded_low_frames_and_usable_sequences() {
         let binding = [9; 32];
         for kind in [
             Kind::RequestRun,
@@ -734,7 +740,11 @@ mod header_tests {
                 binding,
                 Class::Low,
                 u64::MAX - GOSSIP_RUN as u64,
-                GOSSIP_ADVANCE_MAX as usize,
+                if kind == Kind::Tail {
+                    SMALL_GOSSIP_MAX as usize
+                } else {
+                    GOSSIP_ADVANCE_MAX as usize
+                },
             )
             .unwrap()
             .with_kind(kind);

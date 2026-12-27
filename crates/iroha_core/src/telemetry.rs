@@ -77,7 +77,7 @@ pub use iroha_telemetry::metrics::musubi::{
 };
 pub use iroha_telemetry::metrics::{
     GOVERNANCE_MANIFEST_RECENT_CAP, Metrics, SorafsGatewayRequestMetricLabels,
-    SorafsGatewayResponseMetricLabels, SorafsReserveFinalizedProjection,
+    SorafsGatewayResponseMetricLabels, SorafsReserveFinalizedProjection, ToriiActiveConnection,
 };
 use iroha_telemetry::privacy::{
     PrivacyBucketConfig, PrivacyEventError, PrivacyShareError, SoranetSecureAggregator,
@@ -4877,6 +4877,12 @@ impl Telemetry {
         window_start_sequence: u64, window_end_sequence: u64, manifest_digest_hex: &str,
     );]
     }
+    /// Track an admitted connection without requesting an actor refresh or
+    /// retaining the entire telemetry handle until the response body drops.
+    pub fn track_torii_active_conn(&self, scheme: &'static str) -> Option<ToriiActiveConnection> {
+        self.enabled
+            .then(|| self.metrics.track_torii_active_conn(scheme))
+    }
     telemetry_enabled_metric_methods! {
     /// Increment Torii active connection gauge for the provided scheme label.
     [inc_torii_active_conn(scheme: &'static str) =>
@@ -5590,21 +5596,30 @@ impl Actor {
         if !self.enabled {
             return Err(StatusSnapshotError::Disabled);
         }
-        // Bracket the original nonblocking capture. A hot read can validate
-        // the same publication at the end without acquiring every table twice.
+        // The classified prefix only needs the schedule, peers and validated
+        // runtime inputs. Cold starts and catch-up retain a full World read.
+        // No physical guard can survive into the actor's history work.
         let generation = self.state.state_view_generation();
-        // Release this exact sample before any actor await or history read.
-        let local_removed = with_status_world(&self.state, |height, world| {
-            refresh_sumeragi_mode(&self.metrics, height, world);
-            if include_export_gauges {
-                refresh_global_input_slots(&self.metrics, world);
-                refresh_ivm_execution_budget_metrics(
-                    &self.metrics,
-                    &self.state.ivm_execution_budget(),
-                );
-            }
-            !world.peers().iter().any(|peer| peer == &self.local_peer_id)
-        })?;
+        let observe = |height,
+                       schedule: &crate::sumeragi::schedule::RetainedConsensusSchedule,
+                       peers: &crate::Peers| {
+            refresh_sumeragi_mode(&self.metrics, height, schedule);
+            !peers.iter().any(|peer| peer == &self.local_peer_id)
+        };
+        let (captured, local_removed) = if generation.is_multiple_of(2)
+            && self.genesis_creation_time.is_some()
+            && self.last_sync_block == self.state.committed_height()
+            && let Some((target, removed)) = self
+                .state
+                .try_classified_status_prelude(self.last_sync_block, observe)?
+        {
+            (Some(target), removed)
+        } else {
+            let removed = with_status_world(&self.state, |height, world| {
+                observe(height, world.consensus_schedule(), world.peers())
+            })?;
+            (None, removed)
+        };
         if crate::status::local_peer_removed() != local_removed {
             crate::status::set_local_removed_from_world(local_removed);
         }
@@ -5691,13 +5706,13 @@ impl Actor {
         if include_export_gauges {
             self.refresh_network_counters();
         }
-        // Capture routing and applied journal together; no State guard survives.
-        let target = self
-            .state
-            .telemetry_status_target()
-            .map_err(StatusSnapshotError::from)?;
-        let already_classified =
-            target.height == self.last_sync_block && self.genesis_creation_time.is_some();
+        // The narrow capture already bound routing and the applied journal.
+        // Still check its exact tip and the published counters below.
+        let already_classified = captured.is_some();
+        let target = match captured {
+            Some(target) => target,
+            None => self.state.telemetry_status_target()?,
+        };
         self.classify_status_target(&target).await?;
         #[allow(clippy::cast_possible_truncation)]
         if self.state.committed_height() > 0 {
@@ -5731,8 +5746,8 @@ impl Actor {
         }
         // No guard crosses classification. For a fully classified prefix with
         // cached genesis, the actor did no history work or suspension. If the
-        // original publication is still stable, the prelude validated this
-        // exact World. After catch-up, a publication change or a cold read,
+        // original publication is still stable, the prelude validated the
+        // required inputs. After catch-up, a publication change or a cold read,
         // reacquire it with the original fail-fast refusal semantics.
         if !include_export_gauges
             && already_classified
@@ -5747,6 +5762,9 @@ impl Actor {
             if !include_export_gauges {
                 return;
             }
+            // Sample export-only gauges together on the final full World.
+            refresh_global_input_slots(&self.metrics, world_view);
+            refresh_ivm_execution_budget_metrics(&self.metrics, &self.state.ivm_execution_budget());
             // These metrics may briefly lead "latest block" when the world snapshot is ahead;
             // that observation window should remain very narrow.
             self.metrics.domains.set(world_view.domains().len() as u64);
@@ -6308,9 +6326,12 @@ pub(crate) fn record_global_work(
 
 /// Project the next height's authenticated mode from the status sample's admitted view.
 /// Missing, pending or malformed authority clears a stale mode instead of using configuration.
-fn refresh_sumeragi_mode(metrics: &Metrics, height: usize, world: &impl WorldReadOnly) {
+fn refresh_sumeragi_mode(
+    metrics: &Metrics,
+    height: usize,
+    schedule: &crate::sumeragi::schedule::RetainedConsensusSchedule,
+) {
     use iroha_data_model::parameter::system::ConsensusMode;
-    let schedule = world.consensus_schedule();
     let mode_tag = u64::try_from(height)
         .ok()
         .and_then(|height| schedule.ready_after_tip(height))
@@ -8642,7 +8663,7 @@ mod tests {
             LiveQueryStore::start_test(),
         );
         with_status_world(&unstarted, |height, world| {
-            refresh_sumeragi_mode(&metrics, height, world)
+            refresh_sumeragi_mode(&metrics, height, world.consensus_schedule())
         })
         .unwrap();
         assert_eq!(exported_mode(), "", "pre-genesis state has no authority");
@@ -8665,13 +8686,13 @@ mod tests {
             }
             let chain = CertifiedTestChain::start(config).expect("authenticated signed genesis");
             with_status_world(chain.state(), |height, world| {
-                refresh_sumeragi_mode(&metrics, height, world)
+                refresh_sumeragi_mode(&metrics, height, world.consensus_schedule())
             })
             .unwrap();
             assert_eq!(exported_mode(), expected);
         }
         with_status_world(&unstarted, |height, world| {
-            refresh_sumeragi_mode(&metrics, height, world)
+            refresh_sumeragi_mode(&metrics, height, world.consensus_schedule())
         })
         .unwrap();
         assert_eq!(
@@ -9768,6 +9789,7 @@ mod tests {
         // Attempt to change metrics via Telemetry API
         tel.inc_torii_pre_auth_reject("rate");
         tel.inc_torii_active_conn("http");
+        assert!(tel.track_torii_active_conn("http").is_none());
         // Force a sync; actor should no-op when disabled
         let m = tel.metrics();
         assert_eq!(
@@ -10540,6 +10562,15 @@ mod tests {
             1
         );
         telemetry.inc_torii_active_conn("http");
+        let active = telemetry.track_torii_active_conn("http").unwrap();
+        assert_eq!(
+            metrics
+                .torii_active_connections_total
+                .with_label_values(&["http"])
+                .get(),
+            2
+        );
+        drop(active);
         assert_eq!(
             metrics
                 .torii_active_connections_total

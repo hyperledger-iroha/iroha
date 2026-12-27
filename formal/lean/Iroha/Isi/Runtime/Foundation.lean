@@ -59,7 +59,10 @@ reliability and 4 for citizen referenda. The combined recipe reuses symbols 2 an
 Symbol 5 represents the candidate registration binding for nomination-weighted elections.
 Symbol 6 represents the validator registration binding for commission-only terms.
 Symbols 7 and 8 are the lifecycle and native AMX implementations after projection onto
-the AXT source receipt service. The service has no instruction of its own. -/
+the AXT source receipt service. The service has no instruction of its own.
+Symbol 9 is the single Ironwood owner of the disposable Time and Ironwood recipe.
+Its trigger lifecycle selection does not publish either projected AXT owner.
+The genesis admission check for the disposable chain precedes this ownership rule. -/
 def recipes : List Recipe :=
   [⟨"runtime_private_swap_foundation_v1", 1, [1]⟩,
    ⟨"runtime_sccp_foundation_v1", 2, [2]⟩,
@@ -68,7 +71,8 @@ def recipes : List Recipe :=
    ⟨"runtime_sccp_citizen_referenda_foundation_v1", 5, [2, 4]⟩,
    ⟨"runtime_npos_election_foundation_v1", 6, [5]⟩,
    ⟨"runtime_commission_only_foundation_v1", 7, [6]⟩,
-   ⟨"runtime_axt_source_receipts_foundation_v1", 8, [7, 8]⟩]
+   ⟨"runtime_axt_source_receipts_foundation_v1", 8, [7, 8]⟩,
+   ⟨"runtime_local_time_ironwood_foundation_v1", 9, [9]⟩]
 
 theorem recipes_distinct : Distinct recipes := by unfold Distinct; decide
 
@@ -186,7 +190,7 @@ theorem baseline_owns_none {release : List Recipe} {baseline : Nat} {s : Root} {
     obtain ⟨_, hf, _⟩ := originally_within h hr ho hn
     cases hf
 
-/-- Each founded root owns exactly its own recipe among the eight in this release. -/
+/-- Each founded root owns exactly its own recipe among the nine in this release. -/
 theorem release_owns_signed_only {baseline : Nat} {s : Root} {f r : Recipe}
     (h : Founded recipes baseline (some f) s) (hf : f ∈ recipes) (hr : r ∈ recipes) :
     owns recipes baseline s r = true ↔ r = f :=
@@ -214,6 +218,17 @@ theorem receipt_ownership :
         ["runtime_axt_source_receipts_foundation_v1"] ∧
       recipes.filter (owns recipes 0 partialRoot) = [] ∧
       recipes.filter (owns recipes 0 later) = [] ∧
+      recipes.filter (owns recipes 0 { signed with child := true }) = [] := by decide
+
+/-- A disposable signed Ironwood root owns only its own marker. Acquiring both
+receipt owners later cannot make the AXT foundation original. -/
+theorem local_time_ironwood_ownership :
+    let signed : Root := ⟨false, fun i => [9].contains i, []⟩
+    let later := adopt signed ⟨10, 11, [7, 8]⟩
+    (recipes.filter (owns recipes 0 signed)).map Recipe.name =
+        ["runtime_local_time_ironwood_foundation_v1"] ∧
+      (recipes.filter (owns recipes 0 later)).map Recipe.name =
+        ["runtime_local_time_ironwood_foundation_v1"] ∧
       recipes.filter (owns recipes 0 { signed with child := true }) = [] := by decide
 
 /-- Why the rule looks for a larger recipe. Without that part, a root founded on the combined recipe

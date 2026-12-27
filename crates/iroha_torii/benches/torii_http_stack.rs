@@ -22,6 +22,11 @@
 //!   separately. Every phase must still return the expected status.
 //!   Selecting both `livez` and `metrics` also measures one liveness client while the
 //!   other connections scrape Prometheus, to expose HTTP worker starvation.
+//!   For /livez, /status, /metrics and mixed liveness, `latency_attribution` compares
+//!   counts above matching thresholds on the socket and inside HTTP middleware.
+//!   The server interval includes pre-authentication through response construction.
+//!   It excludes outer layers, recording metrics, socket delivery and client scheduling.
+//!   Counts are aggregate distributions, not paired timings of individual requests.
 //! - `dump`: canonical responses for a fixed request matrix, for byte comparison of two
 //!   builds.
 //!
@@ -77,6 +82,9 @@ use tokio::{
     net::TcpStream,
 };
 use tower::ServiceExt as _;
+
+#[path = "torii_http_stack/attribution.rs"]
+mod attribution;
 
 #[path = "torii_http_stack/mcp.rs"]
 mod mcp;
@@ -569,6 +577,7 @@ fn socket_request(probe: &Probe) -> Vec<u8> {
 /// Owners that must outlive every request sent to the router under test.
 struct Fixture {
     torii: Option<Torii>,
+    metrics: Arc<Metrics>,
     _chain: CertifiedTestChain,
     _data_dir: test_utils::TestDataDirGuard,
     _kiso_child: Child,
@@ -632,8 +641,9 @@ fn build_fixture(address: Option<SocketAddr>) -> Fixture {
     ));
     let (peers_tx, peers_rx) = tokio::sync::watch::channel(<_>::default());
     let local_peer_id = chain.validators()[0].0.clone();
+    let metrics = Arc::new(Metrics::default());
     let (telemetry, telemetry_child) = core_telemetry::start(
-        Arc::new(Metrics::default()),
+        Arc::clone(&metrics),
         chain.state().clone(),
         chain.kura().clone(),
         queue.clone(),
@@ -665,6 +675,7 @@ fn build_fixture(address: Option<SocketAddr>) -> Fixture {
     .with_local_peer_id(local_peer_id);
     Fixture {
         torii: Some(torii),
+        metrics,
         _chain: chain,
         _data_dir: data_dir,
         _kiso_child: kiso_child,
@@ -1034,6 +1045,7 @@ async fn liveness_during_scrapes(
     connections: usize,
     duration: Duration,
     metrics_request: &Arc<Vec<u8>>,
+    metrics: &Metrics,
 ) {
     let livez = Arc::new(socket_request(&get("livez", "/livez", true)));
     let mut clients = Vec::with_capacity(connections);
@@ -1045,6 +1057,7 @@ async fn liveness_during_scrapes(
         assert_eq!(read_socket_response(&mut stream, &mut buffer).await.0, 200);
         clients.push((stream, buffer, request));
     }
+    let window = attribution::Window::start(&metrics.torii_http_request_duration_seconds, "/livez");
     let start = Instant::now();
     let deadline = start + duration;
     let mut workers: Vec<_> = clients
@@ -1078,6 +1091,7 @@ async fn liveness_during_scrapes(
         p999_label(summary.p999_us),
         summary.max_us,
     );
+    window.report("mixed", "livez", connections, &latencies, 0);
 }
 
 /// Connection setup cost: every request opens a fresh TCP connection, so the accept
@@ -1240,6 +1254,12 @@ fn run_socket(mcp_mode: bool) {
                 );
             }
             let body_length = body_length.expect("no successful warmup responses");
+            let window = matches!(probe.path, "/livez" | "/status" | "/metrics").then(|| {
+                attribution::Window::start(
+                    &fixture.metrics.torii_http_request_duration_seconds,
+                    probe.path,
+                )
+            });
             let before = Counters::now();
             let started = Instant::now();
             let deadline = started + duration;
@@ -1300,6 +1320,9 @@ fn run_socket(mcp_mode: bool) {
                 p999_label(summary.p999_us),
                 summary.max_us,
             );
+            if let Some(window) = window {
+                window.report("socket", probe.name, concurrency, &latencies, unexpected);
+            }
             // Let the listener retire the closed connections so the next phase stays
             // inside the default per-IP connection admission bound.
             std::thread::sleep(PHASE_SETTLE);
@@ -1313,6 +1336,7 @@ fn run_socket(mcp_mode: bool) {
                 connections,
                 duration,
                 &request,
+                &fixture.metrics,
             ));
             std::thread::sleep(PHASE_SETTLE);
         }

@@ -319,6 +319,60 @@ pub(super) struct BoundSource {
 }
 
 impl BoundSource {
+    /// All optional records in a complete four-record run have identical
+    /// charges. Take each shared budget lock once, then distribute ownership.
+    /// The mandatory head has already passed the frame and class checks.
+    fn run_successors(&self, size: usize) -> Option<[Reservation; record::GOSSIP_RUN - 1]> {
+        let class = Class::Low;
+        let i = class.index();
+        if size == 0 || size > self.pool.max_plaintext[i] {
+            return None;
+        }
+        let charge = size.checked_add(ENVELOPE_BYTES)?;
+        let total = charge.checked_mul(record::GOSSIP_RUN - 1)?;
+        let credits = [
+            self.credits.try_receive_count(class)?,
+            self.credits.try_receive_count(class)?,
+            self.credits.try_receive_count(class)?,
+        ];
+        let mut counts = self.partition.counts[i].try_reserve(credits.len(), false)?;
+        let mut class_bytes = self.pool.class_bytes[i].try_reserve(total, false)?;
+        let mut source = self.pool.frames.low.try_reserve(total, false)?;
+        let mut scratch = self
+            .pool
+            .frames
+            .low_decode_scratch
+            .try_reserve(total, false)?;
+        let mut dispatch = self.pool.dispatch.low.try_reserve(total, false)?;
+        // No budget capacity changes hands during the split. Each part
+        // becomes independently releasable, including on a partial Return.
+        let split = |lease: &mut SharedByteLease, bytes: usize| {
+            lease.bytes = lease.bytes.checked_sub(bytes).expect("exact run charge");
+            SharedByteLease {
+                budget: Arc::clone(&lease.budget),
+                bytes,
+                safety: lease.safety,
+            }
+        };
+        Some(credits.map(|credit| Reservation {
+            class,
+            plaintext: size,
+            scope: GrantScope::Run,
+            wire_buffer: Vec::new(),
+            decode_buffer: Vec::new(),
+            scratch: split(&mut scratch, charge),
+            retention: GrantRetention {
+                class,
+                _credit: credit,
+                _count: split(&mut counts, 1),
+                class_bytes: Some(split(&mut class_bytes, charge)),
+                _source: split(&mut source, charge),
+                _private: None,
+                _dispatch: split(&mut dispatch, charge),
+                _released: ReleaseNotify(Arc::clone(&self.pool)),
+            },
+        }))
+    }
     fn reserve(&self, class: Class, plaintext: usize) -> Option<Reservation> {
         let i = class.index();
         if plaintext == 0 || plaintext > self.pool.max_plaintext[i] {
@@ -612,8 +666,8 @@ impl Ledger {
         }
         Ok(())
     }
-    /// Attempt a pair, then a complete group of four. Every lease must
-    /// be live before the grant is visible. Never wait for optional space.
+    /// The required head is already funded. Take the optional group in
+    /// one pass, falling back immediately to a pair or the head alone.
     fn extend_grant(&mut self, header: Header, size: usize) -> Kind {
         let i = Class::Low.index();
         let charge = size + ENVELOPE_BYTES;
@@ -624,28 +678,8 @@ impl Ledger {
                 && charge <= pool.advance_charge / (count - 1)
                 && charge <= pool.grant_limits[i] / count
         };
-        if !fits(2) {
-            return Kind::Grant;
-        }
-        let Some(second) = self.source.reserve(Class::Low, size) else {
-            return Kind::Grant;
-        };
-        // A partially funded second pair drops here, including its count,
-        // scratch and dispatch leases. Only complete pairs enter the FIFO.
-        let extra = if fits(record::GOSSIP_RUN) {
-            self.source
-                .reserve(Class::Low, size)
-                .and_then(|third| Some([third, self.source.reserve(Class::Low, size)?]))
-        } else {
-            None
-        };
-        let kind = if extra.is_some() {
-            Kind::GrantRun
-        } else {
-            Kind::GrantPair
-        };
         let mut next = header.with_kind(Kind::Request);
-        for mut reservation in std::iter::once(second).chain(extra.into_iter().flatten()) {
+        let mut push = |mut reservation: Reservation| {
             next.sequence += 1;
             reservation.scope = GrantScope::Run;
             self.requests[i].push_back(PendingRequest {
@@ -655,8 +689,26 @@ impl Ledger {
             });
             self.granted[i] += 1;
             self.unspent_bytes[i] += charge;
+        };
+        if fits(record::GOSSIP_RUN) {
+            if let Some(extra) = self.source.run_successors(size) {
+                for reservation in extra {
+                    push(reservation);
+                }
+                return Kind::GrantRun;
+            }
+            // A failed group may have briefly held multiple other budgets.
+            // Drop them all before notifying streams waiting on this pool.
+            drop(ReleaseNotify(Arc::clone(pool)));
         }
-        kind
+        if fits(2)
+            && let Some(second) = self.source.reserve(Class::Low, size)
+        {
+            push(second);
+            Kind::GrantPair
+        } else {
+            Kind::Grant
+        }
     }
     fn next_grant(&mut self) -> Result<Option<Header>, Error> {
         // Repeated ranks determine service weight. A blocked class gets

@@ -241,6 +241,7 @@ CORE_RECOVERY_SUPPORT_PATHS = tuple(
         "executor/attachment_direct.rs",
         "executor/executable_source.rs",
         "executor/signed_source_observation.rs",
+        "executor/swap_output.rs",
         "executor_contract_owner_permission_tests.rs",
         "executor_asset_lock_admission_tests.rs",
         "executor_conditional_escrow_repo_admission_tests.rs",

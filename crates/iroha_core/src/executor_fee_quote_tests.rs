@@ -821,6 +821,132 @@ fn warm_global_fee_read_still_checks_funding_and_original_decode_refusals() {
 }
 
 #[test]
+fn fixed_nexus_fee_preserves_wide_decimals_and_requires_all_variable_rates_to_be_zero() {
+    let mut fees = iroha_config::parameters::defaults::nexus::fees::genesis_policy();
+    fees.base_fee = "340282366920938463463374607431768211456.001"
+        .parse()
+        .unwrap();
+    fees.per_byte_fee = Quantity::zero();
+    fees.per_instruction_fee = Quantity::zero();
+    fees.per_gas_unit_fee = Quantity::zero();
+    assert!(std::ptr::eq(
+        fixed_nexus_fee(&fees).unwrap(),
+        &fees.base_fee
+    ));
+    assert_eq!(
+        compute_nexus_fee_amount(&fees, 500, 1, u64::MAX).unwrap(),
+        fees.base_fee
+    );
+
+    for index in 0..3 {
+        let mut variable = fees.clone();
+        let price = "0.001".parse::<Quantity>().unwrap();
+        match index {
+            0 => variable.per_byte_fee = price.clone(),
+            1 => variable.per_instruction_fee = price.clone(),
+            _ => variable.per_gas_unit_fee = price.clone(),
+        }
+        assert!(fixed_nexus_fee(&variable).is_none());
+        assert_eq!(
+            compute_nexus_fee_amount(&variable, 1, 1, 1).unwrap(),
+            fees.base_fee.checked_add(&price).unwrap()
+        );
+    }
+}
+
+#[test]
+fn projected_fee_admission_only_elides_a_fully_funded_nexus_quote() {
+    let (world, nexus, pipeline, mut payload) = multi_component_fee_quote_fixture();
+    let mut direct = pipeline.clone();
+    direct.gas.accepted_assets.clear();
+    let asset = nexus.fees.fee_asset_id.clone();
+    let payer = AssetId::new(asset.clone(), payload.authority.clone());
+    payload.instructions = vec![InstructionBox::from(Transfer::asset_quantity(
+        payer.clone(),
+        1_u32,
+        BOB_ID.clone(),
+    ))]
+    .into();
+    let witness = iroha_test_samples::sample_account_witness(&payload.authority);
+    let project = |world: &crate::state::WorldBlock<'_>,
+                   payload: &TransactionPayload,
+                   pipeline: &Pipeline| {
+        project_fee_admission(
+            world,
+            &nexus,
+            &nexus.fees,
+            pipeline,
+            &crate::gas::DEFAULT_ZK_GAS,
+            FeeQuoteSubject::Draft {
+                payload,
+                witness: &witness,
+            },
+            0,
+            1,
+            Some(DataSpaceId::UNIVERSAL),
+            true,
+            Some(|| None),
+            |admission| Some(admission.into_quote()),
+        )
+    };
+    let mut overlay = world.block();
+    let intent = |max| {
+        FeePaymentIntent::authority(
+            vec![FeeChargeLimit::new(
+                FeeChargeKind::Nexus,
+                asset.clone(),
+                max,
+            )],
+            None,
+        )
+    };
+    overlay
+        .public_lane_stake_reserves
+        .insert(payer.clone(), Quantity::from(999_998_u32));
+    payload.fee_payment = intent(nexus.fees.base_fee.clone());
+    assert_eq!(project(&overlay, &payload, &direct).unwrap(), None);
+    overlay
+        .public_lane_stake_reserves
+        .insert(payer.clone(), Quantity::from(999_999_u32));
+    let error = crate::execution_attempt::expect_completed_rejection(
+        project(&overlay, &payload, &direct).unwrap_err(),
+    );
+    assert_eq!(error.code(), FeeRejectionCode::AuthorityPayerInsufficient);
+    payload.fee_payment = intent(Quantity::one());
+    let error = crate::execution_attempt::expect_completed_rejection(
+        project(&overlay, &payload, &direct).unwrap_err(),
+    );
+    assert_eq!(error.code(), FeeRejectionCode::SignedLimitExceeded);
+    // Pipeline asset resolution precedes the Nexus cap and custody checks.
+    let error = crate::execution_attempt::expect_completed_rejection(
+        project(&overlay, &payload, &pipeline).unwrap_err(),
+    );
+    assert_eq!(error.code(), FeeRejectionCode::InvalidFeeIntent);
+    drop(overlay);
+    let gas_asset =
+        AssetDefinitionId::parse_address_literal(&pipeline.gas.accepted_assets[0]).unwrap();
+    payload.fee_payment = FeePaymentIntent::authority(
+        vec![
+            FeeChargeLimit::new(FeeChargeKind::Nexus, asset, nexus.fees.base_fee.clone()),
+            FeeChargeLimit::new(
+                FeeChargeKind::PipelineGas,
+                gas_asset,
+                Quantity::from(1_000_000_u32),
+            ),
+        ],
+        None,
+    );
+    let complete = project(&world.block(), &payload, &pipeline)
+        .unwrap()
+        .expect("gas tail still needs a quote");
+    assert_eq!(complete.charges.len(), 2);
+    assert_eq!(
+        complete.authority_balances[&payer],
+        Quantity::from(1_000_000_u32)
+    );
+}
+
+#[test]
 fn transfer_admission_checks_limits_and_balance_without_a_gas_tail() {
     let (world, nexus, mut pipeline, mut payload) = multi_component_fee_quote_fixture();
     pipeline.gas.accepted_assets.clear();

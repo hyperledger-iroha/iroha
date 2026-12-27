@@ -1636,7 +1636,9 @@ def require_block_start_construction(state: str) -> None:
     # it is not a complete semantic proof of arbitrary Rust programs.
     for location, expected in (
         (path, "d694204747a41789095c7da99feef666ad4312e211f2ef1ae5af861ea8e1c4d8"),
-        (runtime_path, "e41e1b591e85ae5c2388051a9dc97fbdfc4e953de9352427db6172c7b8525d85"),
+        # The status projection takes the same World parameters directly.
+        # Block construction and its acquired owners are unchanged.
+        (runtime_path, "770e88992257a03184373d5fdcc9099addbc6d16052931e647bb4db8bf535aa0"),
         (policy_path, "cb1254ebf9560191d283805b3bd89f3f7369cd4216b56f9596648b69e6ffc00a"),
         (acquisition_path, "6a64d3d0231415fc30520a2a1d4466964e5ffd0f7470aff7f375fabc1649223c"),
         # Proposal readiness uses try_read(). Before projecting intents in wire

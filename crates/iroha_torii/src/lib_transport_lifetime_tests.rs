@@ -1011,6 +1011,41 @@ mod preauth_connection_lifetime_tests {
             .await
             .expect("cancelled upgrade released capacity");
     }
+    #[cfg(feature = "telemetry")]
+    #[tokio::test]
+    async fn preauth_tracks_only_the_enabled_gauge_until_body_drop() {
+        let mut app = app_with_scheme_cap("http");
+        let metrics = Arc::new(iroha_telemetry::metrics::Metrics::default());
+        let gauge = metrics
+            .torii_active_connections_total
+            .with_label_values(&["http"]);
+        for (profile, enabled, expected) in [
+            (TelemetryProfile::Disabled, true, 0),
+            (TelemetryProfile::Full, false, 0),
+            (TelemetryProfile::Full, true, 1),
+        ] {
+            let telemetry = iroha_core::telemetry::Telemetry::new(Arc::clone(&metrics), enabled);
+            Arc::get_mut(&mut app).expect("unique test app").telemetry =
+                routing::MaybeTelemetry::from_profile(Some(telemetry), profile);
+            let owners = Arc::strong_count(&metrics);
+            let guard = app
+                .acquire_preauth(None, ConnScheme::Http, false)
+                .await
+                .expect("admitted");
+            let response = hold_preauth_guard_in_response_body(Response::new(Body::empty()), guard);
+            assert_eq!(gauge.get(), expected);
+            assert_eq!(
+                Arc::strong_count(&metrics),
+                owners,
+                "guard retained the registry"
+            );
+            // A profile change cannot redirect or suppress the original decrement.
+            Arc::get_mut(&mut app).expect("unique test app").telemetry =
+                routing::MaybeTelemetry::disabled();
+            drop(response);
+            assert_eq!(gauge.get(), 0);
+        }
+    }
     #[tokio::test]
     async fn guarded_response_preserves_data_and_trailer_frames() {
         let app = app_with_scheme_cap("http");
@@ -1083,6 +1118,46 @@ mod preauth_connection_lifetime_tests {
             .await
             .expect("authentication response");
         assert_eq!(authentication_response.status(), StatusCode::UNAUTHORIZED);
+    }
+    #[tokio::test]
+    async fn disabled_listener_token_ignores_credentials_only_on_authenticated_global_roots() {
+        for private in [false, true] {
+            let mut app = crate::tests_runtime_handlers::app_with_root_scope_for_handler_test(
+                iroha_core::state::World::new(),
+                private,
+            );
+            let inner = Arc::get_mut(&mut app).expect("unique test app");
+            inner.require_api_token = false;
+            inner.api_token_digests =
+                Arc::new(limits::ApiTokenDigestSet::from_tokens(["valid-token"]));
+            let router = Router::new()
+                .route("/livez", get(handler_livez))
+                .layer(axum::middleware::from_fn_with_state(
+                    Arc::clone(&app),
+                    enforce_api_token,
+                ))
+                .layer(axum::middleware::from_fn_with_state(
+                    app,
+                    enforce_required_api_token_private_no_store,
+                ));
+            let mut probe = request("/livez", false);
+            for token in ["valid-token", "duplicate"] {
+                probe
+                    .headers_mut()
+                    .append(HEADER_API_TOKEN, HeaderValue::from_static(token));
+            }
+            let response = router.oneshot(probe).await.expect("liveness response");
+            if private {
+                assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+                assert_eq!(
+                    response.headers()[header::CACHE_CONTROL],
+                    "private, no-store"
+                );
+            } else {
+                assert_eq!(response.status(), StatusCode::OK);
+                assert!(!response.headers().contains_key(header::CACHE_CONTROL));
+            }
+        }
     }
     #[tokio::test]
     async fn missing_required_api_token_configuration_fails_closed_across_router() {
