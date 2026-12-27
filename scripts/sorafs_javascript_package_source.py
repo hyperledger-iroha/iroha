@@ -25,7 +25,7 @@ MAX_SOURCE_FILE_BYTES = 16 * 1024 * 1024
 MAX_SOURCE_BYTES = 64 * 1024 * 1024
 MAX_CHECKSUM_BYTES = 1024 * 1024
 PACKAGE_RECIPE_SHA256 = "7d9dbe8895344ca761772113de0227e53da5058daf1fa1359670a15d616ea561"
-BUILD_RECIPE_SHA256 = "7c307ef3e090c0d2b1322efb6302edebef4f09e9ad22d2e7cb7f62b058567c00"
+BUILD_RECIPE_SHA256 = "a3e475eecd0a0b7a05f4ccab75e8d6602f06e0e189c75bc8985f3de2dac5b74d"
 ENGINE_RECIPE_SHA256 = "54fc313b8b4da1c4953a2c68bce5a357d8b52be39b35f3f2fab8ca6a2bf80550"
 ENGINE_CONTRACT_SHA256 = "ffe14c863ca7c189dfea331fb1c832cd15092ce6369955f3af50021ab4446d8c"
 CHECKSUM_MEMBER = "native/iroha_js_host.checksums.json"
@@ -47,7 +47,7 @@ REQUIRED_OUTPUTS = frozenset((
     "tairaTestnetProfile.js", "toriiBrowserClient.js", "toriiClient.js", "toriiOptional.js",
     "kotodamaCompiler/index.js", "kotodamaCompiler/browser.js", "kotodamaCompiler/client.js",
     "kotodamaCompiler/embeddedCallSchema.js", "kotodamaCompiler/embeddedNorito.js",
-    "kotodamaCompiler/nativeBridge.js", "kotodamaCompiler/normalize.js",
+    "kotodamaCompiler/embeddedStateSchema.js", "kotodamaCompiler/nativeBridge.js", "kotodamaCompiler/normalize.js",
 ))
 CONSUMER_OUTPUTS = frozenset(("index.js", "native.js", "toriiTestHooks.js", "public/sorafs.js",
                               "public/norito.js", "toriiClient.js", "public/connect.browser.js",
