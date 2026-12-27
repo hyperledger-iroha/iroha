@@ -5067,7 +5067,7 @@ fn main(Name k) { let _x = Foo.get(k); }"#,
     fn lint_nft_set_metadata_is_precise_access() {
         let program = parse(
             r#"fn main() {
-  nft_set_metadata(NftId::parse("n0$wonderland.universal"), Name::parse("dpn_metadata"), Json::parse("{}"));
+  nft_set_metadata(NftId::parse("n0$wonderland.universal"), Name::parse("lab_metadata"), Json::parse("{}"));
 }"#,
         )
         .expect("parse nft_set_metadata call");

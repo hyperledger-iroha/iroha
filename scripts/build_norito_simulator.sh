@@ -1,19 +1,15 @@
 #!/bin/bash
 # Local Apple Silicon simulator testing only. Never publish this Debug archive.
-# Requires Python 3, Xcode, the offline aarch64-apple-ios-sim toolchain and
-# the application's public wallet authority and trust signer.
+# Requires Python 3, Xcode and the offline aarch64-apple-ios-sim toolchain.
 set -euo pipefail
 if [[ ${1:-} == --help ]]; then
     echo "Usage: scripts/build_norito_simulator.sh"
-    echo "Set MOBILE_SDK_WALLET_RUNTIME_AUTHORITY and MOBILE_SDK_WALLET_RUNTIME_TRUST_ED25519_HEX."
     exit 0
 fi
 umask 077
 cd "$(dirname "$0")/.."
-: "${MOBILE_SDK_WALLET_RUNTIME_AUTHORITY:?select the wallet runtime authority}"
-: "${MOBILE_SDK_WALLET_RUNTIME_TRUST_ED25519_HEX:?select its public signer}"
 source scripts/norito_simulator_common.sh
-# The Cargo output and installed framework belong to the same wallet selection.
+# Protect the Cargo output and installed framework with the same build lock.
 lock_norito_simulator "$PWD" build
 base="$PWD/target/norito-simulator"
 export CARGO_TARGET_DIR="$base/cargo"

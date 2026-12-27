@@ -150,6 +150,7 @@ class AppleWorkflowLockTests(unittest.TestCase):
                 )
                 self.assertIsNotNone(job)
                 apple = job.group(0)
+                self.assertNotIn("MOBILE_SDK_WALLET_", apple)
                 calls = [
                     line for line in apple.splitlines()
                     if (

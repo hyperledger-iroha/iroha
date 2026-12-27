@@ -180,8 +180,8 @@ What exists so far:
   `iroha_config_base`, and every error names its file and key. Unknown keys are
   errors. Dataspaces default to restricted visibility and the parent network's
   committee; owner-run nodes require explicit `committee.source = "owner"`.
-  [`dataspaces/dpn.toml`](../../dataspaces/dpn.toml) contains only dataspace
-  choices, with no validator or parent-network configuration.
+  The [fictional Acme example](../../dataspaces/acme-on-taira.toml) uses
+  the parent network’s committee and the default restricted visibility.
 - `iroha dataspace plan/apply/status <definition> --trust <public-profile.json>`:
   the owner key is selected by the definition; the explicit operator credential
   authorizes protected network reads. No client TOML or hand-written native

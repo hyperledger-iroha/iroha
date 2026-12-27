@@ -1405,7 +1405,7 @@ The rebuild inventory includes:
 - Python's `iroha_python_rs`, JavaScript's `iroha_js_host`, and
   `connect_norito_bridge` artifacts used by Swift and Kotlin/JNI consumers,
   including committed-transaction inclusion and Kagemusha ledger finality.
-- Every external/BOI service, SDK or offline verifier statically linking or
+- Every external service, SDK or offline verifier statically linking or
   vendoring those decoders, plus fee, AMX and validation-fee proof consumers that
   authenticate a full certified carrier before extracting their record.
 
@@ -1464,7 +1464,7 @@ admission and bounds the response at 4,096 cuts / 32 MiB. It cannot reconstruct 
 absent archive, manufacture an anchor or authorize registration. The SDK checks
 every branch against its independently authenticated certified result.
 
-**BOI registration policy:** LOCK-03 and FUT-01/02/03 must register their Time
+Applications verifying a complete trigger history must register their Time
 triggers only after lifecycle activation has committed. A trigger registered under
 the predecessor remains executable, but the SDK explicitly refuses a proof window
 that starts with V1 registration and later enters V2. It does not infer an old
@@ -1504,13 +1504,13 @@ authenticated committed Parameters and the complete trigger export before
 proposing activation. After genuine governance and activation commit, run
 `python3 scripts/check_lifecycle_roll.py --height H TORII_ROOT_1 ... TORII_ROOT_N`
 for every validator. It requires the same network, boundary and fingerprint,
-and every seat must have committed that active boundary. Register the BOI Time
+and every seat must have committed that active boundary. Register the application Time
 triggers only after this check and retain the exact original policy response
 alongside their registration and certified witnesses. Restart and replay derive
 the selection and boundary from original committed history.
 
 The Python SDK's optional `lifecycle_activation_policy_json` accepts that exact
-bounded endpoint object. The BOI app supplies it and pins network, height and
+bounded endpoint object. The application supplies it and pins network, height and
 fingerprint before registration, refusing drift before signing or observation.
 The SDK independently checks every certified row: V2 below H and V1-only at or
 above H refuse, and an explicit null H refuses V2. Endpoint metadata is a

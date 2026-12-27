@@ -82,7 +82,7 @@ internal object IrohaPeerNfcSpartanFixturesV1 {
         request: IrohaPeerWireMessageV1,
         session: ByteArray = ByteArray(16) { 0x6b },
     ): IrohaPeerNfcCardEndpointV1 = IrohaPeerNfcCardEndpointV1.direct(
-        IrohaPeerNfcTestFixturesV1.BPNG_AID,
+        IrohaPeerNfcTestFixturesV1.SAMPLE_AID,
         IrohaPeerNfcReceiverSessionV1(session, request.encode(), profilePolicy = wallet.policy),
     )
 }
@@ -159,7 +159,7 @@ internal class IrohaPeerNfcSpartanMockWalletV1(
  */
 class IrohaPeerNfcSpartanExchangeV1Test {
     private val fixtures = IrohaPeerNfcSpartanFixturesV1
-    private val aid = IrohaPeerNfcTestFixturesV1.BPNG_AID
+    private val aid = IrohaPeerNfcTestFixturesV1.SAMPLE_AID
     private val readerLimits = IrohaPeerNfcLimitsV1(maximumReadChunkBytes = 240, maximumWriteChunkBytes = 200)
     private val request = fixtures.request()
     private val payment = fixtures.payment()

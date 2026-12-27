@@ -2320,13 +2320,13 @@ const args = buildMultisigTriggerArgs("lifecycle", {
 });
 
 // Direct ExecuteTrigger Norito bytes for the canonical multisig-critical path.
-const directNorito = buildExecuteTriggerNorito("staged_mint_request_hbl", args);
+const directNorito = buildExecuteTriggerNorito("staged_mint_request_banka", args);
 
 // Wrap the same trigger call into a multisig proposal instruction.
 const proposalInstruction = buildProposeMultisigExecuteTriggerInstruction({
   proposalNonce: retainedProposalNonce, // generated once and durably retained before this request
   accountId: "soraQｹｿfﾄﾓｼﾈDｸEﾕoｱｹｲｳyfｸﾘrAnb2ﾙﾍyA4ｺYwﾔﾅDRﾕqﾓｺmjNWｾGﾒJpaﾑﾌｴｻuVｷ9J8F8U",
-  trigger: "staged_mint_request_hbl",
+  trigger: "staged_mint_request_banka",
   args,
   spec,
   signerAccountId: "soraQｺ6cﾌn8ﾋjagKｼヱﾄｸEﾒﾍCaｳ4ﾕiX9dﾆhiﾗcﾏn4CxKcnP7ﾋ8ﾚｻ9ｵtｿﾅｸYﾏtK1ｼEDA664",
@@ -2341,7 +2341,7 @@ const request = buildMultisigContractCallProposeRequest({
   signerAccountId: "soraQｺ6cﾌn8ﾋjagKｼヱﾄｸEﾒﾍCaｳ4ﾕiX9dﾆhiﾗcﾏn4CxKcnP7ﾋ8ﾚｻ9ｵtｿﾅｸYﾏtK1ｼEDA664",
   contractAddress: "irohac1qyqqqqqqqqqqqq95fes93ygegsv5enq9mqsz6x4lv4vp9gg4yxgjw",
   entrypoint: "execute",
-  trigger: "staged_mint_request_hbl",
+  trigger: "staged_mint_request_banka",
   args,
   multisigSpec: spec,
   strictSignerCheck: true,

@@ -877,7 +877,7 @@ test("ToriiBrowserClient preserves exact direct asset homes and rejects malforme
     fetchImpl: async () => jsonResponse({ next_cursor: null, items: [row] }),
   }).explorerAssetDefinitions.list({ limit: 1 });
 
-  for (const home of ["1", "9007199254740993", "8648377547929788715", "18446744073709551615"]) {
+  for (const home of ["1", "9007199254740993", "4611686018427387905", "18446744073709551615"]) {
     const page = await read({ ...item, owning_dataspace: home });
     assert.equal(page.items[0].owning_dataspace, home);
     assert.equal(typeof page.items[0].owning_dataspace, "string");
@@ -1421,11 +1421,11 @@ test("ToriiBrowserClient resolves aliases with JSON body", async () => {
   const fetchImpl = async (url, init) => {
     assert.equal(String(url), "https://torii.example/v1/aliases/resolve");
     assert.equal(init.method, "POST");
-    assert.deepEqual(JSON.parse(init.body), { alias: "treasury@boi.is2" });
+    assert.deepEqual(JSON.parse(init.body), { alias: "treasury@example.testnet" });
     return jsonResponse({ resolved: true, account_id: "account" });
   };
   const client = new ToriiBrowserClient("https://torii.example", { fetchImpl });
-  const payload = await client.resolveAlias("treasury@boi.is2");
+  const payload = await client.resolveAlias("treasury@example.testnet");
   assert.deepEqual(payload, { resolved: true, account_id: "account" });
 });
 
@@ -1570,7 +1570,7 @@ test("ToriiBrowserClient submits strict JSON multisig payloads to registered rou
     signer_account_id: FIXTURE_BOB_ID,
     proposal_id: "e".repeat(64),
     instructions_hash: "f".repeat(64),
-    contract_alias: "apps_mint_request::sbp",
+    contract_alias: "apps_mint_request::retailnet",
     entrypoint: "create_mint_request",
     payload: { amount: 111 },
     fee_payment: AUTHORITY_FEE_PAYMENT,

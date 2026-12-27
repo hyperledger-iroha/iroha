@@ -766,8 +766,8 @@ client = ToriiClient("https://taira.sora.org")
 account_id = "testQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"
 
 exists = client.account_exists(account_id)
-balance = client.asset_balance(account_id, "ds#wonderland.is")
-definition = client.get_asset_definition("ds#wonderland.is")
+balance = client.asset_balance(account_id, "ds#wonderland.labnet")
+definition = client.get_asset_definition("ds#wonderland.labnet")
 
 puzzle = client.get_account_faucet_puzzle()
 anchor_height, nonce_hex = ToriiClient.solve_account_faucet_pow(account_id, puzzle)
@@ -839,9 +839,9 @@ SNS, and ZK bootstrap flows:
 
 ```python
 call = client.call_contract_and_wait(
-    authority="adult@is",
+    authority="adult@labnet",
     private_key="<multihash-private-key>",
-    contract_alias="boi-lock::is",
+    contract_alias="example-lock::labnet",
     entrypoint="create_lock",
     payload={"amount": "10"},
     fee_payment=authority_fee_payment(
@@ -853,7 +853,7 @@ call = client.call_contract_and_wait(
 )
 
 policy = client.get_sns_policy(2)
-registration = client.get_sns_name("domain", "wonderland.is")
+registration = client.get_sns_name("domain", "wonderland.labnet")
 vk_active = client.zk_verifying_key_active("pipa-r/pasta", "vk_transfer")
 ```
 
@@ -974,9 +974,9 @@ from iroha_python import DataspaceSpec, plan_dataspace, write_dataspace_plan
 
 def prepare_payments(dataspace_hash, validator_peers):
     spec = DataspaceSpec(
-        dataspace_alias="boi",
+        dataspace_alias="example",
         dataspace_hash=dataspace_hash,
-        lane_alias="boi-payments",
+        lane_alias="example-payments",
         lane_id=7,
         governance_module="parliament",
         settlement_handle="xor_global",
@@ -991,7 +991,7 @@ def prepare_payments(dataspace_hash, validator_peers):
 
 For `3f + 1` bindings (`1 ≤ f ≤ 10`), the planner writes the data space
 `fault_tolerance` and a quorum of `2f + 1`. Each binding may include a public
-`torii_url`. The outputs are `boi-payments.manifest.json`, a TOML catalog
+`torii_url`. The outputs are `example-payments.manifest.json`, a TOML catalog
 snippet and a review summary. The manifest name preserves the lane alias
 exactly. For an existing data space, check its descriptor and avoid adding a
 duplicate. These files describe a candidate configuration for offline review.

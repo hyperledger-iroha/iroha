@@ -1,13 +1,12 @@
-//! Actual native settlement against the BOI WHO-03/04/05 economic vectors.
-//! Standing BOI mandates and its replay-to-original-receipt adapter are separate policy.
+//! Native wholesale clearing with sufficient and insufficient gross funding.
 use super::*;
 
 #[test]
-fn boi_wholesale_vectors_preserve_gross_funding_balances_and_once_only_receipts() {
+fn wholesale_vectors_preserve_gross_funding_balances_and_once_only_receipts() {
     for (amount, succeeds, expected_a, expected_b) in [
-        (75_000_u32, true, 925_000_u32, 575_000_u32), // WHO-03
-        (1_000_001, false, 1_000_000, 500_000),       // WHO-04
-        (25_000, true, 975_000, 525_000),             // WHO-05
+        (75_000_u32, true, 925_000_u32, 575_000_u32),
+        (1_000_001, false, 1_000_000, 500_000),
+        (25_000, true, 975_000, 525_000),
     ] {
         let (state, sources, _) = atomic_state_in_scope_with_source_delta_limit(
             2,
@@ -19,7 +18,7 @@ fn boi_wholesale_vectors_preserve_gross_funding_balances_and_once_only_receipts(
         let source = sources[0].source.clone();
         let destination = sources[1].source.clone();
         let mut block = state.block(BlockHeader::new(nonzero!(1_u64), None, None, 0, 0));
-        let replay_carrier = Hash::new(b"boi-wholesale-replay");
+        let replay_carrier = Hash::new(b"wholesale-replay");
         block.admit_fastpq_source_for_testing(replay_carrier);
         let mut stx = block.transaction_for_fastpq_testing(Hash::new(b"atomic-fixture-carrier"));
         // Establish the exact catalog FI-B starting balance via a native monetary operation.
@@ -38,7 +37,7 @@ fn boi_wholesale_vectors_preserve_gross_funding_balances_and_once_only_receipts(
         let before = atomic_observable_state(&stx);
         let outcome = instruction.clone().execute(&CARPENTER_ID, &mut stx);
         if succeeds {
-            outcome.expect("gross-funded BOI clearing vector");
+            outcome.expect("gross-funded clearing vector");
             let receipt = stx
                 .world
                 .settlement_receipts

@@ -105,7 +105,7 @@ class HistoryTests(unittest.TestCase):
             self.decision.update(schema=schema, decision=decision)
             with self.subTest(schema=schema), self.assertRaisesRegex(RuntimeError, "wrong Taira predecessor"):
                 self.capture()
-        self.assertFalse((self.output / "bpng-capture.json").exists())
+        self.assertFalse((self.output / "history-capture.json").exists())
 
     def test_live_and_late_appends_and_private_idempotent_receipt(self):
         append(self.roots[0], "5" * 64, b"early")
@@ -127,7 +127,7 @@ class HistoryTests(unittest.TestCase):
 
         summary = verify()
         self.completed.assert_called_once_with({"runtime_root": str(self.root)}, self.output, required=True)
-        self.assertEqual(summary["dataspace_id"], "8648377547929788715")
+        self.assertNotIn("dataspace_id", summary)
         self.assertEqual(summary["status"], "archived")
         self.assertEqual(summary["previous_network_id"], NETWORK_ID)
         self.assertEqual(summary["previous_commit"], self.deploy["current"]["commit"])
@@ -171,7 +171,7 @@ class HistoryTests(unittest.TestCase):
         shutil.copytree(self.root / "original", path)
         with self.assertRaisesRegex(RuntimeError, "state was not retained"):
             history.verify_archive(self.output, capture, NEW_ID)
-        self.assertFalse((self.output / "bpng-archive.json").exists())
+        self.assertFalse((self.output / "history-archive.json").exists())
 
     def test_retained_prefix_damage_with_an_unchanged_tip_is_rejected(self):
         capture = self.capture()
@@ -182,7 +182,7 @@ class HistoryTests(unittest.TestCase):
         put(data, b"x" + original[1:])
         with self.assertRaisesRegex(RuntimeError, "blocks.data prefix"):
             history.verify_archive(self.output, capture, NEW_ID)
-        self.assertFalse((self.output / "bpng-archive.json").exists())
+        self.assertFalse((self.output / "history-archive.json").exists())
         put(data, original)
         self.assertEqual(history.verify_archive(self.output, capture, NEW_ID)["status"], "archived")
 
@@ -200,7 +200,7 @@ class HistoryTests(unittest.TestCase):
             append(root, ("d" if i == 0 else "f") * 64, b"fork")
         with self.assertRaisesRegex(RuntimeError, "histories disagree"):
             self.capture()
-        self.assertFalse((self.output / "bpng-capture.json").exists())
+        self.assertFalse((self.output / "history-capture.json").exists())
 
     def test_completed_signed_inventory_must_bind_original_genesis_and_nonce(self):
         capture = self.capture()
@@ -212,7 +212,7 @@ class HistoryTests(unittest.TestCase):
         self.inventory["validators"][0]["initial_state"]["value"]["artifacts"][0]["sha256"] = "f" * 64
         with self.assertRaisesRegex(RuntimeError, "prior genesis"):
             history.verify_archive(self.output, capture, NEW_ID)
-        self.assertFalse((self.output / "bpng-archive.json").exists())
+        self.assertFalse((self.output / "history-archive.json").exists())
 
     def test_daemon_source_must_match_the_running_release_even_after_a_routine_update(self):
         capture = self.capture()

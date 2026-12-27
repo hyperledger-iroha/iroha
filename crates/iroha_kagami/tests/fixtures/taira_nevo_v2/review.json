@@ -3,67 +3,32 @@
   "chain": "fc56984b-2be7-431d-840e-21514d1883f0",
   "chain_discriminant": 369,
   "state": "unsigned_operator_review_required",
-  "public_inputs_sha256": "dea77b1226ec6cf9ecf597160a50aae28499295d60adcada6129cd6fd7161bb5",
-  "base_genesis_sha256": "3005b6627878e29f7bf8c0ba0c253891cb97aff3ff4557d2203cd08a504a2d25",
-  "base_config_sha256": "65940298a017b99eb471c9d3124e3f2043fa14f003a33a2c137cc5ce998531b7",
-  "unsigned_genesis_sha256": "29f27e7a6f8c43e2b808589a74afd356c5a323a78365981857f1a650379232c8",
+  "public_inputs_sha256": "d09f97f7cf2d475257e40034494a9a6580d4bdcc09d6b80c92ccb95195f6674a",
+  "base_genesis_sha256": "894319f5b2f97c5c5ca9d68485f76a294d1de4321294abe15e3ee9cfea5c6bc2",
+  "base_config_sha256": "7ddc77d6c9aa410fc5823c42dac2d9b33b24e39d2bf7f9d1b142da611d3a92b2",
+  "unsigned_genesis_sha256": "27600035b2c983418dda4f94baebab31e29a243c6f5d12ee00d41871a415d66a",
   "public_identities": {
-    "onboarding_authority_account_id": "testQｺK1ｽevヰhﾄヰKｱCﾀpFﾊsｾW3mヱSPJﾚqｦﾖｾB2ﾉｿWeﾔﾊhpﾒfQqﾓｷScｺｽｶdﾜﾖｽﾇﾂYQFBX1",
-    "api_signer_account_id": "testQｺGSﾜjﾐﾆｷQｼsLﾘKmﾚeUdｿｴﾉﾋﾁﾑﾆﾉﾂﾎR5EU9yﾁC6ｶNKdﾅUﾚﾘﾂunヱKwfxhﾌ8nJBLCRB",
-    "dpn_inori_account_id": "testQｹTﾜyﾙ4ｷﾉﾚNWｼﾌjﾘJnﾕﾒMﾎ4ｹﾛLfSｵdAJｹﾜｸｹEJﾈｳXﾅｱﾎHihｿﾐwｺ3ctヰ5ﾉﾛxH3E7FV",
-    "dpn_epr_guard_account_id": "testQｹxM8ﾑXﾒZｲkﾔRaﾘ3ﾛﾁJﾄ66ﾏｺdｵﾚnERSVﾓXﾙ5ｷﾜﾜｼCxPﾔﾅｼﾄXwｽcｺDﾏnﾈMｽKB5WF79"
+    "onboarding_authority_account_id": "testQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E",
+    "api_signer_account_id": "testQｹvDﾍVaﾇ9qQﾅwｴMy57TEﾛﾔﾋﾕｽRbGﾌﾚﾂﾂﾘﾏWPSDﾌwｳﾄwPpﾂｽWｻwnｻy8tyﾘcdXG4F44"
   },
   "credential_hash_bindings": [
     {
       "scope": {
-        "dataspace": "is2"
+        "dataspace": "universal"
       },
-      "token_hash": "blake3:11590239c854c8e1033a98997443be5280c3a883ef97b8999ee45539a8d4197e"
-    },
-    {
-      "scope": {
-        "dataspace": "dpn"
-      },
-      "token_hash": "blake3:1c0a72b28a75a1ef2c09779c7de338ae5afc99e4945ceab869fa72b12bc0efcb"
+      "token_hash": "blake3:abababababababababababababababababababababababababababababababab"
     }
   ],
   "genesis_overlay": {
     "transaction_count": 1,
-    "instruction_count": 29,
-    "dataspace_roots": [
-      {
-        "alias": "dpn",
-        "id": 10
-      },
-      {
-        "alias": "is2",
-        "id": 8477022798449861195
-      }
-    ],
-    "domain": "nevo.dpn",
+    "instruction_count": 9,
+    "domain": "taira.universal",
     "fee_asset_definition_id": "6TEAJqbb8oEPmLncoNiMRbLEK6tw",
     "account_funding_amount": "1000000",
-    "fee_sponsor_program_id": "testQﾌTﾕﾈﾋpM2bﾗLY7ﾅﾓ6ｱBｼcヱGﾃ9Aﾌrﾛw6bﾑﾘﾘQｼﾕﾊqｦ4ﾄｼﾄHｽAVXﾖYDoﾐScgﾃT7WF6F/cbsi_web",
-    "fee_sponsor_beneficiaries": [
-      "testQｺK1ｽevヰhﾄヰKｱCﾀpFﾊsｾW3mヱSPJﾚqｦﾖｾB2ﾉｿWeﾔﾊhpﾒfQqﾓｷScｺｽｶdﾜﾖｽﾇﾂYQFBX1",
-      "testQｺGSﾜjﾐﾆｷQｼsLﾘKmﾚeUdｿｴﾉﾋﾁﾑﾆﾉﾂﾎR5EU9yﾁC6ｶNKdﾅUﾚﾘﾂunヱKwfxhﾌ8nJBLCRB",
-      "testQｹTﾜyﾙ4ｷﾉﾚNWｼﾌjﾘJnﾕﾒMﾎ4ｹﾛLfSｵdAJｹﾜｸｹEJﾈｳXﾅｱﾎHihｿﾐwｺ3ctヰ5ﾉﾛxH3E7FV",
-      "testQｹxM8ﾑXﾒZｲkﾔRaﾘ3ﾛﾁJﾄ66ﾏｺdｵﾚnERSVﾓXﾙ5ｷﾜﾜｼCxPﾔﾅｼﾄXwｽcｺDﾏnﾈMｽKB5WF79"
-    ],
     "account_aliases": [
       {
         "alias": "admin@universal",
-        "target_account_id": "testQｺGSﾜjﾐﾆｷQｼsLﾘKmﾚeUdｿｴﾉﾋﾁﾑﾆﾉﾂﾎR5EU9yﾁC6ｶNKdﾅUﾚﾘﾂunヱKwfxhﾌ8nJBLCRB",
-        "role": "primary"
-      },
-      {
-        "alias": "inori@universal",
-        "target_account_id": "testQｹTﾜyﾙ4ｷﾉﾚNWｼﾌjﾘJnﾕﾒMﾎ4ｹﾛLfSｵdAJｹﾜｸｹEJﾈｳXﾅｱﾎHihｿﾐwｺ3ctヰ5ﾉﾛxH3E7FV",
-        "role": "primary"
-      },
-      {
-        "alias": "source_guard@universal",
-        "target_account_id": "testQｹxM8ﾑXﾒZｲkﾔRaﾘ3ﾛﾁJﾄ66ﾏｺdｵﾚnERSVﾓXﾙ5ｷﾜﾜｼCxPﾔﾅｼﾄXwｽcｺDﾏnﾈMｽKB5WF79",
+        "target_account_id": "testQｹvDﾍVaﾇ9qQﾅwｴMy57TEﾛﾔﾋﾕｽRbGﾌﾚﾂﾂﾘﾏWPSDﾌwｳﾄwPpﾂｽWｻwnｻy8tyﾘcdXG4F44",
         "role": "primary"
       }
     ],
@@ -87,99 +52,16 @@
               }
             }
           }
-        },
-        {
-          "name": "CanManageAccountAlias",
-          "payload": {
-            "scope": {
-              "scope": "alias",
-              "value": {
-                "canonical_name": {
-                  "label": "inori",
-                  "domain": null,
-                  "dataspace": "universal"
-                },
-                "dataspace_id": 0
-              }
-            }
-          }
-        },
-        {
-          "name": "CanManageAccountAlias",
-          "payload": {
-            "scope": {
-              "scope": "alias",
-              "value": {
-                "canonical_name": {
-                  "label": "source_guard",
-                  "domain": null,
-                  "dataspace": "universal"
-                },
-                "dataspace_id": 0
-              }
-            }
-          }
-        },
-        {
-          "name": "CanManageAccountAlias",
-          "payload": {
-            "scope": {
-              "scope": "dataspace",
-              "value": 10
-            }
-          }
-        },
-        {
-          "name": "CanManageAccountAlias",
-          "payload": {
-            "scope": {
-              "scope": "dataspace",
-              "value": 8477022798449861195
-            }
-          }
-        },
-        {
-          "name": "CanManageAccountAlias",
-          "payload": {
-            "scope": {
-              "scope": "domain",
-              "value": "nevo.dpn"
-            }
-          }
         }
       ],
       "registered_before_alias_intents": true,
       "unregistered_after_alias_intents": true
     },
     "contract_code_management_permission_grant": {
-      "account_id": "testQｺGSﾜjﾐﾆｷQｼsLﾘKmﾚeUdｿｴﾉﾋﾁﾑﾆﾉﾂﾎR5EU9yﾁC6ｶNKdﾅUﾚﾘﾂunヱKwfxhﾌ8nJBLCRB",
+      "account_id": "testQｹvDﾍVaﾇ9qQﾅwｴMy57TEﾛﾔﾋﾕｽRbGﾌﾚﾂﾂﾘﾏWPSDﾌwｳﾄwPpﾂｽWｻwnｻy8tyﾘcdXG4F44",
       "permission": "CanManageSmartContractCode",
       "payload": null
     },
-    "dpn_permission_grants": [
-      {
-        "account_id": "testQｺGSﾜjﾐﾆｷQｼsLﾘKmﾚeUdｿｴﾉﾋﾁﾑﾆﾉﾂﾎR5EU9yﾁC6ｶNKdﾅUﾚﾘﾂunヱKwfxhﾌ8nJBLCRB",
-        "permissions": [
-          "DpnAdmin",
-          "DpnUser"
-        ]
-      },
-      {
-        "account_id": "testQｹTﾜyﾙ4ｷﾉﾚNWｼﾌjﾘJnﾕﾒMﾎ4ｹﾛLfSｵdAJｹﾜｸｹEJﾈｳXﾅｱﾎHihｿﾐwｺ3ctヰ5ﾉﾛxH3E7FV",
-        "permissions": [
-          "DpnInori",
-          "DpnSettlement",
-          "DpnUser"
-        ]
-      },
-      {
-        "account_id": "testQｹxM8ﾑXﾒZｲkﾔRaﾘ3ﾛﾁJﾄ66ﾏｺdｵﾚnERSVﾓXﾙ5ｷﾜﾜｼCxPﾔﾅｼﾄXwｽcｺDﾏnﾈMｽKB5WF79",
-        "permissions": [
-          "DpnEprGuard"
-        ]
-      }
-    ],
-    "dpn_settlement_holder_account_id": "testQｹTﾜyﾙ4ｷﾉﾚNWｼﾌjﾘJnﾕﾒMﾎ4ｹﾛLfSｵdAJｹﾜｸｹEJﾈｳXﾅｱﾎHihｿﾐwｺ3ctヰ5ﾉﾛxH3E7FV",
     "ensure_alias_derived_owner_permissions": [
       "CanManageAccountAlias",
       "CanDelegateAccountAliasResolution",
@@ -193,10 +75,8 @@
   },
   "required_next_steps": [
     "review the exact unsigned genesis and this digest record",
-    "bind validator runtime credentials to these exact token hashes",
+    "bind the universal onboarding credential to the reviewed token hash",
     "validate the unsigned manifest with the source-matched Kagami binary",
-    "sign only through the independently provisioned digest-pinned external signer",
-    "deploy and pin the reviewed NEVO contract after the reset finalizes",
-    "initialize the application factoring policy after API deployment"
+    "sign only through the independently provisioned digest-pinned external signer"
   ]
 }

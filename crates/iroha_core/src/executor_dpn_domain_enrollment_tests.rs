@@ -420,7 +420,7 @@ mod dpn_domain_enrollment_tests {
     #[test]
     fn dpn_domain_enrollment_exact_payload_roundtrip_and_rejections() {
         let token: Permission = CanGrantDpnUserForAccountDomain {
-            domain: DomainId::try_new("nevo", "dpn").unwrap(),
+            domain: DomainId::try_new("bank", "lab").unwrap(),
         }
         .into();
         validate_initial_permission_payload_constraints(&token).unwrap();
@@ -432,7 +432,7 @@ mod dpn_domain_enrollment_tests {
             "null",
             "{}",
             "[]",
-            r#"{"domain":"nevo.dpn","extra":true}"#,
+            r#"{"domain":"bank.lab","extra":true}"#,
             r#"{"domain":"nevo"}"#,
         ] {
             let permission = Permission::new(

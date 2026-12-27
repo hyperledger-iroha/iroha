@@ -28,7 +28,7 @@ fn roundtrip_nft_mint_asset() {
 #[test]
 fn roundtrip_nft_set_metadata() {
     let src = r#"
-          ledger::nft::set_metadata(nft: NftId::parse("n1$wonderland.universal"), key: Name::parse("dpn_metadata"), value: Json::parse("{\"meta\":1}"));
+          ledger::nft::set_metadata(nft: NftId::parse("n1$wonderland.universal"), key: Name::parse("lab_metadata"), value: Json::parse("{\"meta\":1}"));
     "#;
     run_prog(src);
 }

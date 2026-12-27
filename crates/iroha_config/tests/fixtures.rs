@@ -291,6 +291,7 @@ fn minimal_config_inherits_large_application_rate_budgets() {
         assert_eq!(rate.map(std::num::NonZeroU32::get), Some(60_000_000));
     }
     assert_eq!(torii.recipient_lookup.requests_per_minute, 60_000_000);
+    assert!(torii.recipient_lookup.routes.is_empty());
     assert!(torii.kagemusha_enrollment.is_none());
     assert_eq!(
         torii
@@ -318,7 +319,7 @@ preauth_burst_per_ip = 7
 rate_per_minute = 5
 burst = 9
 [torii.recipient_lookup]
-policy_id = "cbuae_aed_sbp_pkr"
+policy_id = "retail_recipient_lookup"
 requests_per_minute = 30
 request_timeout_ms = 4000
 routes = []
@@ -2241,6 +2242,24 @@ fn taira_config_enables_untrusted_cid_hosting() {
             .is_none(),
         "Taira must not model universal offline-wallet support as backend configuration"
     );
+    let onboarding = doc
+        .get("torii")
+        .and_then(|torii| torii.get("account_onboarding"))
+        .and_then(TomlValue::as_table)
+        .expect("public onboarding");
+    assert!(!onboarding.contains_key("fee_sponsor_program_id"));
+    let credentials = onboarding
+        .get("credentials")
+        .and_then(TomlValue::as_array)
+        .expect("public onboarding credentials");
+    assert_eq!(credentials.len(), 1);
+    assert_eq!(
+        credentials[0]
+            .get("scope")
+            .and_then(|scope| scope.get("dataspace"))
+            .and_then(TomlValue::as_str),
+        Some("universal")
+    );
     let mcp = doc
         .get("torii")
         .and_then(TomlValue::as_table)
@@ -2296,7 +2315,7 @@ fn taira_config_enables_untrusted_cid_hosting() {
         .collect();
     assert_eq!(
         dataspace_aliases,
-        ["universal", "dpn", "is2", "public", "cbsi", "is"],
+        ["universal", "public"],
         "only physically distinct validator/storage topologies belong in the dataspace catalog"
     );
     let universal = &dataspaces[0];
@@ -2326,7 +2345,7 @@ fn taira_config_enables_untrusted_cid_hosting() {
         .expect("nexus should be configured");
     assert_eq!(
         nexus.get("lane_count").and_then(TomlValue::as_integer),
-        Some(8),
+        Some(4),
         "Taira profile should reserve one logical lane for every configured workload"
     );
     let lanes = nexus
@@ -2352,11 +2371,7 @@ fn taira_config_enables_untrusted_cid_hosting() {
             ("core", "universal"),
             ("governance", "universal"),
             ("zk", "universal"),
-            ("dpn", "dpn"),
-            ("is2", "is2"),
             ("public", "public"),
-            ("cbsi", "cbsi"),
-            ("is", "is"),
         ],
         "logical lanes must bind to physical dataspaces without conflating the two catalogs"
     );
@@ -2366,6 +2381,7 @@ fn taira_config_enables_untrusted_cid_hosting() {
         .and_then(|policy| policy.get("rules"))
         .and_then(TomlValue::as_array)
         .expect("nexus.routing_policy.rules should be configured");
+    assert_eq!(routing_rules.len(), 2);
     let has_instruction_route = |instruction: &str, lane: i64, dataspace: &str| {
         routing_rules.iter().any(|rule| {
             rule.get("lane").and_then(TomlValue::as_integer) == Some(lane)
@@ -2535,15 +2551,16 @@ fn taira_config_enables_untrusted_cid_hosting() {
         !runtime.contains_key("egress"),
         "Taira must not configure an unenforced Soracloud egress budget"
     );
+    let submission = runtime
+        .get("submission")
+        .and_then(TomlValue::as_table)
+        .expect("Taira submission policy");
     assert_eq!(
-        runtime
-            .get("submission")
-            .and_then(TomlValue::as_table)
-            .and_then(|submission| submission.get("fee_payer"))
-            .and_then(TomlValue::as_str),
-        Some("sponsor"),
-        "Taira Soracloud submissions should use the exact genesis sponsor program"
+        submission.get("fee_payer").and_then(TomlValue::as_str),
+        Some("authority")
     );
+    assert!(!submission.contains_key("fee_program_id"));
+    assert!(!submission.contains_key("fee_program_revision"));
 }
 #[test]
 fn crypto_section_defaults_applied() {

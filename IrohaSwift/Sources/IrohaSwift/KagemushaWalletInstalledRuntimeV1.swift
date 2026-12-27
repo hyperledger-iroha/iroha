@@ -1,11 +1,11 @@
 import Foundation
 import NoritoBridge
 
-/// Whole bounded DATA. Only Native compiled trust authenticates the installation.
-/// Registration source is bounded DATA, required by generic release and empty for fixed adapters.
-/// Native authenticates successful Global registration before any platform owner is acquired.
-/// Four signed base originals are mandatory; financial originals are wholly present or absent.
-/// Native authenticates an absent financial selection before reporting artifacts unavailable.
+/// Bounded installation data. The trusted Rust host binds the application issuer once at startup.
+/// A bridge without an issuer returns artifacts unavailable before authentication.
+/// Installation requires four signed base originals, the registration source and all three
+/// financial originals. The constructor accepts an absent financial set but rejects partial sets.
+/// Native verifies successful global registration before acquiring any platform owner.
 public struct KagemushaWalletRuntimeOriginalsV1: Sendable, CustomStringConvertible {
   public var description: String { "KagemushaWalletRuntimeOriginalsV1(originals=[REDACTED])" }
   let originals: [Data]

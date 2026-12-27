@@ -809,6 +809,8 @@ def test_native_release_jobs_build_and_require_the_bridge() -> None:
     assert "swift test --filter SorafsOrchestratorParityTests" in parity_runner
     assert "swift test --filter CancelAssetLockV1Tests" in parity_runner
     assert "swift test --filter SorafsReferenceValidatorsTests" in parity_runner
+    assert "MOBILE_SDK_WALLET_" not in parity
+    assert "MOBILE_SDK_WALLET_" not in mobile
     assert "name: Build exact-ABI NoritoBridge XCFramework" in parity
     assert "check_mobile_sdk_artifacts.sh --apple-only" in parity
     assert parity.count("IROHA_JS_NATIVE_BUILD_PROFILE:") == 1

@@ -202,8 +202,6 @@ class StrictNoritoBridgeValidatorTests(unittest.TestCase):
             "cargo_features": ["privacy-production-enabled"],
             "build_environment": {
                 "schema": "iroha.mobile-native-build-environment.v1",
-                "wallet_runtime_authority": "cbsi-release-v1",
-                "wallet_runtime_trust_ed25519_hex": "3" * 64,
                 "hermetic_runner_schema": "iroha.mobile-hermetic-command.v1",
                 "hermetic_runner_sha256": hashlib.sha256(
                     (ROOT / "scripts/run_mobile_hermetic_command.py").read_bytes()
@@ -934,18 +932,14 @@ class StrictNoritoBridgeValidatorTests(unittest.TestCase):
         with self.assertRaisesRegex(validator.ValidationError, "contains a symlink"):
             self.validate()
 
-    def test_application_authority_is_exact_closed_build_data(self):
+    def test_public_build_environment_rejects_issuer_fields(self):
         environment = self.payload["build_environment"]
-        for authority in ["boi-taira-v1", "cbsi-release-v1", "application-release-v1"]:
-            environment["wallet_runtime_authority"] = authority
-            validator._validate_build_environment(ROOT, environment)
-        for authority in [None, "", "bpng", "bpng-taira-v6", "bpng-taira-v7", "boi", "BOI-TAIRA-V1", "boi-taira-v1\n", " boi-taira-v1", "BPNG-TAIRA-V7", "bpng-taira-v7\n", "application", "ApplicationReleaseV1", "APPLICATION-RELEASE-V1", "application-release-v1\n", " application-release-v1", 1, True, {}, []]:
-            environment["wallet_runtime_authority"] = authority
-            with self.assertRaises(validator.ValidationError):
-                validator._validate_build_environment(ROOT, environment)
-        del environment["wallet_runtime_authority"]
-        with self.assertRaises(validator.ValidationError):
-            validator._validate_build_environment(ROOT, environment)
+        validator._validate_build_environment(ROOT, environment)
+        for name in ("issuer", "issuer_public_key"):
+            with self.subTest(name=name):
+                changed = {**environment, name: "3" * 64}
+                with self.assertRaisesRegex(validator.ValidationError, "field inventory"):
+                    validator._validate_build_environment(ROOT, changed)
 
     def test_rejects_fabricated_environment_policy_and_source_identity(self) -> None:
         environment = self.payload["build_environment"]

@@ -1017,9 +1017,9 @@ fn dispatch_restricted_dataspace_read_successor(
         .and_then(|native| (native.handler)(instruction, authority, state_transaction))
 }
 
-/// The successor shares the typed decoder with its predecessor. Each instruction's
-/// owner checks the entire governed binding group before applying the new rules.
-fn dispatch_sorafs_reliability(
+/// SoraFS reliability, private sponsorship and fee custody use their predecessors' typed handlers.
+/// Each instruction's owner checks the governed binding group before applying its rules.
+fn dispatch_shared_native_handler(
     instruction: &InstructionBox,
     authority: &AccountId,
     state_transaction: &mut StateTransaction<'_, '_>,
@@ -1115,7 +1115,7 @@ static ADDITION_HANDLERS: std::sync::LazyLock<
     // handlers, which refuse them: a transfer then requires its certified reservation.
     let native_game_export: InstructionHandler =
         dispatch_instruction::<iroha_data_model::isi::game_partition::ExportGameUnitV1>;
-    let reliability: InstructionHandler = dispatch_sorafs_reliability;
+    let shared_native: InstructionHandler = dispatch_shared_native_handler;
     let sccp_risk: InstructionHandler = dispatch_sccp_risk;
     let kaigi_sessions: InstructionHandler = dispatch_kaigi_sessions;
     // Candidate admission, signature checks and escrow stay identical. The bound
@@ -1170,7 +1170,23 @@ static ADDITION_HANDLERS: std::sync::LazyLock<
             crate::runtime::catalog::additions::SORAFS_RELIABILITY
                 .rebinds
                 .iter()
-                .map(|wire| (*wire, reliability))
+                .map(|wire| (*wire, shared_native))
+                .collect(),
+        ),
+        (
+            crate::runtime::catalog::additions::PRIVATE_SPONSORSHIP.module,
+            crate::runtime::catalog::additions::PRIVATE_SPONSORSHIP
+                .rebinds
+                .iter()
+                .map(|wire| (*wire, shared_native))
+                .collect(),
+        ),
+        (
+            crate::runtime::catalog::additions::PRIVATE_FEE_CUSTODY.module,
+            crate::runtime::catalog::additions::PRIVATE_FEE_CUSTODY
+                .rebinds
+                .iter()
+                .map(|wire| (*wire, shared_native))
                 .collect(),
         ),
         (

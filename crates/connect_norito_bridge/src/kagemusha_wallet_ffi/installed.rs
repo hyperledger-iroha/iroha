@@ -32,6 +32,7 @@ use originals::{CatalogMetadata, CatalogOriginals};
 pub(crate) use registration::relocate_registration_source;
 use selection::Selection;
 pub(super) use selection::Session;
+pub use selection::bind_native_wallet_issuer;
 
 pub(crate) const APP_MANIFEST_MAX: usize = 8 * 1024 * 1024;
 pub(crate) const ENVELOPE_MAX: usize = 2048;
@@ -126,7 +127,7 @@ fn read_config() -> ReadConfig {
         msm_budget: MemoryBudget::DEFAULT,
     }
 }
-/// The independent build root authenticated all retained originals. This private owner
+/// The independent application issuer authenticated all retained originals. This private owner
 /// is retained by both account admission and the actual Native proof source, so exact
 /// installation originals survive successful admission without a second wallet registry.
 pub(super) struct BoundOriginals {
@@ -254,7 +255,7 @@ struct PreparedInstallation {
     opening: OpeningMetricsV1,
 }
 impl PreparedInstallation {
-    /// Authenticate the whole signed base under immutable Native build trust. The result
+    /// Authenticate the whole signed base under independent native application trust. The result
     /// names at most one financial profile and grants no platform, custody root or owner.
     fn select(input: &RuntimeOriginals<'_>) -> Result<(Arc<Selection>, OpeningMetricsV1)> {
         input.validate_bounds()?;
@@ -274,7 +275,7 @@ impl PreparedInstallation {
         selected: Arc<Selection>,
         mut opening: OpeningMetricsV1,
     ) -> Result<Self> {
-        // Both closed application adapters have authenticated their whole base here.
+        // The signed application and finalized registration have already been authenticated.
         // Complete financial absence never acquires a platform, custody root or owner.
         input.validate_bounds()?;
         // The explicit Spartan profile has its own intake. Its pins, carrier and programs
@@ -290,7 +291,7 @@ impl PreparedInstallation {
             _ => return Err(Failure::code(INVALID)),
         }
         financial_offer(&input)?;
-        let base = selected.authenticated_base()?;
+        let base = Arc::clone(&selected.base);
         // Every carrier metadata, layout and transport-selection check runs on every attempt,
         // before the memoized admitted graph can be consulted (design §9.1).
         let metadata = CatalogMetadata::open(

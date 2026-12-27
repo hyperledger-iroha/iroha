@@ -2821,7 +2821,7 @@ pub mod torii {
         /// HTTP request timeout applied to configured bank Core API lookups.
         pub const REQUEST_TIMEOUT_MS: u64 = 4_000;
         /// Governed FX corridor policy used to authorize retail recipient reads.
-        pub const POLICY_ID: &str = "cbuae_aed_sbp_pkr";
+        pub const POLICY_ID: &str = "retail_recipient_lookup";
         /// Maximum retail recipient route/lookup requests accepted per signer each minute.
         pub const REQUESTS_PER_MINUTE: u32 = super::DEFAULT_REQUEST_RATE_PER_MINUTE;
     }

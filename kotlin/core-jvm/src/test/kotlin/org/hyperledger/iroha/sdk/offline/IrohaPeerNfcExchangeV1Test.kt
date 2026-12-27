@@ -22,7 +22,7 @@ class IrohaPeerNfcExchangeV1Test {
     private val readerLimits = IrohaPeerNfcLimitsV1(maximumReadChunkBytes = 240, maximumWriteChunkBytes = 200)
 
     private fun tap1(reader: IrohaPeerNfcLoopbackV1, limits: IrohaPeerNfcLimitsV1 = readerLimits): IrohaPeerNfcRequestReadV1 =
-        IrohaPeerNfcReaderExchangeV1.readRequest(fixtures.BPNG_AID, fixtures.POLICY, limits, reader)
+        IrohaPeerNfcReaderExchangeV1.readRequest(fixtures.SAMPLE_AID, fixtures.POLICY, limits, reader)
 
     private fun tap2(
         reader: IrohaPeerNfcLoopbackV1,
@@ -30,7 +30,7 @@ class IrohaPeerNfcExchangeV1Test {
         limits: IrohaPeerNfcLimitsV1 = readerLimits,
     ): IrohaPeerNfcReaderExchangeResultV1 = IrohaPeerNfcReaderExchangeV1.run(
         checkpoint,
-        fixtures.BPNG_AID,
+        fixtures.SAMPLE_AID,
         fixtures.POLICY,
         limits,
         transceive = reader,
@@ -93,7 +93,7 @@ class IrohaPeerNfcExchangeV1Test {
     fun `a card hosting the open request accepts only the payment completing it`() {
         val open = fixtures.openRequest
         val reader = IrohaPeerNfcLoopbackV1(
-            IrohaPeerNfcCardEndpointV1.direct(fixtures.BPNG_AID, IrohaPeerNfcReceiverSessionV1(ByteArray(16) { 0x4d }, open.encode())),
+            IrohaPeerNfcCardEndpointV1.direct(fixtures.SAMPLE_AID, IrohaPeerNfcReceiverSessionV1(ByteArray(16) { 0x4d }, open.encode())),
         )
         val read = tap1(reader)
         assertEquals(open, read.request)
@@ -154,7 +154,7 @@ class IrohaPeerNfcExchangeV1Test {
         val session = ByteArray(16) { 0x2c }
         val receiver = IrohaPeerNfcReceiverSessionV1(session, fixtures.request.encode())
         admitAndWrite(receiver, session, fixtures.payment.encode())
-        val busy = IrohaPeerNfcLoopbackV1(IrohaPeerNfcCardEndpointV1.direct(fixtures.BPNG_AID, receiver))
+        val busy = IrohaPeerNfcLoopbackV1(IrohaPeerNfcCardEndpointV1.direct(fixtures.SAMPLE_AID, receiver))
         assertEquals(IrohaPeerNfcErrorV1.STATE_MISMATCH, assertFailsWith<IrohaPeerNfcExceptionV1> { tap1(busy) }.error)
         assertEquals(0, busy.count(IrohaPeerNfcOperationV1.READ_REQUEST))
     }
@@ -202,7 +202,7 @@ class IrohaPeerNfcExchangeV1Test {
 
         // Lose the first WRITE: the card holds the durable admission and the first chunk.
         val first = IrohaPeerNfcReceiverSessionV1(session, requestBytes)
-        val reader = IrohaPeerNfcLoopbackV1(IrohaPeerNfcCardEndpointV1.direct(fixtures.BPNG_AID, first))
+        val reader = IrohaPeerNfcLoopbackV1(IrohaPeerNfcCardEndpointV1.direct(fixtures.SAMPLE_AID, first))
         reader.loseResponseFor = IrohaPeerNfcOperationV1.WRITE
         assertFailsWith<IrohaPeerNfcLostResponseV1> { tap2(reader, checkpoint) }
         assertEquals(IrohaPeerNfcPhaseV1.PAYMENT_RECEIVING, first.phase)
@@ -213,7 +213,7 @@ class IrohaPeerNfcExchangeV1Test {
         val restored = IrohaPeerNfcReceiverSessionV1(session, requestBytes, restoredPaymentAdmission = admission)
         assertEquals(IrohaPeerNfcPhaseV1.PAYMENT_RECEIVING, restored.phase)
         assertEquals(0, restored.status().receivedPaymentBytes)
-        reader.endpoint = IrohaPeerNfcCardEndpointV1.direct(fixtures.BPNG_AID, restored)
+        reader.endpoint = IrohaPeerNfcCardEndpointV1.direct(fixtures.SAMPLE_AID, restored)
         reader.loseResponseFor = IrohaPeerNfcOperationV1.READ_ACKNOWLEDGEMENT
         assertFailsWith<IrohaPeerNfcLostResponseV1> { tap2(reader, checkpoint) }
         assertEquals(IrohaPeerNfcPhaseV1.ACKNOWLEDGEMENT_READY, restored.phase)
@@ -231,7 +231,7 @@ class IrohaPeerNfcExchangeV1Test {
         assertEquals(IrohaPeerNfcPhaseV1.ACKNOWLEDGEMENT_READY, final.phase)
         assertEquals(final.status(), IrohaPeerNfcStatusV1.decode(final.status().encode()))
         assertTrue(final.info().flags.contains(IrohaPeerNfcFlagsV1.DURABLE_ACKNOWLEDGEMENT))
-        reader.endpoint = IrohaPeerNfcCardEndpointV1.direct(fixtures.BPNG_AID, final)
+        reader.endpoint = IrohaPeerNfcCardEndpointV1.direct(fixtures.SAMPLE_AID, final)
         val result = tap2(reader, checkpoint)
         assertEquals(fixtures.credited, result.acknowledgement)
         assertEquals(1, reader.durableCommits)
@@ -253,11 +253,11 @@ class IrohaPeerNfcExchangeV1Test {
     fun `a single tap reads the request and creates the checkpoint once`() {
         val session = ByteArray(16) { 0x2b }
         val receiver = IrohaPeerNfcReceiverSessionV1(session, fixtures.request.encode())
-        val reader = IrohaPeerNfcLoopbackV1(IrohaPeerNfcCardEndpointV1.direct(fixtures.BPNG_AID, receiver))
+        val reader = IrohaPeerNfcLoopbackV1(IrohaPeerNfcCardEndpointV1.direct(fixtures.SAMPLE_AID, receiver))
         var created = 0
         val result = IrohaPeerNfcReaderExchangeV1.run(
             null,
-            fixtures.BPNG_AID,
+            fixtures.SAMPLE_AID,
             fixtures.POLICY,
             readerLimits,
             transceive = reader,
@@ -275,7 +275,7 @@ class IrohaPeerNfcExchangeV1Test {
         val error = assertFailsWith<IrohaPeerNfcExceptionV1> {
             IrohaPeerNfcReaderExchangeV1.run(
                 null,
-                fixtures.BPNG_AID,
+                fixtures.SAMPLE_AID,
                 fixtures.POLICY,
                 transceive = reader,
                 loadOrCreateDurableCheckpoint = IrohaPeerNfcReaderExchangeV1.LoadOrCreateDurableCheckpoint { _, _ ->
@@ -349,20 +349,20 @@ class IrohaPeerNfcExchangeV1Test {
         val begin = IrohaPeerNfcAPDUCodecV1.encode(
             IrohaPeerNfcCommandV1.BeginPayment(session, fixtures.request.canonicalHash, header),
         )
-        assertEquals(IrohaPeerNfcStatusWordV1.CONDITIONS_NOT_SATISFIED, receiver.process(begin, fixtures.BPNG_AID).statusWord)
+        assertEquals(IrohaPeerNfcStatusWordV1.CONDITIONS_NOT_SATISFIED, receiver.process(begin, fixtures.SAMPLE_AID).statusWord)
         assertEquals(
             IrohaPeerNfcStatusWordV1.STORAGE_FAILURE,
-            receiver.process(begin, fixtures.BPNG_AID, { error("disk full") }).statusWord,
+            receiver.process(begin, fixtures.SAMPLE_AID, { error("disk full") }).statusWord,
         )
         assertEquals(IrohaPeerNfcPhaseV1.REQUEST_READY, receiver.phase)
         assertEquals(
             IrohaPeerNfcStatusWordV1.SUCCESS,
-            receiver.process(begin, fixtures.BPNG_AID, { IrohaPeerNfcDurablePaymentAdmissionV1(it) }).statusWord,
+            receiver.process(begin, fixtures.SAMPLE_AID, { IrohaPeerNfcDurablePaymentAdmissionV1(it) }).statusWord,
         )
         // The exact BEGIN_PAYMENT replay is idempotent without another admission.
         assertEquals(
             IrohaPeerNfcStatusWordV1.SUCCESS,
-            receiver.process(begin, fixtures.BPNG_AID, { fail("already admitted") }).statusWord,
+            receiver.process(begin, fixtures.SAMPLE_AID, { fail("already admitted") }).statusWord,
         )
         val payment = fixtures.payment.encode()
         var offset = 0
@@ -376,7 +376,7 @@ class IrohaPeerNfcExchangeV1Test {
             )
             assertEquals(
                 IrohaPeerNfcStatusWordV1.SUCCESS,
-                receiver.process(IrohaPeerNfcAPDUCodecV1.encode(write), fixtures.BPNG_AID).statusWord,
+                receiver.process(IrohaPeerNfcAPDUCodecV1.encode(write), fixtures.SAMPLE_AID).statusWord,
             )
             offset += count
         }
@@ -385,30 +385,30 @@ class IrohaPeerNfcExchangeV1Test {
         )
         assertEquals(
             IrohaPeerNfcStatusWordV1.STORAGE_FAILURE,
-            receiver.process(commit, fixtures.BPNG_AID, durableCommit = { error("native refused") }).statusWord,
+            receiver.process(commit, fixtures.SAMPLE_AID, durableCommit = { error("native refused") }).statusWord,
         )
         assertEquals(IrohaPeerNfcPhaseV1.PAYMENT_RECEIVING, receiver.phase)
         assertNull(receiver.durableAcknowledgement)
         val readAck = IrohaPeerNfcAPDUCodecV1.encode(
             IrohaPeerNfcCommandV1.ReadAcknowledgement(session, fixtures.payment.wireHash, 0, 100),
         )
-        assertEquals(IrohaPeerNfcStatusWordV1.CONDITIONS_NOT_SATISFIED, receiver.process(readAck, fixtures.BPNG_AID).statusWord)
+        assertEquals(IrohaPeerNfcStatusWordV1.CONDITIONS_NOT_SATISFIED, receiver.process(readAck, fixtures.SAMPLE_AID).statusWord)
         assertEquals(
             IrohaPeerNfcStatusWordV1.SUCCESS,
             receiver.process(
                 commit,
-                fixtures.BPNG_AID,
+                fixtures.SAMPLE_AID,
                 durableCommit = { IrohaPeerNfcDurableAcknowledgementV1(it, fixtures.credited.encode()) },
             ).statusWord,
         )
         assertNotNull(receiver.durableAcknowledgement)
-        val chunk = receiver.process(readAck, fixtures.BPNG_AID)
+        val chunk = receiver.process(readAck, fixtures.SAMPLE_AID)
         assertEquals(IrohaPeerNfcStatusWordV1.SUCCESS, chunk.statusWord)
         assertContentEquals(fixtures.credited.encode().copyOfRange(0, 100), chunk.data())
         // BEGIN_PAYMENT after the commit is refused.
         assertEquals(
             IrohaPeerNfcStatusWordV1.CONDITIONS_NOT_SATISFIED,
-            receiver.process(begin, fixtures.BPNG_AID, { fail("never") }).statusWord,
+            receiver.process(begin, fixtures.SAMPLE_AID, { fail("never") }).statusWord,
         )
     }
 

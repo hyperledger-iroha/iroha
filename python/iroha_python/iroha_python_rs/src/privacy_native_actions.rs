@@ -175,7 +175,7 @@ pub const PRIVACY_NATIVE_FEATURE_POST_QUANTUM_V1: u8 = 1 << 4;
 pub struct PrivacyNativeActionCapabilityV1 {
     /// Canonical consensus protocol identifier.
     pub protocol_id: PrivacyRuntimeProtocolIdV1,
-    /// Canonical BOI public-operation schema, with no aliases.
+    /// Canonical public-operation schema, with no aliases.
     pub operation_schema: &'static str,
     /// Closed execution classification rendered by the Privacy Lab.
     pub execution_mode: &'static str,

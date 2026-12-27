@@ -662,14 +662,14 @@ fn lifecycle_keeps_dataspace_classes_and_lanes_for_homed_dataspaces() {
         vec![
             lane(0, "core", 0, LaneVisibility::Public),
             lane(1, "bank", 5, LaneVisibility::Public),
-            lane(2, "cbsi", 6, LaneVisibility::Restricted),
+            lane(2, "demo", 6, LaneVisibility::Restricted),
         ],
     )
     .unwrap();
-    // Retiring and re-adding the only cbsi lane cannot flip the dataspace's class.
+    // Retiring and re-adding the only demo lane cannot flip the dataspace's class.
     let flipped = previous
         .apply_lifecycle(&LaneLifecyclePlan {
-            additions: vec![lane(2, "cbsi", 6, LaneVisibility::Public)],
+            additions: vec![lane(2, "demo", 6, LaneVisibility::Public)],
             retire: vec![LaneId::new(2)],
         })
         .unwrap();

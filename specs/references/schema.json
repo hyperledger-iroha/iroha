@@ -4922,10 +4922,6 @@
         "type": "String"
       },
       {
-        "name": "dpn_validator_release_commit",
-        "type": "String"
-      },
-      {
         "name": "cargo_features",
         "type": "String"
       },

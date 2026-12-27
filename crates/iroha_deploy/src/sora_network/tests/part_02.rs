@@ -122,7 +122,8 @@ fn nexus_localnet_alias_lanes_bind_dataspaces_and_seed_validators() {
     assert_eq!(
         dataspaces_by_alias.get("nexus"),
         Some(
-            &i64::try_from(LOCALNET_CBUAE_ALIAS_DATASPACE_ID).expect("CBUAE dataspace id fits i64")
+            &i64::try_from(LOCALNET_NEXUS_SERVICE_ALIAS_DATASPACE_ID)
+                .expect("service data space id fits i64")
         )
     );
     let manifest = localnet_genesis_for_opts(&opts);
@@ -196,7 +197,7 @@ fn nexus_localnet_alias_lanes_bind_dataspaces_and_seed_validators() {
     let expected_lanes = BTreeSet::from([
         LaneId::SINGLE.as_u32(),
         LOCALNET_PAYNET_ALIAS_LANE_INDEX,
-        LOCALNET_CBUAE_ALIAS_LANE_INDEX,
+        LOCALNET_NEXUS_SERVICE_ALIAS_LANE_INDEX,
     ]);
     assert_eq!(
         registrations_by_lane
@@ -272,221 +273,6 @@ fn invalid_chain_requests_do_not_create_partial_output_directories() {
     );
 }
 #[test]
-#[allow(clippy::too_many_lines)]
-fn private_dataspace_profiles_match_their_exact_routing_contract() {
-    fn expected_dataspace(
-        alias: &str,
-        id: i64,
-        description: &str,
-        fault_tolerance: i64,
-    ) -> toml::Value {
-        let mut entry = toml::Table::new();
-        entry.insert("alias".into(), toml::Value::String(alias.to_owned()));
-        entry.insert("id".into(), toml::Value::Integer(id));
-        if id != 0 {
-            entry.insert(
-                "manifest_hash".into(),
-                toml::Value::String(localnet_dataspace_manifest_hash(id)),
-            );
-        }
-        entry.insert(
-            "description".into(),
-            toml::Value::String(description.to_owned()),
-        );
-        entry.insert(
-            "fault_tolerance".into(),
-            toml::Value::Integer(fault_tolerance),
-        );
-        toml::Value::Table(entry)
-    }
-    fn expected_lane(
-        index: i64,
-        alias: &str,
-        description: &str,
-        dataspace: &str,
-        visibility: &str,
-        governance: Option<&str>,
-    ) -> toml::Value {
-        let mut entry = toml::Table::new();
-        entry.insert("index".into(), toml::Value::Integer(index));
-        entry.insert("alias".into(), toml::Value::String(alias.to_owned()));
-        entry.insert(
-            "description".into(),
-            toml::Value::String(description.to_owned()),
-        );
-        entry.insert(
-            "dataspace".into(),
-            toml::Value::String(dataspace.to_owned()),
-        );
-        entry.insert(
-            "visibility".into(),
-            toml::Value::String(visibility.to_owned()),
-        );
-        if let Some(governance) = governance {
-            entry.insert(
-                "governance".into(),
-                toml::Value::String(governance.to_owned()),
-            );
-        }
-        entry.insert("metadata".into(), toml::Value::Table(toml::Table::new()));
-        toml::Value::Table(entry)
-    }
-    struct Case {
-        profile: SoraProfile,
-        alias: &'static str,
-        id: i64,
-        lane: i64,
-        lane_count: i64,
-        dataspace_description: &'static str,
-        lane_description: &'static str,
-        routes: &'static [(&'static str, &'static str, i64, &'static str)],
-    }
-    const SBP_ROUTES: &[(&str, &str, i64, &str)] = &[
-        ("account", "*@sbp", 3, "sbp"),
-        ("account", "*@hbl.sbp", 3, "sbp"),
-        ("account", "*@ubl.sbp", 3, "sbp"),
-        ("instruction", "governance", 1, "universal"),
-        ("instruction", "smartcontract::deploy", 2, "universal"),
-        ("instruction", "transfer::asset@sbp", 3, "sbp"),
-        ("instruction", "transfer::asset@hbl.sbp", 3, "sbp"),
-        ("instruction", "transfer::asset@ubl.sbp", 3, "sbp"),
-    ];
-    const CBUAE_ROUTES: &[(&str, &str, i64, &str)] = &[
-        ("account", "*@cbuae", 4, "cbuae"),
-        ("instruction", "governance", 1, "universal"),
-        ("instruction", "smartcontract::deploy", 2, "universal"),
-        ("instruction", "transfer::asset@cbuae", 4, "cbuae"),
-    ];
-    let cases = [
-        Case {
-            profile: SoraProfile::PrivateSbp,
-            alias: "sbp",
-            id: 10,
-            lane: 3,
-            lane_count: 4,
-            dataspace_description: "State Bank of Pakistan dataspace",
-            lane_description: "State Bank of Pakistan private lane",
-            routes: SBP_ROUTES,
-        },
-        Case {
-            profile: SoraProfile::PrivateCbuae,
-            alias: "cbuae",
-            id: 12,
-            lane: 4,
-            lane_count: 5,
-            dataspace_description: "CBUAE dataspace",
-            lane_description: "CBUAE private lane",
-            routes: CBUAE_ROUTES,
-        },
-    ];
-    for case in cases {
-        let profile = Some(case.profile);
-        let dataspace_catalog = localnet_dataspace_catalog(profile, 1, false);
-        assert_eq!(
-            dataspace_catalog,
-            vec![
-                expected_dataspace(
-                    "universal",
-                    0,
-                    "Shared public data space for core, governance, and zero-knowledge lanes",
-                    1,
-                ),
-                expected_dataspace(case.alias, case.id, case.dataspace_description, 1,),
-            ],
-            "private dataspace catalog must exactly match the selected physical identity"
-        );
-        let (lane_count, lane_catalog) =
-            localnet_lane_catalog(profile, false).expect("private lane catalog");
-        assert_eq!(lane_count, case.lane_count);
-        assert_eq!(
-            lane_catalog,
-            vec![
-                expected_lane(
-                    0,
-                    "core",
-                    "Primary public lane",
-                    "universal",
-                    "public",
-                    None,
-                ),
-                expected_lane(
-                    1,
-                    "governance",
-                    "Governance lane",
-                    "universal",
-                    "public",
-                    None,
-                ),
-                expected_lane(2, "zk", "Zero-knowledge lane", "universal", "public", None,),
-                expected_lane(
-                    case.lane,
-                    case.alias,
-                    case.lane_description,
-                    case.alias,
-                    "restricted",
-                    Some("parliament"),
-                ),
-            ],
-            "private lane catalog must preserve the selected identity and leave unrelated lanes absent"
-        );
-        let routing = localnet_routing_policy(profile, false).expect("private routing policy");
-        let observed = routing
-            .get("rules")
-            .and_then(toml::Value::as_array)
-            .expect("private routing rules")
-            .iter()
-            .map(|rule| {
-                let rule = rule.as_table().expect("routing rule table");
-                let matcher = rule
-                    .get("matcher")
-                    .and_then(toml::Value::as_table)
-                    .expect("routing matcher");
-                let (matcher_kind, matcher_value) = ["account", "instruction"]
-                    .into_iter()
-                    .find_map(|kind| {
-                        matcher
-                            .get(kind)
-                            .and_then(toml::Value::as_str)
-                            .map(|value| (kind.to_owned(), value.to_owned()))
-                    })
-                    .expect("account or instruction routing matcher");
-                (
-                    matcher_kind,
-                    matcher_value,
-                    rule.get("lane")
-                        .and_then(toml::Value::as_integer)
-                        .expect("routing lane"),
-                    rule.get("dataspace")
-                        .and_then(toml::Value::as_str)
-                        .expect("routing dataspace")
-                        .to_owned(),
-                )
-            })
-            .collect::<Vec<_>>();
-        let expected = case
-            .routes
-            .iter()
-            .map(|(kind, matcher, lane, dataspace)| {
-                (
-                    (*kind).to_owned(),
-                    (*matcher).to_owned(),
-                    *lane,
-                    (*dataspace).to_owned(),
-                )
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(
-            observed, expected,
-            "routing identity and order must be exact"
-        );
-        assert_eq!(
-            localnet_public_validator_lanes(profile, false),
-            vec![LaneId::SINGLE],
-            "only the canonical owner of the shared universal physical dataspace may receive mutable NPoS staking state"
-        );
-    }
-}
-#[test]
 fn private_dataspace_manifests_use_the_selected_lane_alias() {
     use std::collections::BTreeSet;
     let peers = build_peers(4, Some(b"private-dataspace-manifest"), 34_080, 34_337)
@@ -495,10 +281,8 @@ fn private_dataspace_manifests_use_the_selected_lane_alias() {
         .iter()
         .map(|peer| PeerId::from(peer.public_key.clone()).to_string())
         .collect::<BTreeSet<_>>();
-    for (profile, alias) in [
-        (SoraProfile::PrivateSbp, "sbp"),
-        (SoraProfile::PrivateCbuae, "cbuae"),
-    ] {
+    {
+        let (profile, alias) = (SoraProfile::Dataspace, "paynet");
         let temp = crate::sora_network::localnet_test_helpers::private_tempdir().expect("tmp dir");
         let manifest_directory =
             write_localnet_lane_manifests(temp.path(), Some(profile), &peers, None, false)

@@ -107,8 +107,8 @@ mod permission_association_tests {
     #[test]
     fn domain_association_uses_exact_publisher_alias_and_ownership_scopes() {
         let issuer = domain("issuer", "universal");
-        let hbl = domain("hbl", "sbp");
-        let ubl = domain("ubl", "sbp");
+        let banka = domain("banka", "retailnet");
+        let bankb = domain("bankb", "retailnet");
         let foreign_definition = definition(domain("other", "universal"), "token");
         // Definition-scoped permissions follow the authoritative ownership set, not the
         // domain literal inside the definition id.
@@ -123,11 +123,11 @@ mod permission_association_tests {
         assert!(!domain_associated(&mint, &issuer, &[]));
         let publisher = Permission::from(CanPublishSpaceDirectoryManifestForAccountDomain {
             dataspace: DataSpaceId::new(10),
-            domain: hbl.clone(),
+            domain: banka.clone(),
         });
-        assert!(domain_associated(&publisher, &hbl, &[]));
-        assert!(!domain_associated(&publisher, &ubl, &[]));
-        let alias_scope = AccountAliasPermissionScope::Domain(hbl.clone());
+        assert!(domain_associated(&publisher, &banka, &[]));
+        assert!(!domain_associated(&publisher, &bankb, &[]));
+        let alias_scope = AccountAliasPermissionScope::Domain(banka.clone());
         for permission in [
             Permission::from(CanResolveAccountAlias {
                 scope: alias_scope.clone(),
@@ -137,11 +137,11 @@ mod permission_association_tests {
             }),
             Permission::from(CanManageAccountAlias { scope: alias_scope }),
             Permission::from(CanManageAssetDefinitionAlias {
-                scope: AssetDefinitionAliasPermissionScope::Domain(hbl.clone()),
+                scope: AssetDefinitionAliasPermissionScope::Domain(banka.clone()),
             }),
         ] {
-            assert!(domain_associated(&permission, &hbl, &[]));
-            assert!(!domain_associated(&permission, &ubl, &[]));
+            assert!(domain_associated(&permission, &banka, &[]));
+            assert!(!domain_associated(&permission, &bankb, &[]));
         }
     }
 }

@@ -30,8 +30,6 @@ const POOL_SOURCE: &str =
 const WRAPPER_TEMPLATE: &str = include_str!(
     "../../../../crates/iroha_core/src/validation_fee/fixtures/autonomous_payout.ko.template"
 );
-/// Payment currency named by the reviewed wrapper's surrounding deployment.
-const PAYMENT_ASSET: &str = "7ZepsJTHCVLKsrFFNZGSRGZgvBhv";
 const POOL_ALIAS: &str = "validation_fee_pool";
 const WRAPPER_ALIAS: &str = "validation_fee_payout";
 const FEED: &str = "xor_per_sbd";
@@ -48,7 +46,10 @@ const PROVIDER_XOR: u64 = 100;
 
 /// Return the distinct currency retail fees are charged in.
 pub fn payment_asset() -> Result<AssetDefinitionId> {
-    PAYMENT_ASSET.parse().map_err(Into::into)
+    Ok(AssetDefinitionId::derive_from_components(
+        iroha::data_model::domain::DomainId::parse_fully_qualified("example.universal")?,
+        "credit".parse()?,
+    ))
 }
 
 /// Signing key of one named participant of this private ledger.

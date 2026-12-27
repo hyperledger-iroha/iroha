@@ -54,7 +54,7 @@ mod tests {
 
     #[test]
     fn missing_registration_response_requires_exact_fields_and_selector() {
-        let selector = NameSelectorV1::new(4099, "dpn").expect("selector");
+        let selector = NameSelectorV1::new(4099, "lab").expect("selector");
         let value = SnsRegistrationNotFoundV1::new(selector.suffix_id, selector.label.clone());
         let json = norito::json::to_json(&value).expect("encode absence");
         assert_eq!(
@@ -93,9 +93,9 @@ mod tests {
         for invalid in [
             r"{}",
             r#"{"suffix_id":4099}"#,
-            r#"{"suffix_id":4099,"label":"dpn","extra":0}"#,
-            r#"{"suffix_id":4099,"label":"dpn","label":"other"}"#,
-            r#"{"code":"sns.registration_not_found","suffix_id":4099,"label":"dpn"}"#,
+            r#"{"suffix_id":4099,"label":"lab","extra":0}"#,
+            r#"{"suffix_id":4099,"label":"lab","label":"other"}"#,
+            r#"{"code":"sns.registration_not_found","suffix_id":4099,"label":"lab"}"#,
         ] {
             assert!(
                 norito::json::from_str::<SnsRegistrationNotFoundV1>(invalid).is_err(),

@@ -519,7 +519,7 @@ Root {
         tx_history: None,
         recipient_lookup: ToriiRecipientLookup {
             policy_id: Name(
-                "cbuae_aed_sbp_pkr",
+                "retail_recipient_lookup",
             ),
             requests_per_minute: 60000000,
             request_timeout: 4s,
@@ -885,20 +885,20 @@ Root {
             ),
             per_byte_fee: Quantity(
                 Numeric {
-                    mantissa: 0,
-                    scale: 0,
+                    mantissa: 182465,
+                    scale: 9,
                 },
             ),
             per_instruction_fee: Quantity(
                 Numeric {
-                    mantissa: 1,
-                    scale: 3,
+                    mantissa: 0,
+                    scale: 0,
                 },
             ),
             per_gas_unit_fee: Quantity(
                 Numeric {
-                    mantissa: 5,
-                    scale: 5,
+                    mantissa: 51,
+                    scale: 9,
                 },
             ),
         },

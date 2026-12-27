@@ -3122,15 +3122,15 @@ mod tests {
             .unwrap(),
             policies
         );
-        // BOI reads its whole bounded roster (at most 256 UIDs) in one ephemeral
+        // A client reads its whole bounded roster (at most 256 UIDs) in one ephemeral
         // Start at fetch 257.
-        let boi_roster = definition(0x98);
+        let example_roster = definition(0x98);
         let mut block = state.world.block();
         for index in 0_u16..256 {
             let mut seed = [0xc8; 32];
             seed[..2].copy_from_slice(&index.to_le_bytes());
             let value = AssetUidPolicyV1 {
-                asset_definition_id: boi_roster.clone(),
+                asset_definition_id: example_roster.clone(),
                 uid: seed,
                 accounts: [AccountId::new(
                     KeyPair::from_seed(seed.to_vec(), Algorithm::Ed25519)
@@ -3138,15 +3138,15 @@ mod tests {
                         .clone(),
                 )]
                 .into(),
-                ..policy(&boi_roster, 1, 1)
+                ..policy(&example_roster, 1, 1)
             };
             block
                 .smart_contract_state
-                .insert(policy_key(&boi_roster, &value.uid), frame(&value));
+                .insert(policy_key(&example_roster, &value.uid), frame(&value));
         }
         block.commit();
         assert_eq!(
-            read(&boi_roster, 257, OrdinaryCursorMode::Ephemeral, torii)
+            read(&example_roster, 257, OrdinaryCursorMode::Ephemeral, torii)
                 .unwrap()
                 .len(),
             256

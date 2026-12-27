@@ -858,7 +858,7 @@ mod tests {
             "mock/dev",
             "stark/fri/latest",
             "stark/fri/random-profile",
-            "stark/fri/boi-audited",
+            "stark/fri/example-audited",
             "halo2/ipa:release-ready",
             "halo2/ipa:tiny-add",
         ] {
@@ -886,7 +886,7 @@ mod tests {
             "halo2/ipa/orchard:vk_transfer",
             "stark/fri/latest:vk_transfer",
             "stark/fri/random-profile:vk_transfer",
-            "stark/fri/boi-audited:vk_transfer",
+            "stark/fri/example-audited:vk_transfer",
             "halo2/ipa:release-ready:vk_transfer",
             "halo2/ipa:tiny-add:vk_transfer",
             "halo2/ipa:ivm-replay-binding-v1:vk_ivm",

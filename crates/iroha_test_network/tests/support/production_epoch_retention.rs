@@ -304,7 +304,6 @@ fn production_epoch_retention_requires_exact_source_identity_before_setup() -> R
         None,
         None,
         None,
-        None,
     )?;
     let error =
         admit_build_identity(development).expect_err("development label is not source provenance");
@@ -317,7 +316,6 @@ fn production_epoch_retention_requires_exact_source_identity_before_setup() -> R
     let exact = BuildIdentity::from_compiled_parts(
         "fixture-test",
         Some("592c6e0e5adcd2ff5e0492d971bfbb179f591b53"),
-        None,
         None,
         None,
         None,

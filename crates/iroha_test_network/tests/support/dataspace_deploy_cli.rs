@@ -29,8 +29,8 @@ use std::{
 };
 
 const CHAIN: &str = "fc56984b-2be7-431d-840e-21514d1883f0";
-// The generated Taira baseline already contains DPN. The paid deployment
-// must create a new data space and extend the authenticated lane namespace.
+// The disposable paid deployment creates a fresh data space and extends the
+// authenticated lane catalog. Its alias must be absent from signed genesis.
 pub(super) const DEPLOYMENT_ALIAS: &str = "testpay";
 // Independently compute the single journal identity from canonical binary
 // account and network identity, never the CLI's returned path.
@@ -966,8 +966,7 @@ where
         .map_err(|error| eyre!("fresh owner configuration is invalid: {error:?}"))?;
     let (trust, expected_catalog, authorities) =
         fixture_trust(&fixture, &owner, fixture.build_identity)?;
-    // Extend the authenticated exclusive lane bound instead of filling a sparse
-    // hole in the canonical Taira catalog, whose existing lanes end at lane 7.
+    // Allocate from the authenticated exclusive lane bound.
     let expected_lane = LaneId::new(expected_catalog.lane_count().get());
     let id = operation_id(owner.network_id, &owner.account);
     let root = fixture.root;
@@ -1419,7 +1418,7 @@ fn assert_generated_binding_controls(authorities: &BTreeMap<PeerId, AccountId>) 
         ),
         ..NativeLaneManifestV1::default()
     };
-    let expected_lane = LaneId::new(8);
+    let expected_lane = LaneId::new(4);
     let intent = |descriptor: &NativeLaneManifestV1, lane_id: LaneId| {
         let manifest = RuntimeLaneManifestV1 {
             lane_id,
@@ -1437,7 +1436,7 @@ fn assert_generated_binding_controls(authorities: &BTreeMap<PeerId, AccountId>) 
     .unwrap();
     assert!(
         assert_generated_lane_manifest(
-            &intent(&descriptor, LaneId::new(6)),
+            &intent(&descriptor, LaneId::new(3)),
             &trust,
             authorities,
             expected_lane,
@@ -1455,7 +1454,7 @@ fn assert_generated_binding_controls(authorities: &BTreeMap<PeerId, AccountId>) 
                 bindings.pop();
             }
             4 => changed.quorum = Some(2),
-            5 => changed.lane = Some("dpn".into()),
+            5 => changed.lane = Some("acme".into()),
             _ => unreachable!(),
         }
         assert!(

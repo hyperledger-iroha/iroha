@@ -6,25 +6,6 @@ use p256::{
 };
 use zeroize::Zeroizing;
 
-mod boi;
-pub(super) use boi::{Authority as BoiAuthority, authorities as boi_authorities};
-
-const FIS: [&str; 6] = ["anz", "bred", "bsp", "ezipei", "m-selen", "pob"];
-const FIELDS: &[&str] = &[
-    "schema",
-    "algorithm",
-    "verificationKeyEd25519Base64",
-    "issuer",
-    "audience",
-    "fiOriginalBase64",
-    "dataspaceId",
-    "androidClientApp",
-    "appleClientApp",
-    "requestOrigin",
-    "externalPathPrefix",
-    "enrollmentChallengePath",
-    "releaseOriginalBase64",
-];
 pub(super) struct FiAuthority {
     key: PublicKey,
     issuer: String,
@@ -50,94 +31,6 @@ fn exact_text<'a>(map: &'a Map, name: &str, maximum: usize) -> Result<&'a str> {
 fn hash(bytes: &[u8]) -> [u8; 32] {
     BlobV1::of(bytes).sha256
 }
-pub(super) fn authorities(
-    value: &Value,
-    release_digest: &[u8; 32],
-    apple: &KagemushaWalletEnrollmentPolicyV1,
-) -> Result<Vec<FiAuthority>> {
-    let selection = exact(value, &["schema", "sessions", "enrollmentCollection"])?;
-    // Android KeyMint chains carry their own root, matched by SPKI against the policy root
-    // set, and no vendor online verdict is collected: only the Apple root DER is selected.
-    let collection = exact(
-        field(selection, "enrollmentCollection")?,
-        &["appleAttestationRootDERBase64"],
-    )?;
-    if hash(&raw(collection, "appleAttestationRootDERBase64", 16_384)?) != apple_root_pin(apple)? {
-        return Err(invalid());
-    }
-    if text(selection, "schema")? != "cbsi.fi-session-enrollment-selection.v1" {
-        return Err(invalid());
-    }
-    let rows = field(selection, "sessions")?.as_array().ok_or(invalid())?;
-    if rows.len() != FIS.len() {
-        return Err(invalid());
-    }
-    let mut keys = std::collections::BTreeSet::new();
-    rows.iter()
-        .zip(FIS)
-        .map(|(row, fi)| {
-            let row = exact(row, FIELDS)?;
-            let dataspace = format!("{fi}.cbsi");
-            let issuer = format!("cbsi-fi-core-{fi}");
-            let origin = format!("https://bokolo-{fi}.soramitsu.io");
-            if text(row, "schema")? != "iroha.fi-session-authentication-original.v1"
-                || text(row, "algorithm")? != "EdDSA"
-                || text(row, "issuer")? != issuer
-                || text(row, "audience")? != dataspace
-                || text(row, "dataspaceId")? != dataspace
-                || raw(row, "fiOriginalBase64", 128)? != dataspace.as_bytes()
-                || text(row, "androidClientApp")? != "com.soramitsu.bokolocash"
-                || text(row, "appleClientApp")? != "jp.co.soramitsu.bokolo"
-                || text(row, "requestOrigin")? != origin
-                || text(row, "externalPathPrefix")? != "/api"
-                || text(row, "enrollmentChallengePath")?
-                    != "/v1/retail/kagemusha/enrollment/challenge"
-            {
-                return Err(invalid());
-            }
-            let key: [u8; 32] = raw(row, "verificationKeyEd25519Base64", 32)?
-                .try_into()
-                .map_err(|_| invalid())?;
-            if key == [0; 32] || !keys.insert(key) {
-                return Err(invalid());
-            }
-            let release = raw(row, "releaseOriginalBase64", 16_384)?;
-            if kagemusha_enrollment_permit_scope_digest_v1(
-                KagemushaEnrollmentPermitScopeRoleV1::Release,
-                &release,
-            )
-            .map_err(|_| invalid())?
-                != *release_digest
-            {
-                return Err(invalid());
-            }
-            Ok(FiAuthority {
-                key: PublicKey::from_bytes(Algorithm::Ed25519, &key).map_err(|_| invalid())?,
-                issuer,
-                dataspace,
-                origin,
-                release,
-                apps: [
-                    "com.soramitsu.bokolocash".into(),
-                    "jp.co.soramitsu.bokolo".into(),
-                ],
-                challenge_path: "/api/v1/retail/kagemusha/enrollment/challenge".into(),
-                roles: [
-                    "FI_SIGNER",
-                    "FI_BRANCH_MANAGER",
-                    "FI_COMPLIANCE",
-                    "FI_ADMIN",
-                    "RETAIL_USER",
-                ]
-                .into_iter()
-                .map(str::to_owned)
-                .collect(),
-                required_role: "RETAIL_USER".into(),
-            })
-        })
-        .collect()
-}
-
 fn valid_origin(origin: &str) -> Result<()> {
     let authority = origin.strip_prefix("https://").ok_or_else(invalid)?;
     let (host, port) = if let Some(bracketed) = authority.strip_prefix('[') {
@@ -352,8 +245,8 @@ pub(crate) struct Session {
     token: Zeroizing<Vec<u8>>,
     proof: Zeroizing<Vec<u8>>,
     root: Vec<u8>,
-    // CBSI renewal cannot switch the signed registered device or its bound DPoP key.
-    device_binding: Option<(String, String)>,
+    // Session renewal cannot switch the signed registered device or its bound DPoP key.
+    device_binding: (String, String),
     pub(crate) config: iroha_core_zk::kagemusha_wallet_enrollment_v1::EnrollmentConfigV1,
 }
 impl Session {
@@ -378,9 +271,6 @@ impl Selection {
         android: bool,
         originals: [&[u8]; 3],
     ) -> Result<Session> {
-        if !self.boi_sessions.is_empty() {
-            return boi::authenticate(self, &self.boi_sessions, android, originals);
-        }
         let [token, proof, root] = originals;
         let (h, c, s) = compact(token, 16_384)?;
         let header = json(&segment(h)?, 1024, false)?;
@@ -509,7 +399,7 @@ impl Selection {
             token: Zeroizing::new(token.to_vec()),
             proof: Zeroizing::new(proof.to_vec()),
             root: root.to_vec(),
-            device_binding: Some((text(claims, "device_id")?.to_owned(), jkt.to_owned())),
+            device_binding: (text(claims, "device_id")?.to_owned(), jkt.to_owned()),
             config: iroha_core_zk::kagemusha_wallet_enrollment_v1::EnrollmentConfigV1 {
                 scheme: self.scheme,
                 app: app.clone(),

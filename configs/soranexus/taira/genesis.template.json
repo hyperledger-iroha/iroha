@@ -73,7 +73,7 @@
             "Account": {
               "id": "testQﾌTﾕﾈﾋpM2bﾗLY7ﾅﾓ6ｱBｼcヱGﾃ9Aﾌrﾛw6bﾑﾘﾘQｼﾕﾊqｦ4ﾄｼﾄHｽAVXﾖYDoﾐScgﾃT7WF6F",
               "metadata": {
-                "purpose": "taira_fee_sponsor_program_owner"
+                "purpose": "taira_genesis_authority"
               },
               "label": null,
               "uaid": null,
@@ -194,37 +194,6 @@
           "SetAssetDefinitionAlias": {
             "alias": "xor#universal",
             "asset_definition_id": "6TEAJqbb8oEPmLncoNiMRbLEK6tw",
-            "lease_expiry_ms": null
-          }
-        },
-        {
-          "Register": {
-            "AssetDefinition": {
-              "alias": null,
-              "description": null,
-              "balance_scope_policy": "Global",
-              "id": "7ZepsJTHCVLKsrFFNZGSRGZgvBhv",
-              "logo": null,
-              "metadata": {
-                "currency_code": "DS",
-                "display_code": "DS",
-                "display_name": "Digital Shekel",
-                "iso_currency_code": "ILS",
-                "symbol": "₪"
-              },
-              "mintable": "Infinitely",
-              "owning_domain": null,
-              "spec": {
-                "scale": 2
-              },
-              "name": "ds"
-            }
-          }
-        },
-        {
-          "SetAssetDefinitionAlias": {
-            "alias": "ds#boi.is",
-            "asset_definition_id": "7ZepsJTHCVLKsrFFNZGSRGZgvBhv",
             "lease_expiry_ms": null
           }
         },
@@ -677,15 +646,7 @@
           "Mint": {
             "Asset": {
               "destination": "6TEAJqbb8oEPmLncoNiMRbLEK6tw#testQﾌTﾕﾈﾋpM2bﾗLY7ﾅﾓ6ｱBｼcヱGﾃ9Aﾌrﾛw6bﾑﾘﾘQｼﾕﾊqｦ4ﾄｼﾄHｽAVXﾖYDoﾐScgﾃT7WF6F",
-              "object": "100000001"
-            }
-          }
-        },
-        {
-          "Mint": {
-            "Asset": {
-              "destination": "7ZepsJTHCVLKsrFFNZGSRGZgvBhv#testQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
-              "object": "1000000000.00"
+              "object": "1"
             }
           }
         },
@@ -694,217 +655,6 @@
             "Asset": {
               "destination": "4wunkFvKZdcBcHKFCQ9QHfAMy3p4#testQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
               "object": "1000000000"
-            }
-          }
-        },
-        {
-          "CreateFeeSponsorProgram": {
-            "program": {
-              "id": {
-                "sponsor": "testQﾌTﾕﾈﾋpM2bﾗLY7ﾅﾓ6ｱBｼcヱGﾃ9Aﾌrﾛw6bﾑﾘﾘQｼﾕﾊqｦ4ﾄｼﾄHｽAVXﾖYDoﾐScgﾃT7WF6F",
-                "name": "cbsi_web"
-              },
-              "payout_account": "testQﾌTﾕﾈﾋpM2bﾗLY7ﾅﾓ6ｱBｼcヱGﾃ9Aﾌrﾛw6bﾑﾘﾘQｼﾕﾊqｦ4ﾄｼﾄHｽAVXﾖYDoﾐScgﾃT7WF6F",
-              "lifecycle": {
-                "state": "staged",
-                "value": null
-              }
-            }
-          }
-        },
-        {
-          "StageFeeSponsorProgramRevision": {
-            "revision": {
-              "program_id": {
-                "sponsor": "testQﾌTﾕﾈﾋpM2bﾗLY7ﾅﾓ6ｱBｼcヱGﾃ9Aﾌrﾛw6bﾑﾘﾘQｼﾕﾊqｦ4ﾄｼﾄHｽAVXﾖYDoﾐScgﾃT7WF6F",
-                "name": "cbsi_web"
-              },
-              "revision": 1,
-              "eligibility": {
-                "mode": "enrolled_or_route_default",
-                "value": null
-              },
-              "rules": [
-                {
-                  "id": "taira_writes",
-                  "effect": {
-                    "effect": "allow",
-                    "value": null
-                  },
-                  "selectors": [
-                    {
-                      "kind": "native_instruction",
-                      "value": {
-                        "wire_id": "iroha.log"
-                      }
-                    },
-                    {
-                      "kind": "native_instruction",
-                      "value": {
-                        "wire_id": "iroha.register"
-                      }
-                    },
-                    {
-                      "kind": "native_instruction",
-                      "value": {
-                        "wire_id": "iroha.grant"
-                      }
-                    },
-                    {
-                      "kind": "native_instruction",
-                      "value": {
-                        "wire_id": "iroha.alias.ensure"
-                      }
-                    },
-                    {
-                      "kind": "native_instruction",
-                      "value": {
-                        "wire_id": "nexus::EnrollFeeSponsorBeneficiary"
-                      }
-                    },
-                    {
-                      "kind": "native_instruction",
-                      "value": {
-                        "wire_id": "iroha.instruction.v1::space_directory::PublishSpaceDirectoryManifest"
-                      }
-                    },
-                    {
-                      "kind": "native_instruction",
-                      "value": {
-                        "wire_id": "iroha.account.alias.primary.compare_and_set"
-                      }
-                    },
-                    {
-                      "kind": "native_instruction",
-                      "value": {
-                        "wire_id": "iroha.instruction.v1::smart_contract_code::UploadSmartContractCodeChunk"
-                      }
-                    },
-                    {
-                      "kind": "native_instruction",
-                      "value": {
-                        "wire_id": "iroha.instruction.v1::smart_contract_code::FinalizeSmartContractCodeUpload"
-                      }
-                    },
-                    {
-                      "kind": "native_instruction",
-                      "value": {
-                        "wire_id": "iroha.instruction.v1::smart_contract_code::RegisterSmartContractCode"
-                      }
-                    },
-                    {
-                      "kind": "native_instruction",
-                      "value": {
-                        "wire_id": "iroha.instruction.v1::smart_contract_code::CommitContractDeployment"
-                      }
-                    },
-                    {
-                      "kind": "native_instruction",
-                      "value": {
-                        "wire_id": "iroha.contract.alias.set"
-                      }
-                    },
-                    {
-                      "kind": "native_instruction",
-                      "value": {
-                        "wire_id": "iroha.instruction.v1::sorafs::RegisterCapacityDeclaration"
-                      }
-                    },
-                    {
-                      "kind": "native_instruction",
-                      "value": {
-                        "wire_id": "iroha.set_key_value"
-                      }
-                    },
-                    {
-                      "kind": "native_instruction",
-                      "value": {
-                        "wire_id": "soracloud::AdvertiseSoracloudInrouHost"
-                      }
-                    },
-                    {
-                      "kind": "native_instruction",
-                      "value": {
-                        "wire_id": "soracloud::ReconcileSoracloudInrouPlacements"
-                      }
-                    },
-                    {
-                      "kind": "native_instruction",
-                      "value": {
-                        "wire_id": "soracloud::SetSoracloudInrouReplicaRuntimeState"
-                      }
-                    },
-                    {
-                      "kind": "native_instruction",
-                      "value": {
-                        "wire_id": "soracloud::ClearSoracloudInrouReplicaRuntimeState"
-                      }
-                    },
-                    {
-                      "kind": "native_instruction",
-                      "value": {
-                        "wire_id": "soracloud::ReportSoracloudServiceLeaseUsage"
-                      }
-                    }
-                  ]
-                }
-              ],
-              "asset_budgets": [
-                {
-                  "asset_definition_id": "6TEAJqbb8oEPmLncoNiMRbLEK6tw",
-                  "per_transaction": "1000000",
-                  "per_block": "10000000",
-                  "per_program_epoch": "1000000000",
-                  "per_beneficiary_epoch": "50000000",
-                  "reserve_floor": "10000000",
-                  "epoch_length_blocks": 3600
-                }
-              ]
-            }
-          }
-        },
-        {
-          "EnrollFeeSponsorBeneficiary": {
-            "program_id": {
-              "sponsor": "testQﾌTﾕﾈﾋpM2bﾗLY7ﾅﾓ6ｱBｼcヱGﾃ9Aﾌrﾛw6bﾑﾘﾘQｼﾕﾊqｦ4ﾄｼﾄHｽAVXﾖYDoﾐScgﾃT7WF6F",
-              "name": "cbsi_web"
-            },
-            "beneficiary": "testQﾌTﾕﾈﾋpM2bﾗLY7ﾅﾓ6ｱBｼcヱGﾃ9Aﾌrﾛw6bﾑﾘﾘQｼﾕﾊqｦ4ﾄｼﾄHｽAVXﾖYDoﾐScgﾃT7WF6F"
-          }
-        },
-        {
-          "FundFeeSponsorProgram": {
-            "program_id": {
-              "sponsor": "testQﾌTﾕﾈﾋpM2bﾗLY7ﾅﾓ6ｱBｼcヱGﾃ9Aﾌrﾛw6bﾑﾘﾘQｼﾕﾊqｦ4ﾄｼﾄHｽAVXﾖYDoﾐScgﾃT7WF6F",
-              "name": "cbsi_web"
-            },
-            "asset_definition_id": "6TEAJqbb8oEPmLncoNiMRbLEK6tw",
-            "amount": "100000000"
-          }
-        },
-        {
-          "ActivateFeeSponsorProgramRevision": {
-            "program_id": {
-              "sponsor": "testQﾌTﾕﾈﾋpM2bﾗLY7ﾅﾓ6ｱBｼcヱGﾃ9Aﾌrﾛw6bﾑﾘﾘQｼﾕﾊqｦ4ﾄｼﾄHｽAVXﾖYDoﾐScgﾃT7WF6F",
-              "name": "cbsi_web"
-            },
-            "revision": 1,
-            "activate_at_height": 1
-          }
-        },
-        {
-          "Grant": {
-            "Permission": {
-              "destination": "testQﾌTﾕﾈﾋpM2bﾗLY7ﾅﾓ6ｱBｼcヱGﾃ9Aﾌrﾛw6bﾑﾘﾘQｼﾕﾊqｦ4ﾄｼﾄHｽAVXﾖYDoﾐScgﾃT7WF6F",
-              "object": {
-                "name": "CanEnrollFeeSponsorProgram",
-                "payload": {
-                  "program_id": {
-                    "sponsor": "testQﾌTﾕﾈﾋpM2bﾗLY7ﾅﾓ6ｱBｼcヱGﾃ9Aﾌrﾛw6bﾑﾘﾘQｼﾕﾊqｦ4ﾄｼﾄHｽAVXﾖYDoﾐScgﾃT7WF6F",
-                    "name": "cbsi_web"
-                  }
-                }
-              }
             }
           }
         },

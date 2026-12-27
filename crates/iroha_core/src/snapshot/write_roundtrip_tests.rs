@@ -1534,8 +1534,8 @@ async fn signed_snapshot_restore_retains_dataspace_retirement_record() {
         .expect("snapshot fixture account");
     let record = DataSpaceRetirementsV1::default()
         .with_retirement(RetiredDataSpaceV1 {
-            dataspace_id: iroha_data_model::sns::dataspace_id_for_alias("cbsi").unwrap(),
-            alias: "cbsi".into(),
+            dataspace_id: iroha_data_model::sns::dataspace_id_for_alias("demo").unwrap(),
+            alias: "demo".into(),
             owner,
             ownership_generation: 1,
             lanes: vec![LaneId::new(6)],

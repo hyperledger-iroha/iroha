@@ -943,8 +943,8 @@ fn qualify_wallet_program_release_from_compiled_bundle() {
         SumeragiCommitVerifierV1, test_fixtures::NativeFinalityFixture,
     };
     use std::{fs, path::PathBuf};
-    let source = PathBuf::from(std::env::var_os("BOI_QUALIFICATION_BUNDLE").unwrap());
-    let output = PathBuf::from(std::env::var_os("BOI_QUALIFICATION_OUTPUT").unwrap());
+    let source = PathBuf::from(std::env::var_os("KAGEMUSHA_SPARTAN_QUALIFICATION_BUNDLE").unwrap());
+    let output = PathBuf::from(std::env::var_os("KAGEMUSHA_SPARTAN_QUALIFICATION_OUTPUT").unwrap());
     let bundle = fs::read(&source).unwrap();
     let scheme = device_fixture::scheme();
     let fixture = NativeFinalityFixture::start_with_explicit_parameters("portable-native-fixture");
@@ -952,7 +952,7 @@ fn qualify_wallet_program_release_from_compiled_bundle() {
     let cert = engine::test_artifact_certificate(&scheme.scheme_id());
     let artifact = [cert.body.as_slice(), cert.signature.as_slice()].concat();
     let (manifest, digest, original_signature) = if let Some(path) =
-        std::env::var_os("BOI_EXISTING_FIXTURE_MANIFEST")
+        std::env::var_os("KAGEMUSHA_SPARTAN_EXISTING_FIXTURE_MANIFEST")
     {
         let manifest = fs::read(path).unwrap();
         let digest = engine::manifest_signing_message(&manifest).to_repr();

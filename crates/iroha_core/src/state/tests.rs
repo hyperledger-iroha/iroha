@@ -5974,7 +5974,7 @@ fn dummy_accepted_transaction() -> AcceptedTransaction<'static> {
 }
 state_test! { sync trigger_args_from_asset_event_falls_back_to_event_domain_without_account_alias
     let recipient_domain: DomainId = DomainId::try_new("centralbank", "universal").unwrap();
-    let asset_domain: DomainId = DomainId::try_new("cbuae", "universal").unwrap();
+    let asset_domain: DomainId = DomainId::try_new("settlenet", "universal").unwrap();
     let (subject, _) = gen_account_in("centralbank");
     let recipient = subject.clone();
     let_row! { asset_definition = AssetDefinitionId::derive_from_components(asset_domain.clone(), "aed".parse().unwrap()) };
@@ -6007,7 +6007,7 @@ state_test! { sync trigger_args_from_asset_event_falls_back_to_event_domain_with
     let obj = payload.as_object().expect("trigger args object");
     assert_eq!(
         obj.get("account_domain"),
-        Some(&norito::json!("cbuae.universal"))
+        Some(&norito::json!("settlenet.universal"))
     );
     assert_eq!(
         obj.get("account_id"),
@@ -6087,7 +6087,7 @@ state_test! { sync trigger_args_from_asset_transfer_bind_both_participants
 }
 state_test! { sync trigger_args_from_asset_event_use_account_label_domain_when_subject_links_missing
     let recipient_domain: DomainId = DomainId::try_new("centralbank", "universal").unwrap();
-    let asset_domain: DomainId = DomainId::try_new("cbuae", "universal").unwrap();
+    let asset_domain: DomainId = DomainId::try_new("settlenet", "universal").unwrap();
     let (subject, _) = gen_account_in("ghost");
     let account_label = alias_in_domain(&recipient_domain, "admin1".parse().expect("valid label"));
     let_row! { asset_definition = AssetDefinitionId::derive_from_components(asset_domain.clone(), "aed".parse().unwrap()) };
@@ -7435,7 +7435,7 @@ state_test! { sync autoscale_default_route_capacity_requires_valid_default_lane_
     );
 }
 state_test! { sync autoscale_full_unmanaged_public_profile_has_no_transition_path
-    let_row! { lanes = ["core", "governance", "zk", "is", "nexus"] .into_iter() .enumerate() .map(|(idx, alias)| LaneConfig { id: LaneId::new(u32::try_from(idx).expect("lane index")), alias: alias.to_owned(), ..LaneConfig::default() }) .collect::<Vec<_>>() };
+    let_row! { lanes = ["core", "governance", "zk", "public-test", "nexus"] .into_iter() .enumerate() .map(|(idx, alias)| LaneConfig { id: LaneId::new(u32::try_from(idx).expect("lane index")), alias: alias.to_owned(), ..LaneConfig::default() }) .collect::<Vec<_>>() };
     let active_lanes = u64::try_from(lanes.len()).expect("lane count");
     let min_lane_id = 4_u32;
     let max_lane_id_exclusive = 5_u32;

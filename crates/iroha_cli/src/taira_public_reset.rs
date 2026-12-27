@@ -127,6 +127,8 @@ mod inputs;
 mod public_inputs;
 #[path = "taira_public_reset_runtime_clients.rs"]
 mod runtime_clients;
+#[cfg(test)]
+pub(crate) use runtime_clients::check_generated_validator_slots;
 #[path = "taira_public_reset_staging_canary.rs"]
 mod staging_canary;
 #[path = "taira_public_reset_validator_units.rs"]

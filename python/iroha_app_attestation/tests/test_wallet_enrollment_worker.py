@@ -387,7 +387,7 @@ class WorkerTests(unittest.TestCase):
             owner = open_owner(); self.addCleanup(owner.close)
             current = preparation_original(owner, request)
             retired = exact_json(current, MAX_REQUEST)
-            retired["schema"] = "bpng.wallet-e1-worker-preparation.v1"
+            retired["schema"] = "sample.wallet-e1-worker-preparation.v1"
             retired = encode(retired)
             with self.assertRaises(AttestationRejected):
                 owner.prepare(owner.journal(), retired)

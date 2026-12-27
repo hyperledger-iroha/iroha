@@ -66,14 +66,13 @@ sealed class KagemushaWalletEnrollmentAbandonmentV1 {
 
 /**
  * Bounded sensitive session originals; only the installed Native owner authenticates them.
- * Pass an empty [dpopProof] for a BOI retail JWT. CBSI requires its original DPoP. The signed
- * Native product selection enforces that distinction. Android supplies no attestation root: its
- * KeyMint chain carries its own root, pinned by SPKI in the enrollment policy.
+ * Supply the original [dpopProof] with the access token. The Android KeyMint chain carries
+ * its own root, pinned by SPKI in the enrollment policy.
  */
 class KagemushaWalletEnrollmentSessionOriginalsV1(accessToken: ByteArray, dpopProof: ByteArray) {
     private val originals = listOf(accessToken, dpopProof).map { it.copyOf() }
     init {
-        require(originals[0].size in 1..16_384 && originals[1].size <= 4096)
+        require(originals[0].size in 1..16_384 && originals[1].size in 1..4096)
     }
     /** Selector 11/19 frames: token, proof and the empty Android root. */
     internal fun frames(): List<ByteArray> = originals.map { it.copyOf() } + byteArrayOf()

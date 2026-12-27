@@ -158,7 +158,7 @@ fn account_scope_directory_scope_matches_destination_account_permission_route() 
             lane: LaneId::new(1),
             dataspace: Some(dataspace_id),
             matcher: LaneRoutingMatcher {
-                account: Some("*@hbl.paynet".to_string()),
+                account: Some("*@banka.paynet".to_string()),
                 instruction: None,
                 description: None,
             },
@@ -171,7 +171,7 @@ fn account_scope_directory_scope_matches_destination_account_permission_route() 
     let router = ConfigLaneRouter::new(policy, catalog.clone(), lane_catalog);
     let permission = Permission::from(CanManageAccountAlias {
         scope: AccountAliasPermissionScope::Domain(
-            DomainId::try_new("hbl", "paynet").expect("domain id"),
+            DomainId::try_new("banka", "paynet").expect("domain id"),
         ),
     });
     let tx = sample_transaction(
@@ -186,7 +186,7 @@ fn account_scope_directory_scope_matches_destination_account_permission_route() 
     scope_entry.ensure_dataspace(dataspace_id);
     scope_entry.bind_domain(
         dataspace_id,
-        AccountAliasDomain::from("hbl".parse::<Name>().expect("domain label")),
+        AccountAliasDomain::from("banka".parse::<Name>().expect("domain label")),
     );
     let mut state = state_with_account_scope_entries(&[(holder_id.clone(), scope_entry)], catalog);
     install_router_lane_catalog(&mut state, router.lane_catalog.as_ref().clone());
@@ -198,11 +198,11 @@ fn account_scope_directory_scope_matches_destination_account_permission_route() 
             .expect("scope hierarchy"),
         BTreeMap::from([(
             dataspace_id,
-            BTreeSet::from([DomainId::try_new("hbl", "paynet").expect("domain id")]),
+            BTreeSet::from([DomainId::try_new("banka", "paynet").expect("domain id")]),
         )])
     );
     assert!(
-        account_matches_alias_scope("hbl.paynet", &holder_id, &state_view)
+        account_matches_alias_scope("banka.paynet", &holder_id, &state_view)
             .expect("completed original account scope")
     );
     assert_eq!(

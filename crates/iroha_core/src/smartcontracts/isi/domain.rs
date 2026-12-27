@@ -1385,7 +1385,7 @@ mod tests {
         tx: &mut StateTransaction<'_, '_>,
     ) -> (DataSpaceId, DataSpaceId) {
         let paynet = DataSpaceId::new(12);
-        let cbuae = DataSpaceId::new(13);
+        let settlenet = DataSpaceId::new(13);
         let catalog = DataSpaceCatalog::new(vec![
             DataSpaceMetadata::default(),
             DataSpaceMetadata {
@@ -1395,8 +1395,8 @@ mod tests {
                 fault_tolerance: 1,
             },
             DataSpaceMetadata {
-                id: cbuae,
-                alias: "cbuae".to_owned(),
+                id: settlenet,
+                alias: "settlenet".to_owned(),
                 description: None,
                 fault_tolerance: 1,
             },
@@ -1404,7 +1404,7 @@ mod tests {
         .expect("retail dataspace catalog");
         tx.nexus.dataspace_catalog = catalog.clone();
         *tx.world.dataspace_catalog = catalog;
-        (paynet, cbuae)
+        (paynet, settlenet)
     }
     fn install_dataspace_catalog_with_lane(
         tx: &mut StateTransaction<'_, '_>,
@@ -1497,14 +1497,22 @@ mod tests {
             &AccountAlias::new_in_dataspace(label, domain, dataspace),
         );
     }
-    fn retail_account_aliases(paynet: DataSpaceId, cbuae: DataSpaceId) -> Vec<AccountAlias> {
-        let hbl = DomainId::try_new("hbl", "paynet").expect("hbl domain");
-        let ubl = DomainId::try_new("ubl", "paynet").expect("ubl domain");
+    fn retail_account_aliases(paynet: DataSpaceId, settlenet: DataSpaceId) -> Vec<AccountAlias> {
+        let banka = DomainId::try_new("banka", "paynet").expect("banka domain");
+        let bankb = DomainId::try_new("bankb", "paynet").expect("bankb domain");
         vec![
             AccountAlias::domainless("retailpaynet".parse::<Name>().expect("label"), paynet),
-            alias_in_dataspace_domain(&hbl, paynet, "retailhbl".parse::<Name>().expect("label")),
-            alias_in_dataspace_domain(&ubl, paynet, "retailubl".parse::<Name>().expect("label")),
-            AccountAlias::domainless("retailcbuae".parse::<Name>().expect("label"), cbuae),
+            alias_in_dataspace_domain(
+                &banka,
+                paynet,
+                "retailbanka".parse::<Name>().expect("label"),
+            ),
+            alias_in_dataspace_domain(
+                &bankb,
+                paynet,
+                "retailbankb".parse::<Name>().expect("label"),
+            ),
+            AccountAlias::domainless("retailsettlenet".parse::<Name>().expect("label"), settlenet),
         ]
     }
     fn seed_account_alias_lease(
@@ -2036,8 +2044,8 @@ mod tests {
         let header = BlockHeader::new(nonzero!(1_u64), None, None, 0, 0);
         let mut block = state.block(header);
         let mut tx = block.transaction();
-        let (paynet, cbuae) = install_retail_dataspace_catalog(&mut tx);
-        for alias in retail_account_aliases(paynet, cbuae) {
+        let (paynet, settlenet) = install_retail_dataspace_catalog(&mut tx);
+        for alias in retail_account_aliases(paynet, settlenet) {
             let account_id = AccountId::new(checked_keypair().public_key().clone());
             seed_account_alias_manage_permissions(&mut tx, &authority, &alias);
             let err =
@@ -2437,8 +2445,9 @@ mod tests {
         let mut block = state.block(header);
         let mut tx = block.transaction();
         let (paynet, _) = install_retail_dataspace_catalog(&mut tx);
-        let hbl = DomainId::try_new("hbl", "paynet").expect("hbl domain");
-        let alias = alias_in_dataspace_domain(&hbl, paynet, "cbdc".parse::<Name>().expect("label"));
+        let banka = DomainId::try_new("banka", "paynet").expect("banka domain");
+        let alias =
+            alias_in_dataspace_domain(&banka, paynet, "cbdc".parse::<Name>().expect("label"));
         let current_account_id = AccountId::new(checked_keypair().public_key().clone());
         let replacement_account_id = AccountId::new(checked_keypair().public_key().clone());
         for account_id in [&current_account_id, &replacement_account_id] {
@@ -2463,7 +2472,7 @@ mod tests {
         tx.world.add_account_permission(
             &current_account_id,
             Permission::from(CanManageAssetDefinitionAlias {
-                scope: AssetDefinitionAliasPermissionScope::Domain(hbl.clone()),
+                scope: AssetDefinitionAliasPermissionScope::Domain(banka.clone()),
             }),
         );
         let err = RebindAccountAlias::new(
@@ -2485,7 +2494,7 @@ mod tests {
         tx.world.add_account_permission(
             &current_account_id,
             Permission::from(CanManageAccountAlias {
-                scope: AccountAliasPermissionScope::Domain(hbl),
+                scope: AccountAliasPermissionScope::Domain(banka),
             }),
         );
         RebindAccountAlias::new(
@@ -2516,25 +2525,25 @@ mod tests {
         let mut block = state.block(header);
         let mut tx = block.transaction();
         let retail = DataSpaceId::new(10);
-        install_dataspace_catalog_with_lane(&mut tx, retail, "sbp", LaneVisibility::Public);
-        let hbl = DomainId::try_new("hbl", "sbp").expect("HBL alias domain");
-        let ubl = DomainId::try_new("ubl", "sbp").expect("UBL alias domain");
-        let hbl_alias = alias_in_dataspace_domain(
-            &hbl,
+        install_dataspace_catalog_with_lane(&mut tx, retail, "retailnet", LaneVisibility::Public);
+        let banka = DomainId::try_new("banka", "retailnet").expect("BANKA alias domain");
+        let bankb = DomainId::try_new("bankb", "retailnet").expect("BANKB alias domain");
+        let banka_alias = alias_in_dataspace_domain(
+            &banka,
             retail,
-            "customerhbl".parse::<Name>().expect("HBL alias label"),
+            "customerbanka".parse::<Name>().expect("BANKA alias label"),
         );
-        let ubl_alias = alias_in_dataspace_domain(
-            &ubl,
+        let bankb_alias = alias_in_dataspace_domain(
+            &bankb,
             retail,
-            "customerubl".parse::<Name>().expect("UBL alias label"),
+            "customerbankb".parse::<Name>().expect("BANKB alias label"),
         );
-        let hbl_secondary_alias = alias_in_dataspace_domain(
-            &hbl,
+        let banka_secondary_alias = alias_in_dataspace_domain(
+            &banka,
             retail,
-            "secondaryhbl"
+            "secondarybanka"
                 .parse::<Name>()
-                .expect("secondary HBL alias label"),
+                .expect("secondary BANKA alias label"),
         );
         let domainless_alias =
             AccountAlias::domainless("retailroot".parse::<Name>().expect("root alias"), retail);
@@ -2546,34 +2555,34 @@ mod tests {
                 .expect("register alias target");
         }
         for alias in [
-            &hbl_alias,
-            &ubl_alias,
-            &hbl_secondary_alias,
+            &banka_alias,
+            &bankb_alias,
+            &banka_secondary_alias,
             &domainless_alias,
         ] {
             seed_account_alias_lease_record(&mut tx, &target, alias);
         }
-        let hbl_permission: Permission = CanManageAccountAlias {
-            scope: AccountAliasPermissionScope::Domain(hbl.clone()),
+        let banka_permission: Permission = CanManageAccountAlias {
+            scope: AccountAliasPermissionScope::Domain(banka.clone()),
         }
         .into();
         tx.world
-            .add_account_permission(&authority, hbl_permission.clone());
+            .add_account_permission(&authority, banka_permission.clone());
         EnsureTestAccountAliasBinding {
             account: target.clone(),
-            alias: Some(hbl_alias.clone()),
+            alias: Some(banka_alias.clone()),
             lease_expiry_ms: None,
         }
         .execute(&authority, &mut tx)
-        .expect("exact HBL domain permission must authorize an HBL alias");
-        for forbidden_alias in [&ubl_alias, &domainless_alias] {
+        .expect("exact BANKA domain permission must authorize an BANKA alias");
+        for forbidden_alias in [&bankb_alias, &domainless_alias] {
             let err = EnsureTestAccountAliasBinding {
                 account: target.clone(),
                 alias: Some(forbidden_alias.clone()),
                 lease_expiry_ms: None,
             }
             .execute(&authority, &mut tx)
-            .expect_err("HBL domain permission must not authorize another alias scope");
+            .expect_err("BANKA domain permission must not authorize another alias scope");
             assert!(
                 instruction_error_contains(&err, "alias.setup.authority_forbidden"),
                 "unexpected cross-scope error: {err}"
@@ -2584,35 +2593,35 @@ mod tests {
             );
         }
         tx.world
-            .insert_account_alias_binding(&(ubl_alias.clone()), &(target.clone()));
+            .insert_account_alias_binding(&(bankb_alias.clone()), &(target.clone()));
         tx.world
             .replace_account_rekey_record(AccountRekeyRecord::new(
-                ubl_alias.clone(),
+                bankb_alias.clone(),
                 target.clone(),
             ));
         let err = RebindAccountAlias::new(
-            resolved_account_alias(&tx, &ubl_alias),
+            resolved_account_alias(&tx, &bankb_alias),
             target.clone(),
             replacement,
         )
         .execute(&authority, &mut tx)
-        .expect_err("HBL authority must not rebind a UBL secondary alias");
+        .expect_err("BANKA authority must not rebind a BANKB secondary alias");
         assert!(
             instruction_error_contains(&err, "exact management permission"),
             "unexpected secondary-rebind error: {err}"
         );
         assert_eq!(
-            tx.world.account_aliases.get(&hbl_alias),
+            tx.world.account_aliases.get(&banka_alias),
             Some(&target),
             "secondary rebind must preflight every alias before mutating"
         );
-        assert_eq!(tx.world.account_aliases.get(&ubl_alias), Some(&target));
-        tx.world.remove_account_alias_binding(&ubl_alias);
-        tx.world.remove_account_rekey_record(&ubl_alias);
+        assert_eq!(tx.world.account_aliases.get(&bankb_alias), Some(&target));
+        tx.world.remove_account_alias_binding(&bankb_alias);
+        tx.world.remove_account_rekey_record(&bankb_alias);
         assert!(
             tx.world
-                .remove_account_permission(&authority, &hbl_permission),
-            "HBL permission fixture should be removable"
+                .remove_account_permission(&authority, &banka_permission),
+            "BANKA permission fixture should be removable"
         );
         tx.world.add_account_permission(
             &authority,
@@ -2620,7 +2629,7 @@ mod tests {
                 scope: AccountAliasPermissionScope::Dataspace(retail),
             }),
         );
-        for forbidden_alias in [&hbl_secondary_alias, &ubl_alias] {
+        for forbidden_alias in [&banka_secondary_alias, &bankb_alias] {
             let err = EnsureTestAccountAliasBinding {
                 account: target.clone(),
                 alias: Some(forbidden_alias.clone()),
@@ -2644,129 +2653,132 @@ mod tests {
             tx.world.account_aliases.get(&domainless_alias),
             Some(&target)
         );
-        assert_eq!(tx.world.account_aliases.get(&hbl_alias), Some(&target));
-        assert!(tx.world.account_aliases.get(&hbl_secondary_alias).is_none());
-        assert!(tx.world.account_aliases.get(&ubl_alias).is_none());
+        assert_eq!(tx.world.account_aliases.get(&banka_alias), Some(&target));
+        assert!(
+            tx.world
+                .account_aliases
+                .get(&banka_secondary_alias)
+                .is_none()
+        );
+        assert!(tx.world.account_aliases.get(&bankb_alias).is_none());
     }
     #[test]
-    fn cbdc_retail_account_rejects_cross_fi_secondary_alias_and_repoint() {
+    fn independent_domain_aliases_do_not_authorize_repointing() {
         let authority = (*ALICE_ID).clone();
         let state = test_state_with_authority(&authority);
         let header = BlockHeader::new(nonzero!(1_u64), None, None, 0, 0);
         let mut block = state.block(header);
         let mut tx = block.transaction();
         let retail = DataSpaceId::new(10);
-        install_dataspace_catalog_with_lane(&mut tx, retail, "sbp", LaneVisibility::Public);
-        let hbl = DomainId::try_new("hbl", "sbp").expect("HBL alias domain");
-        let ubl = DomainId::try_new("ubl", "sbp").expect("UBL alias domain");
-        let hbl_home_alias = alias_in_dataspace_domain(
-            &hbl,
+        install_dataspace_catalog_with_lane(&mut tx, retail, "retailnet", LaneVisibility::Public);
+        let banka = DomainId::try_new("banka", "retailnet").expect("BANKA alias domain");
+        let bankb = DomainId::try_new("bankb", "retailnet").expect("BANKB alias domain");
+        let banka_home_alias = alias_in_dataspace_domain(
+            &banka,
             retail,
-            "homehbl".parse::<Name>().expect("HBL home alias label"),
+            "homebanka".parse::<Name>().expect("BANKA home alias label"),
         );
-        let hbl_secondary_alias = alias_in_dataspace_domain(
-            &hbl,
+        let banka_secondary_alias = alias_in_dataspace_domain(
+            &banka,
             retail,
-            "secondaryhbl"
+            "secondarybanka"
                 .parse::<Name>()
-                .expect("HBL secondary alias label"),
+                .expect("BANKA secondary alias label"),
         );
-        let hbl_foreign_target_alias = alias_in_dataspace_domain(
-            &hbl,
+        let banka_foreign_target_alias = alias_in_dataspace_domain(
+            &banka,
             retail,
             "foreignhbl"
                 .parse::<Name>()
-                .expect("HBL foreign-target alias label"),
+                .expect("BANKA foreign-target alias label"),
         );
-        let ubl_home_alias = alias_in_dataspace_domain(
-            &ubl,
+        let bankb_home_alias = alias_in_dataspace_domain(
+            &bankb,
             retail,
-            "homeubl".parse::<Name>().expect("UBL home alias label"),
+            "homebankb".parse::<Name>().expect("BANKB home alias label"),
         );
-        let hbl_account = AccountId::new(checked_keypair().public_key().clone());
-        let ubl_account = AccountId::new(checked_keypair().public_key().clone());
+        let banka_account = AccountId::new(checked_keypair().public_key().clone());
+        let bankb_account = AccountId::new(checked_keypair().public_key().clone());
         let unhomed_account = AccountId::new(checked_keypair().public_key().clone());
-        for account in [&hbl_account, &ubl_account, &unhomed_account] {
+        for account in [&banka_account, &bankb_account, &unhomed_account] {
             Register::account(Account::new(account.clone()))
                 .execute(&authority, &mut tx)
                 .expect("register retail account");
         }
-        for alias in [&hbl_home_alias, &hbl_secondary_alias] {
-            seed_account_alias_lease_record(&mut tx, &hbl_account, alias);
+        for alias in [&banka_home_alias, &banka_secondary_alias] {
+            seed_account_alias_lease_record(&mut tx, &banka_account, alias);
         }
-        seed_account_alias_lease_record(&mut tx, &ubl_account, &hbl_foreign_target_alias);
+        seed_account_alias_lease_record(&mut tx, &bankb_account, &banka_foreign_target_alias);
         tx.world.add_account_permission(
             &authority,
             Permission::from(CanManageAccountAlias {
-                scope: AccountAliasPermissionScope::Domain(hbl),
+                scope: AccountAliasPermissionScope::Domain(banka),
             }),
         );
         EnsureTestAccountAliasBinding {
-            account: hbl_account.clone(),
-            alias: Some(hbl_home_alias.clone()),
+            account: banka_account.clone(),
+            alias: Some(banka_home_alias.clone()),
             lease_expiry_ms: None,
         }
         .execute(&authority, &mut tx)
-        .expect("bind HBL home alias");
+        .expect("bind BANKA home alias");
         EnsureTestAccountAliasBinding {
-            account: hbl_account.clone(),
-            alias: Some(hbl_secondary_alias.clone()),
+            account: banka_account.clone(),
+            alias: Some(banka_secondary_alias.clone()),
             lease_expiry_ms: None,
         }
         .execute(&authority, &mut tx)
         .expect("same-FI secondary aliases remain supported");
         tx.world
-            .insert_account_alias_binding(&(ubl_home_alias.clone()), &(ubl_account.clone()));
+            .insert_account_alias_binding(&(bankb_home_alias.clone()), &(bankb_account.clone()));
         tx.world
             .replace_account_rekey_record(AccountRekeyRecord::new(
-                ubl_home_alias.clone(),
-                ubl_account.clone(),
+                bankb_home_alias.clone(),
+                bankb_account.clone(),
             ));
-        seed_account_alias_lease_record(&mut tx, &ubl_account, &ubl_home_alias);
-        let err = EnsureTestAccountAliasBinding {
-            account: ubl_account.clone(),
-            alias: Some(hbl_foreign_target_alias.clone()),
+        seed_account_alias_lease_record(&mut tx, &bankb_account, &bankb_home_alias);
+        EnsureTestAccountAliasBinding {
+            account: bankb_account.clone(),
+            alias: Some(banka_foreign_target_alias.clone()),
             lease_expiry_ms: None,
         }
         .execute(&authority, &mut tx)
-        .expect_err("HBL must not add a secondary alias to a UBL-home account");
-        assert!(
-            instruction_error_contains(&err, "jointly-authorized migration"),
-            "unexpected cross-FI secondary-binding error: {err}"
+        .expect("an independently leased secondary alias can coexist with another domain");
+        assert_eq!(
+            tx.world.account_aliases.get(&banka_foreign_target_alias),
+            Some(&bankb_account)
         );
-        assert!(
-            tx.world
-                .account_aliases
-                .get(&hbl_foreign_target_alias)
-                .is_none(),
-            "rejected foreign-home secondary alias must remain unbound"
+        assert_eq!(
+            tx.world.account_aliases.get(&bankb_home_alias),
+            Some(&bankb_account)
         );
         let err = EnsureTestAccountAliasBinding {
-            account: ubl_account.clone(),
-            alias: Some(hbl_home_alias.clone()),
+            account: bankb_account.clone(),
+            alias: Some(banka_home_alias.clone()),
             lease_expiry_ms: None,
         }
         .execute(&authority, &mut tx)
-        .expect_err("HBL must not repoint an existing alias to a UBL-home account");
+        .expect_err("BANKA must not repoint an existing alias to a BANKB-home account");
         assert!(
             instruction_error_contains(&err, "alias.owner.conflict"),
             "unexpected cross-FI repoint error: {err}"
         );
         assert_eq!(
-            tx.world.account_aliases.get(&hbl_home_alias),
-            Some(&hbl_account),
-            "rejected cross-FI repoint must preserve the HBL binding"
+            tx.world.account_aliases.get(&banka_home_alias),
+            Some(&banka_account),
+            "rejected cross-FI repoint must preserve the BANKA binding"
         );
         assert_eq!(
-            tx.world.account_aliases.get(&ubl_home_alias),
-            Some(&ubl_account),
-            "rejected cross-FI repoint must preserve the UBL home"
+            tx.world.account_aliases.get(&bankb_home_alias),
+            Some(&bankb_account),
+            "rejected cross-FI repoint must preserve the BANKB home"
         );
-        tx.world.remove_account_alias_binding(&hbl_secondary_alias);
-        tx.world.remove_account_rekey_record(&hbl_secondary_alias);
+        tx.world
+            .remove_account_alias_binding(&banka_secondary_alias);
+        tx.world.remove_account_rekey_record(&banka_secondary_alias);
         let err = EnsureTestAccountAliasBinding {
             account: unhomed_account,
-            alias: Some(hbl_home_alias.clone()),
+            alias: Some(banka_home_alias.clone()),
             lease_expiry_ms: None,
         }
         .execute(&authority, &mut tx)
@@ -2776,83 +2788,77 @@ mod tests {
             "unexpected last-home repoint error: {err}"
         );
         assert_eq!(
-            tx.world.account_aliases.get(&hbl_home_alias),
-            Some(&hbl_account),
+            tx.world.account_aliases.get(&banka_home_alias),
+            Some(&banka_account),
             "rejected last-home repoint must preserve its source binding"
         );
     }
     #[test]
-    fn clearing_primary_status_keeps_retail_home_binding_and_blocks_cross_fi_setup() {
+    fn clearing_primary_preserves_the_binding_across_domain_setup() {
         let state = test_state();
         let header = BlockHeader::new(nonzero!(1_u64), None, None, 0, 0);
         let mut block = state.block(header);
         let mut tx = block.transaction();
         let retail = DataSpaceId::new(10);
-        install_dataspace_catalog_with_lane(&mut tx, retail, "sbp", LaneVisibility::Public);
-        let hbl = DomainId::try_new("hbl", "sbp").expect("HBL alias domain");
-        let ubl = DomainId::try_new("ubl", "sbp").expect("UBL alias domain");
-        let hbl_manager = AccountId::new(checked_keypair().public_key().clone());
-        let ubl_manager = AccountId::new(checked_keypair().public_key().clone());
+        install_dataspace_catalog_with_lane(&mut tx, retail, "retailnet", LaneVisibility::Public);
+        let banka = DomainId::try_new("banka", "retailnet").expect("BANKA alias domain");
+        let bankb = DomainId::try_new("bankb", "retailnet").expect("BANKB alias domain");
+        let banka_manager = AccountId::new(checked_keypair().public_key().clone());
+        let bankb_manager = AccountId::new(checked_keypair().public_key().clone());
         let customer = AccountId::new(checked_keypair().public_key().clone());
-        for account in [&hbl_manager, &ubl_manager, &customer] {
+        for account in [&banka_manager, &bankb_manager, &customer] {
             Register::account(Account::new(account.clone()))
-                .execute(&hbl_manager, &mut tx)
+                .execute(&banka_manager, &mut tx)
                 .expect("register CBDC alias fixture account");
         }
-        let hbl_alias = alias_in_dataspace_domain(
-            &hbl,
+        let banka_alias = alias_in_dataspace_domain(
+            &banka,
             retail,
-            "switchhbl".parse::<Name>().expect("HBL alias label"),
+            "switchbanka".parse::<Name>().expect("BANKA alias label"),
         );
-        let ubl_alias = alias_in_dataspace_domain(
-            &ubl,
+        let bankb_alias = alias_in_dataspace_domain(
+            &bankb,
             retail,
-            "homeubl".parse::<Name>().expect("UBL alias label"),
+            "homebankb".parse::<Name>().expect("BANKB alias label"),
         );
         tx.world
             .account_mut(&customer)
             .expect("customer account")
-            .set_label(Some(ubl_alias.clone()));
+            .set_label(Some(bankb_alias.clone()));
         tx.world
-            .insert_account_alias_binding(&(ubl_alias.clone()), &(customer.clone()));
+            .insert_account_alias_binding(&(bankb_alias.clone()), &(customer.clone()));
         tx.world
             .replace_account_rekey_record(AccountRekeyRecord::new(
-                ubl_alias.clone(),
+                bankb_alias.clone(),
                 customer.clone(),
             ));
         tx.world.add_account_permission(
-            &ubl_manager,
+            &bankb_manager,
             Permission::from(CanManageAccountAlias {
-                scope: AccountAliasPermissionScope::Domain(ubl),
+                scope: AccountAliasPermissionScope::Domain(bankb),
             }),
         );
         tx.world.add_account_permission(
-            &hbl_manager,
+            &banka_manager,
             Permission::from(CanManageAccountAlias {
-                scope: AccountAliasPermissionScope::Domain(hbl),
+                scope: AccountAliasPermissionScope::Domain(banka),
             }),
         );
-        seed_account_alias_lease_record(&mut tx, &customer, &hbl_alias);
+        seed_account_alias_lease_record(&mut tx, &customer, &banka_alias);
         CasTestPrimaryAccountAlias::clear(customer.clone())
-            .execute(&ubl_manager, &mut tx)
+            .execute(&bankb_manager, &mut tx)
             .expect("explicit primary CAS may clear status without unbinding the FI home");
         assert_eq!(tx.world.account(&customer).expect("customer").label(), None);
-        assert_eq!(tx.world.account_aliases.get(&ubl_alias), Some(&customer));
-        let bind_err = EnsureTestAccountAliasBinding {
+        assert_eq!(tx.world.account_aliases.get(&bankb_alias), Some(&customer));
+        EnsureTestAccountAliasBinding {
             account: customer.clone(),
-            alias: Some(hbl_alias.clone()),
+            alias: Some(banka_alias.clone()),
             lease_expiry_ms: None,
         }
-        .execute(&hbl_manager, &mut tx)
-        .expect_err("HBL manager must not bind while the UBL home remains bound");
-        assert!(
-            bind_err
-                .to_string()
-                .contains("jointly-authorized migration"),
-            "unexpected cross-FI bind error: {bind_err}"
-        );
-        assert!(tx.world.account_aliases.get(&hbl_alias).is_none());
-        assert_eq!(tx.world.account_aliases.get(&ubl_alias), Some(&customer));
+        .execute(&banka_manager, &mut tx)
+        .expect("the second manager can only bind the independently leased alias");
+        assert_eq!(tx.world.account_aliases.get(&banka_alias), Some(&customer));
+        assert_eq!(tx.world.account_aliases.get(&bankb_alias), Some(&customer));
     }
     #[test]
     fn cbdc_retail_same_fi_primary_rotation_remains_supported() {
@@ -2862,22 +2868,22 @@ mod tests {
         let mut block = state.block(header);
         let mut tx = block.transaction();
         let retail = DataSpaceId::new(10);
-        install_dataspace_catalog_with_lane(&mut tx, retail, "sbp", LaneVisibility::Public);
-        let ubl = DomainId::try_new("ubl", "sbp").expect("UBL alias domain");
+        install_dataspace_catalog_with_lane(&mut tx, retail, "retailnet", LaneVisibility::Public);
+        let bankb = DomainId::try_new("bankb", "retailnet").expect("BANKB alias domain");
         let old_alias = alias_in_dataspace_domain(
-            &ubl,
+            &bankb,
             retail,
-            "oldubl".parse::<Name>().expect("old UBL alias label"),
+            "oldubl".parse::<Name>().expect("old BANKB alias label"),
         );
         let new_alias = alias_in_dataspace_domain(
-            &ubl,
+            &bankb,
             retail,
-            "newubl".parse::<Name>().expect("new UBL alias label"),
+            "newubl".parse::<Name>().expect("new BANKB alias label"),
         );
         let customer = AccountId::new(checked_keypair().public_key().clone());
         Register::account(Account::new(customer.clone()))
             .execute(&authority, &mut tx)
-            .expect("register UBL customer");
+            .expect("register BANKB customer");
         tx.world
             .account_mut(&customer)
             .expect("customer account")
@@ -2893,7 +2899,7 @@ mod tests {
         tx.world.add_account_permission(
             &authority,
             Permission::from(CanManageAccountAlias {
-                scope: AccountAliasPermissionScope::Domain(ubl),
+                scope: AccountAliasPermissionScope::Domain(bankb),
             }),
         );
         EnsureTestAccountAliasBinding {
@@ -2909,7 +2915,7 @@ mod tests {
             lease_expiry_ms: None,
         }
         .execute(&authority, &mut tx)
-        .expect("atomically rotate the primary alias within UBL");
+        .expect("atomically rotate the primary alias within BANKB");
         assert_eq!(
             tx.world.account(&customer).expect("customer").label(),
             Some(&new_alias)
@@ -2925,18 +2931,20 @@ mod tests {
         let mut block = state.block(header);
         let mut tx = block.transaction();
         let retail = DataSpaceId::new(10);
-        install_dataspace_catalog_with_lane(&mut tx, retail, "sbp", LaneVisibility::Public);
-        let hbl = DomainId::try_new("hbl", "sbp").expect("HBL alias domain");
-        let ubl = DomainId::try_new("ubl", "sbp").expect("UBL alias domain");
-        let hbl_alias = alias_in_dataspace_domain(
-            &hbl,
+        install_dataspace_catalog_with_lane(&mut tx, retail, "retailnet", LaneVisibility::Public);
+        let banka = DomainId::try_new("banka", "retailnet").expect("BANKA alias domain");
+        let bankb = DomainId::try_new("bankb", "retailnet").expect("BANKB alias domain");
+        let banka_alias = alias_in_dataspace_domain(
+            &banka,
             retail,
-            "replacementhbl".parse::<Name>().expect("HBL alias label"),
+            "replacementbanka"
+                .parse::<Name>()
+                .expect("BANKA alias label"),
         );
-        let ubl_alias = alias_in_dataspace_domain(
-            &ubl,
+        let bankb_alias = alias_in_dataspace_domain(
+            &bankb,
             retail,
-            "primaryubl".parse::<Name>().expect("UBL alias label"),
+            "primarybankb".parse::<Name>().expect("BANKB alias label"),
         );
         let target = AccountId::new(checked_keypair().public_key().clone());
         Register::account(Account::new(target.clone()))
@@ -2945,76 +2953,73 @@ mod tests {
         tx.world
             .account_mut(&target)
             .expect("alias target")
-            .set_label(Some(ubl_alias.clone()));
+            .set_label(Some(bankb_alias.clone()));
         tx.world
-            .insert_account_alias_binding(&(ubl_alias.clone()), &(target.clone()));
+            .insert_account_alias_binding(&(bankb_alias.clone()), &(target.clone()));
         tx.world
             .replace_account_rekey_record(AccountRekeyRecord::new(
-                ubl_alias.clone(),
+                bankb_alias.clone(),
                 target.clone(),
             ));
-        seed_account_alias_lease_record(&mut tx, &target, &hbl_alias);
+        seed_account_alias_lease_record(&mut tx, &target, &banka_alias);
         tx.world.add_account_permission(
             &authority,
             Permission::from(CanManageAccountAlias {
-                scope: AccountAliasPermissionScope::Domain(hbl),
+                scope: AccountAliasPermissionScope::Domain(banka),
             }),
         );
         let err = CasTestPrimaryAccountAlias {
             account: target.clone(),
-            alias: Some(hbl_alias.clone()),
+            alias: Some(banka_alias.clone()),
             lease_expiry_ms: None,
         }
         .execute(&authority, &mut tx)
-        .expect_err("HBL permission must not remove an existing UBL primary alias");
+        .expect_err("BANKA permission must not remove an existing BANKB primary alias");
         assert!(
-            instruction_error_contains(&err, "jointly-authorized migration"),
+            instruction_error_contains(&err, "exact management permission"),
             "unexpected primary-replacement error: {err}"
         );
         assert_eq!(
             tx.world.account(&target).expect("alias target").label(),
-            Some(&ubl_alias)
+            Some(&bankb_alias)
         );
-        assert_eq!(tx.world.account_aliases.get(&ubl_alias), Some(&target));
-        assert!(tx.world.account_aliases.get(&hbl_alias).is_none());
+        assert_eq!(tx.world.account_aliases.get(&bankb_alias), Some(&target));
+        // Binding the second lease does not authorize changing the current primary.
+        assert_eq!(tx.world.account_aliases.get(&banka_alias), Some(&target));
         let err = CasTestPrimaryAccountAlias {
             account: target.clone(),
             alias: None,
             lease_expiry_ms: None,
         }
         .execute(&authority, &mut tx)
-        .expect_err("HBL permission must not clear an existing UBL primary alias");
+        .expect_err("BANKA permission must not clear an existing BANKB primary alias");
         assert!(
             instruction_error_contains(&err, "exact management permission"),
             "unexpected primary-clear error: {err}"
         );
-        assert_eq!(tx.world.account_aliases.get(&ubl_alias), Some(&target));
+        assert_eq!(tx.world.account_aliases.get(&bankb_alias), Some(&target));
         tx.world.add_account_permission(
             &authority,
             Permission::from(CanManageAccountAlias {
-                scope: AccountAliasPermissionScope::Domain(ubl),
+                scope: AccountAliasPermissionScope::Domain(bankb),
             }),
         );
         CasTestPrimaryAccountAlias::clear(target.clone())
             .execute(&authority, &mut tx)
-            .expect("primary status may clear while the UBL home binding remains");
-        let err = CasTestPrimaryAccountAlias {
+            .expect("primary status may clear while the BANKB home binding remains");
+        CasTestPrimaryAccountAlias {
             account: target.clone(),
-            alias: Some(hbl_alias.clone()),
+            alias: Some(banka_alias.clone()),
             lease_expiry_ms: None,
         }
         .execute(&authority, &mut tx)
-        .expect_err("cross-FI primary migration requires an explicit joint instruction");
-        assert!(
-            instruction_error_contains(&err, "jointly-authorized migration"),
-            "unexpected cross-FI primary migration error: {err}"
-        );
+        .expect("the authorized new primary leaves the previous binding intact");
         assert_eq!(
             tx.world.account(&target).expect("alias target").label(),
-            None
+            Some(&banka_alias)
         );
-        assert!(tx.world.account_aliases.get(&hbl_alias).is_none());
-        assert_eq!(tx.world.account_aliases.get(&ubl_alias), Some(&target));
+        assert_eq!(tx.world.account_aliases.get(&banka_alias), Some(&target));
+        assert_eq!(tx.world.account_aliases.get(&bankb_alias), Some(&target));
     }
     #[test]
     fn primary_alias_cas_in_retail_namespace_requires_active_sns_lease() {
@@ -3023,10 +3028,10 @@ mod tests {
         let header = BlockHeader::new(nonzero!(1_u64), None, None, 0, 0);
         let mut block = state.block(header);
         let mut tx = block.transaction();
-        let (_, cbuae) = install_retail_dataspace_catalog(&mut tx);
+        let (_, settlenet) = install_retail_dataspace_catalog(&mut tx);
         let account_id = AccountId::new(checked_keypair().public_key().clone());
         let alias =
-            AccountAlias::domainless("primaryretail".parse::<Name>().expect("label"), cbuae);
+            AccountAlias::domainless("primaryretail".parse::<Name>().expect("label"), settlenet);
         Register::account(Account::new(account_id.clone()))
             .execute(&authority, &mut tx)
             .expect("register account");
@@ -7133,7 +7138,7 @@ mod tests {
         let state = test_state();
         let authority = (*ALICE_ID).clone();
         let dynamic_dataspace =
-            crate::sns::dataspace_id_for_sns_alias("is").expect("dynamic dataspace id");
+            crate::sns::dataspace_id_for_sns_alias("labnet").expect("dynamic dataspace id");
         let contract_address = ContractAddress::derive(
             &"hash:0000000000000000000000000000000000000000000000000000000000000001#C50E"
                 .parse()
@@ -7146,12 +7151,12 @@ mod tests {
         let header = BlockHeader::new(nonzero!(1_u64), None, None, 10_000, 0);
         let mut block = state.block(header);
         let mut tx = block.transaction();
-        seed_dataspace_alias_lease(&mut tx, &authority, "is");
+        seed_dataspace_alias_lease(&mut tx, &authority, "labnet");
         tx.world.contract_instances.insert(
             contract_address.clone(),
             Hash::new("dynamic-contract-alias"),
         );
-        let alias: ContractAlias = "router::is".parse().expect("alias");
+        let alias: ContractAlias = "router::labnet".parse().expect("alias");
         seed_contract_alias_manage_permissions(&mut tx, &authority, &alias);
         SetContractAlias::bind(contract_address.clone(), alias.clone(), Some(11_000))
             .execute(&authority, &mut tx)
@@ -7255,7 +7260,7 @@ mod tests {
         let state = test_state();
         let authority = (*ALICE_ID).clone();
         let dynamic_dataspace =
-            crate::sns::dataspace_id_for_sns_alias("is").expect("dynamic dataspace id");
+            crate::sns::dataspace_id_for_sns_alias("labnet").expect("dynamic dataspace id");
         let contract_address = ContractAddress::derive(
             &"hash:0000000000000000000000000000000000000000000000000000000000000001#C50E"
                 .parse()
@@ -7265,7 +7270,7 @@ mod tests {
             dynamic_dataspace,
         )
         .expect("address");
-        let alias: ContractAlias = "router::is".parse().expect("alias");
+        let alias: ContractAlias = "router::labnet".parse().expect("alias");
         let header = BlockHeader::new(nonzero!(1_u64), None, None, 10_000, 0);
         let mut block = state.block(header);
         let mut tx = block.transaction();

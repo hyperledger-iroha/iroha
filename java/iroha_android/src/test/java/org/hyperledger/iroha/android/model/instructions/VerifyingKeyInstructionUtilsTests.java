@@ -654,7 +654,7 @@ public final class VerifyingKeyInstructionUtilsTests {
       "halo2/ipa:certified-mainnet",
       "halo2/ipa:third-party-audited",
       "stark/fri/audit-signoff",
-      "stark/fri/boi-audited",
+      "stark/fri/example-audited",
       "stark/fri/external-security-review",
       "stark/fri/S.e.c.u.r.i.t.yReviewPassed",
       "stark/fri/s-e-c-u-r-i-t-y-a-u-d-i-t-e-d",

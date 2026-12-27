@@ -134,13 +134,13 @@ class NoritoJavaCodecAdapterParityTest {
     }
 
     @Test
-    fun `signed Taira DS transfer preserves exact authority and destination`() {
+    fun `signed Taira XOR transfer preserves exact authority and destination`() {
         val authority = sampleAuthority(0x39)
         val destination = sampleAuthority(0x3A)
         assertEquals(TairaTestnetProfile.I105_DISCRIMINANT, AccountAddress.detectI105Discriminant(authority))
         assertEquals(TairaTestnetProfile.I105_DISCRIMINANT, AccountAddress.detectI105Discriminant(destination))
         val transfer = TransferWirePayloadEncoder.encodeAssetTransfer(
-            "$DS_ASSET_DEFINITION_ID#$authority",
+            "$XOR_ASSET_DEFINITION_ID#$authority",
             "10",
             destination,
         )
@@ -170,14 +170,14 @@ class NoritoJavaCodecAdapterParityTest {
                 wirePayload.payloadBytes,
                 TairaTestnetProfile.I105_DISCRIMINANT,
             )
-        assertEquals("$DS_ASSET_DEFINITION_ID#$authority", decodedTransfer.assetId)
+        assertEquals("$XOR_ASSET_DEFINITION_ID#$authority", decodedTransfer.assetId)
         assertEquals(destination, decodedTransfer.destinationAccountId)
     }
 
     @Test
     fun transactionCodecPreservesExactTairaSponsorAcrossControllerOnlyWireIdentity() {
         val selector =
-            "testQﾌTﾕﾈﾋpM2bﾗLY7ﾅﾓ6ｱBｼcヱGﾃ9Aﾌrﾛw6bﾑﾘﾘQｼﾕﾊqｦ4ﾄｼﾄHｽAVXﾖYDoﾐScgﾃT7WF6F/cbsi_web"
+            "testQﾌTﾕﾈﾋpM2bﾗLY7ﾅﾓ6ｱBｼcヱGﾃ9Aﾌrﾛw6bﾑﾘﾘQｼﾕﾊqｦ4ﾄｼﾄHｽAVXﾖYDoﾐScgﾃT7WF6F/demo_web"
         val program = FeeSponsorProgramId.parse(selector)
         val expectedFeePayment = FeePaymentIntent.sponsor(
             programId = program,
@@ -204,7 +204,7 @@ class NoritoJavaCodecAdapterParityTest {
         assertEquals(selector, program.literal())
 
         assertFailsWith<IllegalArgumentException> {
-            FeeSponsorProgramId(program.sponsor, "cbsi_e\u0301")
+            FeeSponsorProgramId(program.sponsor, "demo_e\u0301")
         }
     }
 
@@ -712,7 +712,7 @@ class NoritoJavaCodecAdapterParityTest {
         .toI105(TairaTestnetProfile.I105_DISCRIMINANT)
 
     companion object {
-        private const val DS_ASSET_DEFINITION_ID = "7ZepsJTHCVLKsrFFNZGSRGZgvBhv"
+        private const val XOR_ASSET_DEFINITION_ID = TairaTestnetProfile.XOR_ASSET_DEFINITION_ID
         private const val CONTRACT_ADDRESS =
             "irohac1qyqqqqqqqqqqqqputuv64zhf0a0a4hhlqdj2lhnwuzq4xjq3qexfh"
         private val TEST_NETWORK_ID = NetworkId.parse(

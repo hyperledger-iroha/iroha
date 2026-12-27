@@ -26,7 +26,7 @@ pub mod musubi_publication_service;
 mod network_relay;
 #[cfg(feature = "daemon")]
 pub mod node_secrets;
-/// Asynchronous Nexus DPN fee settlement relay.
+/// Asynchronous Nexus fee settlement relay.
 /// Explicit recovery boundaries for daemon-owned provider work.
 mod panic_recovery;
 /// Synchronizes peer-gossip voter authority with the committed validator roster.
@@ -8510,7 +8510,6 @@ fn test_build_metadata() -> CompiledBuildMetadata {
         None,
         None,
         None,
-        None,
     )
 }
 #[cfg(feature = "telemetry")]
@@ -12201,7 +12200,6 @@ mod tests {
                 None,
                 None,
                 None,
-                None,
             );
             let error = args_command(build)
                 .try_get_matches_from(["iroha3d", "--version"])
@@ -12951,7 +12949,6 @@ mod tests {
                 CompiledBuildMetadata::from_compiled_parts(
                     env!("CARGO_PKG_VERSION"),
                     Some(source),
-                    None,
                     None,
                     Some("test-diagnostic-features"),
                     Some("test-diagnostic-target"),

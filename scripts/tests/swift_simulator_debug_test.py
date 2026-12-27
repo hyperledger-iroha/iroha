@@ -16,10 +16,6 @@ COMMON = "scripts/norito_simulator_common.sh"
 BUILDER = "scripts/build_norito_simulator.sh"
 WRAPPER = "scripts/with_norito_simulator.sh"
 MODULE_MAP = "crates/connect_norito_bridge/module.modulemap.template"
-WALLET = {
-    "MOBILE_SDK_WALLET_RUNTIME_AUTHORITY": "application-release-v1",
-    "MOBILE_SDK_WALLET_RUNTIME_TRUST_ED25519_HEX": "1" * 64,
-}
 # Fixture commits must not read the developer's identity or signing key.
 FIXTURE_GIT = {
     "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
@@ -79,7 +75,7 @@ class ProvenanceTests(unittest.TestCase):
         self.dep_info = self.repo / "target/lib.d"
         write_dep_info(self.repo, self.dep_info, (
             "crates/bridge/src/lib.rs", "crates/bridge/src/../../../certs/root.der", "target/generated.rs"))
-        self.env = dict(clean_environment(), **WALLET)
+        self.env = clean_environment()
         commit(self.repo, self.env)
         # Any later timestamp stands for a build that started after these writes.
         self.after_sources = (self.repo / PROVENANCE).stat().st_ctime_ns + 3600 * 10**9
@@ -100,13 +96,12 @@ class ProvenanceTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         return json.loads((self.framework / "NoritoBridge.artifacts.json").read_text())
 
-    def verify(self, **environment):
-        env = {k: v for k, v in dict(self.env, **environment).items() if v is not None}
+    def verify(self):
         return subprocess.run([sys.executable, "-I", "-B", str(self.repo / PROVENANCE), "verify"],
-                              env=env, text=True, capture_output=True, check=False)
+                              env=self.env, text=True, capture_output=True, check=False)
 
-    def assert_refused(self, message, **environment):
-        result = self.verify(**environment)
+    def assert_refused(self, message):
+        result = self.verify()
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn(message, result.stderr)
         self.assertIn("Run scripts/build_norito_simulator.sh.", result.stderr)
@@ -118,8 +113,10 @@ class ProvenanceTests(unittest.TestCase):
         self.assertEqual(manifest["native_bridge_abi_version"], 34)
         self.assertEqual(manifest["source_commit"], "c" * 40)
         self.assertEqual(manifest["archive_sha256"], hashlib.sha256(b"archive").hexdigest())
-        self.assertEqual(manifest["wallet_runtime_authority"], "application-release-v1")
-        self.assertEqual(manifest["wallet_runtime_trust_ed25519_hex"], "1" * 64)
+        self.assertEqual(set(manifest), {
+            "artifact_scope", "source_commit", "source_tree_dirty", "native_bridge_abi_version",
+            "archive_sha256", "source_inputs",
+        })
         present = {name for name, digest in manifest["source_inputs"].items() if digest}
         self.assertEqual(present, {
             "Cargo.toml", "Cargo.lock", "crates/bridge/Cargo.toml", "crates/bridge/src/lib.rs",
@@ -164,23 +161,26 @@ class ProvenanceTests(unittest.TestCase):
         self.write(COMMON, "# changed shared setup")
         self.assert_refused(f"was built: {COMMON}.")
 
-    def test_wallet_selection_must_match(self):
-        self.manifest()
-        for name, other in (("MOBILE_SDK_WALLET_RUNTIME_AUTHORITY", "cbsi-release-v1"),
-                            ("MOBILE_SDK_WALLET_RUNTIME_TRUST_ED25519_HEX", "2" * 64)):
-            with self.subTest(name=name):
-                self.assert_refused(f"{name}={WALLET[name]}, not {other}", **{name: other})
-                unselected = self.verify(**{name: None})
-                self.assertEqual(unselected.returncode, 0, unselected.stderr)
-                self.assertIn(f"{name} is unset; the simulator bridge uses {WALLET[name]}", unselected.stderr)
-
-    def test_artifact_without_provenance_is_refused(self):
+    def test_artifact_with_unrecognized_or_missing_fields_is_refused(self):
         manifest = self.manifest()
-        for field in ("source_inputs", "wallet_runtime_authority", "wallet_runtime_trust_ed25519_hex"):
+        path = self.framework / "NoritoBridge.artifacts.json"
+        for field in manifest:
             with self.subTest(field=field):
                 partial = {k: v for k, v in manifest.items() if k != field}
-                (self.framework / "NoritoBridge.artifacts.json").write_text(json.dumps(partial))
-                self.assert_refused("has no source or wallet record")
+                path.write_text(json.dumps(partial))
+                self.assert_refused("unexpected simulator manifest fields")
+        path.write_text(json.dumps(dict(manifest, extra="unsupported")))
+        self.assert_refused("unexpected simulator manifest fields")
+
+    def test_incomplete_source_record_is_refused(self):
+        manifest = self.manifest()
+        path = self.framework / "NoritoBridge.artifacts.json"
+        inputs = manifest["source_inputs"]
+        for partial in (None, {}, {"Cargo.toml": inputs["Cargo.toml"]},
+                        {k: v for k, v in inputs.items() if k != "Cargo.lock"}):
+            with self.subTest(partial=partial):
+                path.write_text(json.dumps(dict(manifest, source_inputs=partial)))
+                self.assert_refused("incomplete source record")
 
 
 @unittest.skipUnless(os.name == "posix", "requires Bash and flock")
@@ -203,7 +203,7 @@ class PublicationTests(unittest.TestCase):
         tools.mkdir()
         # Avoid the Xcode python3 shim resolving the fixture SDK.
         (tools / "python3").symlink_to(sys.executable)
-        self.env = dict(clean_environment(), **WALLET, PATH=f"{tools}:{os.environ['PATH']}")
+        self.env = dict(clean_environment(), PATH=f"{tools}:{os.environ['PATH']}")
         for name, script in {
             "git": 'if [[ "$1" == rev-parse ]]; then echo "fixture"; fi',
             "xcrun": 'echo "fixture-sdk"',
@@ -303,7 +303,7 @@ class SimulatorDebugTests(unittest.TestCase):
 
     def test_preflight_rechecks_artifact_before_launch(self):
         """Warm SwiftPM's cache, then change files without touching Package.swift."""
-        env = dict(clean_environment(), **WALLET)
+        env = clean_environment()
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp).resolve() / "local checkout"
             native_source = "crates/connect_norito_bridge/src/lib.rs"
@@ -361,9 +361,6 @@ class SimulatorDebugTests(unittest.TestCase):
             (repo / native_source).write_bytes(original + b"// uncommitted edit\n")
             rejected(f"native sources changed since the simulator bridge was built: {native_source}")
             (repo / native_source).write_bytes(original)
-            env["MOBILE_SDK_WALLET_RUNTIME_AUTHORITY"] = "cbsi-release-v1"
-            rejected("was built with MOBILE_SDK_WALLET_RUNTIME_AUTHORITY=application-release-v1")
-            env.update(WALLET)
             commit(repo, env)
             rejected("rebuild the matching Debug simulator bridge")
 

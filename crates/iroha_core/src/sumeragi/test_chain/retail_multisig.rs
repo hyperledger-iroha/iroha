@@ -151,7 +151,10 @@ fn treasury_payout_binding(
             .parse()
             .expect("payout entrypoint"),
         treasury_account_id: treasury,
-        ds_asset_id: "7ZepsJTHCVLKsrFFNZGSRGZgvBhv".parse().unwrap(),
+        ds_asset_id: AssetDefinitionId::derive_from_components(
+            iroha_model_base::domain::DomainId::parse_fully_qualified("example.universal").unwrap(),
+            "credit".parse().unwrap(),
+        ),
         xor_asset_id: SumeragiNposParameters::default().xor_asset_definition_id,
         pool_vault_account_id: pool_contract_address.subject_id(),
         pool_contract_address,
@@ -422,7 +425,10 @@ fn install_monthly_policy(
         transaction,
     )
     .unwrap();
-    let asset: AssetDefinitionId = "7ZepsJTHCVLKsrFFNZGSRGZgvBhv".parse().unwrap();
+    let asset: AssetDefinitionId = AssetDefinitionId::derive_from_components(
+        iroha_model_base::domain::DomainId::parse_fully_qualified("example.universal").unwrap(),
+        "credit".parse().unwrap(),
+    );
     let mut binding = activate_bound_payout_runtime(
         transaction,
         &deployer,
@@ -506,7 +512,10 @@ pub fn native_retail_multisig_transfer_fixture() -> NativeRetailMultisigTransfer
     let second = key(0x82);
     let destination = account(0x84);
     let domain = DomainId::try_new("fees", "paynet").unwrap();
-    let asset: AssetDefinitionId = "7ZepsJTHCVLKsrFFNZGSRGZgvBhv".parse().unwrap();
+    let asset: AssetDefinitionId = AssetDefinitionId::derive_from_components(
+        iroha_model_base::domain::DomainId::parse_fully_qualified("example.universal").unwrap(),
+        "credit".parse().unwrap(),
+    );
     let npos = SumeragiNposParameters::default();
     let xor = npos.xor_asset_definition_id.clone();
     let mut config = TestChainConfig::new(World::new(), START);

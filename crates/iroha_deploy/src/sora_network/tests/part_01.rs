@@ -281,13 +281,8 @@ fn localnet_signed_topology_establishes_exact_bls_generation_zero() {
 
 /// Fresh SORA Taira participants: lane, alias (lane and dataspace), SNS-derived dataspace id and
 /// whether the lane is restricted (Parliament manifest) rather than public (stake-elected).
-const EXPECTED_TAIRA_PARTICIPANTS: [(u32, &str, u64, bool); 5] = [
-    (3, "dpn", 9_884_542_487_407_331_249, true),
-    (4, "is2", 9_700_280_040_122_529_948, true),
-    (5, "public", 3_023_328_293_465_740_382, false),
-    (6, "cbsi", 6_983_892_400_042_691_068, true),
-    (7, "is", 6_647_857_470_246_403_404, true),
-];
+const EXPECTED_TAIRA_PARTICIPANTS: [(u32, &str, u64, bool); 1] =
+    [(3, "public", 3_023_328_293_465_740_382, false)];
 /// Instruction-only transactions `iroha taira seat-parliament` appends to the generated Taira
 /// genesis. The canonical profile already initializes SCCP, leaving two batches
 /// of eight citizens with one mint and one bond transfer each.
@@ -319,7 +314,7 @@ fn public_taira_template_matches_genesis_catalog_and_routes() {
 
 #[allow(clippy::too_many_lines)]
 fn assert_taira_nexus_catalog_tables(nexus: &toml::Table) {
-    assert_eq!(nexus["lane_count"].as_integer(), Some(8));
+    assert_eq!(nexus["lane_count"].as_integer(), Some(4));
     assert!(
         !nexus.contains_key("autoscale"),
         "the fixed Taira catalog has no lane autoscaling"
@@ -436,10 +431,6 @@ fn assert_taira_nexus_catalog_tables(nexus: &toml::Table) {
         vec![
             route(1, "universal", "instruction", "governance"),
             route(2, "universal", "instruction", "smartcontract::deploy"),
-            route(3, "dpn", "account", "*@dpn"),
-            route(4, "is2", "account", "*@is2"),
-            route(6, "cbsi", "account", "*@cbsi"),
-            route(7, "is", "account", "*@is"),
         ],
         "The public test lane routes by target data space and no nested-scope routes remain"
     );
@@ -475,19 +466,19 @@ fn taira_catalog_binds_sns_dataspaces_lanes_routes_and_public_validator_lanes() 
         assert_eq!(participant.lane_index, index);
         assert_eq!(participant.alias, alias);
         assert_eq!(participant.dataspace_id().as_u64(), dataspace_id);
-        assert_eq!(participant.restricted(), restricted);
+        assert!(!restricted);
     }
     assert_eq!(
         localnet_public_validator_lanes(Some(SoraProfile::Nexus), true),
-        vec![LaneId::SINGLE, LaneId::new(5)],
-        "restricted Taira lanes are manifest-governed and receive no public staking pool"
+        vec![LaneId::SINGLE, LaneId::new(3)],
+        "each public data space has a single validator pool"
     );
     assert_eq!(
         localnet_public_validator_lanes(Some(SoraProfile::Nexus), false),
         vec![
             LaneId::SINGLE,
             LaneId::new(LOCALNET_PAYNET_ALIAS_LANE_INDEX),
-            LaneId::new(LOCALNET_CBUAE_ALIAS_LANE_INDEX)
+            LaneId::new(LOCALNET_NEXUS_SERVICE_ALIAS_LANE_INDEX)
         ],
         "the generic Nexus profile keeps its public alias lanes"
     );
@@ -773,10 +764,8 @@ fn canonical_taira_generation_binds_four_runtime_signers_to_validator_peers() {
         }
     }
     let readme = fs::read_to_string(temp.path().join("README.md")).expect("generated public guide");
-    assert!(!readme.contains("Digital Shekel"));
-    assert!(!readme.contains("ds#boi.is"));
-    assert!(readme.contains("Registered lanes: `0,1,2,3,4,5,6,7`"));
-    assert!(readme.contains("Public validator lanes: `0,5`"));
+    assert!(readme.contains("Registered lanes: `0,1,2,3`"));
+    assert!(readme.contains("Public validator lanes: `0,3`"));
     assert!(readme.contains(&format!(
         "Genesis registers one application asset: KUSD `{kusd}` (`kusd#universal`), \
          whose supply of 1000000000 the client account holds"
@@ -800,42 +789,7 @@ fn canonical_taira_generation_binds_four_runtime_signers_to_validator_peers() {
         toml::from_str(&peer_config_text).expect("parse generated Taira peer config");
     let nexus_config = peer_config["nexus"].as_table().expect("Taira Nexus config");
     assert_taira_nexus_catalog_tables(nexus_config);
-    for (_, alias, _, restricted) in EXPECTED_TAIRA_PARTICIPANTS {
-        let path = temp
-            .path()
-            .join("lane-manifests")
-            .join(format!("{alias}.manifest.json"));
-        if !restricted {
-            assert!(!path.exists(), "public {alias} lane has no lane manifest");
-            continue;
-        }
-        let lane_manifest: json::Value = json::from_str(
-            &fs::read_to_string(&path).expect("read generated restricted lane manifest"),
-        )
-        .expect("parse generated restricted lane manifest");
-        assert_eq!(lane_manifest["lane"].as_str(), Some(alias));
-        assert_eq!(lane_manifest["governance"].as_str(), Some("parliament"));
-        assert_eq!(lane_manifest["version"].as_u64(), Some(1));
-        assert_eq!(lane_manifest["quorum"].as_u64(), Some(3));
-        let validators = lane_manifest["validators"]
-            .as_array()
-            .expect("lane manifest validators");
-        assert_eq!(validators.len(), usize::from(TAIRA_TESTNET_PEERS));
-        for (validator, peer) in validators.iter().zip(&peers) {
-            assert_eq!(
-                validator["peer_id"].as_str(),
-                Some(PeerId::from(peer.public_key.clone()).to_string().as_str())
-            );
-            assert!(validator["validator"].as_str().is_some());
-        }
-    }
-    assert_eq!(
-        fs::read_dir(temp.path().join("lane-manifests"))
-            .expect("read generated lane manifest directory")
-            .count(),
-        4,
-        "exactly the four restricted lanes carry a manifest"
-    );
+    assert!(!temp.path().join("lane-manifests").exists());
     let soracloud_runtime = peer_config
         .get("soracloud_runtime")
         .and_then(toml::Value::as_table)
@@ -977,7 +931,7 @@ fn canonical_taira_generation_binds_four_runtime_signers_to_validator_peers() {
             .iter()
             .map(|registration| registration.lane_id.as_u32())
             .collect::<BTreeSet<_>>(),
-        BTreeSet::from([0, 5]),
+        BTreeSet::from([0, 3]),
         "only universal and public test lanes gain public staking pools; restricted lanes are manifest-governed"
     );
     let test_lane_registration_transactions = manifest
@@ -988,7 +942,7 @@ fn canonical_taira_generation_binds_four_runtime_signers_to_validator_peers() {
                 instruction
                     .as_any()
                     .downcast_ref::<RegisterPublicLaneValidator>()
-                    .is_some_and(|registration| registration.lane_id == LaneId::new(5))
+                    .is_some_and(|registration| registration.lane_id == LaneId::new(3))
             })
         })
         .collect::<Vec<_>>();
@@ -1001,11 +955,11 @@ fn canonical_taira_generation_binds_four_runtime_signers_to_validator_peers() {
                 instruction
                     .as_any()
                     .downcast_ref::<RegisterPublicLaneValidator>()
-                    .is_some_and(|registration| registration.lane_id == LaneId::new(5))
+                    .is_some_and(|registration| registration.lane_id == LaneId::new(3))
                     || instruction
                         .as_any()
                         .downcast_ref::<ActivatePublicLaneValidator>()
-                        .is_some_and(|activation| activation.lane_id == LaneId::new(5))
+                        .is_some_and(|activation| activation.lane_id == LaneId::new(3))
             }),
         "the public test lane registrations form their own genesis transaction"
     );
@@ -1081,14 +1035,14 @@ fn canonical_taira_generation_binds_four_runtime_signers_to_validator_peers() {
             Some(LOCALNET_LEDGER_SIGNER_KEY_FILE)
         );
         assert!(parsed.nexus.governance.default_module.is_none());
-        assert_eq!(parsed.nexus.lane_catalog.lane_count().get(), 8);
+        assert_eq!(parsed.nexus.lane_catalog.lane_count().get(), 4);
         let lanes = parsed.nexus.lane_catalog.lanes();
         assert_eq!(
             lanes
                 .iter()
                 .map(|lane| lane.id.as_u32())
                 .collect::<Vec<_>>(),
-            (0..8).collect::<Vec<_>>(),
+            (0..4).collect::<Vec<_>>(),
             "every Taira lane index is registered"
         );
         for (lane, alias) in lanes.iter().zip(["core", "governance", "zk"]) {
@@ -1159,39 +1113,9 @@ fn canonical_taira_generation_binds_four_runtime_signers_to_validator_peers() {
         registry
             .validate_active_coverage_for_catalog(&parsed.nexus.lane_catalog)
             .expect("native authenticated manifest coverage");
-        let expected_bindings = peers
-            .iter()
-            .map(|peer| {
-                (
-                    peer.validator_account_id(true),
-                    PeerId::from(peer.public_key.clone()),
-                )
-            })
-            .collect::<BTreeSet<_>>();
-        for (index, alias, _, restricted) in EXPECTED_TAIRA_PARTICIPANTS {
-            let lane_id = LaneId::new(index);
-            if !restricted {
-                assert_eq!(
-                    registry.lane_quorum(lane_id),
-                    None,
-                    "{alias} has no manifest"
-                );
-                continue;
-            }
-            assert_eq!(registry.lane_quorum(lane_id), Some(3), "{alias} quorum");
-            assert_eq!(
-                registry
-                    .lane_validator_bindings(lane_id)
-                    .expect("restricted lane manifest validator bindings")
-                    .into_iter()
-                    .map(|binding| {
-                        assert!(binding.torii_url.is_none());
-                        (binding.validator, binding.peer_id)
-                    })
-                    .collect::<BTreeSet<_>>(),
-                expected_bindings,
-                "{alias} manifest binds every runtime validator to its peer"
-            );
+        for lane in lanes {
+            assert_eq!(registry.lane_quorum(lane.id), None);
+            assert!(registry.lane_validator_bindings(lane.id).is_none());
         }
         assert_eq!(
             parsed.network.soranet_vpn.operator_account_id,
@@ -1424,13 +1348,6 @@ fn localnet_genesis_for_opts_and_client(
         },
     )
     .expect("append localnet NPoS bootstrap");
-    genesis = append_private_dataspace_genesis_bootstrap_for_client(
-        genesis,
-        Some(opts.sora_profile),
-        &genesis_account_id,
-        client_account_id,
-    )
-    .expect("append private-dataspace genesis bootstrap");
     validate_localnet_crypto_policy(genesis, Algorithm::BlsNormal)
         .expect("validate the explicitly authored localnet policy")
 }

@@ -14,9 +14,10 @@ contains empty values; it cannot discover the capabilities of the serving node.
 complete Norito frames, and serialization/deserialization schema identifiers for
 all named payloads. Historical owners were captured before extraction; current
 first-release DTO changes use scoped recaptures from the compiled Rust codec.
-`examples/capture_diagnostic_status_wire.rs` captures `DiagnosticTraceStatus`,
-`CryptoStatus`, and the enclosing `Status` after local trace settings replaced
-the retired proof-engine status. The identity fixture records capture hashes. `tests/status_wire.rs` verifies these frames and roundtrips without
+`examples/capture_diagnostic_status_wire.rs` captures `BuildStatus`, `DiagnosticTraceStatus`,
+`CryptoStatus`, and the enclosing `Status`. Build identity reports the executable's
+version, Git revision, Cargo features, target triple and wire schema hash.
+The identity fixture records capture hashes. `tests/status_wire.rs` verifies these frames and roundtrips without
 regenerating them. The explicit schema identifier strings are wire identities,
 independent of the Rust modules containing the records. Field order and existing
 Norito attributes remain part of that contract.

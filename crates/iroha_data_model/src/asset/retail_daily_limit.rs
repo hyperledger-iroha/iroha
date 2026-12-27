@@ -14,7 +14,7 @@ use norito::codec::{Decode, Encode};
 use std::collections::BTreeSet;
 
 /// Domain of an issuer signature over one exact retail identity binding.
-pub const RETAIL_IDENTITY_ATTESTATION_DOMAIN_V1: &str = "iroha.bpng.retail-identity.v1";
+pub const RETAIL_IDENTITY_ATTESTATION_DOMAIN_V1: &str = "iroha.retail-identity.v1";
 /// Physical consensus-state namespace for the one owner-installed policy.
 pub const RETAIL_POLICY_STATE_PREFIX_V1: &str = "retail_day_policy_v1/";
 /// Physical consensus-state namespace for the immutable activation marker.
@@ -223,7 +223,7 @@ pub struct RetailDailyLimitPolicyV1 {
     pub physical_dataspace: DataSpaceId,
     /// Positive owner-controlled policy revision.
     pub revision: u64,
-    /// Positive integer Kina per UTC calendar day.
+    /// Positive whole asset units per UTC calendar day.
     pub daily_cap: Quantity,
     /// Account authorized to attest retail identities.
     pub identity_issuer: AccountId,
@@ -231,7 +231,7 @@ pub struct RetailDailyLimitPolicyV1 {
     pub identity_issuer_public_key: PublicKey,
     /// Owner-selected authority for supply issuance and retirement.
     pub monetary_issuer_account: AccountId,
-    /// Owner-selected exact PGK reserve balance account.
+    /// Owner-selected reserve account for the retail asset.
     pub reserve_account: AccountId,
     /// Exact exception roster. The current movement kernel admits no exception.
     pub institutional_exceptions: BTreeSet<RetailInstitutionalExceptionV1>,
@@ -283,7 +283,7 @@ impl RetailDailyLimitPolicyV1 {
             return Err("retail daily limit revision must be positive");
         }
         if self.daily_cap.is_zero() || self.daily_cap.as_numeric().scale() != 0 {
-            return Err("retail daily limit must be positive whole Kina");
+            return Err("retail daily limit must be a positive whole number of asset units");
         }
         if self.monetary_issuer_account == self.reserve_account {
             return Err("retail monetary issuer and reserve must be distinct accounts");

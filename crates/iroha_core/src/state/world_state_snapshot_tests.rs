@@ -1476,7 +1476,7 @@ fn names_chain() -> (CertifiedTestChain, AccountId, AssetDefinitionId) {
     );
     world
         .smart_contract_state
-        .insert("sns/records/4099/is2".parse().unwrap(), vec![1, 2, 3]);
+        .insert("sns/records/4099/testnet".parse().unwrap(), vec![1, 2, 3]);
     world
         .smart_contract_state
         .insert("customer/private-key-name".parse().unwrap(), vec![99, 98]);
@@ -1593,14 +1593,14 @@ fn names_publisher_requires_actual_native_root_and_complete_exact_cut_originals(
                         .map(|(key, _)| key.as_ref())
                         .collect::<std::collections::BTreeSet<_>>(),
                     std::collections::BTreeSet::from([
-                        "sns/records/4099/is2",
+                        "sns/records/4099/testnet",
                         universal_key.as_ref(),
                     ]),
                     "only the exact synthetic SNS row and native universal lease are disclosed"
                 );
                 let synthetic = names
                     .iter()
-                    .find(|entry| entry.0.as_ref() == "sns/records/4099/is2")
+                    .find(|entry| entry.0.as_ref() == "sns/records/4099/testnet")
                     .unwrap();
                 assert_eq!(synthetic.1, &vec![1, 2, 3]);
                 let universal = names

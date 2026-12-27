@@ -543,7 +543,7 @@ mod tests {
             &owner,
             &address,
             &alias,
-            "issue_dpn",
+            "issue_lab",
             &Json::new(norito::json!({"invoice_id":"invoice-7"})),
             &code,
             NonZeroU64::new(1_700_000_000_001).unwrap(),
@@ -578,7 +578,7 @@ mod tests {
         assert_eq!(recognized.alias, alias);
         assert_eq!(recognized.invocation.contract_address, address);
         assert_eq!(recognized.invocation.expected_code_hash, code);
-        assert_eq!(recognized.invocation.entrypoint, "issue_dpn");
+        assert_eq!(recognized.invocation.entrypoint, "issue_lab");
         assert!(recognized.invocation.arguments.is_none());
         assert_eq!(recognized.attempt_created_at_ms.get(), 1_700_000_000_001);
         let encoded = norito::encode_canonical(&call.instructions).unwrap();
@@ -830,7 +830,7 @@ mod tests {
         assert_eq!(recognized.alias, alias);
         assert_eq!(recognized.invocation.contract_address, address);
         assert_eq!(recognized.invocation.expected_code_hash, code);
-        assert_eq!(recognized.invocation.entrypoint, "issue_dpn");
+        assert_eq!(recognized.invocation.entrypoint, "issue_lab");
         assert_eq!(recognized.attempt_created_at_ms.get(), 1_700_000_000_001);
         drop(recognized);
         assert_eq!(pool.reserved_bytes(), baseline);

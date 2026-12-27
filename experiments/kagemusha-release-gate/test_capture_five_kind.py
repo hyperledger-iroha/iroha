@@ -36,8 +36,8 @@ import os, shutil, sys
 name = sys.argv[1]
 assert sys.argv[2:] == ["--exact", "--ignored", "--nocapture"]
 assert "KAGEMUSHA_SPARTAN_HOST_LAUNCH" not in os.environ
-assert "BOI_QUALIFICATION_WORLD_INSTALL" not in os.environ
-assert "BOI_EXISTING_FIXTURE_MANIFEST" not in os.environ
+assert "KAGEMUSHA_SPARTAN_QUALIFICATION_WORLD_INSTALL" not in os.environ
+assert "KAGEMUSHA_SPARTAN_EXISTING_FIXTURE_MANIFEST" not in os.environ
 assert "ZKS_REFUSE" not in os.environ
 root = Path(__file__).parent
 staged = root / "run"
@@ -88,8 +88,8 @@ print("test result: ok. 1 passed; 0 failed; 0 ignored")
             shutil.copytree(self.receipt_path.parent / "originals", dest)
 
         with (patch.dict(os.environ, {"KAGEMUSHA_SPARTAN_HOST_LAUNCH": "3",
-                                     "BOI_QUALIFICATION_WORLD_INSTALL": "/stale/world",
-                                     "BOI_EXISTING_FIXTURE_MANIFEST": "/stale/manifest",
+                                     "KAGEMUSHA_SPARTAN_QUALIFICATION_WORLD_INSTALL": "/stale/world",
+                                     "KAGEMUSHA_SPARTAN_EXISTING_FIXTURE_MANIFEST": "/stale/manifest",
                                      "ZKS_REFUSE": "1"}),
               patch.object(capture, "build_image", return_value=(image, fk.sha256_file(image))),
               patch.object(compiler, "export", export),

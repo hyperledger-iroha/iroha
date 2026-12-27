@@ -296,28 +296,28 @@ test("lookupRetailRecipient posts canonical account and alias payloads", async (
       lastRequest = { input, init };
       const parsed = JSON.parse(init.body);
       assert.equal(parsed.account_id, ToriiClient._requireAccountId(VALID_ACCOUNT_ID));
-      assert.equal(parsed.alias_fqn, "payee@hbl.sbp");
+      assert.equal(parsed.alias_fqn, "payee@banka.retailnet");
       return jsonResponse(200, {
         resolved: true,
         account_id: VALID_ACCOUNT_ID,
-        alias_fqn: "payee@hbl.sbp",
-        fi_id: "hbl.sbp",
-        full_name: "Ayesha Khan",
+        alias_fqn: "payee@banka.retailnet",
+        fi_id: "banka.retailnet",
+        full_name: "Test Recipient",
       });
     },
   });
 
   const result = await client.lookupRetailRecipient({
     accountId: VALID_ACCOUNT_ID,
-    aliasFqn: "payee@hbl.sbp",
+    aliasFqn: "payee@banka.retailnet",
   });
 
   assert.deepEqual(result, {
     resolved: true,
     account_id: ToriiClient._requireAccountId(VALID_ACCOUNT_ID),
-    alias_fqn: "payee@hbl.sbp",
-    fi_id: "hbl.sbp",
-    full_name: "Ayesha Khan",
+    alias_fqn: "payee@banka.retailnet",
+    fi_id: "banka.retailnet",
+    full_name: "Test Recipient",
   });
   const url = new URL(lastRequest.input);
   assert.equal(url.pathname, "/v1/retail/recipients/lookup");
@@ -329,14 +329,14 @@ test("lookupRetailRecipient binds the response to the requested account and alia
     {
       resolved: false,
       account_id: ALT_ACCOUNT_ID,
-      alias_fqn: "payee@hbl.sbp",
-      fi_id: "hbl.sbp",
+      alias_fqn: "payee@banka.retailnet",
+      fi_id: "banka.retailnet",
     },
     {
       resolved: false,
       account_id: VALID_ACCOUNT_ID,
-      alias_fqn: "payee@ubl.sbp",
-      fi_id: "ubl.sbp",
+      alias_fqn: "payee@bankb.retailnet",
+      fi_id: "bankb.retailnet",
     },
   ]) {
     const client = new ToriiClient("https://example.test", {
@@ -346,7 +346,7 @@ test("lookupRetailRecipient binds the response to the requested account and alia
       () =>
         client.lookupRetailRecipient({
           accountId: VALID_ACCOUNT_ID,
-          aliasFqn: "payee@hbl.sbp",
+          aliasFqn: "payee@banka.retailnet",
         }),
       /does not match the requested account and alias/i,
     );
@@ -361,14 +361,12 @@ test("lookupRetailRecipient rejects noncanonical aliases before issuing a reques
       return jsonResponse(200, {});
     },
   });
-  await assert.rejects(
-    () =>
-      client.lookupRetailRecipient({
-        accountId: VALID_ACCOUNT_ID,
-        aliasFqn: "Payee@hbl.sbp",
-      }),
-    /canonical/i,
-  );
+  for (const aliasFqn of ["Payee@banka.retailnet", "payee@retailnet", "payee@banka.retailnet "]) {
+    await assert.rejects(
+      () => client.lookupRetailRecipient({ accountId: VALID_ACCOUNT_ID, aliasFqn }),
+      /canonical/i,
+    );
+  }
   assert.equal(fetchCalls, 0);
 });
 
@@ -385,7 +383,7 @@ test("lookupRetailRecipient rejects conflicting request aliases", async () => {
       client.lookupRetailRecipient({
         accountId: VALID_ACCOUNT_ID,
         account_id: ALT_ACCOUNT_ID,
-        aliasFqn: "payee@hbl.sbp",
+        aliasFqn: "payee@banka.retailnet",
       }),
     /accountId and account_id must match/i,
   );
@@ -393,8 +391,8 @@ test("lookupRetailRecipient rejects conflicting request aliases", async () => {
     () =>
       client.lookupRetailRecipient({
         accountId: VALID_ACCOUNT_ID,
-        aliasFqn: "payee@hbl.sbp",
-        alias_fqn: "other@hbl.sbp",
+        aliasFqn: "payee@banka.retailnet",
+        alias_fqn: "other@banka.retailnet",
       }),
     /aliasFqn and alias_fqn must match/i,
   );
@@ -411,8 +409,8 @@ test("routeRetailRecipient returns the exact privacy-minimized route shape", asy
       });
       return jsonResponse(200, {
         account_id: ALT_ACCOUNT_ID,
-        alias_fqn: "payee@ubl.sbp",
-        fi_id: "ubl.sbp",
+        alias_fqn: "payee@bankb.retailnet",
+        fi_id: "bankb.retailnet",
       });
     },
   });
@@ -421,8 +419,8 @@ test("routeRetailRecipient returns the exact privacy-minimized route shape", asy
 
   assert.deepEqual(result, {
     account_id: ToriiClient._requireAccountId(ALT_ACCOUNT_ID),
-    alias_fqn: "payee@ubl.sbp",
-    fi_id: "ubl.sbp",
+    alias_fqn: "payee@bankb.retailnet",
+    fi_id: "bankb.retailnet",
   });
   assert.deepEqual(Object.keys(result).sort(), ["account_id", "alias_fqn", "fi_id"]);
   assert.equal(new URL(lastRequest.input).pathname, "/v1/retail/recipients/route");
@@ -433,13 +431,13 @@ test("routeRetailRecipient rejects noncanonical route payloads", async () => {
   for (const payload of [
     {
       account_id: ALT_ACCOUNT_ID,
-      alias_fqn: "Payee@ubl.sbp",
-      fi_id: "ubl.sbp",
+      alias_fqn: "Payee@bankb.retailnet",
+      fi_id: "bankb.retailnet",
     },
     {
       account_id: ALT_ACCOUNT_ID,
-      alias_fqn: "payee@ubl.sbp",
-      fi_id: "ubl.sbp",
+      alias_fqn: "payee@bankb.retailnet",
+      fi_id: "bankb.retailnet",
       extra: true,
     },
   ]) {
@@ -450,13 +448,39 @@ test("routeRetailRecipient rejects noncanonical route payloads", async () => {
   }
 });
 
+test("recipient routes and lookups require the exact domain of the canonical alias", async () => {
+  for (const [aliasFqn, fiId] of [
+    ["payee@retailnet", "retailnet"],
+    ["payee@banka.retailnet", "bankb.retailnet"],
+    ["payee@banka.retailnet", "banka.settlenet"],
+    ["payee@banka.retailnet", "banka.retailnet "],
+  ]) {
+    const route = { account_id: VALID_ACCOUNT_ID, alias_fqn: aliasFqn, fi_id: fiId };
+    const client = new ToriiClient("https://example.test", {
+      fetchImpl: async (input) =>
+        jsonResponse(200, new URL(input).pathname.endsWith("/lookup")
+          ? { ...route, resolved: false }
+          : route),
+    });
+    const invalid = /canonical|FI domain|whitespace/i;
+    await assert.rejects(() => client.routeRetailRecipient(VALID_ACCOUNT_ID), invalid);
+    await assert.rejects(
+      () => client.lookupRetailRecipient({
+        accountId: VALID_ACCOUNT_ID,
+        aliasFqn: "payee@banka.retailnet",
+      }),
+      invalid,
+    );
+  }
+});
+
 test("routeRetailRecipient binds the response to the requested account", async () => {
   const client = new ToriiClient("https://example.test", {
     fetchImpl: async () =>
       jsonResponse(200, {
         account_id: VALID_ACCOUNT_ID,
-        alias_fqn: "payee@ubl.sbp",
-        fi_id: "ubl.sbp",
+        alias_fqn: "payee@bankb.retailnet",
+        fi_id: "bankb.retailnet",
       }),
   });
   await assert.rejects(

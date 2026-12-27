@@ -113,7 +113,7 @@ class ToriiCollectionTest {
 
     @Test
     fun directAssetDefinitionHomesPreserveExactUnsignedIdentityAndPartialRows() {
-        for (home in listOf("1", "9007199254740993", "8648377547929788715", "18446744073709551615")) {
+        for (home in listOf("1", "9007199254740993", "4611686018427387905", "18446744073709551615")) {
             val row = AssetDefinitionRow(Json.parse("""{"id":"asset","owning_domain":null,"owning_dataspace":"$home"}""") as JsonObject)
             assertEquals(home, row.owningDataspace)
             assertNull(row.owningDomain)
@@ -153,13 +153,13 @@ class ToriiCollectionTest {
         executor.reply(
             200,
             """{"items":[
-                {"id":"7ZepsJTHCVLKsrFFNZGSRGZgvBhv","name":"xor","alias":"xor#universal","owned_by":"alice@wonderland",
+                {"id":"6TEAJqbb8oEPmLncoNiMRbLEK6tw","name":"xor","alias":"xor#universal","owned_by":"alice@wonderland",
                  "owning_domain":"universal","mintable":"Infinitely","description":null,"logo":"sorafs://logo",
                  "spec":{"scale":9},"balance_scope_policy":"Global","future_field":[1,2],
                  "alias_binding":{"alias":"xor#universal","status":"active","lease_expiry_ms":1700000000000,"bound_at_ms":1690000000000},
                  "metadata":{"display-name":"XOR"}},
-                {"id":"6TEAJqbb8oEPmLncoNiMRbLEK6tw","name":"ds","alias":null,"owned_by":"bob@wonderland",
-                 "owning_domain":"boi","mintable":"Once"}
+                {"id":"66owaQmAQMuHxPzxUN3bqZ6FJfDa","name":"rose","alias":null,"owned_by":"bob@wonderland",
+                 "owning_domain":"wonderland","mintable":"Once"}
                ],"next_cursor":"q1_next","total":2}""",
         )
         val client = client(executor)
@@ -187,7 +187,7 @@ class ToriiCollectionTest {
         assertEquals("q1_next", page.nextCursor)
         assertEquals(2L, page.total)
         val xor = page.items[0]
-        assertEquals("7ZepsJTHCVLKsrFFNZGSRGZgvBhv", xor.id)
+        assertEquals("6TEAJqbb8oEPmLncoNiMRbLEK6tw", xor.id)
         assertEquals("xor#universal", xor.alias)
         assertEquals("Infinitely", xor.mintable)
         assertNull(xor.description)
@@ -373,7 +373,7 @@ class ToriiCollectionTest {
             sort("-supply")
             limit(20)
         }
-        val grouped = client.assetHolders("7ZepsJTHCVLKsrFFNZGSRGZgvBhv").json().page(aggregate).join()
+        val grouped = client.assetHolders("6TEAJqbb8oEPmLncoNiMRbLEK6tw").json().page(aggregate).join()
         assertEquals("12", (grouped.items.single()["holders"] as org.hyperledger.iroha.sdk.json.JsonNumber).text)
         assertEquals(
             """{"filter":{"op":"gt","args":["quantity",0]},"sort":["-supply"],"aggregate":{"group_by":["asset"],""" +
@@ -381,7 +381,7 @@ class ToriiCollectionTest {
                 """"having":{"op":"gte","args":["holders",10]}},"limit":20}""",
             String(executor.requests[1].body, StandardCharsets.UTF_8),
         )
-        assertEquals("/api/v1/assets/7ZepsJTHCVLKsrFFNZGSRGZgvBhv/holders/query", executor.requests[1].uri.rawPath)
+        assertEquals("/api/v1/assets/6TEAJqbb8oEPmLncoNiMRbLEK6tw/holders/query", executor.requests[1].uri.rawPath)
     }
 
     @Test
@@ -397,7 +397,7 @@ class ToriiCollectionTest {
         client.rwas.page().join()
         client.repoAgreements.page().join()
         client.accountAssets(account).page().join()
-        client.assetHolders("6TEAJqbb8oEPmLncoNiMRbLEK6tw").page().join()
+        client.assetHolders("66owaQmAQMuHxPzxUN3bqZ6FJfDa").page().join()
         client.accountTransactions(account).page().join()
         client.transactions.page().join()
         assertEquals(
@@ -409,7 +409,7 @@ class ToriiCollectionTest {
                 "/api/v1/rwas/query",
                 "/api/v1/repo/agreements/query",
                 "/api/v1/accounts/sorau%EF%BE%9B1PaQ%40x/assets/query",
-                "/api/v1/assets/6TEAJqbb8oEPmLncoNiMRbLEK6tw/holders/query",
+                "/api/v1/assets/66owaQmAQMuHxPzxUN3bqZ6FJfDa/holders/query",
                 "/api/v1/accounts/sorau%EF%BE%9B1PaQ%40x/transactions/query",
                 "/api/v1/transactions/query",
             ),
@@ -431,7 +431,7 @@ class ToriiCollectionTest {
             200,
             """{"items":[{"entrypoint_hash":"ab","block_height":12,"block_index":3,"block_hash":"cd","authority":null,""" +
                 """"timestamp_ms":1700000000123,"entrypoint_kind":"external","result_ok":false,""" +
-                """"asset_ids":["xor##a@w","ds##a@w"],"asset_definition_ids":["xor"],"metadata":{"memo":"x"}}],"next_cursor":null}""",
+                """"asset_ids":["xor##a@w","rose##a@w"],"asset_definition_ids":["xor"],"metadata":{"memo":"x"}}],"next_cursor":null}""",
         )
         executor.reply(
             200,
@@ -451,7 +451,7 @@ class ToriiCollectionTest {
         assertNull(transaction.authority)
         assertEquals(1_700_000_000_123L, transaction.timestampMs)
         assertEquals(false, transaction.resultOk)
-        assertEquals(listOf("xor##a@w", "ds##a@w"), transaction.assetIds)
+        assertEquals(listOf("xor##a@w", "rose##a@w"), transaction.assetIds)
         assertEquals(listOf("xor"), transaction.assetDefinitionIds)
         assertEquals(JsonString("x"), transaction.metadata["memo"])
         val repo = client.repoAgreements.page().join().items.single()

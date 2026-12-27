@@ -289,12 +289,12 @@ mod tests {
         trust
             .validate(NetworkId::from_genesis_hash(genesis.hash()))
             .unwrap();
-        let encoded = generate("dpn", &trust).unwrap();
+        let encoded = generate("acme", &trust).unwrap();
         let manifest: NativeLaneManifestV1 = json::from_str(encoded.get()).unwrap();
         assert!(encoded.get().len() <= MAX_NEXUS_RUNTIME_MANIFEST_BYTES);
         assert_eq!(encoded.get().parse::<Json>().unwrap(), encoded);
         assert_eq!(Json::try_new(&manifest).unwrap(), encoded);
-        assert_eq!(manifest.lane.as_deref(), Some("dpn"));
+        assert_eq!(manifest.lane.as_deref(), Some("acme"));
         assert_eq!(manifest.version, Some(1));
         assert_eq!(manifest.quorum, Some(3));
         assert!(manifest.governance.is_none());
@@ -334,9 +334,9 @@ mod tests {
         }
         let mut reordered = trust.clone();
         reordered.peers.reverse();
-        assert_eq!(generate("dpn", &reordered).unwrap(), encoded);
+        assert_eq!(generate("acme", &reordered).unwrap(), encoded);
         assert_ne!(generate("different", &trust).unwrap(), encoded);
-        for alias in ["", "DPN", "dpn.invalid", " dpn"] {
+        for alias in ["", "ACME", "acme.invalid", " acme"] {
             assert!(generate(alias, &trust).is_err(), "{alias:?}");
         }
     }
@@ -346,7 +346,7 @@ mod tests {
         let _profile = ChainDiscriminantGuard::enter(369);
         let trust = finality::test_trust();
         trust.validate(finality::test_network_id()).unwrap();
-        assert!(generate("dpn", &trust).is_err());
+        assert!(generate("acme", &trust).is_err());
         for wire in [
             String::new(),
             "zz".into(),
@@ -354,7 +354,7 @@ mod tests {
         ] {
             let mut changed = trust.clone();
             changed.genesis_signed_wire_hex = wire;
-            assert!(generate("dpn", &changed).is_err());
+            assert!(generate("acme", &changed).is_err());
         }
     }
 

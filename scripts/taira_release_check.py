@@ -641,11 +641,8 @@ TORII_STARTUP_STAGES += (("contract read authority and delegated ingress", (
     "torii_routed_read_tests::protected_contract_views_ignore_unsigned_public_upstream",
     "app_api::tests::contract_view_dispatch_requires_bound_authenticated_authority",
 )),)
-TORII_STARTUP_STAGES += (("onboarding DPN grant authority", (
-    "tests::onboarding_readiness_dpn_user_requires_exact_direct_admin",
-    "tests::onboarding_readiness_dpn_user_rejects_role_derived_admin",
-    "tests::onboarding_readiness_default_permissions_do_not_require_dpn_admin",
-    "tests::onboarding_readiness_dpn_user_is_pending_while_joining_state_is_empty",
+TORII_STARTUP_STAGES += (("onboarding permission readiness", (
+    "tests::onboarding_readiness_accepts_empty_additional_permissions",
     "tests::onboarding_readiness_is_pending_while_joining_state_is_empty",
     "tests::onboarding_readiness_payment_asset_mismatch_is_blocked_while_joining_state_is_empty",
 )),)
@@ -992,10 +989,10 @@ GENESIS_STAGES = (("one signed current epoch authority", (
 )),)
 
 CONFIG_UNIT_STAGES = (("explicit onboarding permission configuration", (
-    "parameters::user::duration_clamp_tests::account_onboarding_accepts_explicit_dpn_user_permission",
+    "parameters::user::duration_clamp_tests::account_onboarding_accepts_explicit_unscoped_permission",
     "parameters::user::duration_clamp_tests::account_onboarding_defaults_to_no_additional_permissions",
     "parameters::user::duration_clamp_tests::account_onboarding_rejects_unsupported_and_scoped_additional_permissions",
-    "parameters::user::duration_clamp_tests::account_onboarding_rejects_duplicate_dpn_user_permission",
+    "parameters::user::duration_clamp_tests::account_onboarding_rejects_duplicate_unscoped_permission",
 )), ("immutable baseline and committed runtime catalog policy", (
     "parameters::actual::tests::nexus_consensus_policy_digest_keeps_configured_dataspaces_during_runtime_addition",
     "parameters::actual::tests::nexus_consensus_policy_digest_changes_for_execution_and_da_policy_drift",
@@ -1052,6 +1049,7 @@ DATA_MODEL_STAGES += (("fixed account commitments and multisig authority witness
 )),)
 
 DATA_MODEL_STAGES += (('native AMX fixed account decoding and borrowed validation', (
+    'sumeragi_amx::native::leg_decode::tests::funded_native_leg_preserves_the_exact_assessment_in_the_effects_commitment',
     'sumeragi_amx::native::leg_decode::tests::funded_native_leg_preserves_exact_original_capacity_release_generation_and_final_refund',
     'sumeragi_amx::native::leg_decode::tests::funded_native_leg_preserves_original_root_depth_field_and_source_context',
     'sumeragi_amx::native::leg_decode::tests::funded_native_leg_rejects_original_malformed_frames_flags_and_payload_bound',

@@ -299,7 +299,7 @@ fn verified_view_refuses_changed_active_binding_and_changed_execution_artifact()
     wrong
         .as_object_mut()
         .unwrap()
-        .insert("dataspace".into(), "dpn".into());
+        .insert("dataspace".into(), "lab".into());
     let handle = server(listener, vec![wrong]);
     let client = iroha::blocking::Client::new(config.clone()).unwrap();
     assert!(read_view_artifact(client.client(), &address, &alias).is_err());

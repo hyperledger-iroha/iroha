@@ -25,6 +25,6 @@ check_norito_simulator() {
     export MOBILE_SDK_IOS_SIMULATOR_DEBUG=1
     # The producer exports the simulator SDK, but manifests compile for macOS.
     (unset SDKROOT; swift package --package-path "$1/IrohaSwift" --manifest-cache none dump-package >/dev/null)
-    # The manifest cannot see native source edits or a different wallet selection.
+    # The manifest cannot see native source edits.
     python3 -I -B "$1/scripts/norito_simulator_provenance.py" verify
 }

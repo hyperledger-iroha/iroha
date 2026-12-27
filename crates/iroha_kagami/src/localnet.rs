@@ -1,6 +1,6 @@
 //! CLI syntax for developer localnet bundles.
 //!
-//! Sora networks (Nexus, the public Taira chain and the private dataspace presets) come from
+//! Sora networks (Nexus, the public Taira chain and the example data space) come from
 //! `kagami sora-network generate`.
 use crate::{Outcome, RunArgs};
 use clap::{Args as ClapArgs, ValueEnum};
@@ -263,11 +263,7 @@ mod tests {
 
     #[test]
     fn localnet_cli_rejects_sora_selectors_and_retired_aliases() {
-        for sora_only in [
-            ["--sora-profile", "nexus"],
-            ["--private-dataspace", "cbuae"],
-            ["--profile", "dataspace"],
-        ] {
+        for sora_only in [["--sora-profile", "nexus"], ["--profile", "dataspace"]] {
             let mut args = vec![
                 "kagami-localnet-test",
                 "--out-dir",

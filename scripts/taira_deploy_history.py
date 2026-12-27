@@ -1,4 +1,4 @@
-"""Retain BPNG transactions in the original signed Taira history across a fresh genesis.
+"""Retain the complete signed Taira history across a fresh genesis.
 
 The native coordinator moves each stopped state into its private rollback area.
 Bind that move to the running ledger, including all data spaces and cross-space
@@ -21,9 +21,6 @@ from taira_constants import SLUGS, canonical_network_id
 from taira_retry import require
 from taira_update_guest import ENV
 
-# Original public Taira catalog (iroha_data_model/src/nexus/amx_context.rs).
-# A data space can have several lanes. Never filter on the original lane number.
-BPNG = "8648377547929788715"
 STATE = Path("/var/lib/taira")
 SERVICE = Path("/srv/taira")
 JOURNALS = ("storage/blocks/canonical/blocks.hashes", "storage/kura/blocks/canonical/blocks.hashes")
@@ -204,15 +201,16 @@ def capture(output: Path, deployment: dict, decision: dict) -> dict:
         rows.append(dict(role=role, state=str(state), identity=identity, signed_genesis=signed, **ledger))
     require(len({row["signed_genesis"]["sha256"] for row in rows}) == 1, "signed genesis files differ")
     _check_shared_prefix(rows, journal, live=True)
-    result = dict(schema="taira.bpng-capture.v1", previous_network_id=network, journal=journal,
+    result = dict(schema="taira.history-capture.v1", previous_network_id=network, journal=journal,
                   previous_commit=previous_commit, commit=decision["commit"], validators=rows)
-    native.write_public(output / "bpng-capture.json", result)
+    native.write_public(output / "history-capture.json", result)
     return result
 
 
 def verify_archive(output: Path, capture: dict, new_network_id: str) -> dict:
     """Verify the signed nonce, original state moves and all stopped journals, including late appends."""
-    require(capture == native.decode(native.public_record(output / "bpng-capture.json", private=True)),
+    require(capture.get("schema") == "taira.history-capture.v1"
+            and capture == native.decode(native.public_record(output / "history-capture.json", private=True)),
             "Taira capture changed")
     proof = native.completed_attempt({"runtime_root": str(output.parent)}, output, required=True)
     inventory = proof["inventory"]
@@ -242,11 +240,11 @@ def verify_archive(output: Path, capture: dict, new_network_id: str) -> dict:
         require(_directory(state) == original["identity"], "retained Taira state changed")
         rows.append(dict(role=role, state=str(state), **ledger))
     _check_shared_prefix(rows, capture["journal"], live=False)
-    path = output / "bpng-archive.json"
+    path = output / "history-archive.json"
     summary = dict(status="archived", previous_network_id=previous, network_id=new_network_id,
                    previous_commit=capture["previous_commit"], journal=capture["journal"],
-                   dataspace_id=BPNG, path=str(path), authorization_nonce=nonce)
-    receipt = dict(schema="taira.bpng-archive.v1", **summary, completion_sha256=proof["sha256"], validators=rows)
+                   path=str(path), authorization_nonce=nonce)
+    receipt = dict(schema="taira.history-archive.v1", **summary, completion_sha256=proof["sha256"], validators=rows)
     if os.path.lexists(path):
         require(native.decode(native.public_record(path, private=True)) == receipt,
                 "retained Taira archive receipt differs")

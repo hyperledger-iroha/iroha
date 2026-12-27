@@ -1208,7 +1208,6 @@
    "attribution": "read",
    "note": "Build provenance reported by status and diagnostics. The census records it so that a comparison of this identity in admission would be noticed as a new site.",
    "sites": [
-    ["crates/iroha_core/src/release_identity.rs", "env_read", "IROHA_DPN_VALIDATOR_RELEASE_COMMIT", 1],
     ["crates/iroha_core/src/release_identity.rs", "env_read", "IROHA_GIT_COMMIT_HASH", 1],
     ["crates/iroha_core/src/release_identity.rs", "env_read", "VERGEN_CARGO_FEATURES", 1],
     ["crates/iroha_core/src/release_identity.rs", "env_read", "VERGEN_CARGO_TARGET_TRIPLE", 1],
@@ -3680,10 +3679,7 @@
    "attribution": "path_rule",
    "note": "KAGEMUSHA is the offline monetary authority. AGENTS.md keeps its hardware-backed release and custody policy separate; it is not a product of the ZK delivery plan, which only requires mixed blocks with KAGEMUSHA top-ups to be exercised (A.1, A.3). Its release, qualification and lifecycle names are recorded so that a change to them is seen, not because F.4 or a later plan task removes them.",
    "sites": [
-    ["crates/connect_norito_bridge/src/kagemusha_wallet_ffi/installed/selection.rs", "digest_identity", "catalog", 13],
-    ["crates/connect_norito_bridge/src/kagemusha_wallet_ffi/installed/selection/boi.rs", "digest_identity", "catalog", 1],
-    ["crates/connect_norito_bridge/src/kagemusha_wallet_ffi/installed/selection/cbsi.rs", "digest_identity", "catalog", 2],
-    ["crates/connect_norito_bridge/src/kagemusha_wallet_ffi/installed/selection/session.rs", "digest_identity", "release", 2],
+    ["crates/connect_norito_bridge/src/kagemusha_wallet_ffi/installed/selection.rs", "digest_identity", "catalog", 4],
     ["crates/connect_norito_bridge/src/kagemusha_wallet_ffi/installed/selection/universal.rs", "digest_identity", "catalog", 1],
     ["crates/iroha_config/src/parameters/actual/kagemusha_enrollment.rs", "digest_identity", "release", 1],
     ["crates/iroha_config/src/parameters/user/kagemusha_enrollment.rs", "digest_identity", "release", 3],
@@ -3718,7 +3714,7 @@
    "note": "KAGEMUSHA is the offline monetary authority. AGENTS.md keeps its hardware-backed release and custody policy separate; it is not a product of the ZK delivery plan, which only requires mixed blocks with KAGEMUSHA top-ups to be exercised (A.1, A.3). Its release, qualification and lifecycle names are recorded so that a change to them is seen, not because F.4 or a later plan task removes them. Incoming Receive burns and suffix workers require their retained QualifiedWalletSourcesV1 grant; the suffix native verifier requires the matching source installation, while the ledger verifier consumes the installed ArtifactSet. These checks retain the separate KAGEMUSHA source-custody policy. UNQUALIFIED_PAYMENT refuses offline payment without irreversible custody. A previously selected debit waits on that refusal alone.",
    "sites": [
     ["crates/connect_norito_bridge/src/kagemusha_wallet_ffi/installed.rs", "qualification", "qualification", 5],
-    ["crates/connect_norito_bridge/src/kagemusha_wallet_ffi/installed/selection.rs", "qualification", "qualification", 3],
+    ["crates/connect_norito_bridge/src/kagemusha_wallet_ffi/installed/selection.rs", "qualification", "qualification", 2],
     ["crates/connect_norito_bridge/src/kagemusha_wallet_ffi/installed/selection/universal.rs", "qualification", "qualification", 1],
     ["crates/iroha_core/src/kagemusha_wallet_v1/enrollment_issuer.rs", "qualification", "qualification", 1],
     ["crates/iroha_core_zk/src/kagemusha_wallet_advance_v1.rs", "qualification", "qualification", 1],
@@ -4525,7 +4521,6 @@
     ["crates/iroha_cli/src/sccp/record.rs", "activation", "activation", 2],
     ["crates/iroha_cli/src/sccp/ton.rs", "activation", "activation", 2],
     ["crates/iroha_cli/src/sccp/transfers/burn_guard.rs", "activation", "activation", 3],
-    ["crates/iroha_core/src/runtime/layout_upgrade/tables.rs", "activation", "activation", 2],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/controls.rs", "activation", "activation", 3],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/eligibility.rs", "activation", "activation", 2],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/fast_pause.rs", "activation", "activation", 5],
@@ -4567,12 +4562,13 @@
     ["crates/iroha_data_model/src/isi/installed_sccp/governance.rs", "activation", "activation", 5],
     ["crates/iroha_data_model/src/isi/installed_sccp/governance.rs", "activation", "lifecycle", 6],
     ["crates/iroha_data_model/src/isi/installed_sccp/governance.rs", "unavailable", "suspended", 3],
-    ["crates/iroha_data_model/src/isi/installed_sccp/storage.rs", "activation", "activation", 2],
     ["crates/iroha_data_model/src/sccp/events.rs", "activation", "activation", 6],
     ["crates/iroha_data_model/src/sccp/events.rs", "unavailable", "suspended", 1],
     ["crates/iroha_data_model/src/sccp/generation.rs", "activation", "activation", 2],
     ["crates/iroha_data_model/src/sccp/governance.rs", "activation", "activation", 19],
     ["crates/iroha_data_model/src/sccp/governance.rs", "unavailable", "suspended", 6],
+    ["crates/iroha_core/src/runtime/layout_upgrade/tables.rs", "activation", "activation", 2],
+    ["crates/iroha_data_model/src/isi/installed_sccp/storage.rs", "activation", "activation", 2],
     ["crates/iroha_data_model/src/sccp/light_client.rs", "activation", "activation", 2],
     ["crates/iroha_data_model/src/sccp/native.rs", "activation", "activation", 5],
     ["crates/iroha_data_model/src/sccp/registry.rs", "activation", "activation", 11],
@@ -6012,7 +6008,7 @@
     ["javascript/iroha_js/src/settlementIntents.js", "sdk_availability", "qualification", 2],
     ["javascript/iroha_js/src/soracloud.js", "sdk_availability", "qualification", 3],
     ["javascript/iroha_js/src/sumeragiTyped.js", "sdk_availability", "readiness", 1],
-    ["javascript/iroha_js/src/toriiClient.js", "sdk_availability", "qualification", 24],
+    ["javascript/iroha_js/src/toriiClient.js", "sdk_availability", "qualification", 25],
     ["javascript/iroha_js/src/toriiCompatibility.js", "sdk_availability", "qualification", 14],
     ["javascript/iroha_js/src/transactionReview.js", "sdk_availability", "qualification", 1]
    ]
@@ -7882,7 +7878,7 @@
  },
  "summary": {
   "entries": 253,
-  "sites": 1698,
+  "sites": 1694,
   "by_status": {"done": 18, "local_resource": 25, "not_a_gate": 132, "open": 39, "out_of_plan": 21, "unsupported": 18},
   "by_owner": {"-": 153, "A.3": 2, "B.2": 3, "C.2": 1, "C.5": 6, "C.6": 4, "F.4": 30, "M.2": 7, "P.11": 1, "P.12": 2, "P.13": 2, "P.14": 3, "P.15": 3, "P.16": 1, "P.17": 1, "P.18": 1, "P.19": 1, "P.20": 2, "P.5": 10, "P.8": 9, "P.9": 3, "R.12": 3, "S.1": 1, "X.3": 1, "X.4": 3}
  }

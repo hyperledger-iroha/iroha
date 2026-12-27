@@ -267,9 +267,9 @@ test("hashInstructionBatch binds a settlement batch to its source marker", () =>
   const batchFor = (sourceTxHash) => [
     buildSetAccountKeyValueInstruction({
       accountId: AUTHORITY_ID_INPUT,
-      key: `pk_cbuae_settlement_${sourceTxHash}`,
+      key: `pk_settlenet_settlement_${sourceTxHash}`,
       value: {
-        protocol: "pk-cbuae-settlement",
+        protocol: "pk-settlenet-settlement",
         version: 1,
         source_tx_hash: sourceTxHash,
       },

@@ -23,8 +23,6 @@ fn generated_peer_configs_isolate_absolute_rans_tables_for_every_profile() {
     let profiles = [
         ("nexus", SoraProfile::Nexus),
         ("paynet", SoraProfile::Dataspace),
-        ("sbp", SoraProfile::PrivateSbp),
-        ("cbuae", SoraProfile::PrivateCbuae),
     ];
     let mut generated_paths = std::collections::BTreeSet::new();
     for (label, sora_profile) in profiles {

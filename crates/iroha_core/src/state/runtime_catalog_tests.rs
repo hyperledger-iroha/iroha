@@ -235,7 +235,7 @@ fn catalog_fixture(invalid: InvalidMember) -> (State, Vec<iroha_crypto::KeyPair>
         DataSpaceMetadata::default(),
         DataSpaceMetadata {
             id: DataSpaceId::new(10),
-            alias: "dpn".to_owned(),
+            alias: "lab".to_owned(),
             description: None,
             fault_tolerance: 1,
         },

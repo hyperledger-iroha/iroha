@@ -20,7 +20,7 @@ class IrohaPeerNfcCodecV1Test {
         for ((name, command) in goldenCommands()) {
             val expected = VECTORS.getValue(name)
             assertEquals(expected, hex(IrohaPeerNfcAPDUCodecV1.encode(command)), name)
-            val aid = if (name == "selectProtocol") IrohaPeerNfcApplicationIdentifierV1.PROTOCOL else BPNG_AID
+            val aid = if (name == "selectProtocol") IrohaPeerNfcApplicationIdentifierV1.PROTOCOL else SAMPLE_AID
             val decoded = IrohaPeerNfcAPDUCodecV1.decode(bytes(expected), aid)
             assertEquals(command, decoded, name)
             assertEquals(command.operation, decoded.operation, name)
@@ -186,7 +186,7 @@ class IrohaPeerNfcCodecV1Test {
         )
         for ((apdu, expected) in cases) {
             val error = assertFailsWith<IrohaPeerNfcExceptionV1>(apdu.take(24)) {
-                IrohaPeerNfcAPDUCodecV1.decode(bytes(apdu), BPNG_AID)
+                IrohaPeerNfcAPDUCodecV1.decode(bytes(apdu), SAMPLE_AID)
             }
             assertEquals(expected, error.error, apdu.take(24))
         }
@@ -208,23 +208,23 @@ class IrohaPeerNfcCodecV1Test {
 
     @Test
     fun `a card answers only its own application identifier`() {
-        val bpng = IrohaPeerNfcTestFixturesV1.card()
-        assertEquals(IrohaPeerNfcStatusWordV1.SUCCESS, bpng.process(bytes(VECTORS.getValue("selectBpng"))).statusWord)
-        assertEquals(IrohaPeerNfcStatusWordV1.NOT_FOUND, bpng.process(bytes(VECTORS.getValue("selectProtocol"))).statusWord)
+        val sample = IrohaPeerNfcTestFixturesV1.card()
+        assertEquals(IrohaPeerNfcStatusWordV1.SUCCESS, sample.process(bytes(VECTORS.getValue("selectSample"))).statusWord)
+        assertEquals(IrohaPeerNfcStatusWordV1.NOT_FOUND, sample.process(bytes(VECTORS.getValue("selectProtocol"))).statusWord)
         val protocol = IrohaPeerNfcCardEndpointV1.direct(
             IrohaPeerNfcApplicationIdentifierV1.PROTOCOL,
             IrohaPeerNfcReceiverSessionV1(S, IrohaPeerNfcTestFixturesV1.request.encode(), profilePolicy = POLICY),
         )
         assertEquals(IrohaPeerNfcStatusWordV1.SUCCESS, protocol.process(bytes(VECTORS.getValue("selectProtocol"))).statusWord)
-        assertEquals(IrohaPeerNfcStatusWordV1.NOT_FOUND, protocol.process(bytes(VECTORS.getValue("selectBpng"))).statusWord)
+        assertEquals(IrohaPeerNfcStatusWordV1.NOT_FOUND, protocol.process(bytes(VECTORS.getValue("selectSample"))).statusWord)
         for (select in listOf(
-            "00A4040009F05047444B4E464301", // no Le
-            "00A4040009F05047444B4E46430110", // Le 16
-            "00A4000009F05047444B4E46430100", // P1 00
-            "00A404000CF05047444B4E464301000000", // longer AID
-            "00A4040004F050474400", // four-byte AID
+            "00A4040009F04558414D504C4501", // no Le
+            "00A4040009F04558414D504C450110", // Le 16
+            "00A4000009F04558414D504C450100", // P1 00
+            "00A404000BF04558414D504C4501000000", // longer AID
+            "00A4040004F045584100", // four-byte AID
         )) {
-            assertEquals(IrohaPeerNfcStatusWordV1.NOT_FOUND, bpng.process(bytes(select)).statusWord, select)
+            assertEquals(IrohaPeerNfcStatusWordV1.NOT_FOUND, sample.process(bytes(select)).statusWord, select)
         }
     }
 
@@ -232,10 +232,10 @@ class IrohaPeerNfcCodecV1Test {
     fun `application identifiers are 5 to 16 bytes`() {
         assertEquals("F0504B45504B524E464301", IrohaPeerNfcApplicationIdentifierV1.PROTOCOL.hex())
         assertEquals(11, IrohaPeerNfcApplicationIdentifierV1.PROTOCOL.byteCount)
-        assertEquals(BPNG_AID, IrohaPeerNfcApplicationIdentifierV1.fromHex("f05047444b4e464301"))
-        assertEquals("F05047444B4E464301", BPNG_AID.hex())
-        assertEquals(BPNG_AID, IrohaPeerNfcApplicationIdentifierV1(BPNG_AID.bytes()))
-        assertTrue(BPNG_AID != IrohaPeerNfcApplicationIdentifierV1.PROTOCOL)
+        assertEquals(SAMPLE_AID, IrohaPeerNfcApplicationIdentifierV1.fromHex("f04558414d504c4501"))
+        assertEquals("F04558414D504C4501", SAMPLE_AID.hex())
+        assertEquals(SAMPLE_AID, IrohaPeerNfcApplicationIdentifierV1(SAMPLE_AID.bytes()))
+        assertTrue(SAMPLE_AID != IrohaPeerNfcApplicationIdentifierV1.PROTOCOL)
         IrohaPeerNfcApplicationIdentifierV1(ByteArray(5) { 1 })
         IrohaPeerNfcApplicationIdentifierV1(ByteArray(16) { 1 })
         for (invalid in listOf("", "F0", "F0504B45", "F0504B45504B524E46430", "F0504B45504B524E464301AABBCCDDEEFF00",
@@ -247,9 +247,9 @@ class IrohaPeerNfcCodecV1Test {
         }
         assertFailsWith<IrohaPeerNfcExceptionV1> { IrohaPeerNfcApplicationIdentifierV1(ByteArray(4)) }
         assertFailsWith<IrohaPeerNfcExceptionV1> { IrohaPeerNfcApplicationIdentifierV1(ByteArray(17)) }
-        val source = BPNG_AID.bytes()
+        val source = SAMPLE_AID.bytes()
         source.fill(0)
-        assertEquals("F05047444B4E464301", BPNG_AID.hex())
+        assertEquals("F04558414D504C4501", SAMPLE_AID.hex())
     }
 
     @Test
@@ -275,7 +275,7 @@ class IrohaPeerNfcCodecV1Test {
         )
         // The largest BE32 offset round-trips; a card rejects it as an invalid offset.
         val extreme = IrohaPeerNfcCommandV1.Write(S, WP, 0xffff_ffffL, byteArrayOf(1))
-        assertEquals(extreme, IrohaPeerNfcAPDUCodecV1.decode(IrohaPeerNfcAPDUCodecV1.encode(extreme), BPNG_AID))
+        assertEquals(extreme, IrohaPeerNfcAPDUCodecV1.decode(IrohaPeerNfcAPDUCodecV1.encode(extreme), SAMPLE_AID))
         // Commands keep defensive copies.
         val chunk = byteArrayOf(1, 2, 3)
         val write = IrohaPeerNfcCommandV1.Write(S, WP, 0, chunk)
@@ -323,7 +323,7 @@ class IrohaPeerNfcCodecV1Test {
         for (instruction in listOf(0x31, 0x32, 0x33, 0x34)) {
             val apdu = byteArrayOf(0x80.toByte(), instruction.toByte(), 0, 0, 0)
             assertEquals(IrohaPeerNfcErrorV1.UNSUPPORTED_INSTRUCTION,
-                assertFailsWith<IrohaPeerNfcExceptionV1> { IrohaPeerNfcAPDUCodecV1.decode(apdu, BPNG_AID) }.error)
+                assertFailsWith<IrohaPeerNfcExceptionV1> { IrohaPeerNfcAPDUCodecV1.decode(apdu, SAMPLE_AID) }.error)
             assertEquals(IrohaPeerNfcStatusWordV1.INSTRUCTION_NOT_SUPPORTED, endpoint.process(apdu).statusWord)
         }
     }
@@ -331,7 +331,7 @@ class IrohaPeerNfcCodecV1Test {
     internal companion object {
         val PROFILE = IrohaPeerPayloadProfile.KAGEMUSHA_WALLET_V1
         val POLICY = IrohaPeerNfcProfilePolicyV1(PROFILE)
-        val BPNG_AID = IrohaPeerNfcApplicationIdentifierV1.fromHex("F05047444B4E464301")
+        val SAMPLE_AID = IrohaPeerNfcApplicationIdentifierV1.fromHex("F04558414D504C4501")
         val S = ByteArray(16) { 0x11 }
         val HR = ByteArray(32) { 0x22 }
         val WR = ByteArray(32) { 0x33 }
@@ -361,7 +361,7 @@ class IrohaPeerNfcCodecV1Test {
             }.finish(84)
 
         fun goldenCommands(): List<Pair<String, IrohaPeerNfcCommandV1>> = listOf(
-            "selectBpng" to IrohaPeerNfcCommandV1.SelectApplication(BPNG_AID),
+            "selectSample" to IrohaPeerNfcCommandV1.SelectApplication(SAMPLE_AID),
             "selectProtocol" to IrohaPeerNfcCommandV1.SelectApplication(IrohaPeerNfcApplicationIdentifierV1.PROTOCOL),
             "getIntake" to IrohaPeerNfcCommandV1.GetIntake,
             "getInfo" to IrohaPeerNfcCommandV1.GetInfo,
@@ -378,7 +378,7 @@ class IrohaPeerNfcCodecV1Test {
 
         /** `nfc_vectors.json`, generated from the §6 layouts and shared with the Swift tests. */
         val VECTORS: Map<String, String> = mapOf(
-            "selectBpng" to "00A4040009F05047444B4E46430100",
+            "selectSample" to "00A4040009F04558414D504C450100",
             "selectProtocol" to "00A404000BF0504B45504B524E46430100",
             "getIntake" to "8030000044",
             "getInfo" to "8010000062",

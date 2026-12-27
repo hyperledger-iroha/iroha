@@ -151,7 +151,7 @@ mod tests {
         let config = super::super::tests::store_config(&root);
         let output = root.join("readback");
         let build = iroha_core::release_identity::CompiledBuildMetadata::from_compiled_parts(
-            "test", None, None, None, None, None,
+            "test", None, None, None, None,
         );
         let err =
             super::super::run_check_replay(&config, false, build, Some(&output), None).unwrap_err();

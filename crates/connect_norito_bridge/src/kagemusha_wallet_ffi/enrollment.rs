@@ -237,12 +237,10 @@ pub(crate) fn request<'a>(
         (0, Some(key)) if first.len() == 32 && !second.is_empty() && !third.is_empty() => {
             Action::Begin(originals, key)
         }
-        // The authenticated product selection requires either genuine DPoP (CBSI)
-        // or an empty proof frame (BOI), and the exact selected Apple root DER on Apple or
-        // an empty root on Android, whose KeyMint chain carries its own root. This boundary
-        // only checks frame bounds.
-        (11, _) if !first.is_empty() => Action::Start(originals),
-        (19, _) if !first.is_empty() => Action::RenewSession(originals),
+        // Both initial and renewed sessions require a token and a bound proof.
+        // Native checks the Apple root against the policy. Android supplies no root.
+        (11, _) if !first.is_empty() && !second.is_empty() => Action::Start(originals),
+        (19, _) if !first.is_empty() && !second.is_empty() => Action::RenewSession(originals),
         (12, Some(key)) if !first.is_empty() && !second.is_empty() => {
             Action::BeginResult([first, second], key)
         }
@@ -409,10 +407,6 @@ mod tests {
             Action::RenewSession(_)
         ));
         assert!(matches!(
-            request(19, [b"JWT", &[], b"root"], &[], &[]).unwrap(),
-            Action::RenewSession(_)
-        ));
-        assert!(matches!(
             request(16, [&[]; 3], &[], &[]).unwrap(),
             Action::RetainedRequest
         ));
@@ -454,7 +448,9 @@ mod tests {
         // Session originals: Android supplies no root (its chain carries one); the product
         // selection, not this frame boundary, decides which roots are required.
         for selector in [11, 19] {
-            assert!(request(selector, [b"JWT", &[], &[]], &[], &[]).is_ok());
+            assert!(request(selector, [b"JWT", b"DPoP", &[]], &[], &[]).is_ok());
+            assert!(request(selector, [b"JWT", &[], &[]], &[], &[]).is_err());
+            assert!(request(selector, [b"JWT", &[], b"root"], &[], &[]).is_err());
             assert!(request(selector, [&[], &[], b"root"], &[], &[]).is_err());
         }
         assert!(request(4, [&[1; 32], b"attestation", b"assertion"], &[], &[]).is_ok());

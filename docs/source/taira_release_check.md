@@ -393,10 +393,11 @@ failures remain errors. Confirmation never resubmits the transaction.
 The network gate runs one fresh native four-validator production-custody fixture
 with mandatory NPoS/DA in both scopes. It preserves the generated Taira catalog
 and tests both its funded universal default-route account and a distinct fresh
-funded account explicitly routed through the configured PayNet lane. The paid
-DPN workflow precedes a second additive catalog transition, full authenticated
-Kura replay and signed-snapshot recovery, with exact historical transaction,
-committee, permission and storage proofs retained on all four peers.
+funded account explicitly routed to the public test data space on lane 3. The
+fixture creates the disposable `testpay` data space and pays for its aliases.
+A second additive catalog transition follows. All four peers perform authenticated
+Kura replay and signed-snapshot recovery and retain the exact transaction,
+committee, permission and storage proofs.
 
 Each public routing sequence submits three consecutive signature-bound
 Ordinary single-route transactions and requires the same exact state-resolved Applied

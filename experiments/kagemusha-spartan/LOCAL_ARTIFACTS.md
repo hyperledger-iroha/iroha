@@ -63,11 +63,6 @@ Directory `experiments/kagemusha-spartan/output/production-20261119/`
 | Local file | Cited in |
 | --- | --- |
 | <a id="run-production-20261119-android-distribution-apple-production-evidence-json"></a>`android-distribution-apple-production-evidence.json` | [TODO.md](TODO.md#current-v4-evidence) |
-| <a id="run-production-20261119-bpng-eligibility-funded-reencode-result-json"></a>`bpng-eligibility-funded-reencode-result.json` | [TODO.md](TODO.md#current-v4-evidence) |
-| <a id="run-production-20261119-bpng-governed-charged-relay-log"></a>`bpng-governed-charged-relay.log` | [TODO.md](TODO.md#current-v4-evidence) |
-| <a id="run-production-20261119-bpng-hundred-http-cache-release-first-linked-summary-json"></a>`bpng-hundred-http-cache-release-first-linked-summary.json` | [TODO.md](TODO.md#current-v4-evidence) |
-| <a id="run-production-20261119-bpng-hundred-http-cache-release-resumed-summary-json"></a>`bpng-hundred-http-cache-release-resumed-summary.json` | [TODO.md](TODO.md#current-v4-evidence) |
-| <a id="run-production-20261119-bpng-hundred-http-cache-release-warmed-repeat-log"></a>`bpng-hundred-http-cache-release-warmed-repeat.log` | [TODO.md](TODO.md#current-v4-evidence) |
 | <a id="run-production-20261119-chain-v4-final-log"></a>`chain-v4-final.log` | [README.md](README.md#validation), [research/CONTROL-SOUNDNESS.md](research/CONTROL-SOUNDNESS.md#reconciliation-with-the-signed-v4-programs) |
 | <a id="run-production-20261119-cold-account-signed-producer-manifest-genesis-fixture-log"></a>`cold-account-signed-producer-manifest-genesis-fixture.log` | [TODO.md](TODO.md#current-v4-evidence) |
 | <a id="run-production-20261119-compact-program-bundle-log"></a>`compact-program-bundle.log` | [README.md](README.md#validation) |

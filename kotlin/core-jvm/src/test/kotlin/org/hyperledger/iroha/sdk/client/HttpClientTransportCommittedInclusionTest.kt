@@ -40,18 +40,18 @@ class HttpClientTransportCommittedInclusionTest {
         }
     }
 
-    private fun transport(executor: RecordingExecutor, url: String = "https://torii.example/boi", allowLocalHttp: Boolean = false): HttpClientTransport =
+    private fun transport(executor: RecordingExecutor, url: String = "https://torii.example/example", allowLocalHttp: Boolean = false): HttpClientTransport =
         HttpClientTransport(
             executor = executor,
             config = ClientConfig.builder()
                 .setBaseUri(URI.create(url))
                 .setAllowLocalDevelopmentHttp(allowLocalHttp)
-                .putDefaultHeader("X-Dataspace-Id", "is2")
+                .putDefaultHeader("X-Dataspace-Id", "testnet")
                 .build(),
         )
 
     @ParameterizedTest
-    @ValueSource(strings = ["https://torii.example/boi", "http://127.0.0.1/boi", "http://10.0.2.2/boi"])
+    @ValueSource(strings = ["https://torii.example/example", "http://127.0.0.1/example", "http://10.0.2.2/example"])
     fun signedSelectiveQueryIsOneShotAndRetainsUrlPrefixAndTenantHeader(baseUri: String) {
         val wire = byteArrayOf(0x11, 0x22, 0x33)
         val response = byteArrayOf(0x44, 0x55)
@@ -68,7 +68,7 @@ class HttpClientTransportCommittedInclusionTest {
         assertEquals("application/x-norito", executor.request.headers["Accept"]?.single())
         assertEquals("identity", executor.request.headers["Accept-Encoding"]?.single())
         assertEquals("no-store", executor.request.headers["Cache-Control"]?.single())
-        assertEquals("is2", executor.request.headers["X-Dataspace-Id"]?.single())
+        assertEquals("testnet", executor.request.headers["X-Dataspace-Id"]?.single())
     }
 
     @Test
@@ -89,7 +89,7 @@ class HttpClientTransportCommittedInclusionTest {
     fun signedSelectiveQueryRejectsInsecureBaseBeforeDispatch() {
         val executor = RecordingExecutor(200, byteArrayOf(1), "application/x-norito")
         assertFailsWith<IllegalArgumentException> {
-            transport(executor, "http://torii.example/boi")
+            transport(executor, "http://torii.example/example")
                 .postSignedCommittedTransactionQuery(byteArrayOf(1))
         }
         assertEquals(0, executor.count)
@@ -114,7 +114,7 @@ class HttpClientTransportCommittedInclusionTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = ["https://torii.example/boi", "http://127.0.0.1/boi", "http://192.168.1.2/boi"])
+    @ValueSource(strings = ["https://torii.example/example", "http://127.0.0.1/example", "http://192.168.1.2/example"])
     fun finalityBundleReadPreservesPrefixAndRequiresExactUrl(baseUri: String) {
         val bundle = "{\"commitment\":{}}".toByteArray()
         val executor = RecordingExecutor(200, bundle, "application/json")

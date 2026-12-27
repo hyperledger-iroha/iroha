@@ -12060,11 +12060,11 @@ fn contract_runtime_context_alias_does_not_bypass_permission_grant_authorization
         0,
         DataSpaceId::UNIVERSAL,
     )
-    .expect("bisp contract address");
+    .expect("benefit contract address");
     let context = ContractRuntimeExecutionContext {
         contract_subject: contract_address.subject_id(),
         contract_address,
-        contract_alias: Some("bisp_bisp::sbp".parse().expect("bisp alias")),
+        contract_alias: Some("benefit_benefit::retailnet".parse().expect("benefit alias")),
         entrypoint: "create_tranche".to_owned(),
     };
     let mut stx = block.transaction();
@@ -12132,19 +12132,23 @@ fn initial_executor_contract_alias_never_bypasses_permission_grant_validation() 
     }
     for entrypoint in ["create_tranche", "set_beneficiary_spend_authority"] {
         assert!(matches!(
-            execute_case("bisp_bisp::sbp", entrypoint, "BispSpend"),
+            execute_case("benefit_benefit::retailnet", entrypoint, "BispSpend"),
             Err(ValidationFail::NotPermitted(_))
         ));
     }
     for (alias, entrypoint, permission) in [
         (
-            "bisp_bisp::sbp",
+            "benefit_benefit::retailnet",
             "grant_beneficiary_spend_permission",
             "BispSpend",
         ),
-        ("bisp_bisp::sbp", "unrelated", "BispSpend"),
-        ("unrelated::sbp", "create_tranche", "BispSpend"),
-        ("bisp_bisp::sbp", "create_tranche", "CanSetParameters"),
+        ("benefit_benefit::retailnet", "unrelated", "BispSpend"),
+        ("unrelated::retailnet", "create_tranche", "BispSpend"),
+        (
+            "benefit_benefit::retailnet",
+            "create_tranche",
+            "CanSetParameters",
+        ),
     ] {
         assert!(
             matches!(
@@ -12178,7 +12182,7 @@ fn initial_executor_contract_alias_never_bypasses_transfer_control_validation() 
         let caller = ALICE_ID.clone();
         let owner = checked_account_id();
         let target = checked_account_id();
-        let domain_id = DomainId::try_new("cbdc", "sbp").expect("domain id");
+        let domain_id = DomainId::try_new("cbdc", "retailnet").expect("domain id");
         let asset_definition_id = AssetDefinitionId::derive_from_components(
             domain_id.clone(),
             "pkr".parse().expect("asset name"),
@@ -12243,7 +12247,7 @@ fn initial_executor_contract_alias_never_bypasses_transfer_control_validation() 
     }
     assert_rejected(
         &(execute_case(
-            "apps_freeze::sbp",
+            "apps_freeze::retailnet",
             "apply_freeze",
             "availability",
             AssetTransferControlWindow::Day,
@@ -12252,7 +12256,7 @@ fn initial_executor_contract_alias_never_bypasses_transfer_control_validation() 
     );
     assert_rejected(
         &(execute_case(
-            "apps_limits_update::sbp",
+            "apps_limits_update::retailnet",
             "apply_limits",
             "limit",
             AssetTransferControlWindow::Day,
@@ -12261,31 +12265,31 @@ fn initial_executor_contract_alias_never_bypasses_transfer_control_validation() 
     );
     for (alias, entrypoint, kind, window) in [
         (
-            "apps_freeze::sbp",
+            "apps_freeze::retailnet",
             "wrong",
             "availability",
             AssetTransferControlWindow::Day,
         ),
         (
-            "wrong::sbp",
+            "wrong::retailnet",
             "apply_freeze",
             "availability",
             AssetTransferControlWindow::Day,
         ),
         (
-            "apps_freeze::sbp",
+            "apps_freeze::retailnet",
             "apply_freeze",
             "limit",
             AssetTransferControlWindow::Day,
         ),
         (
-            "apps_limits_update::sbp",
+            "apps_limits_update::retailnet",
             "apply_limits",
             "availability",
             AssetTransferControlWindow::Day,
         ),
         (
-            "apps_limits_update::sbp",
+            "apps_limits_update::retailnet",
             "apply_limits",
             "limit",
             AssetTransferControlWindow::Week,

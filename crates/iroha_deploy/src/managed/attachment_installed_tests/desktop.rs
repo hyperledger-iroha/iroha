@@ -51,7 +51,7 @@ impl Harness {
             .stderr(self.root.open_append("desktop.stderr")?)
             .spawn()?;
         eprintln!(
-            "ATTACHMENT_DESKTOP_WINDOW={} parent=fixture alias=dpn",
+            "ATTACHMENT_DESKTOP_WINDOW={} parent=fixture alias=acme",
             self.root.path().join("Mochi.app").display()
         );
         let result = self.observe_desktop(&mut window, &mut parent);
@@ -74,8 +74,8 @@ impl Harness {
                 "desktop closed or exceeded the operator deadline before attachment"
             );
             if let Ok(selected) = self.child.context(None)
-                && selected.name == "dpn"
-                && let Some(status) = self.child.dataspace_status("dpn")?
+                && selected.name == "acme"
+                && let Some(status) = self.child.dataspace_status("acme")?
                 && status.local.context == selected
                 && require_attached(&status).is_ok()
             {
@@ -83,7 +83,7 @@ impl Harness {
             }
             thread::sleep(Duration::from_secs(1));
         };
-        let prepared = self.child.prepared("dpn")?;
+        let prepared = self.child.prepared("acme")?;
         let proof = Self::verify_record(
             &parent.prepared,
             &parent.parent_config,
@@ -129,11 +129,11 @@ impl Harness {
         while window.try_wait()?.is_none() {
             ensure!(
                 Instant::now() < deadline,
-                "operator deadline: stop dpn, then close the Mochi window"
+                "operator deadline: stop acme, then close the Mochi window"
             );
             thread::sleep(Duration::from_secs(1));
         }
-        let stopped = self.child.status("dpn")?;
+        let stopped = self.child.status("acme")?;
         ensure!(
             stopped.phase == ManagedPhase::Stopped
                 && stopped.running_peers == 0
@@ -159,7 +159,7 @@ impl Harness {
 }
 
 #[test]
-#[ignore = "interactive macOS desktop: attach dpn to fixture, inspect the window, stop dpn and quit"]
+#[ignore = "interactive macOS desktop: attach acme to fixture, inspect the window, stop acme and quit"]
 fn installed_mochi_window_attachment() {
     let _resources = crate::managed::native_test_guard();
     let installed = PathBuf::from(

@@ -66,13 +66,13 @@ function sampleSpec() {
 }
 
 test("buildExecuteTriggerInstruction and buildExecuteTriggerNorito round-trip canonically", () => {
-  const instruction = buildExecuteTriggerInstruction("staged_mint_request_hbl", {
+  const instruction = buildExecuteTriggerInstruction("staged_mint_request_banka", {
     action: "create",
     request_id: "mr1",
   });
   assert.deepEqual(instruction, {
     ExecuteTrigger: {
-      trigger: "staged_mint_request_hbl",
+      trigger: "staged_mint_request_banka",
       args: {
         action: "create",
         request_id: "mr1",
@@ -80,7 +80,7 @@ test("buildExecuteTriggerInstruction and buildExecuteTriggerNorito round-trip ca
     },
   });
 
-  const encoded = buildExecuteTriggerNorito("staged_mint_request_hbl", 753, {
+  const encoded = buildExecuteTriggerNorito("staged_mint_request_banka", 753, {
     action: "create",
     request_id: "mr1",
   });
@@ -133,7 +133,7 @@ test("buildMultisigExecuteTriggerInstruction enforces strict signer checks when 
   const spec = sampleSpec();
   assert.deepEqual(
     buildMultisigExecuteTriggerInstruction({
-      trigger: "staged_mint_request_hbl",
+      trigger: "staged_mint_request_banka",
       argPreset: "lookup",
       argInput: { requestId: "req-3" },
       signerAccountId: ALICE_ID,
@@ -142,7 +142,7 @@ test("buildMultisigExecuteTriggerInstruction enforces strict signer checks when 
     }),
     {
       ExecuteTrigger: {
-        trigger: "staged_mint_request_hbl",
+        trigger: "staged_mint_request_banka",
         args: {
           request_id: "req-3",
         },
@@ -153,7 +153,7 @@ test("buildMultisigExecuteTriggerInstruction enforces strict signer checks when 
   assert.throws(
     () =>
       buildMultisigExecuteTriggerInstruction({
-        trigger: "staged_mint_request_hbl",
+        trigger: "staged_mint_request_banka",
         argPreset: "lookup",
         argInput: { requestId: "req-4" },
         signerAccountId: CAROL_ID,
@@ -172,7 +172,7 @@ test("buildProposeMultisigExecuteTriggerInstruction wraps a single ExecuteTrigge
   const payload = buildProposeMultisigExecuteTriggerInstruction({
     proposalNonce: "12".repeat(32),
     accountId: CONTROLLER_ID,
-    trigger: "staged_mint_request_hbl",
+    trigger: "staged_mint_request_banka",
     argPreset: "lookup",
     argInput: { requestId: "req-5" },
     signerAccountId: BOB_ID,
@@ -190,7 +190,7 @@ test("buildProposeMultisigExecuteTriggerInstruction wraps a single ExecuteTrigge
           instructions: [
             {
               ExecuteTrigger: {
-                trigger: "staged_mint_request_hbl",
+                trigger: "staged_mint_request_banka",
                 args: {
                   request_id: "req-5",
                 },
@@ -212,7 +212,7 @@ test("buildMultisigContractCallProposeRequest builds normalized Torii payloads",
     signerAccountId: ALICE_ID,
     contractAlias: "apps_review::universal",
     entrypoint: "execute",
-    trigger: "staged_mint_request_hbl",
+    trigger: "staged_mint_request_banka",
     argPreset: "lifecycle",
     argInput: {
       action: "create",
@@ -232,7 +232,7 @@ test("buildMultisigContractCallProposeRequest builds normalized Torii payloads",
     contract_alias: "apps_review::universal",
     entrypoint: "execute",
     payload: {
-      trigger: "staged_mint_request_hbl",
+      trigger: "staged_mint_request_banka",
       args: {
         action: "create",
         request_id: "req-6",
@@ -272,7 +272,7 @@ test("buildMultisigContractCallApproveRequest normalizes selector and lookup key
     proposalId: "12".repeat(32),
     instructionsHash: "aa".repeat(32),
     signatureB64: "AQ==",
-    contract_alias: "apps_mint_request::sbp",
+    contract_alias: "apps_mint_request::retailnet",
     entrypoint: "create_mint_request",
     payload: { amount: 111 },
     feePayment: authorityFeePayment(),
@@ -284,7 +284,7 @@ test("buildMultisigContractCallApproveRequest normalizes selector and lookup key
     proposal_id: "12".repeat(32),
     instructions_hash: "aa".repeat(32),
     signature_b64: "AQ==",
-    contract_alias: "apps_mint_request::sbp",
+    contract_alias: "apps_mint_request::retailnet",
     entrypoint: "create_mint_request",
     payload: { amount: 111 },
     fee_payment: authorityFeePayment(),
@@ -304,9 +304,9 @@ test("multisig contract-call request builders reject noncanonical signatureB64",
     proposalNonce: "12".repeat(32),
           multisigAccountAlias: "mintops@banka",
           signerAccountId: ALICE_ID,
-          contractAlias: "apps_mint_request::sbp",
+          contractAlias: "apps_mint_request::retailnet",
           entrypoint: "execute",
-          trigger: "staged_mint_request_hbl",
+          trigger: "staged_mint_request_banka",
           args: { request_id: "req-signature" },
           signatureB64,
           feePayment: authorityFeePayment(5),
@@ -345,7 +345,7 @@ test("multisig request builders reject inline private-key fields", () => {
           signerAccountId: ALICE_ID,
           contractAddress: "irohac1qyqqqqqqqqqqqq95fes93ygegsv5enq9mqsz6x4lv4vp9gg4yxgjw",
           entrypoint: "execute",
-          trigger: "staged_mint_request_hbl",
+          trigger: "staged_mint_request_banka",
           args: { request_id: "req-7" },
           feePayment: authorityFeePayment(5),
           [field]: "secret",

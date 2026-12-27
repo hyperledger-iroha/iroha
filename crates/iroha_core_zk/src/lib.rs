@@ -32,10 +32,10 @@ use std::{
 pub mod confidential;
 /// Shared confidential note, tree, and verifier-key primitives.
 pub mod confidential_v2;
-/// Experimental affine execution, decryption and identifier proofs outside ledger admission.
-pub mod ram_lfe_proof;
 mod ivm_proof_identity;
 mod native_key_carrier;
+/// Experimental affine execution, decryption and identifier proofs outside ledger admission.
+pub mod ram_lfe_proof;
 mod verification;
 /// Canonical move-only verification attempt owners and codec classifiers.
 pub use iroha_plonk::verification_attempt;
@@ -267,11 +267,7 @@ const PRODUCTION_CLAIM_BACKEND_FRAGMENTS: &[&str] = &[
     "mainnetcertified",
     "mainnetapproved",
     "mainnetrelease",
-    "auditedproduction",
-    "externallyaudited",
-    "thirdpartyaudited",
-    "boiaudited",
-    "auditedmainnet",
+    "audited",
     "externalaudit",
     "auditpassed",
     "auditapproved",
@@ -280,7 +276,6 @@ const PRODUCTION_CLAIM_BACKEND_FRAGMENTS: &[&str] = &[
     "claimedaudit",
     "securityreviewpassed",
     "securityauditpassed",
-    "securityaudited",
     "externalsecurityreview",
     "certifiedproduction",
     "certifiedmainnet",
@@ -2043,7 +2038,8 @@ mod stark_backend_tag_tests {
             "penumbra-masp:external-security-review",
             "jindo-lattice-pcs-zk:release-ready",
             "sis-with-hints:s-e-c-u-r-i-t-y-a-u-d-i-t-e-d",
-            "stark/fri/boi-audited",
+            "stark/fri/example-audited",
+            "stark/fri/A.u.D.i.T.e.D",
             "stark/fri/external-security-review",
             "stark/fri/s-e-c-u-r-i-t-y-a-u-d-i-t-e-d",
         ] {
@@ -2202,7 +2198,7 @@ mod stark_backend_tag_tests {
             "stark/fri/security-review-passed",
             "stark/fri/S.e.c.u.r.i.t.yReviewPassed",
             "stark/fri/a-u-d-i-t-c-l-a-i-m",
-            "stark/fri/boi-audited",
+            "stark/fri/example-audited",
             "stark/fri/external-security-review",
             "stark/fri/s-e-c-u-r-i-t-y-a-u-d-i-t-e-d",
             " stark/fri/poseidon-x7-goldilocks-6x64-v1",
@@ -2261,7 +2257,7 @@ mod stark_backend_tag_tests {
             "halo2/ipa:release-ready",
             "halo2/ipa:certified-mainnet",
             "halo2/ipa:third-party-audited",
-            "stark/fri/boi-audited",
+            "stark/fri/example-audited",
             "stark/fri/external-security-review",
             "stark/fri/s-e-c-u-r-i-t-y-a-u-d-i-t-e-d",
         ] {
@@ -4354,7 +4350,7 @@ mod guardrails_tests {
             "pipa-r/pasta:release-approved",
             "pipa-r/pasta:certified-mainnet",
             "pipa-r/pasta:third-party-audited",
-            "stark/fri/boi-audited",
+            "stark/fri/example-audited",
             "stark/fri/external-security-review",
             "stark/fri/s-e-c-u-r-i-t-y-a-u-d-i-t-e-d",
         ] {
@@ -5759,7 +5755,7 @@ mod preverify_tests {
             "halo2/ipa:release-approved",
             "halo2/ipa:certified-mainnet",
             "halo2/ipa:third-party-audited",
-            "stark/fri/boi-audited",
+            "stark/fri/example-audited",
             "stark/fri/external-security-review",
             "stark/fri/s-e-c-u-r-i-t-y-a-u-d-i-t-e-d",
         ] {

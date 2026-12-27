@@ -1804,17 +1804,10 @@ mod tests {
             ..LaneConfigMetadata::default()
         }
     }
-    /// The fresh eight-lane Taira catalog shape: universal core/governance/zk lanes, Restricted
-    /// participant lanes and public test lane 5 with no account route.
-    pub(super) fn taira_eight_lane_nexus() -> Nexus {
-        let participants = [
-            (3, "dpn", LaneVisibility::Restricted),
-            (4, "is2", LaneVisibility::Restricted),
-            (5, "public", LaneVisibility::Public),
-            (6, "cbsi", LaneVisibility::Restricted),
-            (7, "is", LaneVisibility::Restricted),
-        ];
-        let mut lanes = vec![
+    /// Universal instruction routes and a public test lane selected by target data space.
+    pub(super) fn taira_public_nexus() -> Nexus {
+        let public = taira_dataspace_id("public");
+        let lanes = vec![
             taira_lane(0, "core", DataSpaceId::UNIVERSAL, LaneVisibility::Public),
             taira_lane(
                 1,
@@ -1823,12 +1816,21 @@ mod tests {
                 LaneVisibility::Public,
             ),
             taira_lane(2, "zk", DataSpaceId::UNIVERSAL, LaneVisibility::Public),
+            taira_lane(3, "public", public, LaneVisibility::Public),
         ];
-        let mut dataspaces = vec![DataSpaceMetadata {
-            fault_tolerance: 1,
-            ..DataSpaceMetadata::default()
-        }];
-        let mut rules = vec![
+        let dataspaces = vec![
+            DataSpaceMetadata {
+                fault_tolerance: 1,
+                ..DataSpaceMetadata::default()
+            },
+            DataSpaceMetadata {
+                id: public,
+                alias: "public".to_owned(),
+                description: Some("Public test data space".to_owned()),
+                fault_tolerance: 1,
+            },
+        ];
+        let rules = vec![
             LaneRoutingRule {
                 lane: LaneId::new(1),
                 dataspace: Some(DataSpaceId::UNIVERSAL),
@@ -1846,28 +1848,8 @@ mod tests {
                 },
             },
         ];
-        for (index, alias, visibility) in participants {
-            let id = taira_dataspace_id(alias);
-            lanes.push(taira_lane(index, alias, id, visibility));
-            dataspaces.push(DataSpaceMetadata {
-                id,
-                alias: alias.to_owned(),
-                description: Some(format!("{alias} dataspace")),
-                fault_tolerance: 1,
-            });
-            if visibility == LaneVisibility::Restricted {
-                rules.push(LaneRoutingRule {
-                    lane: LaneId::new(index),
-                    dataspace: Some(id),
-                    matcher: LaneRoutingMatcher {
-                        account: Some(format!("*@{alias}")),
-                        ..LaneRoutingMatcher::default()
-                    },
-                });
-            }
-        }
         let lane_catalog =
-            LaneCatalog::new(NonZeroU32::new(8).expect("eight lanes"), lanes).expect("lanes");
+            LaneCatalog::new(NonZeroU32::new(4).expect("four lanes"), lanes).expect("lanes");
         Nexus {
             lane_catalog: lane_catalog.clone(),
             configured_lane_catalog: lane_catalog,
@@ -1898,14 +1880,14 @@ mod tests {
             ..Nexus::default()
         }
     }
-    pub(super) fn golden_validators() -> Vec<GenesisActiveNexusLaneRecord> {
+    pub(super) fn golden_validators(lane: u32) -> Vec<GenesisActiveNexusLaneRecord> {
         vec![
-            test_active_validator(0xB1, LaneId::new(5)),
+            test_active_validator(0xB1, LaneId::new(lane)),
             test_active_validator(0xB2, LaneId::SINGLE),
         ]
     }
     pub(super) fn golden_lineage() -> Vec<SumeragiLaneLifecycleEntry> {
-        (0..8_u8)
+        (0..4_u8)
             .map(|lane| SumeragiLaneLifecycleEntry {
                 lane_id: LaneId::new(u32::from(lane)),
                 generation: u64::from(lane % 2),
@@ -1917,7 +1899,7 @@ mod tests {
     #[test]
     fn sumeragi_nexus_amx_context_golden_hashes_are_stable() {
         let pipeline = Pipeline::default();
-        let taira = taira_eight_lane_nexus();
+        let taira = taira_public_nexus();
         assert_eq!(
             taira_dataspace_id("public"),
             DataSpaceId::new(3_023_328_293_465_740_382),
@@ -1941,7 +1923,7 @@ mod tests {
                     &sora_three_lane_nexus(),
                     Some(&(sora_three_lane_nexus()).fees),
                     &pipeline,
-                    &golden_validators(),
+                    &golden_validators(5),
                     &golden_lineage()[..3],
                 ),
                 "31b0204b6abee8aef5d6d9c5720f54a1c95e3280d9cdc69840516079c9e164bb",
@@ -1952,10 +1934,10 @@ mod tests {
                     &taira,
                     Some(&(taira).fees),
                     &pipeline,
-                    &golden_validators(),
+                    &golden_validators(3),
                     &golden_lineage(),
                 ),
-                "b93b43c553edfe32000f6ccbf6e7b20342b5f5eb2db7887c892c203b96c73ecd",
+                "c1d4e23ea229b108c2c30484e62484252e35c2a078df814272ff1470cfc29b13",
             ),
         ];
         let mut failures = Vec::new();
@@ -1976,13 +1958,13 @@ mod tests {
             (
                 "sora",
                 sora_three_lane_nexus(),
-                golden_validators(),
+                golden_validators(5),
                 golden_lineage()[..3].to_vec(),
             ),
             (
                 "taira",
-                taira_eight_lane_nexus(),
-                golden_validators(),
+                taira_public_nexus(),
+                golden_validators(3),
                 golden_lineage(),
             ),
         ] {
@@ -2033,7 +2015,7 @@ mod tests {
                 "{label}"
             );
         }
-        let taira = taira_eight_lane_nexus();
+        let taira = taira_public_nexus();
         let catalog = decode_nexus_amx_context_v1(&sumeragi_nexus_amx_context_preimage(
             &taira,
             Some(&(taira).fees),
@@ -2042,7 +2024,7 @@ mod tests {
             &[],
         ))
         .expect("taira catalog");
-        let test_lane = catalog.lane(LaneId::new(5)).expect("public lane");
+        let test_lane = catalog.lane(LaneId::new(3)).expect("public lane");
         assert_eq!(
             (
                 test_lane.alias(),
@@ -2059,7 +2041,7 @@ mod tests {
             catalog
                 .rules()
                 .iter()
-                .all(|rule| rule.lane() != LaneId::new(5)),
+                .all(|rule| rule.lane() != LaneId::new(3)),
             "the fresh Taira catalog routes the public test lane by target data space only"
         );
     }
@@ -2088,13 +2070,13 @@ mod tests {
             (
                 "sora",
                 sora_three_lane_nexus(),
-                golden_validators(),
+                golden_validators(5),
                 golden_lineage()[..3].to_vec(),
             ),
             (
                 "taira",
-                taira_eight_lane_nexus(),
-                golden_validators(),
+                taira_public_nexus(),
+                golden_validators(3),
                 golden_lineage(),
             ),
         ] {
@@ -2161,9 +2143,9 @@ mod tests {
                 assert_eq!(field.origin, origin, "{label}: {}", field.path);
             }
         }
-        let validators = golden_validators();
+        let validators = golden_validators(3);
         let lineage = golden_lineage();
-        let taira = taira_eight_lane_nexus();
+        let taira = taira_public_nexus();
         let mut node = taira.clone();
         node.fusion.exit_teu = node.fusion.exit_teu.checked_add(1).unwrap();
         node.autoscale.cooldown_blocks = node.autoscale.cooldown_blocks.checked_add(1).unwrap();
@@ -2208,13 +2190,13 @@ mod tests {
             (
                 "sora",
                 sora_three_lane_nexus(),
-                golden_validators(),
+                golden_validators(5),
                 golden_lineage()[..3].to_vec(),
             ),
             (
                 "taira",
-                taira_eight_lane_nexus(),
-                golden_validators(),
+                taira_public_nexus(),
+                golden_validators(3),
                 golden_lineage(),
             ),
         ];

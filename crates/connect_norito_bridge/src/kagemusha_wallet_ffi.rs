@@ -53,7 +53,7 @@ pub use observation::{
 };
 mod installed;
 pub(crate) use installed::relocate_registration_source;
-pub use installed::{WalletInstallationAttempt, WalletRuntimeOriginals};
+pub use installed::{WalletInstallationAttempt, WalletRuntimeOriginals, bind_native_wallet_issuer};
 pub use installed::{
     connect_norito_kagemusha_wallet_installation_begin_v1,
     connect_norito_kagemusha_wallet_installation_close_v1,

@@ -38,7 +38,6 @@ const GENESIS_ALIAS_BOOTSTRAP_AUTHORITY_V1: &str =
 const GENESIS_ALIAS_BOOTSTRAP_ROLE_ID_V1: &str = "nevo_taira_alias_bootstrap";
 const NEVO_PUBLIC_INPUT_SCHEMA_V1: &str = "iroha.taira.nevo-reset-public-inputs.v2";
 const NEVO_FEE_ASSET_DEFINITION_ID_V1: &str = "6TEAJqbb8oEPmLncoNiMRbLEK6tw";
-const NEVO_FEE_SPONSOR_PROGRAM_NAME_V1: &str = "cbsi_web";
 const PROVIDER_HANDLE_V1: &str = "runtime://privacy/bootle-lantern/taira-primary";
 const PROVIDER_REVISION_V1: u64 = 1;
 const AUTHORIZATION_LIFETIME_BLOCKS_V1: u64 = 300;
@@ -67,13 +66,9 @@ const GOLDEN_NEVO_UNSIGNED_V2: &[u8] =
 const GOLDEN_NEVO_REVIEW_V2: &[u8] =
     include_bytes!("../../tests/fixtures/taira_nevo_v2/review.json");
 const GOLDEN_NEVO_ONBOARDING_V2: &str =
-    "testQｺK1ｽevヰhﾄヰKｱCﾀpFﾊsｾW3mヱSPJﾚqｦﾖｾB2ﾉｿWeﾔﾊhpﾒfQqﾓｷScｺｽｶdﾜﾖｽﾇﾂYQFBX1";
+    "testQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E";
 const GOLDEN_NEVO_API_SIGNER_V2: &str =
-    "testQｺGSﾜjﾐﾆｷQｼsLﾘKmﾚeUdｿｴﾉﾋﾁﾑﾆﾉﾂﾎR5EU9yﾁC6ｶNKdﾅUﾚﾘﾂunヱKwfxhﾌ8nJBLCRB";
-const GOLDEN_NEVO_INORI_V2: &str =
-    "testQｹTﾜyﾙ4ｷﾉﾚNWｼﾌjﾘJnﾕﾒMﾎ4ｹﾛLfSｵdAJｹﾜｸｹEJﾈｳXﾅｱﾎHihｿﾐwｺ3ctヰ5ﾉﾛxH3E7FV";
-const GOLDEN_NEVO_EPR_GUARD_V2: &str =
-    "testQｹxM8ﾑXﾒZｲkﾔRaﾘ3ﾛﾁJﾄ66ﾏｺdｵﾚnERSVﾓXﾙ5ｷﾜﾜｼCxPﾔﾅｼﾄXwｽcｺDﾏnﾈMｽKB5WF79";
+    "testQｹvDﾍVaﾇ9qQﾅwｴMy57TEﾛﾔﾋﾕｽRbGﾌﾚﾂﾂﾘﾏWPSDﾌwｳﾄwPpﾂｽWｻwnｻy8tyﾘcdXG4F44";
 /// Inputs for native validation of one reviewed Taira NEVO genesis source template.
 #[derive(Debug, ClapArgs)]
 pub(super) struct ValidateTairaNevoReviewV1Args {
@@ -333,12 +328,7 @@ fn validate_nevo_review_v1(genesis: &[u8], review: &[u8]) -> color_eyre::Result<
     let identities = object_field_v1(root, "public_identities", "Taira NEVO review")?;
     expect_exact_keys_v1(
         identities,
-        &[
-            "onboarding_authority_account_id",
-            "api_signer_account_id",
-            "dpn_inori_account_id",
-            "dpn_epr_guard_account_id",
-        ],
+        &["onboarding_authority_account_id", "api_signer_account_id"],
         "Taira NEVO public identities",
     )?;
     let onboarding = string_field_v1(
@@ -351,61 +341,38 @@ fn validate_nevo_review_v1(genesis: &[u8], review: &[u8]) -> color_eyre::Result<
         "api_signer_account_id",
         "Taira NEVO public identities",
     )?;
-    let dpn_inori = string_field_v1(
-        identities,
-        "dpn_inori_account_id",
-        "Taira NEVO public identities",
-    )?;
-    let dpn_epr_guard = string_field_v1(
-        identities,
-        "dpn_epr_guard_account_id",
-        "Taira NEVO public identities",
-    )?;
-    let public_identities = [onboarding, api_signer, dpn_inori, dpn_epr_guard];
-    if public_identities.iter().any(|identity| identity.is_empty())
-        || public_identities.into_iter().collect::<BTreeSet<_>>().len() != 4
-    {
-        bail!("Taira NEVO review must bind four distinct public account identities");
+    if onboarding.is_empty() || api_signer.is_empty() || onboarding == api_signer {
+        bail!("Taira NEVO review must bind two distinct public account identities");
     }
 
     let bindings = root
         .get("credential_hash_bindings")
         .and_then(JsonValue::as_array)
         .ok_or_else(|| eyre!("Taira NEVO credential bindings must be an array"))?;
-    if bindings.len() != 2 {
-        bail!("Taira NEVO review must bind exactly two onboarding credentials");
-    }
-    let mut token_hashes = Vec::with_capacity(2);
-    let mut distinct_token_hashes = BTreeSet::new();
-    for (binding, dataspace) in bindings.iter().zip(["is2", "dpn"]) {
-        let binding = object_v1(binding, "Taira NEVO credential binding")?;
-        expect_exact_keys_v1(
-            binding,
-            &["scope", "token_hash"],
-            "Taira NEVO credential binding",
-        )?;
-        let scope = object_field_v1(binding, "scope", "Taira NEVO credential binding")?;
-        expect_exact_keys_v1(scope, &["dataspace"], "Taira NEVO credential scope")?;
-        expect_string_v1(scope, "dataspace", dataspace, "Taira NEVO credential scope")?;
-        let token_hash = string_field_v1(binding, "token_hash", "Taira NEVO credential binding")?;
-        let Some(digest) = token_hash.strip_prefix("blake3:") else {
-            bail!("Taira NEVO credential hash must use the blake3 prefix");
-        };
-        fixed_nonzero_sha256_v1(digest, "Taira NEVO credential hash")?;
-        token_hashes.push(token_hash.to_owned());
-        distinct_token_hashes.insert(token_hash);
-    }
-    if distinct_token_hashes.len() != 2 {
-        bail!("Taira NEVO credential hashes must be distinct");
-    }
-    let expected_public_inputs_sha256 = nevo_public_inputs_sha256_v1(
-        onboarding,
-        api_signer,
-        dpn_inori,
-        dpn_epr_guard,
-        &token_hashes[0],
-        &token_hashes[1],
+    let [binding] = bindings.as_slice() else {
+        bail!("Taira NEVO review must bind exactly one onboarding credential");
+    };
+    let binding = object_v1(binding, "Taira NEVO credential binding")?;
+    expect_exact_keys_v1(
+        binding,
+        &["scope", "token_hash"],
+        "Taira NEVO credential binding",
     )?;
+    let scope = object_field_v1(binding, "scope", "Taira NEVO credential binding")?;
+    expect_exact_keys_v1(scope, &["dataspace"], "Taira NEVO credential scope")?;
+    expect_string_v1(
+        scope,
+        "dataspace",
+        "universal",
+        "Taira NEVO credential scope",
+    )?;
+    let token_hash = string_field_v1(binding, "token_hash", "Taira NEVO credential binding")?;
+    let Some(digest) = token_hash.strip_prefix("blake3:") else {
+        bail!("Taira NEVO credential hash must use the blake3 prefix");
+    };
+    fixed_nonzero_sha256_v1(digest, "Taira NEVO credential hash")?;
+    let expected_public_inputs_sha256 =
+        nevo_public_inputs_sha256_v1(onboarding, api_signer, token_hash)?;
     expect_string_v1(
         root,
         "public_inputs_sha256",
@@ -414,25 +381,14 @@ fn validate_nevo_review_v1(genesis: &[u8], review: &[u8]) -> color_eyre::Result<
     )?;
 
     let overlay = object_field_v1(root, "genesis_overlay", "Taira NEVO review")?;
-    let expected_program_id = format!("{GENESIS_AUTHORITY_V1}/{NEVO_FEE_SPONSOR_PROGRAM_NAME_V1}");
     let expected_overlay = norito::json!({
         "transaction_count": (1_u64),
-        "instruction_count": (29_u64),
-        "dataspace_roots": [
-            {"alias": "dpn", "id": (10_u64)},
-            {"alias": "is2", "id": (8_477_022_798_449_861_195_u64)},
-        ],
-        "domain": "nevo.dpn",
+        "instruction_count": (9_u64),
+        "domain": "taira.universal",
         "fee_asset_definition_id": NEVO_FEE_ASSET_DEFINITION_ID_V1,
         "account_funding_amount": "1000000",
-        "fee_sponsor_program_id": (expected_program_id),
-        "fee_sponsor_beneficiaries": [
-            (onboarding), (api_signer), (dpn_inori), (dpn_epr_guard),
-        ],
         "account_aliases": [
             {"alias": "admin@universal", "target_account_id": (api_signer), "role": "primary"},
-            {"alias": "inori@universal", "target_account_id": (dpn_inori), "role": "primary"},
-            {"alias": "source_guard@universal", "target_account_id": (dpn_epr_guard), "role": "primary"},
         ],
         "genesis_alias_bootstrap": {
             "authority_account_id": GENESIS_ALIAS_BOOTSTRAP_AUTHORITY_V1,
@@ -448,39 +404,6 @@ fn validate_nevo_review_v1(genesis: &[u8], review: &[u8]) -> color_eyre::Result<
                         "dataspace_id": 0_u64,
                     }}},
                 },
-                {
-                    "name": "CanManageAccountAlias",
-                    "payload": {"scope": {"scope": "alias", "value": {
-                        "canonical_name": {
-                            "label": "inori", "domain": null, "dataspace": "universal",
-                        },
-                        "dataspace_id": 0_u64,
-                    }}},
-                },
-                {
-                    "name": "CanManageAccountAlias",
-                    "payload": {"scope": {"scope": "alias", "value": {
-                        "canonical_name": {
-                            "label": "source_guard", "domain": null, "dataspace": "universal",
-                        },
-                        "dataspace_id": 0_u64,
-                    }}},
-                },
-                {
-                    "name": "CanManageAccountAlias",
-                    "payload": {"scope": {"scope": "dataspace", "value": 10_u64}},
-                },
-                {
-                    "name": "CanManageAccountAlias",
-                    "payload": {"scope": {
-                        "scope": "dataspace",
-                        "value": 8_477_022_798_449_861_195_u64,
-                    }},
-                },
-                {
-                    "name": "CanManageAccountAlias",
-                    "payload": {"scope": {"scope": "domain", "value": "nevo.dpn"}},
-                },
             ],
             "registered_before_alias_intents": true,
             "unregistered_after_alias_intents": true,
@@ -490,12 +413,6 @@ fn validate_nevo_review_v1(genesis: &[u8], review: &[u8]) -> color_eyre::Result<
             "permission": "CanManageSmartContractCode",
             "payload": null,
         },
-        "dpn_permission_grants": [
-            {"account_id": (api_signer), "permissions": ["DpnAdmin", "DpnUser"]},
-            {"account_id": (dpn_inori), "permissions": ["DpnInori", "DpnSettlement", "DpnUser"]},
-            {"account_id": (dpn_epr_guard), "permissions": ["DpnEprGuard"]},
-        ],
-        "dpn_settlement_holder_account_id": (dpn_inori),
         "ensure_alias_derived_owner_permissions": [
             "CanManageAccountAlias",
             "CanDelegateAccountAliasResolution",
@@ -525,19 +442,16 @@ fn validate_nevo_review_v1(genesis: &[u8], review: &[u8]) -> color_eyre::Result<
     if string_array_field_v1(root, "required_next_steps", "Taira NEVO review")?
         != [
             "review the exact unsigned genesis and this digest record",
-            "bind validator runtime credentials to these exact token hashes",
+            "bind the universal onboarding credential to the reviewed token hash",
             "validate the unsigned manifest with the source-matched Kagami binary",
             "sign only through the independently provisioned digest-pinned external signer",
-            "deploy and pin the reviewed NEVO contract after the reset finalizes",
-            "initialize the application factoring policy after API deployment",
         ]
     {
         bail!("Taira NEVO required-next-step inventory is not exact");
     }
     let actual_genesis: JsonValue =
         norito::json::from_slice(genesis).wrap_err("Taira NEVO genesis is not strict JSON")?;
-    if expected_nevo_genesis_v1(onboarding, api_signer, dpn_inori, dpn_epr_guard)? != actual_genesis
-    {
+    if expected_nevo_genesis_v1(onboarding, api_signer)? != actual_genesis {
         bail!(
             "Taira NEVO genesis differs from native exact overlay recomposition over the source template"
         );
@@ -548,21 +462,15 @@ fn validate_nevo_review_v1(genesis: &[u8], review: &[u8]) -> color_eyre::Result<
 fn nevo_public_inputs_sha256_v1(
     onboarding: &str,
     api_signer: &str,
-    dpn_inori: &str,
-    dpn_epr_guard: &str,
-    is2_token_hash: &str,
-    dpn_token_hash: &str,
+    universal_token_hash: &str,
 ) -> color_eyre::Result<String> {
     // Python's source composer hashes sort-key, compact UTF-8 JSON plus one LF.
     // Keep the insertion order lexical so this native derivation is byte-identical.
     let inputs = norito::json!({
         "api_signer_account_id": (api_signer),
-        "dpn_onboarding_token_hash": (dpn_token_hash),
-        "dpn_epr_guard_account_id": (dpn_epr_guard),
-        "dpn_inori_account_id": (dpn_inori),
-        "is2_onboarding_token_hash": (is2_token_hash),
         "onboarding_authority_account_id": (onboarding),
         "schema": NEVO_PUBLIC_INPUT_SCHEMA_V1,
+        "universal_onboarding_token_hash": (universal_token_hash),
     });
     let mut canonical = norito::json::to_json(&inputs)
         .wrap_err("failed to render native Taira NEVO public inputs")?;
@@ -570,33 +478,7 @@ fn nevo_public_inputs_sha256_v1(
     Ok(hex::encode(sha256(canonical.as_bytes())))
 }
 
-fn replace_nevo_golden_identity_v2(value: &mut JsonValue, source: &str, target: &str) -> usize {
-    match value {
-        JsonValue::String(text) => {
-            let count = text.matches(source).count();
-            if count != 0 {
-                *text = text.replace(source, target);
-            }
-            count
-        }
-        JsonValue::Array(values) => values
-            .iter_mut()
-            .map(|value| replace_nevo_golden_identity_v2(value, source, target))
-            .sum(),
-        JsonValue::Object(fields) => fields
-            .values_mut()
-            .map(|value| replace_nevo_golden_identity_v2(value, source, target))
-            .sum(),
-        _ => 0,
-    }
-}
-
-fn expected_nevo_genesis_v1(
-    onboarding: &str,
-    api_signer: &str,
-    dpn_inori: &str,
-    dpn_epr_guard: &str,
-) -> color_eyre::Result<JsonValue> {
+fn expected_nevo_genesis_v1(onboarding: &str, api_signer: &str) -> color_eyre::Result<JsonValue> {
     let mut expected: JsonValue = norito::json::from_slice(CANONICAL_GENESIS_TEMPLATE_V1)
         .wrap_err("failed to decode the canonical Taira genesis template")?;
     let mut overlay: JsonValue = norito::json::from_slice(CANONICAL_NEVO_OVERLAY_V1)
@@ -611,7 +493,7 @@ fn expected_nevo_genesis_v1(
         .get("instructions")
         .and_then(JsonValue::as_array)
         .map(Vec::len)
-        != Some(29)
+        != Some(9)
         || fields
             .get("ivm_triggers")
             .and_then(JsonValue::as_array)
@@ -624,7 +506,7 @@ fn expected_nevo_genesis_v1(
             != Some(0)
     {
         bail!(
-            "canonical NEVO overlay must contain exactly 29 instructions and no triggers or topology"
+            "canonical NEVO overlay must contain exactly 9 instructions and no triggers or topology"
         );
     }
     let expected_transactions = expected
@@ -632,14 +514,40 @@ fn expected_nevo_genesis_v1(
         .and_then(|root| root.get_mut("transactions"))
         .and_then(JsonValue::as_array_mut)
         .ok_or_else(|| eyre!("canonical Taira genesis template omitted transactions"))?;
-    for (source, target, label) in [
-        (GOLDEN_NEVO_ONBOARDING_V2, onboarding, "onboarding"),
-        (GOLDEN_NEVO_API_SIGNER_V2, api_signer, "API signer"),
-        (GOLDEN_NEVO_INORI_V2, dpn_inori, "Inori"),
-        (GOLDEN_NEVO_EPR_GUARD_V2, dpn_epr_guard, "EPR guard"),
+    // Bind each field once. Replacing one account throughout the document and
+    // then the other would collapse the two identities if their roles are swapped.
+    let asset_prefix = format!("{NEVO_FEE_ASSET_DEFINITION_ID_V1}#");
+    for (source, target, fields) in [
+        (
+            GOLDEN_NEVO_ONBOARDING_V2,
+            onboarding,
+            &[
+                ("0/Register/Account/id", ""),
+                ("2/Mint/Asset/destination", asset_prefix.as_str()),
+                ("7/Grant/Permission/destination", ""),
+            ][..],
+        ),
+        (
+            GOLDEN_NEVO_API_SIGNER_V2,
+            api_signer,
+            &[
+                ("1/Register/Account/id", ""),
+                ("3/Mint/Asset/destination", asset_prefix.as_str()),
+                ("5/EnsureAlias/intent/intent/target_account", ""),
+                ("8/Grant/Permission/destination", ""),
+            ][..],
+        ),
     ] {
-        if replace_nevo_golden_identity_v2(&mut overlay, source, target) == 0 {
-            bail!("canonical NEVO overlay omitted the {label} identity");
+        for &(path, prefix) in fields {
+            let Some(JsonValue::String(text)) =
+                overlay.pointer_mut(&format!("/instructions/{path}"))
+            else {
+                bail!("canonical NEVO overlay omitted identity field {path}");
+            };
+            if text.strip_prefix(prefix) != Some(source) {
+                bail!("canonical NEVO overlay identity differs at {path}");
+            }
+            *text = format!("{prefix}{target}");
         }
     }
     expected_transactions.push(overlay);
@@ -1488,7 +1396,6 @@ fn validate_secret_free_config_template_v1(config: &toml::Value) -> color_eyre::
         "additional_permissions",
         "authority",
         "credentials",
-        "fee_sponsor_program_id",
         "lease_term_years",
         "private_key_file",
     ]
@@ -1509,8 +1416,6 @@ fn validate_secret_free_config_template_v1(config: &toml::Value) -> color_eyre::
         "REPLACE_WITH_TAIRA_ONBOARDING_PRIVATE_KEY_FILE",
         "Taira onboarding private-key path",
     )?;
-    let expected_fee_sponsor_program_id =
-        format!("{GENESIS_AUTHORITY_V1}/{NEVO_FEE_SPONSOR_PROGRAM_NAME_V1}");
     if onboarding
         .get("lease_term_years")
         .and_then(toml::Value::as_integer)
@@ -1519,10 +1424,6 @@ fn validate_secret_free_config_template_v1(config: &toml::Value) -> color_eyre::
             .get("additional_permissions")
             .and_then(toml::Value::as_array)
             .is_some_and(Vec::is_empty)
-        || onboarding
-            .get("fee_sponsor_program_id")
-            .and_then(toml::Value::as_str)
-            != Some(expected_fee_sponsor_program_id.as_str())
     {
         bail!("Taira onboarding policy differs from the exact first-release contract");
     }
@@ -1530,26 +1431,14 @@ fn validate_secret_free_config_template_v1(config: &toml::Value) -> color_eyre::
         .get("credentials")
         .and_then(toml::Value::as_array)
         .ok_or_else(|| eyre!("Taira onboarding credentials must be an array"))?;
-    let expected_credentials = [
-        (
-            "REPLACE_WITH_TAIRA_BOI_ONBOARDING_CREDENTIAL_ID",
-            "is2",
-            "REPLACE_WITH_TAIRA_BOI_ONBOARDING_TOKEN_HASH",
-        ),
-        (
-            "REPLACE_WITH_TAIRA_DPN_ONBOARDING_CREDENTIAL_ID",
-            "dpn",
-            "REPLACE_WITH_TAIRA_DPN_ONBOARDING_TOKEN_HASH",
-        ),
-        (
-            "REPLACE_WITH_TAIRA_CANARY_ONBOARDING_CREDENTIAL_ID",
-            "universal",
-            "REPLACE_WITH_TAIRA_CANARY_ONBOARDING_TOKEN_HASH",
-        ),
-    ];
+    let expected_credentials = [(
+        "REPLACE_WITH_TAIRA_CANARY_ONBOARDING_CREDENTIAL_ID",
+        "universal",
+        "REPLACE_WITH_TAIRA_CANARY_ONBOARDING_TOKEN_HASH",
+    )];
     if credentials.len() != expected_credentials.len() {
         bail!(
-            "Taira config template must contain the exact BOI, DPN, and public-reset canary onboarding credentials"
+            "Taira config template must contain only the public-reset canary onboarding credential"
         );
     }
     for (index, (credential, (expected_id, expected_dataspace, expected_token_hash))) in
@@ -1944,7 +1833,6 @@ mod tests {
         account::{AccountAliasPermissionScope, CanManageAccountAlias},
         smart_contract::CanManageSmartContractCode,
     };
-    use iroha_model_base::domain::DomainId;
     use iroha_model_base::topology::DataSpaceId;
     use std::fs;
     const PLAN_TEMPLATE_V1: &[u8] =
@@ -1954,13 +1842,11 @@ mod tests {
     const GENESIS_TEMPLATE_V1: &[u8] =
         include_bytes!("../../../../configs/soranexus/taira/genesis.template.json");
     const NEVO_ONBOARDING_ACCOUNT_V1: &str =
-        "testQｺK1ｽevヰhﾄヰKｱCﾀpFﾊsｾW3mヱSPJﾚqｦﾖｾB2ﾉｿWeﾔﾊhpﾒfQqﾓｷScｺｽｶdﾜﾖｽﾇﾂYQFBX1";
+        "testQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E";
     const NEVO_API_SIGNER_ACCOUNT_V1: &str =
-        "testQｺGSﾜjﾐﾆｷQｼsLﾘKmﾚeUdｿｴﾉﾋﾁﾑﾆﾉﾂﾎR5EU9yﾁC6ｶNKdﾅUﾚﾘﾂunヱKwfxhﾌ8nJBLCRB";
-    const GOLDEN_NEVO_IS2_TOKEN_HASH_V2: &str =
-        "blake3:11590239c854c8e1033a98997443be5280c3a883ef97b8999ee45539a8d4197e";
-    const GOLDEN_NEVO_DPN_TOKEN_HASH_V2: &str =
-        "blake3:1c0a72b28a75a1ef2c09779c7de338ae5afc99e4945ceab869fa72b12bc0efcb";
+        "testQｹvDﾍVaﾇ9qQﾅwｴMy57TEﾛﾔﾋﾕｽRbGﾌﾚﾂﾂﾘﾏWPSDﾌwｳﾄwPpﾂｽWｻwnｻy8tyﾘcdXG4F44";
+    const GOLDEN_NEVO_UNIVERSAL_TOKEN_HASH_V2: &str =
+        "blake3:abababababababababababababababababababababababababababababababab";
     fn nevo_fixture_v1() -> (Vec<u8>, Vec<u8>) {
         (
             GOLDEN_NEVO_UNSIGNED_V2.to_vec(),
@@ -2403,12 +2289,12 @@ mod tests {
             overlay.get("instructions").expect("overlay instructions"),
         )
         .expect("decode canonical NEVO instructions");
-        let GrantBox::Permission(grant) = instructions[18]
+        let GrantBox::Permission(grant) = instructions[8]
             .as_any()
             .downcast_ref::<GrantBox>()
             .expect("contract code management grant")
         else {
-            panic!("instruction 18 must grant contract code management permission");
+            panic!("instruction 8 must grant contract code management permission");
         };
         assert_eq!(
             grant.object(),
@@ -2494,6 +2380,71 @@ mod tests {
         assert_eq!(iroha_data_model::account::address::chain_discriminant(), 42);
     }
     #[test]
+    fn nevo_recomposition_keeps_swapped_account_roles_distinct() {
+        let onboarding = GOLDEN_NEVO_API_SIGNER_V2;
+        let signer = GOLDEN_NEVO_ONBOARDING_V2;
+        let genesis =
+            expected_nevo_genesis_v1(onboarding, signer).expect("swap template identities");
+        let overlay = genesis
+            .get("transactions")
+            .and_then(JsonValue::as_array)
+            .and_then(|transactions| transactions.last())
+            .expect("recomposed overlay");
+        let field = |path: &str| {
+            overlay
+                .pointer(path)
+                .and_then(JsonValue::as_str)
+                .expect("overlay field")
+        };
+        assert_eq!(field("/instructions/0/Register/Account/id"), onboarding);
+        assert_eq!(field("/instructions/1/Register/Account/id"), signer);
+        assert_eq!(
+            field("/instructions/2/Mint/Asset/destination"),
+            format!("{NEVO_FEE_ASSET_DEFINITION_ID_V1}#{onboarding}")
+        );
+        assert_eq!(
+            field("/instructions/3/Mint/Asset/destination"),
+            format!("{NEVO_FEE_ASSET_DEFINITION_ID_V1}#{signer}")
+        );
+        assert_eq!(
+            field("/instructions/5/EnsureAlias/intent/intent/target_account"),
+            signer
+        );
+        assert_eq!(
+            field("/instructions/7/Grant/Permission/destination"),
+            onboarding
+        );
+        assert_eq!(
+            field("/instructions/8/Grant/Permission/destination"),
+            signer
+        );
+    }
+    #[test]
+    fn nevo_review_rejects_one_identity_for_both_roles() {
+        let (genesis, review) = nevo_fixture_v1();
+        let shared = GOLDEN_NEVO_API_SIGNER_V2;
+        let duplicate = mutate_nevo_review_v1(&review, |root| {
+            root.get_mut("public_identities")
+                .and_then(JsonValue::as_object_mut)
+                .expect("NEVO public identities")
+                .insert(
+                    "onboarding_authority_account_id".to_owned(),
+                    JsonValue::String(shared.to_owned()),
+                );
+            let digest =
+                nevo_public_inputs_sha256_v1(shared, shared, GOLDEN_NEVO_UNIVERSAL_TOKEN_HASH_V2)
+                    .expect("hash the declared identity pair");
+            root.insert("public_inputs_sha256".to_owned(), JsonValue::String(digest));
+        });
+        let error = validate_nevo_review_v1(&genesis, &duplicate)
+            .expect_err("a single account cannot hold both NEVO roles");
+        assert!(
+            error
+                .to_string()
+                .contains("two distinct public account identities")
+        );
+    }
+    #[test]
     fn reviewed_nevo_genesis_is_natively_recomposed_and_splices_are_rejected() {
         let (genesis, review) = nevo_fixture_v1();
         assert_eq!(
@@ -2531,10 +2482,7 @@ mod tests {
             let digest = nevo_public_inputs_sha256_v1(
                 NEVO_API_SIGNER_ACCOUNT_V1,
                 NEVO_ONBOARDING_ACCOUNT_V1,
-                GOLDEN_NEVO_INORI_V2,
-                GOLDEN_NEVO_EPR_GUARD_V2,
-                GOLDEN_NEVO_IS2_TOKEN_HASH_V2,
-                GOLDEN_NEVO_DPN_TOKEN_HASH_V2,
+                GOLDEN_NEVO_UNIVERSAL_TOKEN_HASH_V2,
             )
             .expect("derive swapped identity digest");
             root.insert("public_inputs_sha256".to_owned(), JsonValue::String(digest));
@@ -2613,14 +2561,14 @@ mod tests {
             .expect("reviewed overlay instructions");
         let instructions = iroha_genesis::genesis_instructions_json::from_value(instruction_values)
             .expect("decode reviewed NEVO instructions");
-        assert_eq!(instructions.len(), 29);
+        assert_eq!(instructions.len(), 9);
 
-        let RegisterBox::Role(register) = instructions[8]
+        let RegisterBox::Role(register) = instructions[4]
             .as_any()
             .downcast_ref::<RegisterBox>()
             .expect("ephemeral role registration")
         else {
-            panic!("instruction 8 must register the ephemeral alias role");
+            panic!("instruction 4 must register the ephemeral alias role");
         };
         assert_eq!(
             register.object().inner().id.to_string(),
@@ -2639,19 +2587,10 @@ mod tests {
                 DataSpaceId::UNIVERSAL,
             ))
         };
-        let expected = [
-            AccountAliasPermissionScope::Dataspace(DataSpaceId::new(10)),
-            AccountAliasPermissionScope::Dataspace(DataSpaceId::new(8_477_022_798_449_861_195)),
-            AccountAliasPermissionScope::Domain(
-                DomainId::try_new("nevo", "dpn").expect("canonical NEVO domain"),
-            ),
-            exact_alias("admin@universal"),
-            exact_alias("inori@universal"),
-            exact_alias("source_guard@universal"),
-        ]
-        .into_iter()
-        .map(|scope| Permission::from(CanManageAccountAlias { scope }))
-        .collect::<BTreeSet<_>>();
+        let expected = [exact_alias("admin@universal")]
+            .into_iter()
+            .map(|scope| Permission::from(CanManageAccountAlias { scope }))
+            .collect::<BTreeSet<_>>();
         assert_eq!(
             register
                 .object()
@@ -2662,12 +2601,12 @@ mod tests {
             expected
         );
 
-        let UnregisterBox::Role(unregister) = instructions[15]
+        let UnregisterBox::Role(unregister) = instructions[6]
             .as_any()
             .downcast_ref::<UnregisterBox>()
             .expect("ephemeral role cleanup")
         else {
-            panic!("instruction 15 must unregister the ephemeral alias role");
+            panic!("instruction 6 must unregister the ephemeral alias role");
         };
         assert_eq!(
             unregister.object().to_string(),
@@ -2758,18 +2697,18 @@ mod tests {
             .expect("parse broker fixture");
         for (placeholder, materialized, expected_error) in [
             (
-                "REPLACE_WITH_TAIRA_BOI_ONBOARDING_TOKEN_HASH",
+                "REPLACE_WITH_TAIRA_CANARY_ONBOARDING_TOKEN_HASH",
                 "blake3:1111111111111111111111111111111111111111111111111111111111111111",
                 "secret-free staging placeholder",
             ),
             (
-                "REPLACE_WITH_TAIRA_DPN_ONBOARDING_CREDENTIAL_ID",
-                "materialized-dpn-credential",
+                "REPLACE_WITH_TAIRA_CANARY_ONBOARDING_CREDENTIAL_ID",
+                "materialized-canary-credential",
                 "secret-free staging placeholder",
             ),
             (
-                "scope = { dataspace = \"dpn\" }",
-                "scope = { dataspace = \"is2\" }",
+                "scope = { dataspace = \"universal\" }",
+                "scope = { dataspace = \"public\" }",
                 "scope differs from the exact first-release dataspace",
             ),
         ] {

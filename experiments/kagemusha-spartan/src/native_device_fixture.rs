@@ -66,7 +66,7 @@ pub fn install(
     manifest: &[u8],
     signature: [u8; 64],
 ) -> Result<AuthenticatedParameters> {
-    if let Some(path) = std::env::var_os("BOI_QUALIFICATION_WORLD_INSTALL") {
+    if let Some(path) = std::env::var_os("KAGEMUSHA_SPARTAN_QUALIFICATION_WORLD_INSTALL") {
         use iroha_data_model::isi::kagemusha_wallet::spartan::InstallKagemushaSpartanProgramsV1 as Install;
         let wire = std::fs::read(path).expect("independent fixture World selection");
         let installed: Install = norito::decode_from_bytes_with_limits(

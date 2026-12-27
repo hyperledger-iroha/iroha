@@ -164,10 +164,10 @@ def capture(repo, revision, branch, output):
     # Use only fresh software inputs. Never inherit an old wallet, proof
     # measurement override, test selector or child-launch environment.
     # native_device_fixture::install otherwise reads an unrelated World
-    # selection from BOI_QUALIFICATION_WORLD_INSTALL during fixture issuance.
-    overrides = ("KAGEMUSHA_SPARTAN_", "BOI_QUALIFICATION_", "ZKS_")
+    # selection from KAGEMUSHA_SPARTAN_QUALIFICATION_WORLD_INSTALL during fixture issuance.
+    overrides = ("KAGEMUSHA_SPARTAN_", "KAGEMUSHA_SPARTAN_QUALIFICATION_", "ZKS_")
     env = {k: v for k, v in os.environ.items()
-           if not k.startswith(overrides) and k != "BOI_EXISTING_FIXTURE_MANIFEST"}
+           if not k.startswith(overrides) and k != "KAGEMUSHA_SPARTAN_EXISTING_FIXTURE_MANIFEST"}
     env["CARGO_NET_OFFLINE"] = "true"
     source = check_source(repo, revision, branch)
     env["VERGEN_GIT_SHA"] = source["sourceCommit"]

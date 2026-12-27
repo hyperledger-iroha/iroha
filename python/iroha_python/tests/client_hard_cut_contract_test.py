@@ -65,10 +65,10 @@ def test_asset_balance_rejects_noncanonical_or_untyped_quantities(quantity: obje
                 {
                     "items": [
                         {
-                            "asset": "canonical-ds-id",
-                            "asset_alias": "ds#wonderland.is",
+                            "asset": "canonical-rose-id",
+                            "asset_alias": "rose#wonderland.example",
                             "scope": "global",
-                            "account_id": "adult@is",
+                            "account_id": "adult@labnet",
                             "quantity": quantity,
                         }
                     ],
@@ -80,7 +80,7 @@ def test_asset_balance_rejects_noncanonical_or_untyped_quantities(quantity: obje
     client = ToriiClient("http://torii.example", session=session, max_retries=0, chain_discriminant=753)
 
     with pytest.raises((TypeError, ValueError)):
-        client.asset_balance("adult@is", "ds#wonderland.is")
+        client.asset_balance("adult@labnet", "rose#wonderland.example")
 
 
 def test_explorer_rwa_list_uses_strict_cursor_contract() -> None:

@@ -17799,7 +17799,7 @@ mod direct_dataspace_definition_query_scope_tests {
             DomainId::try_new("cash", "universal").expect("id seed"),
             "kina".parse().expect("name"),
         );
-        let home = DataSpaceId::new(8_648_377_547_929_788_715);
+        let home = DataSpaceId::new(4_611_686_018_427_387_905);
         assert_eq!(
             resolve_asset_definition_scope_in_world(&world.view(), &id),
             None
@@ -32778,20 +32778,6 @@ visibility.caller(),
     ))
 }
 #[cfg(feature = "app_api")]
-fn recipient_lookup_normalize_fi_id(value: &str) -> Option<&'static str> {
-    match value.trim().to_ascii_lowercase().as_str() {
-        "hbl.sbp" => Some("hbl.sbp"),
-        "ubl.sbp" => Some("ubl.sbp"),
-        _ => None,
-    }
-}
-#[cfg(feature = "app_api")]
-fn recipient_lookup_fi_id_from_alias(alias_fqn: &str) -> Option<&'static str> {
-    alias_fqn
-        .rsplit_once('@')
-        .and_then(|(_, scope)| recipient_lookup_normalize_fi_id(scope))
-}
-#[cfg(feature = "app_api")]
 #[derive(Clone)]
 struct RecipientLookupAccess {
     policy: FxCorridorPolicy,
@@ -32902,15 +32888,19 @@ async fn recipient_lookup_access_gate(
     Ok(Ok(RecipientLookupAccess { policy }))
 }
 #[cfg(feature = "app_api")]
-fn recipient_lookup_alias_allowed_by_policy(
+fn recipient_lookup_domain(
     alias: &AccountAlias,
     policy: &FxCorridorPolicy,
     catalog: &iroha_data_model::nexus::DataSpaceCatalog,
-) -> bool {
-    alias.dataspace == policy.destination_dataspace
-        && alias.domain_id(catalog).is_ok_and(|domain| {
-            domain.is_some_and(|domain| policy.allowed_destination_alias_domains.contains(&domain))
-        })
+) -> Option<DomainId> {
+    if !policy.enabled || alias.dataspace != policy.destination_dataspace {
+        return None;
+    }
+    let domain = alias.domain_id(catalog).ok()??;
+    policy
+        .allowed_destination_alias_domains
+        .contains(&domain)
+        .then_some(domain)
 }
 #[cfg(feature = "app_api")]
 #[expect(
@@ -32939,8 +32929,16 @@ fn recipient_route_for_account(
         .get(account_id)
         .cloned()
         .unwrap_or_default();
-    let mut eligible = BTreeMap::<AccountAlias, (DomainId, String, String)>::new();
+    let mut eligible = BTreeMap::<AccountAlias, (DomainId, String)>::new();
     for alias in aliases {
+        // This request-bound corridor endpoint is intentionally narrower than the
+        // general alias APIs. Its signed, funded caller, on-chain FX policy,
+        // destination-domain allow-list, exact account binding, and rate limit are
+        // the authorization boundary; it must not require or confer general alias
+        // enumeration permission.
+        let Some(domain) = recipient_lookup_domain(&alias, policy, &nexus.dataspace_catalog) else {
+            continue;
+        };
         let resolved = iroha_core::sns::resolve_active_account_alias(
             world,
             &nexus.dataspace_catalog,
@@ -32957,24 +32955,10 @@ fn recipient_route_for_account(
         if resolved.as_ref() != Some(account_id) {
             continue;
         }
-        // This request-bound corridor endpoint is intentionally narrower than the
-        // general alias APIs. Its signed, funded caller, on-chain FX policy,
-        // destination-domain allow-list, exact account binding, and rate limit are
-        // the authorization boundary; it must not require or confer general alias
-        // enumeration permission.
-        if !recipient_lookup_alias_allowed_by_policy(&alias, policy, &nexus.dataspace_catalog) {
-            continue;
-        }
-        let Ok(Some(domain)) = alias.domain_id(&nexus.dataspace_catalog) else {
-            continue;
-        };
         let Ok(alias_fqn) = alias.to_literal(&nexus.dataspace_catalog) else {
             continue;
         };
-        let Some(fi_id) = recipient_lookup_fi_id_from_alias(&alias_fqn) else {
-            continue;
-        };
-        eligible.insert(alias, (domain, alias_fqn, fi_id.to_owned()));
+        eligible.insert(alias, (domain, alias_fqn));
     }
     if eligible.is_empty() {
         return Err(torii_proxy_error_response(
@@ -32985,7 +32969,7 @@ fn recipient_route_for_account(
     }
     let domains = eligible
         .values()
-        .map(|(domain, _, _)| domain)
+        .map(|(domain, _)| domain)
         .collect::<BTreeSet<_>>();
     if domains.len() > 1 {
         return Err(torii_proxy_error_response(
@@ -33003,7 +32987,7 @@ fn recipient_route_for_account(
     Ok(routing::RetailRecipientRouteResponseDto {
         account_id: requested_account_id,
         alias_fqn: selected.1.clone(),
-        fi_id: selected.2.clone(),
+        fi_id: selected.0.to_string(),
     })
 }
 #[cfg(feature = "app_api")]
@@ -34180,24 +34164,16 @@ async fn handler_retail_recipient_lookup(
             "alias_fqn must use the canonical scoped alias encoding",
         ));
     }
-    let Some(fi_id) = recipient_lookup_fi_id_from_alias(&canonical_alias) else {
-        return Ok(torii_proxy_error_response(
-            StatusCode::BAD_REQUEST,
-            "unsupported_recipient_lookup_fi",
-            "recipient lookup is only available for hbl.sbp and ubl.sbp aliases",
-        ));
-    };
-    if !recipient_lookup_alias_allowed_by_policy(
-        &alias_label,
-        &access.policy,
-        &nexus.dataspace_catalog,
-    ) {
+    let Some(domain) =
+        recipient_lookup_domain(&alias_label, &access.policy, &nexus.dataspace_catalog)
+    else {
         return Ok(torii_proxy_error_response(
             StatusCode::BAD_REQUEST,
             "unsupported_recipient_lookup_fi",
             "recipient alias is outside the configured policy destination domains",
         ));
-    }
+    };
+    let fi_id = domain.to_string();
     // Do not reuse the broad alias-resolution permission here. The corridor gate
     // already binds this signed request to a funded transaction authority and an
     // enabled on-chain FX policy, while the exact account/alias pair below must be
@@ -34209,7 +34185,7 @@ async fn handler_retail_recipient_lookup(
             return recipient_lookup_unresolved_response(
                 &requested_account_id_literal,
                 &canonical_alias,
-                fi_id,
+                &fi_id,
             );
         }
     }
@@ -34337,7 +34313,7 @@ async fn handler_retail_recipient_lookup(
             .get("alias_fqn")
             .and_then(Value::as_str)
             .is_some_and(|alias| alias == canonical_alias)
-        && confirmed_fi_id == Some(fi_id)
+        && confirmed_fi_id == Some(fi_id.as_str())
         && full_name.is_some();
     alias_json_response(
         StatusCode::OK,
@@ -34345,7 +34321,7 @@ async fn handler_retail_recipient_lookup(
             confirmed,
             requested_account_id_literal,
             canonical_alias,
-            fi_id.to_owned(),
+            fi_id,
             full_name,
         )),
     )
@@ -35669,20 +35645,6 @@ fn validate_account_onboarding_readiness(
             );
         }
     }
-    if signer.allowed_permissions.contains("DpnUser") {
-        let admin =
-            torii_permission_target(&(iroha_executor_data_model::permission::dpn::DpnAdmin))?;
-        // Native DPN grants require the exact direct unit token; role-derived or
-        // differently scoped permissions do not authorize this lifecycle.
-        if !world.account_contains_inherent_permission(&signer.authority, &admin) {
-            blocked(
-                "alias.onboarding.dpn_user_grant_authority_missing",
-                Some("DpnUser".to_owned()),
-                "torii.account_onboarding.authority",
-                "use an onboarding authority with direct DpnAdmin permission or remove DpnUser from additional_permissions",
-            );
-        }
-    }
     if let Some(program_id) = signer.fee_sponsor_program_id.as_ref() {
         if world.fee_sponsor_programs().get(program_id).is_none() {
             blocked(
@@ -35868,7 +35830,6 @@ fn validate_account_onboarding_readiness(
                     | "alias.onboarding.payment_asset_missing"
                     | "alias.onboarding.payer_unfunded"
                     | "alias.onboarding.additional_permission_unknown"
-                    | "alias.onboarding.dpn_user_grant_authority_missing"
                     | "alias.onboarding.sponsor_program_missing"
                     | "alias.onboarding.credential_dataspace_unknown"
                     | "alias.onboarding.credential_domain_missing"

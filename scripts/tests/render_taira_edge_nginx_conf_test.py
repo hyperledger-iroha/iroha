@@ -420,16 +420,6 @@ def test_public_torii_cors_matches_runtime_policy_and_browser_sdk_headers() -> N
         "https://cloudflare-ipfs.com",
         "https://w3s.link",
         "https://nftstorage.link",
-        "https://bokolo.soramitsu.io",
-        "https://cbsi-banking.soramitsu.io",
-        "https://cbsi-core.soramitsu.io",
-        "https://bokolo-pob.soramitsu.io",
-        "https://bokolo-bred.soramitsu.io",
-        "https://bokolo-anz.soramitsu.io",
-        "https://bokolo-bsp.soramitsu.io",
-        "https://bokolo-m-selen.soramitsu.io",
-        "https://bokolo-ezipei.soramitsu.io",
-        "https://bokolo-explorer.soramitsu.io",
         "https://bafyr6icusmk4k2dh3drw5rk33c5rzsr3v7rrzayynseefdilzhbithiw4u.sorafs.taira.sora.org",
     }
     assert len(cors["allowed_origins"]) == len(set(cors["allowed_origins"]))

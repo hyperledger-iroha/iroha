@@ -9,7 +9,7 @@ consumes `IrohaSwiftMobileTransports` through the SDK. The vendored packages ret
 their exact upstream source inventories and verification scripts.
 
 `TairaTestnetProfile` exposes the public Torii origin, address discriminant,
-Digital Shekel, and XOR metadata. Its client factory still requires the current
+and XOR fee asset metadata. Its client factory still requires the current
 deployment's genesis-derived `NetworkId`; the stable chain UUID is not used for
 signing:
 
@@ -608,10 +608,10 @@ package them. The validator, Swift pin projector, and archive owner require the
 same explicit `--lockfile-path`; omitted, symbolic, source-contained alternate,
 and unreviewed external selections are rejected.
 
-For local Debug tests on an Apple Silicon iOS Simulator, select the application's
-public wallet runtime authority and signer as described below. Install the pinned
-Rust toolchain with the `aarch64-apple-ios-sim` target and populate the offline
-Cargo cache. Run from the Iroha repository root.
+The public bridge ships without an installed wallet issuer. For local Debug tests
+on an Apple Silicon iOS Simulator, install the pinned Rust toolchain with the
+`aarch64-apple-ios-sim` target and populate the offline Cargo cache. Run from
+the Iroha repository root.
 
 ```bash
 scripts/build_norito_simulator.sh
@@ -638,19 +638,17 @@ manifest with `--manifest-cache none` before starting the command. Setting the
 variable alone can reuse a cached manifest after the checkout or files change.
 The manifest checks the source commit, ABI, simulator slice, module map, headers
 and archive checksum under `target/norito-simulator`. The wrapper then compares
-every native source, the lockfile and the wallet selection with those recorded
-when the bridge was built, including uncommitted edits, and names what changed.
+every native source and the lockfile with the recorded build inputs, including
+uncommitted edits, and names what changed.
 Run `scripts/build_norito_simulator.sh` again if the wrapper rejects the bridge.
 Rebuild after switching commits, even if only Swift files changed. Uncommitted
-Swift-only edits can reuse the archive. If a wallet variable is unset, the wrapper prints
-the value compiled into the bridge. Keep the selector unset for device, macOS,
-Release and external artifact builds. This path does not qualify release artifacts.
+Swift-only edits can reuse the archive.
+Keep the simulator selector unset for device, macOS, Release and external
+artifact builds. This path does not qualify release artifacts.
 
-For integration inside this checkout, set the application's independently selected
-`MOBILE_SDK_WALLET_RUNTIME_AUTHORITY` and
-`MOBILE_SDK_WALLET_RUNTIME_TRUST_ED25519_HEX` public signer configuration.
-Prepare the pinned Rust toolchain and its Apple targets, and populate the
-Cargo cache for offline use. From the canonical repository root, run:
+For integration inside this checkout, prepare the pinned Rust toolchain and its
+Apple targets and populate the Cargo cache for offline use. Run these commands
+from the repository root.
 
 ```bash
 python3.12 scripts/build_norito_local_integration.py
@@ -1531,7 +1529,7 @@ let intent = try ToriiContractCallDraftIntent(
 let draft = try await torii.prepareDetachedContractCall(
     ToriiContractCallRequest(
         authority: authority,
-        contractAlias: "bisp::hbl.sbp",
+        contractAlias: "benefit::banka.retailnet",
         entrypoint: "spend_to_merchant",
         payload: .object(["amount": .string("750")]),
         metadata: callerMetadata,

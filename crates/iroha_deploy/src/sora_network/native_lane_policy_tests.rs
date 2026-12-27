@@ -14,7 +14,7 @@ use iroha_data_model::{
     transaction::Executable,
 };
 
-/// The public test data space of fresh Taira: SNS identity of `public`, lane 5, no account route.
+/// The public test data space of fresh Taira: SNS identity of `public`, lane 3, no account route.
 const TAIRA_PUBLIC_TEST_DATASPACE_ID: u64 = 3_023_328_293_465_740_382;
 
 fn generate(
@@ -99,8 +99,8 @@ fn generated_taira_genesis_signs_one_lane_policy_for_every_catalog_lane() {
         .collect::<Vec<_>>();
     assert_eq!(
         catalog.len(),
-        7,
-        "fresh Taira has lanes 1..=7 besides lane 0"
+        3,
+        "fresh Taira has lanes 1..=3 besides lane 0"
     );
     assert_eq!(
         policy
@@ -154,19 +154,9 @@ fn generated_taira_genesis_signs_one_lane_policy_for_every_catalog_lane() {
         })
         .collect::<Vec<_>>();
     assert_eq!(policy.routes, account_routes);
-    assert_eq!(
-        policy
-            .routes
-            .iter()
-            .map(|route| (route.lane.as_u32(), route.account.as_deref()))
-            .collect::<Vec<_>>(),
-        vec![
-            (3, Some("*@dpn")),
-            (4, Some("*@is2")),
-            (6, Some("*@cbsi")),
-            (7, Some("*@is")),
-        ],
-        "only account routes are native; the public test lane routes by target data space"
+    assert!(
+        policy.routes.is_empty(),
+        "the public test lane routes by target data space"
     );
     assert!(policy.autoscale.is_none());
     let parameters = manifest.effective_parameters().expect("parameters");
@@ -232,7 +222,7 @@ fn generated_taira_genesis_admits_the_public_test_dataspace() {
     let selector = GenesisDataspaceSelectorV1 {
         alias: "public".to_owned(),
         dataspace_id: dataspace,
-        lane_id: LaneId::new(5),
+        lane_id: LaneId::new(3),
         lane_alias: "public".to_owned(),
         visibility: LaneVisibility::Public,
         account_routes: Vec::new(),
@@ -240,5 +230,5 @@ fn generated_taira_genesis_admits_the_public_test_dataspace() {
     let authority =
         verify_genesis_dataspace_v1(&genesis, &context, &selector).expect("public test data space");
     assert_eq!(authority.dataspace_id(), dataspace);
-    assert_eq!(authority.lane_id(), LaneId::new(5));
+    assert_eq!(authority.lane_id(), LaneId::new(3));
 }

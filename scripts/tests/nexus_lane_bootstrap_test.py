@@ -123,7 +123,7 @@ PROFILE_HASH = next(
     for row in tomllib.loads(PROFILE.read_text(encoding="utf-8"))["derive"]["dataspace_catalog"]
     if row["id"] == 12
 )
-DPN_HASH = "b1872b9105f32c896d9b9ca49fa97c9029b090c3905b7a2945260fbc5efc4c87"
+NON_UNIVERSAL_HASH = "1111111111111185454545454545454545454545454545454545454545454545"
 
 
 def bootstrap_payments(
@@ -169,17 +169,17 @@ def test_lane_only_uses_native_validator_bindings(tmp_path: Path):
 
 def test_derives_unsigned_id_from_full_hash_independently_of_lane_id(tmp_path: Path):
     result = bootstrap_payments(
-        tmp_path, "--dataspace-alias", "dpn", "--dataspace-id", "9884542487407331249",
-        dataspace_hash="0x" + DPN_HASH.upper(),
+        tmp_path, "--dataspace-alias", "lab", "--dataspace-id", "9588463846646944017",
+        dataspace_hash="0x" + NON_UNIVERSAL_HASH.upper(),
     )
     assert result.returncode == 0, result.stderr
     summary = json.loads((tmp_path / "out/payments.summary.json").read_text())
-    assert summary["dataspace_id"] == 9884542487407331249
-    assert summary["dataspace_manifest_hash"] == DPN_HASH
+    assert summary["dataspace_id"] == 9588463846646944017
+    assert summary["dataspace_manifest_hash"] == NON_UNIVERSAL_HASH
     nexus = tomllib.loads((tmp_path / "out/payments.catalog.toml").read_text())["nexus"]
-    assert nexus["dataspace_catalog"] == [{"alias": "dpn", "manifest_hash": DPN_HASH, "fault_tolerance": 1}]
+    assert nexus["dataspace_catalog"] == [{"alias": "lab", "manifest_hash": NON_UNIVERSAL_HASH, "fault_tolerance": 1}]
     assert nexus["lane_catalog"][0]["index"] == 3
-    assert nexus["lane_catalog"][0]["dataspace"] == "dpn"
+    assert nexus["lane_catalog"][0]["dataspace"] == "lab"
 
 
 @pytest.mark.parametrize("digest", [None, "00" * 8 + "cd" * 24])
@@ -202,9 +202,9 @@ def test_universal_accepts_only_reserved_id(tmp_path: Path, digest):
     (None, ()),
     (None, ("--dataspace-id", "12")),
     (None, ("--dataspace-alias", "universal", "--dataspace-id", "1")),
-    (DPN_HASH, ("--dataspace-alias", "universal")),
-    (DPN_HASH, ("--dataspace-id", "12")),
-    (DPN_HASH, ("--encode-space-directory", CAPABILITY)),
+    (NON_UNIVERSAL_HASH, ("--dataspace-alias", "universal")),
+    (NON_UNIVERSAL_HASH, ("--dataspace-id", "12")),
+    (NON_UNIVERSAL_HASH, ("--encode-space-directory", CAPABILITY)),
     ("00" * 8 + "ab" * 24, ()),
     ("aa" * 31 + "  ", ()),
     ("ab" * 20 + "  " + "fe" * 11, ()),
