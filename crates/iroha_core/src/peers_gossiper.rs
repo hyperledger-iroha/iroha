@@ -1645,7 +1645,9 @@ mod tests {
                 last_updated: start,
             };
             let boundary = start + period;
-            let before = boundary - Duration::from_nanos(1);
+            let before = boundary
+                .checked_sub(Duration::from_nanos(1))
+                .expect("the first boundary is at least one nanosecond after the start");
             assert_eq!(TrustBook::decay_entry(&mut entry, period, before), 0);
             assert_eq!(entry.score, -8);
             assert_eq!(entry.last_updated, start);
@@ -1666,7 +1668,7 @@ mod tests {
         };
         assert_eq!(TrustBook::decay_entry(&mut entry, period, now), steps);
         assert_eq!(entry.score, 0);
-        assert_eq!(entry.last_updated, now - Duration::from_nanos(1));
+        assert_eq!(entry.last_updated, start + Duration::from_nanos(2 * steps));
         entry.score = -8;
         assert_eq!(TrustBook::decay_entry(&mut entry, period, now), 0);
         assert_eq!(entry.score, -8);
