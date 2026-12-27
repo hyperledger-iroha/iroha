@@ -1703,7 +1703,7 @@ class BasicReleaseQualificationTests(unittest.TestCase):
                 self.assertEqual(len(library), 103)
                 for prefix, count in library_groups.items():
                     self.assertEqual(sum(name.startswith(prefix) for name in library), count)
-                for harness, count in (("allocation", 39), ("allocation-shared", 1), ("mv", 103), ("mv-ebr", 5), ("mv-map", 24), ("mv-admitted-map", 72), ("concread", 138)):
+                for harness, count in (("allocation", 43), ("allocation-shared", 1), ("mv", 103), ("mv-ebr", 5), ("mv-map", 24), ("mv-admitted-map", 72), ("concread", 138)):
                     names = [test for _, tests in selected[harness] for test in tests]
                     self.assertEqual(len(names), count)
                     self.assertEqual(len(set(names)), count)
@@ -1882,10 +1882,10 @@ class BasicReleaseQualificationTests(unittest.TestCase):
                              ["storage::touches::tests::" + name for name in touch_names])
             for harness, actual_source_names in expected.items():
                 actual = [name for _, names in selected[harness] for name in names]
-            if harness == "allocation":
-                self.assertCountEqual(actual, actual_source_names)
-            else:
-                self.assertEqual(actual, actual_source_names)
+                if harness == "allocation":
+                    self.assertCountEqual(actual, actual_source_names)
+                else:
+                    self.assertEqual(actual, actual_source_names)
             prefix = "storage::admitted_tests::admitted_replacement_"
             selected_replacement = [name for _, names in selected["mv"] for name in names
                                     if name.startswith(prefix)]
@@ -3429,7 +3429,7 @@ class FocusedPrequalificationTests(unittest.TestCase):
             selected = gate.qualification_stages(scope)
             requested = tuple(harness + "=" + test for harness in gate.MV_OWNERSHIP_HARNESSES
                               for _, tests in selected[harness] for test in tests)
-            self.assertEqual(len(requested), 382)
+            self.assertEqual(len(requested), 386)
             copies = FixtureCopies({name: "/copies/" + name for name in gate.HARNESS_TARGETS})
             output = io.StringIO()
             with self.subTest(scope=scope), \

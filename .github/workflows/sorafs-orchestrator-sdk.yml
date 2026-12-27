@@ -262,7 +262,10 @@ jobs:
           echo "IROHA_PRIVACY_RELEASE_CARGO_LOCKFILE_PATH=$release_lock" >> "$GITHUB_ENV"
       - name: Build exact-ABI NoritoBridge XCFramework
         run: scripts/build_norito_xcframework.sh --lockfile-path "$IROHA_PRIVACY_RELEASE_CARGO_LOCKFILE_PATH"
+        id: norito-bridge
       - name: Authenticate Apple native artifact
+        env:
+          MOBILE_SDK_PR_LOADER_SHA256: ${{ github.event_name == 'pull_request' && (steps.norito-bridge.outputs.swift_loader_sha256 || 'missing') || '' }}
         run: bash scripts/check_mobile_sdk_artifacts.sh --apple-only --lockfile-path "$IROHA_PRIVACY_RELEASE_CARGO_LOCKFILE_PATH"
       - name: Run exact Python 3.12 native ABI reference parity
         env:
