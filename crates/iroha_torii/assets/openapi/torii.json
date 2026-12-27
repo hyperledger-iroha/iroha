@@ -16790,8 +16790,8 @@
             "$ref": "#/components/schemas/Quantity"
           },
           "minimum_duration_blocks": {
-            "description": "Shortest lock that the next block accepts. It can fall from block to block, and nothing is accepted before the opening. In a CITIZEN referendum the longest lock is the largest of conviction_step_blocks, (max_conviction - 1) * conviction_step_blocks, end_height - start_height and, for an update, the duration of the replaced ballot. It is the same in every block.",
-            "$ref": "#/components/schemas/ValidationFeeDecimalU64StringV1"
+            "$ref": "#/components/schemas/ValidationFeeDecimalU64StringV1",
+            "description": "Shortest lock that the next block accepts. It can fall from block to block, and nothing is accepted before the opening. In a CITIZEN referendum the longest lock is the largest of conviction_step_blocks, (max_conviction - 1) * conviction_step_blocks, end_height - start_height and, for an update, the duration of the replaced ballot. It is the same in every block."
           },
           "refusal": {
             "anyOf": [
