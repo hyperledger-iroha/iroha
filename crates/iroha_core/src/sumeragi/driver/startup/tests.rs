@@ -1045,11 +1045,21 @@ fn pending_transfer_retains_original_startup_charge_until_worker_join() {
     let receiving = startup_observed(|| pending.original_join_wait_entered_for_test());
     let after = owners.budget.reserved_bytes();
     let still_blocked = owners.executor.waiting() == 1;
+    // Queue Stop before releasing the build latch. A completed build could
+    // otherwise leave a separate payload charge in the retained fake stores.
+    if let Some(original) = running.as_mut() {
+        original.request_shutdown();
+    }
     drop(release);
     if let Some(original) = running {
         original.shutdown();
     }
     drop(pending);
+    assert_eq!(
+        owners.bodies.len(),
+        0,
+        "shutdown precedes payload publication"
+    );
     owners.assert_released();
     assert!(matches!(awaiting, Some(StartupPoll::AwaitingActivation)) && activated);
     assert!(
