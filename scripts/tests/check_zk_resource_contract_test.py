@@ -7491,22 +7491,77 @@ def test_integrated_game_and_time_limits_keep_consensus_owners_and_enforcement()
                        for test in item["tests"])
         else:
             assert item["test_gap"]["owner"] == "F.2"
-        found = []
-        CHECKER["_check_sites"](ROOT, item, identifier, found, item["owner"])
-        assert found == [], (identifier, found)
-        # Each retained site must detect removal, including both consumers of a
-        # shared predicate; the test never replaces source files on disk.
+        _assert_sites_detect_removal(identifier, item)
+
+
+def _assert_sites_detect_removal(identifier: str, item: dict) -> None:
+    """Check the live enforcement sites and remove each one in memory."""
+    found = []
+    CHECKER["_check_sites"](ROOT, item, identifier, found, item["owner"])
+    assert found == [], (identifier, found)
+    # Each retained site must detect removal, including both consumers of a
+    # shared predicate; the test never replaces source files on disk.
+    for site in item["enforcement"]:
+        path = site["path"]
+        source = CHECKER["_read"](ROOT, path, "test")
+        pattern = r"\s*".join(re.escape(piece) for piece in site["contains"].split())
+        changed, count = re.subn(pattern, "/* removed integrated limit */", source)
+        assert count == site.get("count", 1), (identifier, site, count)
+        assert path not in CHECKER["_OVERRIDES"]
+        CHECKER["_OVERRIDES"][path] = changed
+        try:
+            found = []
+            CHECKER["_check_sites"](ROOT, item, identifier, found, item["owner"])
+            assert any("no longer contains" in problem for problem in found), (identifier, found)
+        finally:
+            CHECKER["_OVERRIDES"].pop(path)
+
+
+def test_private_sponsorship_and_swap_limits_remain_enforced() -> None:
+    """A source match alone would also permit an exclusion of these actual caps."""
+    world = "crates/iroha_core/src/smartcontracts/isi/world.rs"
+    catalog = "crates/iroha_core/src/runtime/catalog/private_sponsorship.rs"
+    swap = "crates/iroha_core/src/executor/swap_output.rs"
+    expected = {
+        "work_budget.private_sponsor_close_page": (world, "CLOSE_PAGE", 64, {"vm": 3}),
+        "work_budget.private_sponsor_activations_per_height": (
+            catalog, "MAX_ACTIVATIONS_PER_HEIGHT", 16, {"vm": 1, "follower": 1}
+        ),
+        "work_budget.private_sponsor_revision_selectors": (
+            catalog, "MAX_REVISION_SELECTORS", 256, {"vm": 1}
+        ),
+        "transaction.swap_output_record_bytes": (swap, "MAX_RECORD_BYTES", 1024, {"queue": 2}),
+    }
+    for identifier, (path, symbol, maximum, counts) in expected.items():
+        item = bound(CONTRACT, identifier)
+        assert item["source"] == "constant"
+        assert item["class"] == "consensus"
+        assert item["inclusive"] is True
+        assert item["value"] == maximum
+        assert (item["owner"]["path"], item["owner"]["symbol"]) == (path, symbol)
+        observed: dict[str, int] = {}
         for site in item["enforcement"]:
-            path = site["path"]
-            source = CHECKER["_read"](ROOT, path, "test")
-            pattern = r"\s*".join(re.escape(piece) for piece in site["contains"].split())
-            changed, count = re.subn(pattern, "/* removed integrated limit */", source)
-            assert count == site.get("count", 1), (identifier, site, count)
-            assert path not in CHECKER["_OVERRIDES"]
-            CHECKER["_OVERRIDES"][path] = changed
-            try:
-                found = []
-                CHECKER["_check_sites"](ROOT, item, identifier, found, item["owner"])
-                assert any("no longer contains" in problem for problem in found), (identifier, found)
-            finally:
-                CHECKER["_OVERRIDES"].pop(path)
+            stage = site["stage"]
+            observed[stage] = observed.get(stage, 0) + site.get("count", 1)
+        assert observed == counts, identifier
+        _assert_sites_detect_removal(identifier, item)
+
+
+def test_imported_block_dimensions_keep_distinct_owners() -> None:
+    """A name shared across crates must retain each independent expression."""
+    expected = {
+        ("crates/fastpq_isi/src/poseidon.rs", "RATE"): "2",
+        ("crates/fastpq_prover/src/keccak_batch.rs", "RATE"): "136",
+        ("crates/iroha_pasta/src/poseidon/mod.rs", "RATE"): "2",
+        ("crates/iroha_core_zk/src/ram_lfe_proof/circuit.rs", "RATE"): "104",
+        ("crates/iroha_core_zk/src/ram_lfe_proof/backend.rs", "PAD_BYTES"): "LEVEL.bytes()",
+        ("crates/iroha_parliament_ballot_proof/src/proving.rs", "PAD_BYTES"): "32",
+    }
+    actual = {
+        (item["path"], symbol): item["exprs"][symbol]
+        for group in CONTRACT["completeness"]["excluded"]
+        for item in group.get("files", [group])
+        for symbol in item["symbols"]
+        if (item["path"], symbol) in expected
+    }
+    assert actual == expected

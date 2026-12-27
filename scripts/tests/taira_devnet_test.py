@@ -2024,10 +2024,13 @@ class TairaDevnetTests(unittest.TestCase):
         self.assertEqual(released.read_text(encoding="utf-8"), "eof")
 
     def test_locked_preseed_rejects_delayed_exit_without_eof_acknowledgement(self) -> None:
+        # Wait for the parent to validate readiness and release the pipe.
+        # A short sleep alone can end before the parent even sees the receipt.
         child = (
             "import sys,time;"
             "sys.stdout.buffer.write(b'{\\\"ready\\\":true}\\n');"
             "sys.stdout.buffer.flush();"
+            "assert sys.stdin.buffer.read(1) == b'';"
             "time.sleep(0.05)"
         )
 

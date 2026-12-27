@@ -3578,6 +3578,66 @@ fn block_height_and_time_are_test_controlled_and_helpers_may_use_test_builtins()
     assert!(results[0].gas() > 0 && results[0].cycles() > results[0].gas().min(1));
 }
 #[test]
+fn a_literal_argument_in_one_file_does_not_replace_a_value_passed_in_another() {
+    let temp = TestTempDir::new();
+    let chain = [
+        (
+            "zero.ko",
+            "view fn zero() authorize(anyone) -> quantity { return outer(0); }",
+        ),
+        (
+            "outer.ko",
+            "fn outer(quantity _ x) -> quantity { return inner(x) + inner(x); }",
+        ),
+        (
+            "inner.ko",
+            "fn inner(quantity _ x) -> quantity { return x + 1; }",
+        ),
+        (
+            "any.ko",
+            "view fn any(quantity x) authorize(anyone) -> quantity { return outer(x); }",
+        ),
+    ];
+    for (name, source) in chain {
+        temp.write(name, source);
+    }
+    temp.write(
+        "chain.ko",
+        "seiyaku Chain { include \"zero.ko\"; include \"outer.ko\"; include \"inner.ko\"; include \"any.ko\"; }",
+    );
+    let path = temp.write(
+        "chain.test.ko",
+        r#"module ChainTest {
+    koto_test { target: "chain.ko" }
+    fixture world { actor("alice"); caller("alice"); }
+    fn twice(quantity _ x) -> quantity { return outer(x) + outer(x); }
+    #[test(fixture = "world")]
+    fn helpers_pass_each_value() {
+        test::assert_eq(actual: twice(0), expected: 4);
+        test::assert_eq(actual: twice(40), expected: 164);
+    }
+    #[test(fixture = "world")]
+    fn entrypoints_pass_each_value() {
+        test::assert_eq(actual: test::invoke_kotoage(kotoage: "zero", arguments: {}), expected: 2);
+        test::assert_eq(actual: test::invoke_kotoage(kotoage: "any", arguments: { x: 40 }), expected: 82);
+    }
+}
+"#,
+    );
+    let suite = discover_suite(&path).expect("discover split chain");
+    let compiled = compile_suite(&suite, false).expect("compile split chain tests");
+    let results = execute_suite(&compiled, TraceMode::Off, 1).expect("execute split chain tests");
+    assert_eq!(results.len(), 2);
+    for result in &results {
+        assert_eq!(
+            result.failure.as_ref().map(TestFailure::render),
+            None,
+            "{}",
+            result.name
+        );
+    }
+}
+#[test]
 fn assertions_report_location_source_message_and_typed_values() {
     let results = run_ledger_tests(
         r#"
