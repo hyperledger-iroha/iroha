@@ -494,6 +494,7 @@ fn canonicalize_hex32_value(raw: &str) -> Option<String> {
 
 // -------- ZK Ballot V1 DTO (feature-gated) --------
 #[cfg(feature = "zk-ballot")]
+#[cfg_attr(test, derive(JsonSerialize))]
 #[derive(Debug, JsonDeserialize, NoritoDeserialize, NoritoSerialize)]
 /// Request body for submitting a ZK ballot using BallotProof-style fields.
 pub struct ZkBallotV1Dto {
@@ -530,6 +531,7 @@ pub struct ZkBallotV1Dto {
 }
 
 #[cfg(feature = "zk-ballot")]
+#[cfg_attr(test, derive(JsonSerialize))]
 #[derive(Debug, JsonDeserialize, NoritoDeserialize, NoritoSerialize)]
 /// Request body that carries a BallotProof directly along with transaction context.
 pub struct ZkBallotV1BallotProofDto {
@@ -2785,7 +2787,7 @@ mod tests {
     use std::sync::Arc;
 
     #[cfg(feature = "zk-ballot")]
-    use bytes::Bytes;
+    use axum::body::Bytes;
     use iroha_config::parameters::actual::LaneConfig;
     use iroha_core::{
         block::BlockBuilder,
@@ -4434,10 +4436,8 @@ mod tests {
                 move |body: crate::NoritoJsonWithBytes<super::ZkBallotV1Dto>| {
                     let telemetry = MaybeTelemetry::disabled();
                     async move {
-                        super::handle_gov_ballot_zk_v1(
-                            chain_id, queue, state, telemetry, false, body,
-                        )
-                        .await
+                        super::handle_gov_ballot_zk_v1(chain_id, queue, state, telemetry, body)
+                            .await
                     }
                 }
             }),
@@ -4592,7 +4592,7 @@ mod tests {
                 "election_id": "ref-1",
                 "backend": "halo2/ipa",
                 "envelope_b64": envelope_b64,
-                "root_hint": root_hint.clone(),
+                "root_hint": (root_hint.clone()),
                 "rootHintHex": root_hint,
             }))
             .unwrap(),
@@ -4676,7 +4676,7 @@ mod tests {
                     let telemetry = MaybeTelemetry::disabled();
                     async move {
                         super::handle_gov_ballot_zk_v1_ballotproof(
-                            chain_id, queue, state, telemetry, false, body,
+                            chain_id, queue, state, telemetry, body,
                         )
                         .await
                     }
@@ -4690,7 +4690,11 @@ mod tests {
             backend: "halo2/ipa".into(),
             envelope_bytes: vec![1u8, 2, 3, 4],
             root_hint: Some([0xAA; 32]),
-            owner: Some(owner.parse().expect("valid account id")),
+            owner: Some(
+                AccountId::parse_encoded(&owner)
+                    .expect("valid account id")
+                    .into_account_id(),
+            ),
             nullifier: Some([0x11; 32]),
             amount: Some("200".to_string()),
             duration_blocks: Some(256),
@@ -4764,7 +4768,7 @@ mod tests {
                 "ballot": {
                     "backend": "halo2/ipa",
                     "envelope_bytes": envelope_b64,
-                    "root_hint": root_hint.clone(),
+                    "root_hint": (root_hint.clone()),
                     "rootHintHex": root_hint,
                 },
             }))
@@ -4802,7 +4806,11 @@ mod tests {
             backend: "halo2/ipa".into(),
             envelope_bytes: vec![1u8, 2, 3, 4],
             root_hint: None,
-            owner: Some(owner_canonical.parse().expect("valid account id")),
+            owner: Some(
+                AccountId::parse_encoded(&owner_canonical)
+                    .expect("valid account id")
+                    .into_account_id(),
+            ),
             nullifier: None,
             amount: Some("200".to_string()),
             duration_blocks: Some(256),

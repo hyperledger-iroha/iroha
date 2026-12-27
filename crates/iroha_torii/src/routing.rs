@@ -2976,7 +2976,6 @@ pub async fn handle_v1_confidential_asset_transitions(
 }
 
 #[cfg(feature = "zk-proof-tags")]
-#[derive(Debug)]
 /// GET /v1/zk/proof-tags/{backend}/{hash} — return ZK1 TLV tags for ProofId (debug).
 pub async fn handle_get_proof_tags(
     state: Arc<CoreState>,
@@ -37919,7 +37918,7 @@ mod tx_query_integration_smoke {
             query: None,
             filter: Some(crate::filter::FilterExpr::Nin(
                 crate::filter::FieldPath("authority".into()),
-                vec![norito::json::Value::String(acc_a_str)],
+                vec![norito::json::Value::String(acc_a_str.clone())],
             )),
             select: None,
             aggregate: None,
@@ -37962,7 +37961,6 @@ mod tx_query_integration_smoke {
 
         let chain_id: dm::ChainId = "00000000-0000-0000-0000-000000000000".parse().unwrap();
         let kp_a = KeyPair::random();
-        let dom: dm::DomainId = DomainId::try_new("wonderland", "universal").unwrap();
         let acc_a = dm::AccountId::new(kp_a.public_key().clone());
         let account_literal = acc_a.account().to_string();
 
@@ -37991,7 +37989,6 @@ mod tx_query_integration_smoke {
 
         // Commit
         let leader = KeyPair::random();
-        let _topo = Topology::new(vec![dm::peer::PeerId::new(leader.public_key().clone())]);
         let unverified = BlockBuilder::new(vec![tx1, tx2])
             .chain(0, state.view().latest_block().as_deref())
             .sign(leader.private_key())
@@ -38173,8 +38170,7 @@ mod tx_query_integration_smoke {
 
         let chain_id: dm::ChainId = "00000000-0000-0000-0000-000000000000".parse().unwrap();
         let kp_a = KeyPair::random();
-        let dom: dm::domain::DomainId = DomainId::try_new("wonderland", "universal").unwrap();
-        let acc_a = dm::account::AccountId::new(kp_a.public_key().clone());
+        let acc_a = dm::AccountId::new(kp_a.public_key().clone());
         let account_literal = acc_a.account().to_string();
 
         let (_max_clock_drift, _tx_limits) = {
@@ -38184,16 +38180,14 @@ mod tx_query_integration_smoke {
         };
 
         // A: success, A: failure
-        let mut b1 =
-            dm::transaction::signed::TransactionBuilder::new(chain_id.clone(), acc_a.clone());
+        let mut b1 = dm::TransactionBuilder::new(chain_id.clone(), acc_a.clone());
         b1.set_creation_time(core::time::Duration::from_millis(100));
         let tx1 = b1
             .with_instructions::<dm::InstructionBox>([log_instruction()])
             .sign(kp_a.private_key());
         let tx1 = AcceptedTransaction::new_unchecked(Cow::Owned(tx1));
 
-        let mut b2 =
-            dm::transaction::signed::TransactionBuilder::new(chain_id.clone(), acc_a.clone());
+        let mut b2 = dm::TransactionBuilder::new(chain_id.clone(), acc_a.clone());
         b2.set_creation_time(core::time::Duration::from_millis(200));
         let signed_b = b2
             .with_instructions::<dm::InstructionBox>([dm::Unregister::domain(
@@ -38214,9 +38208,8 @@ mod tx_query_integration_smoke {
         let valid: ValidBlock = unverified
             .validate_and_record_transactions(&mut st_block)
             .unpack(|_| {});
-        let _committed = valid.clone().commit(&_topo).unpack(|_| {}).unwrap();
-        st_block.commit();
-        kura.store_block(committed).expect("store block");
+        let committed = valid.commit(&topo).unpack(|_| {}).expect("commit block");
+        crate::test_utils::finalize_committed_block(&state, st_block, committed);
 
         // Exists(entrypoint_hash) => 2 (always present)
         let env_exists_entry = crate::filter::QueryEnvelope {
