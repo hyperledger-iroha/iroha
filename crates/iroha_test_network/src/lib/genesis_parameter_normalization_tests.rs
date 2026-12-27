@@ -113,7 +113,10 @@ fn normalization_places_unique_effective_parameters_before_ordinary_sources() {
             source.push(sign(
                 &key,
                 0,
-                vec![Upgrade::new(Executor::new(IvmBytecode::from_compiled(vec![1, 2, 3]))).into()],
+                vec![
+                    Upgrade::executor(Executor::new(IvmBytecode::from_compiled(vec![1, 2, 3])))
+                        .into(),
+                ],
             ));
         }
         let offset = source.len();

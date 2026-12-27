@@ -2272,7 +2272,7 @@ impl RawGenesisTransaction {
         let mut ivm_bytecode_total = 0_usize;
         if let Some(executor_path) = executor {
             let executor = load_genesis_ivm_bytecode(&executor_path, &mut ivm_bytecode_total)?;
-            let upgrade_executor = Upgrade::new(Executor::new(executor)).into();
+            let upgrade_executor = Upgrade::executor(Executor::new(executor)).into();
             instructions_list.push(vec![upgrade_executor]);
         }
         for tx in transactions {
@@ -5100,9 +5100,9 @@ mod genesis_batch_limit_tests {
 
     #[test]
     fn keeps_a_leading_executor_upgrade_alone() {
-        let mut batches = vec![vec![InstructionBox::from(Upgrade::new(Executor::new(
-            IvmBytecode::from_compiled(vec![1, 2, 3]),
-        )))]];
+        let mut batches = vec![vec![InstructionBox::from(Upgrade::executor(
+            Executor::new(IvmBytecode::from_compiled(vec![1, 2, 3])),
+        ))]];
         batches.extend((0..5).map(|i| vec![log(&i.to_string())]));
         let original = messages(&batches);
         assert!(validate_genesis_batch_limit(&batches, 2).is_err());
