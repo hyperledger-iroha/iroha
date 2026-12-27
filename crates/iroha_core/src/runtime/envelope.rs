@@ -54,9 +54,9 @@ pub fn opaque_rejection(instruction: &InstructionBox) -> Option<RuntimeRejection
         })
 }
 
-// A stage envelope containing private-only tags was opaque to the original
-// owner. Keep its malformed-payload verdict until the complete child program
-// family is selected, including in nested execution and queue inspection.
+// A fresh root must select the complete child program family before using
+// private selectors, including in nested execution and queue inspection.
+// Installed roots have a distinct strict codec. This check cannot upgrade it.
 fn selected_payload_rejection(
     selection: &RootSelectionV1,
     instruction: &InstructionBox,
