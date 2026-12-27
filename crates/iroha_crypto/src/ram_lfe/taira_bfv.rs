@@ -212,7 +212,7 @@ mod tests {
                 Err(RamLfeError::InsecureBfvProfile)
             );
             assert_eq!(
-                crate::evaluate_commitment_with_hidden_program(&secret, policy, &request, hidden),
+                crate::evaluate_commitment(&secret, policy, &request),
                 Err(RamLfeError::InsecureBfvProfile)
             );
         }

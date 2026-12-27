@@ -126,20 +126,15 @@ impl std::error::Error for CodecError {}
 #[cfg(test)]
 mod error_tests;
 
-impl CodecError {
-    fn invalid_pcm_length(expected: usize, found: usize) -> Self {
-        Self::InvalidPcmLength { expected, found }
-    }
-}
 enum EncoderBackend {
-    Adpcm(adpcm::Codec),
-    Native(native::Codec),
+    Adpcm(adpcm::Encoder),
+    Native(Frame),
     #[cfg(feature = "libopus")]
     Libopus(opus::Encoder),
 }
 enum DecoderBackend {
-    Adpcm(adpcm::Codec),
-    Native(native::Codec),
+    Adpcm(Frame),
+    Native(Frame),
     #[cfg(feature = "libopus")]
     Libopus(opus::Decoder),
 }
@@ -151,12 +146,10 @@ pub struct Encoder {
 impl Encoder {
     /// Construct a new encoder using the preferred backend.
     pub fn new(config: EncoderConfig) -> Result<Self, CodecError> {
-        validate_config(&config)?;
+        let frame = Frame::new(&config)?;
         let backend = match config.backend {
-            BackendPreference::Auto | BackendPreference::Native => {
-                EncoderBackend::Native(native::Codec::new(&config))
-            }
-            BackendPreference::Adpcm => EncoderBackend::Adpcm(adpcm::Codec::new(&config)),
+            BackendPreference::Auto | BackendPreference::Native => EncoderBackend::Native(frame),
+            BackendPreference::Adpcm => EncoderBackend::Adpcm(adpcm::Encoder::new(frame)),
             #[cfg(feature = "libopus")]
             BackendPreference::Libopus => EncoderBackend::Libopus(opus::Encoder::new(&config)?),
             #[cfg(not(feature = "libopus"))]
@@ -178,9 +171,16 @@ impl Encoder {
     /// The caller is responsible for attaching sequence numbers, timestamps,
     /// and higher-level metadata.
     pub fn encode(&mut self, pcm: &[i16]) -> Result<Vec<u8>, CodecError> {
+        let expected = usize::from(self.config.frame_samples) * self.config.layout.channel_count();
+        if pcm.len() != expected {
+            return Err(CodecError::InvalidPcmLength {
+                expected,
+                found: pcm.len(),
+            });
+        }
         match &mut self.backend {
-            EncoderBackend::Adpcm(inner) => inner.encode(pcm),
-            EncoderBackend::Native(inner) => inner.encode(pcm),
+            EncoderBackend::Adpcm(inner) => Ok(inner.encode(pcm)),
+            EncoderBackend::Native(frame) => Ok(native::encode(*frame, pcm)),
             #[cfg(feature = "libopus")]
             EncoderBackend::Libopus(inner) => inner.encode(pcm),
         }
@@ -193,12 +193,10 @@ pub struct Decoder {
 impl Decoder {
     /// Construct a new decoder mirroring the encoder configuration.
     pub fn new(config: EncoderConfig) -> Result<Self, CodecError> {
-        validate_config(&config)?;
+        let frame = Frame::new(&config)?;
         let backend = match config.backend {
-            BackendPreference::Auto | BackendPreference::Native => {
-                DecoderBackend::Native(native::Codec::new(&config))
-            }
-            BackendPreference::Adpcm => DecoderBackend::Adpcm(adpcm::Codec::new(&config)),
+            BackendPreference::Auto | BackendPreference::Native => DecoderBackend::Native(frame),
+            BackendPreference::Adpcm => DecoderBackend::Adpcm(frame),
             #[cfg(feature = "libopus")]
             BackendPreference::Libopus => DecoderBackend::Libopus(opus::Decoder::new(&config)?),
             #[cfg(not(feature = "libopus"))]
@@ -213,29 +211,112 @@ impl Decoder {
     /// Decode an encoded payload back into signed 16-bit PCM samples.
     pub fn decode(&mut self, payload: &[u8]) -> Result<Vec<i16>, CodecError> {
         match &mut self.backend {
-            DecoderBackend::Adpcm(inner) => inner.decode(payload),
-            DecoderBackend::Native(inner) => inner.decode(payload),
+            DecoderBackend::Adpcm(frame) => adpcm::decode(*frame, payload),
+            DecoderBackend::Native(frame) => native::decode(*frame, payload),
             #[cfg(feature = "libopus")]
             DecoderBackend::Libopus(inner) => inner.decode(payload),
         }
     }
 }
-fn validate_config(config: &EncoderConfig) -> Result<(), CodecError> {
-    if config.frame_samples == 0 {
-        return Err(CodecError::InvalidSampleCount {
-            expected: 1,
-            found: 0,
-        });
-    }
-    let channels = config.layout.channel_count();
-    if channels > usize::from(MAX_CHANNELS) {
-        return Err(CodecError::InvalidChannelCount {
-            expected: Some(MAX_CHANNELS),
-            found: channels as u8,
-        });
-    }
-    Ok(())
+/// Frame dimensions shared by the two packed audio formats.
+#[derive(Clone, Copy)]
+struct Frame {
+    samples: u16,
+    channels: usize,
 }
+
+impl Frame {
+    fn new(config: &EncoderConfig) -> Result<Self, CodecError> {
+        if config.frame_samples == 0 {
+            return Err(CodecError::InvalidSampleCount {
+                expected: 1,
+                found: 0,
+            });
+        }
+        let channels = config.layout.channel_count();
+        if channels > usize::from(MAX_CHANNELS) {
+            return Err(CodecError::InvalidChannelCount {
+                expected: Some(MAX_CHANNELS),
+                found: channels as u8,
+            });
+        }
+        Ok(Self {
+            samples: config.frame_samples,
+            channels,
+        })
+    }
+
+    fn sample_count(self) -> usize {
+        usize::from(self.samples) * self.channels
+    }
+
+    fn start_packet(self, header_len: usize, nibbles: usize) -> Vec<u8> {
+        let mut payload = Vec::with_capacity(header_len + nibbles.div_ceil(2));
+        payload.push(0); // format version
+        payload.push(self.channels as u8);
+        payload.extend_from_slice(&self.samples.to_le_bytes());
+        payload
+    }
+
+    // Check the entire fixed header (including native's flags byte) before its fields.
+    fn read_packet(
+        self,
+        payload: &[u8],
+        prefix_len: usize,
+        bytes_per_channel: usize,
+        code_count: usize,
+    ) -> Result<(&[u8], impl Iterator<Item = (usize, u8)>), CodecError> {
+        let (header, body) = payload
+            .split_at_checked(prefix_len)
+            .ok_or(CodecError::PacketTooShort)?;
+        if header[0] != 0 {
+            return Err(CodecError::UnsupportedVersion(header[0]));
+        }
+        if usize::from(header[1]) != self.channels {
+            return Err(CodecError::InvalidChannelCount {
+                expected: Some(self.channels as u8),
+                found: header[1],
+            });
+        }
+        let samples = u16::from_le_bytes([header[2], header[3]]);
+        if samples != self.samples {
+            return Err(CodecError::InvalidSampleCount {
+                expected: self.samples,
+                found: samples,
+            });
+        }
+        let (states, data) = body
+            .split_at_checked(self.channels * bytes_per_channel)
+            .ok_or(CodecError::PacketTooShort)?;
+        // Check the full frame before allocating PCM. Ignore any trailing bytes
+        // and the unused high nibble of an odd-length frame.
+        let packed = data
+            .get(..code_count.div_ceil(2))
+            .ok_or(CodecError::PacketTooShort)?;
+        let codes = packed
+            .iter()
+            .flat_map(|&byte| [byte & 0x0f, byte >> 4])
+            .take(code_count);
+        Ok((states, (0..self.channels).cycle().zip(codes)))
+    }
+}
+
+// Both formats interleave channels and put the first code in the low nibble.
+fn pack_samples<S>(
+    payload: &mut Vec<u8>,
+    pcm: &[i16],
+    states: &mut [S],
+    encode: impl Fn(i16, &mut S) -> u8,
+) {
+    let mut codes = (0..states.len())
+        .cycle()
+        .zip(pcm)
+        .map(|(channel, &sample)| encode(sample, &mut states[channel]));
+    while let Some(low) = codes.next() {
+        payload.push(low | (codes.next().unwrap_or(0) << 4));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -281,6 +362,95 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn packed_mono_frames_use_low_nibble_first_and_ignore_padding() {
+        for (backend, input, packet, output) in [
+            (
+                BackendPreference::Adpcm,
+                &[1, -1, 3][..],
+                &[0, 1, 3, 0, 0, 0, 0, 0x91, 0x02][..],
+                &[1, 0, 3][..],
+            ),
+            (
+                BackendPreference::Native,
+                &[100, 101, 99, 102][..],
+                &[0, 1, 4, 0, 0, 100, 0, 1, 0, 0xe1, 0x03][..],
+                &[100, 101, 99, 102][..],
+            ),
+        ] {
+            let config = EncoderConfig {
+                backend,
+                layout: ChannelLayout::Mono,
+                frame_samples: input.len() as u16,
+                ..EncoderConfig::default()
+            };
+            let mut encoder = Encoder::new(config).unwrap();
+            assert_eq!(encoder.encode(input).unwrap(), packet);
+            let mut padded = packet.to_vec();
+            *padded.last_mut().unwrap() |= 0xf0;
+            padded.push(0xff);
+            assert_eq!(
+                Decoder::new(config).unwrap().decode(&padded).unwrap(),
+                output
+            );
+        }
+    }
+
+    #[test]
+    fn packed_frames_reject_truncation_and_report_header_errors_in_order() {
+        for (backend, prefix_len) in [
+            (BackendPreference::Native, 5),
+            (BackendPreference::Adpcm, 4),
+        ] {
+            let config = EncoderConfig {
+                backend,
+                frame_samples: 3,
+                layout: ChannelLayout::FirstOrderAmbisonics,
+                ..EncoderConfig::default()
+            };
+            let mut encoder = Encoder::new(config).unwrap();
+            let mut decoder = Decoder::new(config).unwrap();
+            let packet = encoder
+                .encode(&[100, -200, 0, 300, 101, -199, 5, 299, 98, -202, 4, 310])
+                .unwrap();
+            for end in 0..packet.len() {
+                assert_eq!(
+                    decoder.decode(&packet[..end]),
+                    Err(CodecError::PacketTooShort)
+                );
+            }
+            let mut header = vec![9; prefix_len];
+            assert_eq!(
+                decoder.decode(&header[..prefix_len - 1]),
+                Err(CodecError::PacketTooShort)
+            );
+            assert_eq!(
+                decoder.decode(&header),
+                Err(CodecError::UnsupportedVersion(9))
+            );
+            header[0] = 0;
+            assert_eq!(
+                decoder.decode(&header),
+                Err(CodecError::InvalidChannelCount {
+                    expected: Some(4),
+                    found: 9,
+                })
+            );
+            header[1] = 4;
+            assert_eq!(
+                decoder.decode(&header),
+                Err(CodecError::InvalidSampleCount {
+                    expected: 3,
+                    found: 0x0909,
+                })
+            );
+            assert_eq!(
+                decoder.decode(&packet).unwrap(),
+                Decoder::new(config).unwrap().decode(&packet).unwrap()
+            );
+        }
+    }
+
     #[test]
     fn adpcm_packet_carries_the_encoders_previous_state() {
         let config = EncoderConfig {
@@ -523,6 +693,13 @@ mod tests {
         let mut encoder = Encoder::new(config).expect("libopus encoder");
         let mut decoder = Decoder::new(config).expect("libopus decoder");
         let pcm = sine_pcm(240, 2);
+        assert_eq!(
+            encoder.encode(&pcm[..479]),
+            Err(CodecError::InvalidPcmLength {
+                expected: 480,
+                found: 479
+            })
+        );
         let encoded = encoder.encode(&pcm).expect("encode");
         assert!(
             !encoded.is_empty(),
@@ -559,8 +736,7 @@ mod tests {
     }
 }
 mod adpcm {
-    use super::{CodecError, EncoderConfig};
-    use std::cmp;
+    use super::{CodecError, Frame, MAX_CHANNELS, pack_samples};
     #[derive(Clone, Copy, Debug, Default)]
     struct AdpcmState {
         predictor: i32,
@@ -575,121 +751,52 @@ mod adpcm {
         29794, 32767,
     ];
     const INDEX_TABLE: [i8; 16] = [-1, -1, -1, -1, 2, 4, 6, 8, -1, -1, -1, -1, 2, 4, 6, 8];
-    pub(crate) struct Codec {
-        frame_samples: u16,
-        channels: usize,
-        state: Vec<AdpcmState>,
+    const PREFIX_LEN: usize = 4;
+    const STATE_LEN: usize = 3;
+
+    pub(super) struct Encoder {
+        frame: Frame,
+        states: [AdpcmState; MAX_CHANNELS as usize],
     }
-    impl Codec {
-        pub(crate) fn new(config: &EncoderConfig) -> Self {
-            let channels = config.layout.channel_count();
+
+    impl Encoder {
+        pub(super) fn new(frame: Frame) -> Self {
             Self {
-                frame_samples: config.frame_samples,
-                channels,
-                state: vec![AdpcmState::default(); channels],
+                frame,
+                states: Default::default(),
             }
         }
-        pub(crate) fn encode(&mut self, pcm: &[i16]) -> Result<Vec<u8>, CodecError> {
-            let samples_per_channel = self.frame_samples as usize;
-            let total_samples = samples_per_channel * self.channels;
-            if pcm.len() != total_samples {
-                return Err(CodecError::invalid_pcm_length(total_samples, pcm.len()));
-            }
-            let header_len = 4 + self.channels * 3;
-            let mut payload = Vec::with_capacity(header_len + total_samples.div_ceil(2));
-            payload.push(0); // format version
-            payload.push(self.channels as u8);
-            payload.extend_from_slice(&self.frame_samples.to_le_bytes());
-            for state in &self.state {
+
+        pub(super) fn encode(&mut self, pcm: &[i16]) -> Vec<u8> {
+            let states = &mut self.states[..self.frame.channels];
+            let mut payload = self
+                .frame
+                .start_packet(PREFIX_LEN + STATE_LEN * states.len(), pcm.len());
+            for state in states.iter() {
                 payload.extend_from_slice(&(state.predictor as i16).to_le_bytes());
                 payload.push(state.index);
             }
-            let mut nibble_acc = 0u8;
-            let mut has_low_nibble = false;
-            let mut local_state = self.state.clone();
-            for sample_idx in 0..samples_per_channel {
-                for (channel_idx, state) in local_state.iter_mut().enumerate() {
-                    let pcm_index = sample_idx * self.channels + channel_idx;
-                    let sample = pcm[pcm_index];
-                    let nibble = encode_ima_sample(sample, state);
-                    if !has_low_nibble {
-                        nibble_acc = nibble;
-                        has_low_nibble = true;
-                    } else {
-                        payload.push(nibble_acc | (nibble << 4));
-                        has_low_nibble = false;
-                    }
-                }
-            }
-            if has_low_nibble {
-                payload.push(nibble_acc);
-            }
-            self.state = local_state;
-            Ok(payload)
-        }
-        pub(crate) fn decode(&mut self, payload: &[u8]) -> Result<Vec<i16>, CodecError> {
-            if payload.len() < 4 {
-                return Err(CodecError::PacketTooShort);
-            }
-            let version = payload[0];
-            if version != 0 {
-                return Err(CodecError::UnsupportedVersion(version));
-            }
-            let channel_count = payload[1];
-            if channel_count as usize != self.channels {
-                return Err(CodecError::InvalidChannelCount {
-                    expected: Some(self.channels as u8),
-                    found: channel_count,
-                });
-            }
-            let mut offset = 2;
-            let mut sample_bytes = [0u8; 2];
-            sample_bytes.copy_from_slice(&payload[offset..offset + 2]);
-            offset += 2;
-            let samples_per_channel = u16::from_le_bytes(sample_bytes);
-            if samples_per_channel != self.frame_samples {
-                return Err(CodecError::InvalidSampleCount {
-                    expected: self.frame_samples,
-                    found: samples_per_channel,
-                });
-            }
-            let mut local_state = self.state.clone();
-            for state in &mut local_state {
-                if offset + 3 > payload.len() {
-                    return Err(CodecError::PacketTooShort);
-                }
-                let predictor =
-                    i16::from_le_bytes(payload[offset..offset + 2].try_into().unwrap()) as i32;
-                let index = payload[offset + 2].min((STEP_TABLE.len() - 1) as u8);
-                offset += 3;
-                *state = AdpcmState { predictor, index };
-            }
-            let total_samples = samples_per_channel as usize * self.channels;
-            let mut pcm = vec![0i16; total_samples];
-            let mut has_low_nibble = false;
-            let mut current_byte = 0u8;
-            for sample_idx in 0..samples_per_channel as usize {
-                for (channel_idx, state) in local_state.iter_mut().enumerate() {
-                    let nibble = if !has_low_nibble {
-                        if offset >= payload.len() {
-                            return Err(CodecError::PacketTooShort);
-                        }
-                        current_byte = payload[offset];
-                        offset += 1;
-                        has_low_nibble = true;
-                        current_byte & 0x0F
-                    } else {
-                        has_low_nibble = false;
-                        (current_byte >> 4) & 0x0F
-                    };
-                    let sample = decode_ima_nibble(nibble, state);
-                    pcm[sample_idx * self.channels + channel_idx] = sample;
-                }
-            }
-            self.state = local_state;
-            Ok(pcm)
+            pack_samples(&mut payload, pcm, states, encode_ima_sample);
+            payload
         }
     }
+
+    pub(super) fn decode(frame: Frame, payload: &[u8]) -> Result<Vec<i16>, CodecError> {
+        let (header, codes) =
+            frame.read_packet(payload, PREFIX_LEN, STATE_LEN, frame.sample_count())?;
+        // The packet carries the starting predictor and index for every channel.
+        let mut states = [AdpcmState::default(); MAX_CHANNELS as usize];
+        let states = &mut states[..frame.channels];
+        let (headers, _) = header.as_chunks::<STATE_LEN>();
+        for (state, &[lo, hi, index]) in states.iter_mut().zip(headers) {
+            state.predictor = i32::from(i16::from_le_bytes([lo, hi]));
+            state.index = index.min((STEP_TABLE.len() - 1) as u8);
+        }
+        Ok(codes
+            .map(|(channel, code)| decode_ima_nibble(code, &mut states[channel]))
+            .collect())
+    }
+
     fn encode_ima_sample(sample: i16, state: &mut AdpcmState) -> u8 {
         let mut step = STEP_TABLE[state.index as usize] as i32;
         let mut diff = sample as i32 - state.predictor;
@@ -715,15 +822,7 @@ mod adpcm {
             nibble |= 0x1;
             delta += step;
         }
-        let predictor = if (nibble & 0x8) != 0 {
-            state.predictor - delta
-        } else {
-            state.predictor + delta
-        };
-        state.predictor = predictor.clamp(i16::MIN as i32, i16::MAX as i32);
-        let mut index = state.index as i32 + i32::from(INDEX_TABLE[nibble as usize]);
-        index = cmp::max(0, cmp::min(index, (STEP_TABLE.len() - 1) as i32));
-        state.index = index as u8;
+        update_state(state, nibble, delta);
         nibble
     }
     fn decode_ima_nibble(nibble: u8, state: &mut AdpcmState) -> i16 {
@@ -740,156 +839,78 @@ mod adpcm {
         if (nibble & 0x1) != 0 {
             diff += step;
         }
-        if (nibble & 0x8) != 0 {
-            state.predictor -= diff;
-        } else {
-            state.predictor += diff;
-        }
-        state.predictor = state.predictor.clamp(i16::MIN as i32, i16::MAX as i32);
-        let mut index = i32::from(state.index) + i32::from(INDEX_TABLE[nibble as usize]);
-        index = cmp::max(0, cmp::min(index, (STEP_TABLE.len() - 1) as i32));
-        state.index = index as u8;
+        update_state(state, nibble, diff);
         state.predictor as i16
+    }
+
+    fn update_state(state: &mut AdpcmState, nibble: u8, delta: i32) {
+        let signed = if nibble & 0x8 != 0 { -delta } else { delta };
+        state.predictor =
+            (state.predictor + signed).clamp(i32::from(i16::MIN), i32::from(i16::MAX));
+        let index = i32::from(state.index) + i32::from(INDEX_TABLE[nibble as usize]);
+        state.index = index.clamp(0, (STEP_TABLE.len() - 1) as i32) as u8;
     }
 }
 mod native {
-    use super::{CodecError, EncoderConfig};
-    const VERSION: u8 = 0;
-    const HEADER_LEN: usize = 5;
-    pub(crate) struct Codec {
-        frame_samples: u16,
-        channels: usize,
+    use super::{CodecError, Frame, MAX_CHANNELS, pack_samples};
+    const PREFIX_LEN: usize = 5;
+    const STATE_LEN: usize = 4;
+
+    #[derive(Clone, Copy, Default)]
+    struct Channel {
+        previous: i32,
+        step: i32,
     }
-    impl Codec {
-        pub(crate) fn new(config: &EncoderConfig) -> Self {
-            let channels = config.layout.channel_count();
-            Self {
-                frame_samples: config.frame_samples,
-                channels,
-            }
+
+    pub(super) fn encode(frame: Frame, pcm: &[i16]) -> Vec<u8> {
+        let (baselines, samples) = pcm.split_at(frame.channels);
+        let mut payload =
+            frame.start_packet(PREFIX_LEN + STATE_LEN * frame.channels, samples.len());
+        payload.push(0); // reserved flags
+        let mut states = [Channel::default(); MAX_CHANNELS as usize];
+        let states = &mut states[..frame.channels];
+        for (channel, &baseline) in baselines.iter().enumerate() {
+            let step = select_step(pcm, channel, frame.channels);
+            states[channel] = Channel {
+                previous: i32::from(baseline),
+                step: i32::from(step),
+            };
+            payload.extend_from_slice(&baseline.to_le_bytes());
+            payload.extend_from_slice(&step.to_le_bytes());
         }
-        pub(crate) fn encode(&mut self, pcm: &[i16]) -> Result<Vec<u8>, CodecError> {
-            let samples_per_channel = self.frame_samples as usize;
-            let total_samples = samples_per_channel * self.channels;
-            if pcm.len() != total_samples {
-                return Err(CodecError::invalid_pcm_length(total_samples, pcm.len()));
-            }
-            let header_size = HEADER_LEN + self.channels * 4;
-            let nibble_count = samples_per_channel
-                .saturating_sub(1)
-                .saturating_mul(self.channels);
-            let payload_bytes = nibble_count.div_ceil(2);
-            let mut payload = Vec::with_capacity(header_size + payload_bytes);
-            payload.push(VERSION);
-            payload.push(self.channels as u8);
-            payload.extend_from_slice(&self.frame_samples.to_le_bytes());
-            payload.push(0); // reserved flags
-            let mut baselines = Vec::with_capacity(self.channels);
-            let mut quant_steps = Vec::with_capacity(self.channels);
-            for channel in 0..self.channels {
-                let baseline = pcm[channel];
-                let step = select_step(pcm, channel, self.channels);
-                baselines.push(baseline);
-                quant_steps.push(step);
-                payload.extend_from_slice(&baseline.to_le_bytes());
-                payload.extend_from_slice(&step.to_le_bytes());
-            }
-            let mut previous: Vec<i32> = baselines.iter().map(|&s| i32::from(s)).collect();
-            let mut nibble_acc = 0u8;
-            let mut has_low_nibble = false;
-            for sample_idx in 1..samples_per_channel {
-                for channel in 0..self.channels {
-                    let sample = i32::from(pcm[sample_idx * self.channels + channel]);
-                    let step = i32::from(quant_steps[channel]);
-                    let diff = sample - previous[channel];
-                    let q = quantize(diff, step);
-                    previous[channel] = reconstruct(previous[channel], q, step);
-                    let nibble = encode_nibble(q);
-                    if !has_low_nibble {
-                        nibble_acc = nibble;
-                        has_low_nibble = true;
-                    } else {
-                        payload.push(nibble_acc | (nibble << 4));
-                        has_low_nibble = false;
-                    }
-                }
-            }
-            if has_low_nibble {
-                payload.push(nibble_acc);
-            }
-            Ok(payload)
-        }
-        pub(crate) fn decode(&mut self, payload: &[u8]) -> Result<Vec<i16>, CodecError> {
-            if payload.len() < HEADER_LEN {
-                return Err(CodecError::PacketTooShort);
-            }
-            let version = payload[0];
-            if version != VERSION {
-                return Err(CodecError::UnsupportedVersion(version));
-            }
-            let channel_count = payload[1];
-            if channel_count as usize != self.channels {
-                return Err(CodecError::InvalidChannelCount {
-                    expected: Some(self.channels as u8),
-                    found: channel_count,
-                });
-            }
-            let frame_samples = u16::from_le_bytes([payload[2], payload[3]]);
-            if frame_samples != self.frame_samples {
-                return Err(CodecError::InvalidSampleCount {
-                    expected: self.frame_samples,
-                    found: frame_samples,
-                });
-            }
-            let mut offset = HEADER_LEN;
-            if payload.len() < offset + self.channels * 4 {
-                return Err(CodecError::PacketTooShort);
-            }
-            let mut baselines = Vec::with_capacity(self.channels);
-            let mut steps = Vec::with_capacity(self.channels);
-            for _ in 0..self.channels {
-                let baseline = i16::from_le_bytes([payload[offset], payload[offset + 1]]);
-                offset += 2;
-                let step = u16::from_le_bytes([payload[offset], payload[offset + 1]]);
-                offset += 2;
-                baselines.push(baseline);
-                steps.push(step.max(1));
-            }
-            let samples_per_channel = self.frame_samples as usize;
-            let total_samples = samples_per_channel * self.channels;
-            let expected_nibbles = samples_per_channel
-                .saturating_sub(1)
-                .saturating_mul(self.channels);
-            let expected_bytes = expected_nibbles.div_ceil(2);
-            if payload.len() < offset + expected_bytes {
-                return Err(CodecError::PacketTooShort);
-            }
-            let nibble_buffer = &payload[offset..offset + expected_bytes];
-            let mut output = Vec::with_capacity(total_samples);
-            let mut previous: Vec<i32> = baselines.iter().map(|&s| i32::from(s)).collect();
-            for (channel, baseline) in baselines.iter().enumerate() {
-                output.push(*baseline);
-                if samples_per_channel == 1 {
-                    previous[channel] = i32::from(*baseline);
-                }
-            }
-            if samples_per_channel == 1 {
-                return Ok(output);
-            }
-            let mut nibble_iter = NibbleIterator::new(nibble_buffer);
-            for _sample in 1..samples_per_channel {
-                for channel in 0..self.channels {
-                    let nibble = nibble_iter.next().ok_or(CodecError::PacketTooShort)?;
-                    let quant = decode_nibble(nibble);
-                    let step = i32::from(steps[channel]);
-                    let clamped = reconstruct(previous[channel], quant, step);
-                    previous[channel] = clamped;
-                    output.push(clamped as i16);
-                }
-            }
-            Ok(output)
-        }
+        pack_samples(&mut payload, samples, states, |sample, state| {
+            let delta = quantize(i32::from(sample) - state.previous, state.step);
+            state.previous = reconstruct(state.previous, delta, state.step);
+            encode_nibble(delta)
+        });
+        payload
     }
+
+    pub(super) fn decode(frame: Frame, payload: &[u8]) -> Result<Vec<i16>, CodecError> {
+        let (header, codes) = frame.read_packet(
+            payload,
+            PREFIX_LEN,
+            STATE_LEN,
+            frame.sample_count() - frame.channels,
+        )?;
+        let mut states = [Channel::default(); MAX_CHANNELS as usize];
+        let states = &mut states[..frame.channels];
+        let mut pcm = Vec::with_capacity(frame.sample_count());
+        let (headers, _) = header.as_chunks::<STATE_LEN>();
+        for (state, &[lo, hi, step_lo, step_hi]) in states.iter_mut().zip(headers) {
+            let baseline = i16::from_le_bytes([lo, hi]);
+            state.previous = i32::from(baseline);
+            state.step = i32::from(u16::from_le_bytes([step_lo, step_hi]).max(1));
+            pcm.push(baseline);
+        }
+        pcm.extend(codes.map(|(channel, code)| {
+            let state = &mut states[channel];
+            state.previous = reconstruct(state.previous, decode_nibble(code), state.step);
+            state.previous as i16
+        }));
+        Ok(pcm)
+    }
+
     fn select_step(pcm: &[i16], channel: usize, channels: usize) -> u16 {
         let baseline = i32::from(pcm[channel]);
         let samples = pcm[channel..]
@@ -970,37 +991,6 @@ mod native {
     fn decode_nibble(nibble: u8) -> i8 {
         ((nibble << 4) as i8) >> 4
     }
-    struct NibbleIterator<'a> {
-        bytes: &'a [u8],
-        index: usize,
-        use_high: bool,
-    }
-    impl<'a> NibbleIterator<'a> {
-        fn new(bytes: &'a [u8]) -> Self {
-            Self {
-                bytes,
-                index: 0,
-                use_high: false,
-            }
-        }
-    }
-    impl<'a> Iterator for NibbleIterator<'a> {
-        type Item = u8;
-        fn next(&mut self) -> Option<Self::Item> {
-            if self.index >= self.bytes.len() {
-                return None;
-            }
-            let byte = self.bytes[self.index];
-            if self.use_high {
-                self.index += 1;
-                self.use_high = false;
-                Some(byte >> 4)
-            } else {
-                self.use_high = true;
-                Some(byte & 0x0F)
-            }
-        }
-    }
 }
 #[cfg(feature = "libopus")]
 mod opus_backend {
@@ -1010,13 +1000,10 @@ mod opus_backend {
     const DEFAULT_OPUS_PACKET: usize = 1276;
     pub(crate) struct Encoder {
         inner: LibOpusEncoder,
-        channels: usize,
-        frame_samples: u16,
-        max_packet_size: usize,
     }
     impl Encoder {
         pub(crate) fn new(config: &EncoderConfig) -> Result<Self, CodecError> {
-            let (channels, opus_channels) = opus_layout(config.layout)?;
+            let opus_channels = opus_layout(config.layout)?;
             let mut inner =
                 LibOpusEncoder::new(config.sample_rate, opus_channels, Application::Audio)
                     .map_err(libopus_error)?;
@@ -1036,22 +1023,10 @@ mod opus_backend {
                 .map_err(libopus_error)?;
             inner.set_vbr(false).map_err(libopus_error)?;
             inner.set_vbr_constraint(true).map_err(libopus_error)?;
-            Ok(Self {
-                inner,
-                channels,
-                frame_samples: config.frame_samples,
-                max_packet_size: max_packet_size(config.layout),
-            })
+            Ok(Self { inner })
         }
         pub(crate) fn encode(&mut self, pcm: &[i16]) -> Result<Vec<u8>, CodecError> {
-            let expected = usize::from(self.frame_samples) * self.channels;
-            if pcm.len() != expected {
-                return Err(CodecError::InvalidPcmLength {
-                    expected,
-                    found: pcm.len(),
-                });
-            }
-            let mut buffer = vec![0u8; self.max_packet_size];
+            let mut buffer = vec![0u8; DEFAULT_OPUS_PACKET];
             let len = self.inner.encode(pcm, &mut buffer).map_err(libopus_error)?;
             buffer.truncate(len);
             Ok(buffer)
@@ -1064,12 +1039,12 @@ mod opus_backend {
     }
     impl Decoder {
         pub(crate) fn new(config: &EncoderConfig) -> Result<Self, CodecError> {
-            let (channels, opus_channels) = opus_layout(config.layout)?;
+            let opus_channels = opus_layout(config.layout)?;
             let inner =
                 LibOpusDecoder::new(config.sample_rate, opus_channels).map_err(libopus_error)?;
             Ok(Self {
                 inner,
-                channels,
+                channels: config.layout.channel_count(),
                 frame_samples: config.frame_samples,
             })
         }
@@ -1086,10 +1061,10 @@ mod opus_backend {
             Ok(pcm)
         }
     }
-    fn opus_layout(layout: ChannelLayout) -> Result<(usize, Channels), CodecError> {
+    fn opus_layout(layout: ChannelLayout) -> Result<Channels, CodecError> {
         match layout {
-            ChannelLayout::Mono => Ok((1, Channels::Mono)),
-            ChannelLayout::Stereo => Ok((2, Channels::Stereo)),
+            ChannelLayout::Mono => Ok(Channels::Mono),
+            ChannelLayout::Stereo => Ok(Channels::Stereo),
             ChannelLayout::FirstOrderAmbisonics => Err(CodecError::UnsupportedLayout { layout }),
         }
     }
@@ -1106,12 +1081,6 @@ mod opus_backend {
             ChannelLayout::Mono => 64_000,
             ChannelLayout::Stereo => 96_000,
             ChannelLayout::FirstOrderAmbisonics => 192_000,
-        }
-    }
-    fn max_packet_size(layout: ChannelLayout) -> usize {
-        match layout {
-            ChannelLayout::Mono | ChannelLayout::Stereo => DEFAULT_OPUS_PACKET,
-            ChannelLayout::FirstOrderAmbisonics => DEFAULT_OPUS_PACKET * 2,
         }
     }
     fn libopus_error(err: opus::Error) -> CodecError {

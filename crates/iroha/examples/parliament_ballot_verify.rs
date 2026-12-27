@@ -9,11 +9,12 @@
 //! `--json` emits a public receipt only after full verification. A handled submission
 //! absent from certified execution cannot contribute to the duplicate rejection count.
 //! For the disposable four-validator rehearsal only, insert `--governed CHANGE_SET_HEX
-//! DAEMON_SHA256 OPEN_BOARD.nrt` immediately after the offline proof directory. This checks
-//! signed genesis, scheduling, support and the signed proposal against the same history.
+//! DAEMON_SHA256 SCHEDULED_HEIGHT EFFECTIVE_HEIGHT OPEN_BOARD.nrt` after the offline proof
+//! directory. This checks the signed grants, schedule, support, citizen and seat registrations,
+//! findings and the signed proposal against the same certified history.
 //! The archived open board must match the canonical pre-cast record including the clock.
 
-use std::{ffi::OsString, fs::File, io::Read as _, num::NonZeroU64, path::Path};
+use std::{ffi::OsString, num::NonZeroU64, path::Path};
 
 use eyre::{Result, WrapErr, bail, ensure, eyre};
 use iroha::{
@@ -24,7 +25,10 @@ use iroha::{
         block::{consensus::SumeragiRootScope, decode_framed_signed_block},
         governance::{
             GovernanceAnchorV1,
-            anonymous_ballot::{BALLOT_BOARD_RECORD_MAX_BYTES_V1, ParliamentBallotBoardRecordV1},
+            anonymous_ballot::{
+                AnonymousBallotCorpusEntryV1, BALLOT_BOARD_RECORD_MAX_BYTES_V1,
+                ParliamentBallotBoardRecordV1,
+            },
         },
         sumeragi_finality::{SumeragiFinalityProof, SumeragiFinalityVerifier},
     },
@@ -41,15 +45,20 @@ use iroha_parliament_ballot::{
 mod governed;
 
 fn read_board(path: &Path) -> Result<ParliamentBallotBoardRecordV1> {
-    let mut bytes = Vec::new();
-    File::open(path)?
-        .take(u64::try_from(BALLOT_BOARD_RECORD_MAX_BYTES_V1)? + 1)
-        .read_to_end(&mut bytes)?;
-    ensure!(
-        bytes.len() <= BALLOT_BOARD_RECORD_MAX_BYTES_V1,
-        "board exceeds its wire bound"
-    );
+    let bytes = iroha_fs::read_regular(path, BALLOT_BOARD_RECORD_MAX_BYTES_V1)?;
     Ok(norito::decode_canonical(&bytes)?)
+}
+
+// Only fields already in the public corpus. Do not link an entry to a wallet,
+// assignment, registrant or transport origin.
+fn public_cast(entry: &AnonymousBallotCorpusEntryV1) -> norito::json::Value {
+    norito::json!({
+        "height": (entry.height),
+        "input_index": (entry.input_index),
+        "vote_code": (entry.vote.proof_code()),
+        "nullifier": (entry.nullifier),
+        "envelope_digest": (entry.envelope_digest),
+    })
 }
 
 fn closed_board(record: ParliamentBallotBoardRecordV1) -> Result<BallotBoardV1> {
@@ -73,7 +82,7 @@ fn pinned_genesis(
     Ok(verifier)
 }
 
-const USAGE: &str = "usage: parliament_ballot_verify [--json] ([--save-finality DIR] CLIENT.toml | --offline CHAIN_LABEL NETWORK_ID DIR [--governed CHANGE_SET_HEX DAEMON_SHA256 OPEN_BOARD.nrt]) CLOSED_BOARD.nrt SEAL_HEIGHT SEAL_POSITION [OTHER_AUTHENTICATED_BOARD.nrt ...]";
+const USAGE: &str = "usage: parliament_ballot_verify [--json] ([--save-finality DIR] CLIENT.toml | --offline CHAIN_LABEL NETWORK_ID DIR [--governed CHANGE_SET_HEX DAEMON_SHA256 SCHEDULED_HEIGHT EFFECTIVE_HEIGHT OPEN_BOARD.nrt]) CLOSED_BOARD.nrt SEAL_HEIGHT SEAL_POSITION [OTHER_AUTHENTICATED_BOARD.nrt ...]";
 
 fn proof_name(height: u64) -> String {
     format!("height-{height:05}.nrt")
@@ -158,9 +167,10 @@ fn verify(
     }
     let genesis = fetch(1)?;
     let verifier = pinned_genesis(network, chain_label, &genesis)?;
-    let prefix = candidate
+    let history = candidate
         .map(|pins| governed::check(pins, &genesis, &board, seal.height, chain_label, &mut fetch))
         .transpose()?;
+    let mut observed = governed::History::default();
     let result = verify_finalized_ballot_interval_v1(
         verifier,
         &board,
@@ -169,20 +179,20 @@ fn verify(
         None,
         |height| {
             let proof = fetch(height)?;
-            if height == seal.height
-                && prefix
-                    .as_ref()
-                    .is_some_and(|expected| proof.block_header.hash().as_ref() != expected)
-            {
-                return Err(ReplaySourceErrorV1::Unavailable {
-                    reason: "sealed history changed during activation replay".into(),
-                });
+            if history.is_some() {
+                observed.record(&proof);
             }
             Ok(proof)
         },
     )?;
     match result {
         FullVerificationV1::IndependentFullVerification(report) => {
+            if let Some(history) = history {
+                ensure!(
+                    history == observed.digest(),
+                    "executed history changed during activation replay"
+                );
+            }
             if json {
                 let receipt = norito::json!({
                     "chain": chain_label,
@@ -194,6 +204,7 @@ fn verify(
                     "ballots_verified": (report.ballots_verified),
                     "other_scope_ballots": (report.other_scope_ballots),
                     "accepted": (report.accepted),
+                    "casts": (board.entries().iter().map(public_cast).collect::<Vec<_>>()),
                     "rejected_duplicate": (report.rejected_duplicate),
                     "rejected_outside_window": (report.rejected_outside_window),
                 });
@@ -290,8 +301,60 @@ fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::fs::File;
+
     use super::*;
     use iroha::data_model::testing::native_finality::NativeFinalityFixture;
+
+    #[test]
+    fn public_cast_contains_only_the_position_and_public_ballot_fields() -> Result<()> {
+        use iroha::data_model::governance::anonymous_ballot::{
+            CanonicalAnonymousBallotEnvelopeV1, digests,
+        };
+        let carrier = CanonicalAnonymousBallotEnvelopeV1::from_canonical_bytes(
+            include_bytes!("../../../fixtures/governance/anonymous_ballot_http_v1/ballot.nrt")
+                .to_vec(),
+        )?;
+        let entry = AnonymousBallotCorpusEntryV1::from_envelope(
+            &carrier.envelope()?,
+            digests::envelope_digest_v1(carrier.as_bytes())?,
+            24,
+            7,
+        )?;
+        assert_eq!(
+            public_cast(&entry),
+            norito::json!({
+                "height": 24,
+                "input_index": 7,
+                "vote_code": (entry.vote.proof_code()),
+                "nullifier": (entry.nullifier.to_hex()),
+                "envelope_digest": (entry.envelope_digest.to_hex()),
+            })
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn board_inputs_refuse_links_and_excess_bytes() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let board = root.join("board.nrt");
+        std::fs::write(
+            &board,
+            include_bytes!("../../../fixtures/governance/anonymous_ballot_http_v1/board.nrt"),
+        )?;
+        read_board(&board)?;
+        let alias = root.join("alias.nrt");
+        std::os::unix::fs::symlink(&board, &alias)?;
+        assert!(read_board(&alias).is_err());
+        std::fs::hard_link(&board, root.join("linked.nrt"))?;
+        assert!(read_board(&board).is_err());
+        let oversized = root.join("oversized.nrt");
+        File::create(&oversized)?.set_len(u64::try_from(BALLOT_BOARD_RECORD_MAX_BYTES_V1)? + 1)?;
+        assert!(read_board(&oversized).is_err());
+        Ok(())
+    }
 
     #[test]
     fn archive_replays_the_exact_genesis_and_successor_without_a_client() -> Result<()> {
@@ -375,7 +438,9 @@ mod tests {
     fn offline_requires_explicit_canonical_pins_and_a_closed_board() {
         let native = NativeFinalityFixture::new();
         let board = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../fixtures/governance/anonymous_ballot_http_v1/board.nrt");
+            .join("../../fixtures/governance/anonymous_ballot_http_v1/board.nrt")
+            .canonicalize()
+            .unwrap();
         let mut args = [
             "--offline".into(),
             native.chain_id().into(),
@@ -418,7 +483,9 @@ mod tests {
     fn open_board_cannot_be_verified_as_closed() {
         let board = read_board(
             &Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../fixtures/governance/anonymous_ballot_http_v1/board.nrt"),
+                .join("../../fixtures/governance/anonymous_ballot_http_v1/board.nrt")
+                .canonicalize()
+                .unwrap(),
         )
         .unwrap();
         assert!(

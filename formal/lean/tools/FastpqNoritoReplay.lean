@@ -1,4 +1,4 @@
-import Fastpq.Security.NoritoProof
+import Fastpq.Security.NoritoScopeTrace
 
 /-! Decode the maximum linked q77 layout emitted by the Rust DTOs.
 Use executable natural-number limbs in place of noncomputable algebraic
@@ -60,8 +60,21 @@ private def expected : Bytes :=
       (List.range' seed width).map fixtureDigest)
   wire.put (roots,answers,(opened,paired),siblings,rounds,fun i => value (9000+i.val))
 
+private def usage : NoritoScope.Usage := ⟨1283,500044,6182,1360572,6⟩
+
+example : NoritoScope.total (NoritoScope.maximumTrace NoritoScope.native64) = usage :=
+  NoritoScope.maximum_usage
+
+open NoritoScope in
+example : (summarize native64.span
+    (fixed 77 (fieldWidth 4 + fieldWidth 2408) native64.row 4)).bytes = 373296 := by
+  rw [uniform_usage]
+  decide +kernel
+
 def main (args : List String) : IO Unit := do
-  let [path] := args | throw (IO.userError "expected a compact proof frame")
+  let [path,counts] := args | throw (IO.userError "expected a proof and Rust usage record")
+  unless (← IO.FS.readFile counts) == s!"{usage.bytes} {usage.elements}" do
+    throw (IO.userError "Rust allocation charge or element count differs from the proved trace")
   let raw := (← IO.FS.readBinFile path).data.toList
   unless raw.length == 500084 do throw (IO.userError "expected a maximum frame")
   let body := raw.drop 40
@@ -74,4 +87,5 @@ def main (args : List String) : IO Unit := do
   unless fp.finish (DecoderRefinement.writeLE 8 p ++ List.replicate 24 0) == none do
     throw (IO.userError "noncanonical limb")
   unless rawFiber.finish [4,0] == none do throw (IO.userError "short fiber")
+  IO.println s!"Matched {usage.bytes} charged bytes, {usage.elements} elements and depth {usage.depth}."
   IO.println "Matched 500084 Rust bytes, 40-byte header, CRC64, ten fields, re-encoding and three malformed cases."

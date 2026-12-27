@@ -1,6 +1,6 @@
 # Parliament ballot resource source review
 
-[The delta](source-delta.json) binds 38 changed files and three additions
+[The delta](source-delta.json) binds 42 changed files and three additions
 to the [previous scope](../parliament_ballot_resource_bindings_20261222/codec-scope.json).
 It supplies no new executable, measurement, external review or release approval.
 The historical inventories and their timings keep their original identities.
@@ -11,6 +11,16 @@ closure with the shared derive syntax crate, and the current 211-package
 closure. The last change includes the resolved JSON and URL dependencies
 and a Windows dependency edge bringing in the 0.52 target family. Package
 membership alone cannot establish which providers reached a binary.
+
+The primitives and two Norito derive manifests change package metadata
+and formatting. Their dependency declarations and feature lists are
+unchanged. A compact length below 128 consumes one byte. Continuation
+bytes, truncation and overflow still go through the canonical varint
+parser. The field ceiling still precedes cumulative allocation in the
+original layer order. A nested slice decoder gets its own payload frame. Its guard
+restores the prior flags and payload on success, refusal and unwind.
+These paths add no heap owner. See the
+[slice scope tests](../../../crates/norito/src/core/slice_field_scope_tests.rs).
 
 The framing review covers canonical compact lengths, nested ballot and stamp
 records, fixed proof sizes, bounded decoding, diagnostic owners and refusal
@@ -40,6 +50,19 @@ fails, the caller drops its envelope before starting a worker. These
 controls precede admission and carry no debit. They change the reviewed
 supervisor source and leave the primary fixtures and timing series intact.
 
+The cold checker now verifies regular, unaliased paths before the first
+launch and on recheck. For each reviewed feature target it requires one
+Cargo entry with exactly the selected feature list. Reconciliation checks
+the progress lines emitted after saving each launch. These checks change
+the supervisor identity only. They leave the worker, measured interval,
+case order, raw sample retention and exclusive time limit unchanged.
+Registration site observations belong to a separate instrumented process.
+The cold runner checks for build activity before each canonical launch,
+charged launch and standalone series. It waits between invocations when
+another build occupies the host. Waiting consumes no sample and cannot
+replace an earlier result. The check cannot reserve the machine during
+a running process.
+
 The separate context and diagnostic inventories include Norito's
 `prepaid_validation_error`. The ordinary formatting closure was renamed.
 Prepaid validation still returns a fixed `InvalidValue` without calling
@@ -57,6 +80,9 @@ sortition validator. It accepts a nonzero, scale-zero citizenship bond
 through `u128::MAX` inclusive. This path compares quantities and never
 uses the new whole-number addition, subtraction or limb-wise sum check.
 The decoded quantity, its lifetime and the policy refusal remain unchanged.
+The zero constructor now returns the same zero mantissa and scale as
+the first branch of `Numeric::try_new`. The strict decoder still checks
+the original fields before admission. No new formatting path is reached.
 
 For a single Ed25519 witness the unmetered compact root encoder can reuse
 a successful length for a 32-byte key. The cache retains a length only.
@@ -71,12 +97,22 @@ instruction bytes cost five units each, plus 1,000 base units, 250,000
 proof units and 750,000 verification units. The total remains 1,803,145
 whether registration succeeds or fails. This accounts for the existing
 instruction charge and grants no approval for a new tariff.
+The earlier dispatch of individual transfers cannot match the distinct
+registration instruction. For a single configured lane, transaction
+admission still checks the target's data space at the current height
+before resolving authority over that lane. This path borrows the alias
+and avoids a temporary lane set. These node admission costs are outside
+the verifier's workspace. The registration wire and debit are unchanged.
 
 The [worker ledger](../../../scripts/parliament_ballot_worker_obligations.py)
 reconstructs commands and raw observations. The canonical shape sweep ends
 at stamp refusal. It cannot establish the full proof path for every
-shape. Vote counters cannot establish registration or scalar operation
-counts. Darwin allocation notifications follow acquisition. Native
+shape. The schedule's updated scope note distinguishes the signed
+registration preflight from typed verification. Its numerical bounds are
+unchanged. The separate signed fixture, standalone registration and scalar
+loop readers need matching current native observations. Historical vote
+counters cannot supply those observations. Darwin allocation notifications
+follow acquisition. Native
 pre-admission, TLS, indirect calls, exceptional exits and complete stack
 and refusal coverage remain open. The [resource contract](../../../specs/parliament_ballot_resource_contract.md)
 specifies what each observation covers. Production remains unavailable.

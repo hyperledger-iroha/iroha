@@ -1,6 +1,7 @@
 //! Suspend and resume one original executing map pair; frozen publication stays immutable.
 
 use super::*;
+use crate::publication::DetachedState;
 use crate::{BlockResumption, BlockRetirement, BlockSuspension, CaptureCleanup};
 
 struct ExecutionMetadata<Custody> {
@@ -185,8 +186,6 @@ pub struct BlockResumptionSlot<'a, K: Key, V: Value, M: StorageMode<K, V> = Untr
     // Re-suspending a fully resumed-but-untransferred pair has its own exact notices.
     suspend_cleanup: CaptureCleanup,
     resume_cleanup: Option<PublicationCleanup<()>>,
-    attempted: bool,
-    recovery_allowed: bool,
     terminal: bool,
 }
 impl<'scope, K: Key, V: Value, M: StorageMode<K, V>> SuspendedBlock<'scope, K, V, M> {
@@ -204,8 +203,6 @@ impl<'scope, K: Key, V: Value, M: StorageMode<K, V>> SuspendedBlock<'scope, K, V
             resumed: None,
             suspend_cleanup: CaptureCleanup::default(),
             resume_cleanup: None,
-            attempted: false,
-            recovery_allowed: true,
             terminal: false,
         }
     }
@@ -217,15 +214,10 @@ impl<'a, K: Key, V: Value, M: StorageMode<K, V>> BlockResumption
     type Suspended = SuspendedBlock<'a, K, V, M>;
     fn try_resume(&mut self) -> Result<(), PublicationPreparationError<core::convert::Infallible>> {
         assert!(
-            !self.terminal && !self.attempted,
+            !self.terminal && self.original.state == DetachedState::Fresh,
             "original resumption is one-shot"
         );
-        self.attempted = true;
-        self.recovery_allowed = false;
-        if let Err(error) = self.original.try_prepare(|_, _| Ok(())) {
-            self.recovery_allowed = true;
-            return Err(error);
-        }
+        self.original.try_prepare(|_, _| Ok(()))?;
         let PreparedPublication {
             writers,
             metadata,
@@ -251,11 +243,10 @@ impl<'a, K: Key, V: Value, M: StorageMode<K, V>> BlockResumption
             _acquisition_custody: admission.custody,
         });
         self.resume_cleanup = Some(cleanup);
-        self.recovery_allowed = true;
         Ok(())
     }
     fn is_resumed(&self) -> bool {
-        !self.terminal && self.recovery_allowed && self.resumed.is_some()
+        !self.terminal && self.resumed.is_some()
     }
     fn take_block(&mut self) -> Self::Block {
         assert!(
@@ -269,7 +260,7 @@ impl<'a, K: Key, V: Value, M: StorageMode<K, V>> BlockResumption
     }
     fn recover_suspended(&mut self) -> Self::Suspended {
         assert!(
-            !self.terminal && self.recovery_allowed,
+            !self.terminal && (self.resumed.is_some() || self.original.state.can_recover()),
             "unwound/released/transferred owner cannot resume"
         );
         self.terminal = true;

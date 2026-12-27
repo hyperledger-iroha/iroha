@@ -40,7 +40,7 @@ impl InstalledSource<'_> {
         let check = table(namespace)?
             .preflight
             .ok_or(MigrationError::UnknownTable)?;
-        check(namespace, key, value)
+        check(self.network(), namespace, key, value)
     }
 }
 

@@ -520,6 +520,16 @@ pub fn meter_instruction(
     zk_gas: &ActualConfidentialGas,
 ) -> Result<u64, VerificationRefusal> {
     let any = instr.as_any();
+    // Individual transfers are metered during both admission and execution.
+    if let Some(xfer) = any.downcast_ref::<dm_isi::transfer::TransferBox>() {
+        return Ok(match xfer {
+            dm_isi::transfer::TransferBox::AssetDefinition(_)
+            | dm_isi::transfer::TransferBox::Domain(_) => BASE_TRANSFER + 20,
+            dm_isi::transfer::TransferBox::Asset(_) | dm_isi::transfer::TransferBox::Nft(_) => {
+                BASE_TRANSFER
+            }
+        });
+    }
     if let Some(verify) = any.downcast_ref::<dm_isi::zk::VerifyProof>() {
         return gas_for_proof_attachment(&verify.attachment, 0, 0, zk_gas);
     }
@@ -648,16 +658,6 @@ fn meter_instruction_without_proof_attachment(
             | dm_isi::register::UnregisterBox::Nft(_)
             | dm_isi::register::UnregisterBox::Role(_)
             | dm_isi::register::UnregisterBox::Trigger(_) => BASE_UNREGISTER,
-        };
-    }
-    // Transfers
-    if let Some(xfer) = any.downcast_ref::<dm_isi::transfer::TransferBox>() {
-        return match xfer {
-            dm_isi::transfer::TransferBox::AssetDefinition(_)
-            | dm_isi::transfer::TransferBox::Domain(_) => BASE_TRANSFER + 20,
-            dm_isi::transfer::TransferBox::Asset(_) | dm_isi::transfer::TransferBox::Nft(_) => {
-                BASE_TRANSFER
-            }
         };
     }
     if let Some(batch) = any.downcast_ref::<dm_isi::transfer::TransferAssetBatch>() {
@@ -1405,7 +1405,8 @@ mod tests {
             &DEFAULT_ZK_GAS,
         )
         .expect("gas attempt must complete in this fixture");
-        assert!(g_mint > 0 && g_xfer > 0);
+        assert!(g_mint > 0);
+        assert_eq!(g_xfer, BASE_TRANSFER);
     }
     #[test]
     fn sealed_commitment_cost_is_nonzero_and_size_sensitive() {

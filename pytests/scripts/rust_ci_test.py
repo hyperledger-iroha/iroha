@@ -260,8 +260,8 @@ def test_vendored_foundation_owner_selects_real_http_consumers(
     ("aes", "vendor/aes", "foundation", {"aes", "iroha_zkp_vole", "iroha_parliament_ballot_proof", "iroha_sccp_rpc"}),
     ("iroha_aigis", "crates/iroha_aigis", "foundation", {"iroha_aigis", "iroha_crypto"}),
     ("iroha_private_swap_math", "crates/iroha_private_swap_math", "execution", {"iroha_private_swap_math", "iroha_core_privacy", "iroha_core"}),
-    ("iroha_zkp_vole", "crates/iroha_zkp_vole", "execution", {"iroha_zkp_vole", "iroha_parliament_ballot_proof"}),
-    ("iroha_parliament_ballot_proof", "crates/iroha_parliament_ballot_proof", "execution", {"iroha_parliament_ballot_proof"}),
+    ("iroha_zkp_vole", "crates/iroha_zkp_vole", "execution", {"iroha_zkp_vole", "iroha_parliament_ballot_proof", "iroha_core_zk"}),
+    ("iroha_parliament_ballot_proof", "crates/iroha_parliament_ballot_proof", "execution", {"iroha_parliament_ballot_proof", "iroha_core_zk"}),
     ("iroha_parliament_ballot", "crates/iroha_parliament_ballot", "execution", {"iroha_parliament_ballot"}),
     ("iroha_private_settlement", "crates/iroha_private_settlement", "services", {"iroha_private_settlement", "integration_tests"}),
 ))

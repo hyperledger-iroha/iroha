@@ -1,7 +1,7 @@
 //! Prepared EBR pairs retain their exact identity and defer all retirement.
 
 use super::*;
-use crate::publication::{IdentityRetirement, PreparedIdentity};
+use crate::publication::{IdentityRetirement, PreparedIdentity, WriterState};
 use concread::ebrcell::{EbrCellCommitSlot, EbrCellRetirement};
 use iroha_allocation::release::DeferredRelease;
 
@@ -62,9 +62,7 @@ pub(super) struct PreparedCellWriters<'a, V: CellValue, C: Send + Sync + 'static
     identity: Option<PreparedIdentity<'a>>,
     probe: Option<IdentityRetirement>,
     refused_identity: Option<IdentityRetirement>,
-    complete: bool,
-    started: bool,
-    released: bool,
+    state: WriterState,
 }
 
 /// Published EBR generations and their original capture/installation resources.
@@ -99,9 +97,15 @@ impl<'a, V: CellValue, C: Send + Sync + 'static> PreparedCellWriters<'a, V, C> {
             identity: None,
             probe,
             refused_identity: None,
-            complete: false,
-            started: false,
-            released: false,
+            state: WriterState::Fresh,
+        }
+    }
+
+    fn prepare_values(&mut self, dirty: bool) {
+        self.state.begin();
+        self.revert.as_mut().expect("original undo").prepare();
+        if dirty {
+            self.blocks.as_mut().expect("original current").prepare();
         }
     }
 
@@ -111,15 +115,7 @@ impl<'a, V: CellValue, C: Send + Sync + 'static> PreparedCellWriters<'a, V, C> {
         predecessor: &CapturedPublication,
         dirty: bool,
     ) -> Result<(), PublicationPreparationError<E>> {
-        assert!(
-            !self.started && !self.released,
-            "original pair prepares once"
-        );
-        self.started = true;
-        self.revert.as_mut().expect("original undo").prepare();
-        if dirty {
-            self.blocks.as_mut().expect("original current").prepare();
-        }
+        self.prepare_values(dirty);
         match predecessor.try_prepare_current(&target.publication) {
             Ok(identity) => self.identity = Some(identity),
             Err((error, retirement)) => {
@@ -127,7 +123,7 @@ impl<'a, V: CellValue, C: Send + Sync + 'static> PreparedCellWriters<'a, V, C> {
                 return Err(error);
             }
         }
-        self.complete = true;
+        self.state = WriterState::Ready;
         Ok(())
     }
 
@@ -138,27 +134,19 @@ impl<'a, V: CellValue, C: Send + Sync + 'static> PreparedCellWriters<'a, V, C> {
         predecessor: &CapturedPublication,
         dirty: bool,
     ) {
-        assert!(
-            !self.started && !self.released,
-            "original pair prepares once"
-        );
-        self.started = true;
-        self.revert.as_mut().expect("original undo").prepare();
-        if dirty {
-            self.blocks.as_mut().expect("original current").prepare();
-        }
+        self.prepare_values(dirty);
         predecessor.prepare_current_in(publication, &mut self.identity);
-        self.complete = true;
+        self.state = WriterState::Ready;
     }
 
     pub(super) fn is_prepared(&self) -> bool {
-        self.complete && !self.released
+        self.state == WriterState::Ready
     }
 
     /// Release physical ownership but keep exact cleanup in this caller-owned pair.
     /// This terminal transition grants no journal or publication authority.
     pub(super) fn release(&mut self) {
-        if self.released {
+        if self.state == WriterState::Released {
             return;
         }
         CellStage::release(&mut self.blocks);
@@ -167,15 +155,14 @@ impl<'a, V: CellValue, C: Send + Sync + 'static> PreparedCellWriters<'a, V, C> {
             debug_assert!(self.refused_identity.is_none());
             self.refused_identity = Some(identity.abort());
         }
-        self.complete = false;
-        self.released = true;
+        self.state = WriterState::Released;
     }
 
     /// Move checked original native writers back into execution without cloning generations.
     /// The returned cleanup retains original identity-release custody beside those writers.
     pub(super) fn resume_execution(mut self) -> (CellWriters<'a, V, C>, PublicationCleanup<()>) {
         assert!(
-            self.complete && !self.released,
+            self.is_prepared(),
             "original execution pair must be checked"
         );
         let blocks = self
@@ -191,13 +178,13 @@ impl<'a, V: CellValue, C: Send + Sync + 'static> PreparedCellWriters<'a, V, C> {
             .into_held()
             .map_preserving_release(|slot| slot.abort());
         let identity = self.identity.take().map(PreparedIdentity::abort);
-        self.released = true;
+        self.state = WriterState::Released;
         (
             CellWriters::new(revert, blocks),
             PublicationCleanup {
                 _readers: [None, None],
                 _writers: [None, None],
-                writer_batches: [None, None],
+                writer_batches: None,
                 identities: [self.probe.take(), identity],
                 installation: Some(()),
             },
@@ -208,7 +195,10 @@ impl<'a, V: CellValue, C: Send + Sync + 'static> PreparedCellWriters<'a, V, C> {
         mut self,
         installation: I,
     ) -> DetachedCellPair<V, C, PublicationCleanup<I>> {
-        assert!(!self.released, "terminal release grants no journal");
+        assert!(
+            self.state != WriterState::Released,
+            "terminal release grants no journal"
+        );
         let (blocks, blocks_release) = self.blocks.take().expect("original current").abort();
         let (revert, revert_release) = self.revert.take().expect("original undo").abort();
         let identity = self
@@ -222,7 +212,7 @@ impl<'a, V: CellValue, C: Send + Sync + 'static> PreparedCellWriters<'a, V, C> {
             PublicationCleanup {
                 _readers: [None, None],
                 _writers: [Some(blocks_release), Some(revert_release)],
-                writer_batches: [None, None],
+                writer_batches: None,
                 identities: [self.probe.take(), identity],
                 installation: Some(installation),
             },
@@ -236,7 +226,7 @@ impl<'a, V: CellValue, C: Send + Sync + 'static> PreparedCellWriters<'a, V, C> {
         installation: I,
     ) -> PublishedPublication<V, A, I, C> {
         assert!(
-            self.complete && !self.released,
+            self.is_prepared(),
             "original pair preparation must complete"
         );
         let blocks_prepared = self

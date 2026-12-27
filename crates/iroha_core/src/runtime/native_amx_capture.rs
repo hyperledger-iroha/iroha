@@ -59,13 +59,12 @@ fn refused(reason: impl core::fmt::Display) -> Error {
 
 /// Whether the exact compiled native AMX service owns this root's execution.
 pub(crate) fn enabled(selection: &RootSelectionV1) -> Result<bool, String> {
+    // Only the release constant is immutable. Resolve the selected profile on every call.
+    static REFERENCE: std::sync::LazyLock<[u8; 32]> =
+        std::sync::LazyLock::new(|| Hash::new(SERVICE_CLOSURE).into());
     super::release_catalog()
         .map_err(|error| error.to_string())?
-        .service_enabled(
-            selection.services_profile,
-            SERVICE,
-            Hash::new(SERVICE_CLOSURE).into(),
-        )
+        .service_enabled(selection.services_profile, SERVICE, *REFERENCE)
         .map_err(|error| error.to_string())
 }
 

@@ -277,29 +277,63 @@ async fn find_asset_definition_with_holders(http: &Client, base: &reqwest::Url) 
         "test genesis must expose an asset definition with holders"
     ))
 }
-fn extract_account_transaction_authorities(value: &norito::json::Value) -> Vec<String> {
-    value
-        .as_object()
-        .and_then(|obj| obj.get("items"))
-        .and_then(|items| items.as_array())
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(|item| {
-                    item.as_object()
-                        .and_then(|obj| obj.get("authority"))
-                        .and_then(norito::json::Value::as_str)
-                        .map(ToOwned::to_owned)
-                })
-                .collect()
-        })
-        .unwrap_or_default()
-}
-fn assert_authorities_are_i105(authorities: &[String]) -> Result<()> {
-    for literal in authorities {
+/// A different transaction by Alice, or a rejected transaction with the right
+/// hash, cannot establish that the submitted fixture appears in the response.
+fn history_contains_fixture(
+    page: &norito::json::Value,
+    submitted: &str,
+    expected_authority: &str,
+) -> Result<bool> {
+    let items = page
+        .get("items")
+        .and_then(norito::json::Value::as_array)
+        .ok_or_else(|| eyre!("missing transaction history items"))?;
+    let mut found = false;
+    for row in items {
+        let literal = row
+            .get("authority")
+            .and_then(norito::json::Value::as_str)
+            .ok_or_else(|| eyre!("missing transaction authority"))?;
         AccountAddress::parse_encoded(literal, None)
             .wrap_err_with(|| format!("authority {literal} should parse as account address"))?;
+        if row
+            .get("entrypoint_hash")
+            .and_then(norito::json::Value::as_str)
+            == Some(submitted)
+        {
+            eyre::ensure!(!found, "duplicate transaction {submitted}");
+            eyre::ensure!(
+                literal == expected_authority,
+                "unexpected authority {literal} for {submitted}"
+            );
+            eyre::ensure!(
+                row.get("result_ok").and_then(norito::json::Value::as_bool) == Some(true),
+                "transaction {submitted} did not succeed"
+            );
+            found = true;
+        }
     }
+    Ok(found)
+}
+
+#[test]
+fn history_requires_the_exact_successful_fixture_and_canonical_authorities() -> Result<()> {
+    let alice = ALICE_ID.to_string();
+    let page = |authority: &str, applied: bool| {
+        norito::json!({"items": [
+            {"entrypoint_hash": "fixture", "authority": authority, "result_ok": applied},
+            {"entrypoint_hash": "other", "authority": alice, "result_ok": true}
+        ]})
+    };
+    let valid = page(&alice, true);
+    assert!(history_contains_fixture(&valid, "fixture", &alice)?);
+    assert!(!history_contains_fixture(&valid, "missing", &alice)?);
+    assert!(history_contains_fixture(&page(&alice, false), "fixture", &alice).is_err());
+    assert!(history_contains_fixture(&page(&BOB_ID.to_string(), true), "fixture", &alice).is_err());
+    assert!(history_contains_fixture(&page("invalid", true), "other", &alice).is_err());
+    let row = &valid.get("items").unwrap().as_array().unwrap()[0];
+    let duplicate = norito::json!({"items": [row, row]});
+    assert!(history_contains_fixture(&duplicate, "fixture", &alice).is_err());
     Ok(())
 }
 fn find_repo_entry<'a>(
@@ -983,47 +1017,23 @@ async fn asset_holders_query_rejects_dotted_i105_filter_literals() -> Result<()>
 async fn submit_account_history_fixture(
     network: &sandbox::SerializedNetwork,
     metadata_label: &str,
-) -> Result<()> {
+) -> Result<String> {
     let client = network.client();
     let account = client.account_client();
-    let mut payload = account.prepare_transaction(iroha::client::AccountTransactionDraft::new(
-        [SetKeyValue::account(
+    let transaction = account_fixture_transaction(
+        account,
+        SetKeyValue::account(
             ALICE_ID.clone(),
             metadata_label.parse::<Name>()?,
             norito::json!(metadata_label),
-        )],
-        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        Metadata::default(),
-    ))?;
-    let quote = account
-        .quote_fees(iroha::client::FeeQuoteRequest::AccountSignature { payload: &payload })
-        .await?;
-    eyre::ensure!(
-        payload
-            .fee_payment
-            .has_same_payer_and_gas_bound(&quote.intent),
-        "history fee quote must preserve the selected payer and gas bound"
-    );
-    payload.fee_payment = quote.intent;
-    let transaction = account.sign_transaction(payload)?;
-    let mut submitted = false;
-    let mut last_err: Option<eyre::Report> = None;
-    for peer in network.peers() {
-        let peer_client = peer.client();
-        match peer_client
-            .account_client()
-            .submit_transaction(&transaction)
-            .await
-        {
-            Ok(_) => submitted = true,
-            Err(err) => last_err = Some(err),
-        }
-    }
-    if submitted {
-        Ok(())
-    } else {
-        Err(last_err.unwrap_or_else(|| eyre!("failed to submit transaction")))
-    }
+        )
+        .into(),
+    )
+    .await?;
+    // Submit once. The history read below confirms the exact entrypoint on
+    // this peer without resending after an ambiguous dispatch.
+    account.submit_transaction(&transaction).await?;
+    Ok(transaction.hash_as_entrypoint().to_string())
 }
 #[tokio::test]
 async fn account_transactions_get_returns_i105_literals() -> Result<()> {
@@ -1036,37 +1046,20 @@ async fn account_transactions_get_returns_i105_literals() -> Result<()> {
         return Ok(());
     };
     network.ensure_blocks(1).await?;
-    // Ensure the account has at least one external transaction to format.
-    submit_account_history_fixture(&network, "addrfmtget").await?;
+    let submitted = submit_account_history_fixture(&network, "addrfmtget").await?;
     let http = http_client();
     let account_literal = ALICE_ID.to_string();
-    let i105_literal = account_literal.clone();
-    let base = account_endpoint_url(
+    let mut url = account_endpoint_url(
         network.client().client().endpoint(),
         &account_literal,
         &["transactions"],
     );
-    let default_url = {
-        let mut url = base.clone();
-        {
-            let mut qp = url.query_pairs_mut();
-            qp.append_pair("limit", "8");
-        }
-        url
-    };
-    let i105_url = {
-        let mut url = base.clone();
-        {
-            let mut qp = url.query_pairs_mut();
-            qp.append_pair("limit", "8");
-        }
-        url
-    };
-    let authorities = {
+    url.query_pairs_mut().append_pair("limit", "8");
+    {
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             let resp = http
-                .get(default_url.clone())
+                .get(url.clone())
                 .header("Accept", "application/json")
                 .send()
                 .await?;
@@ -1076,12 +1069,8 @@ async fn account_transactions_get_returns_i105_literals() -> Result<()> {
                 resp.status()
             );
             let parsed: norito::json::Value = norito::json::from_str(&resp.text().await?)?;
-            let authorities = extract_account_transaction_authorities(&parsed);
-            if authorities
-                .iter()
-                .any(|literal| literal == &account_literal)
-            {
-                break authorities;
+            if history_contains_fixture(&parsed, &submitted, &account_literal)? {
+                break;
             }
             if Instant::now() >= deadline {
                 return Err(eyre!(
@@ -1090,20 +1079,9 @@ async fn account_transactions_get_returns_i105_literals() -> Result<()> {
             }
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
-    };
-    assert!(
-        !authorities.is_empty(),
-        "I105 default should return at least one authority literal (submitted tx)"
-    );
-    assert!(
-        authorities
-            .iter()
-            .any(|literal| literal == &account_literal),
-        "I105 default should include canonical literal {account_literal}, got {authorities:?}"
-    );
-    assert_authorities_are_i105(&authorities)?;
+    }
     let resp = http
-        .get(i105_url.clone())
+        .get(url)
         .header("Accept", "application/json")
         .send()
         .await?;
@@ -1113,12 +1091,10 @@ async fn account_transactions_get_returns_i105_literals() -> Result<()> {
         resp.status()
     );
     let parsed: norito::json::Value = norito::json::from_str(&resp.text().await?)?;
-    let authorities = extract_account_transaction_authorities(&parsed);
     assert!(
-        authorities.iter().any(|literal| literal == &i105_literal),
-        "I105 response should include {i105_literal}, got {authorities:?}"
+        history_contains_fixture(&parsed, &submitted, &account_literal)?,
+        "canonical I105 response lost transaction {submitted} for {account_literal}"
     );
-    assert_authorities_are_i105(&authorities)?;
     Ok(())
 }
 #[tokio::test]
@@ -1132,25 +1108,23 @@ async fn account_transactions_query_returns_i105_literals() -> Result<()> {
         return Ok(());
     };
     network.ensure_blocks(1).await?;
-    // Ensure the account has at least one external transaction to format.
-    submit_account_history_fixture(&network, "addrfmtquery").await?;
+    let submitted = submit_account_history_fixture(&network, "addrfmtquery").await?;
     let http = http_client();
     let account_literal = ALICE_ID.to_string();
-    let i105_literal = account_literal.clone();
     let url = account_endpoint_url(
         network.client().client().endpoint(),
         &account_literal,
         &["transactions", "query"],
     );
-    let default_body = r#"{"limit":8}"#;
-    let authorities = {
+    let query_body = r#"{"limit":8}"#;
+    {
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             let resp = http
                 .post(url.clone())
                 .header("Content-Type", "application/json")
                 .header("Accept", "application/json")
-                .body(default_body)
+                .body(query_body)
                 .send()
                 .await?;
             assert!(
@@ -1159,12 +1133,8 @@ async fn account_transactions_query_returns_i105_literals() -> Result<()> {
                 resp.status()
             );
             let parsed: norito::json::Value = norito::json::from_str(&resp.text().await?)?;
-            let authorities = extract_account_transaction_authorities(&parsed);
-            if authorities
-                .iter()
-                .any(|literal| literal == &account_literal)
-            {
-                break authorities;
+            if history_contains_fixture(&parsed, &submitted, &account_literal)? {
+                break;
             }
             if Instant::now() >= deadline {
                 return Err(eyre!(
@@ -1173,24 +1143,12 @@ async fn account_transactions_query_returns_i105_literals() -> Result<()> {
             }
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
-    };
-    assert!(
-        !authorities.is_empty(),
-        "I105 default query should return at least one authority literal (submitted tx)"
-    );
-    assert!(
-        authorities
-            .iter()
-            .any(|literal| literal == &account_literal),
-        "I105 default query should include canonical literal {account_literal}, got {authorities:?}"
-    );
-    assert_authorities_are_i105(&authorities)?;
-    let i105_body = r#"{"limit":8}"#;
+    }
     let resp = http
-        .post(url.clone())
+        .post(url)
         .header("Content-Type", "application/json")
         .header("Accept", "application/json")
-        .body(i105_body)
+        .body(query_body)
         .send()
         .await?;
     assert!(
@@ -1199,12 +1157,10 @@ async fn account_transactions_query_returns_i105_literals() -> Result<()> {
         resp.status()
     );
     let parsed: norito::json::Value = norito::json::from_str(&resp.text().await?)?;
-    let authorities = extract_account_transaction_authorities(&parsed);
     assert!(
-        authorities.iter().any(|literal| literal == &i105_literal),
-        "I105 query response should include {i105_literal}, got {authorities:?}"
+        history_contains_fixture(&parsed, &submitted, &account_literal)?,
+        "canonical I105 response lost transaction {submitted} for {account_literal}"
     );
-    assert_authorities_are_i105(&authorities)?;
     Ok(())
 }
 /// A bounded native scan may return no matching rows yet still provide a cursor.
@@ -2005,10 +1961,10 @@ async fn repo_agreements_emit_i105_literals() -> Result<()> {
     );
     Ok(())
 }
-async fn submit_account_fixture_instruction(
+async fn account_fixture_transaction(
     account: &iroha::client::AccountClient,
     instruction: InstructionBox,
-) -> Result<HashOf<TransactionEntrypoint>> {
+) -> Result<SignedTransaction> {
     let mut payload = account.prepare_transaction(iroha::client::AccountTransactionDraft::new(
         [instruction],
         iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
@@ -2024,7 +1980,14 @@ async fn submit_account_fixture_instruction(
         "fixture fee quote must preserve the selected payer and gas bound"
     );
     payload.fee_payment = quote.intent;
-    let transaction = account.sign_transaction(payload)?;
+    account.sign_transaction(payload).map_err(Into::into)
+}
+
+async fn submit_account_fixture_instruction(
+    account: &iroha::client::AccountClient,
+    instruction: InstructionBox,
+) -> Result<HashOf<TransactionEntrypoint>> {
+    let transaction = account_fixture_transaction(account, instruction).await?;
     account.submit_transaction_and_wait(&transaction).await?;
     Ok(transaction.hash_as_entrypoint())
 }

@@ -12,7 +12,8 @@ from check_parliament_ballot_canonical_resources_test import case as child_case,
 from parliament_ballot_image_double import Image
 import parliament_ballot_site_counts as counts
 
-VERIFY = "iroha_zkp_vole::proof::verify::<Relation>"
+VERIFY = ("iroha_zkp_vole::proof::verify::<iroha_zkp_vole::field::Gf256, "
+          "iroha_parliament_ballot_proof::vote::VoteRelation>")
 # One Keccak round in a loop, one AES block and key, one field product and one checksum product.
 ROUND = ["bcax.16b v0, v1, v2, v3"] * 25 + ["rax1.2d v0, v1, v2"] * 5
 ACCEL = {
@@ -60,15 +61,41 @@ def test_inventory_names_every_kernel_block_and_its_loop():
     assert "other" not in found
 
 
+def scalar_loop():
+    """Construct an independent register schedule for the two 16-MUL halves."""
+    masks = [f"#0x{digit * 16}" for digit in "1248"]
+    program = ["rbit x3, x1"]
+    for base, reg in ((4, 1), (8, 3)):
+        program.extend(f"and x{base + i}, x{reg}, {mask}" for i, mask in enumerate(masks))
+    program.append("ldr x22, [x0]")
+    start = len(program)
+    program.extend(["ldr x2, [x0, x23]", "rbit x3, x2", "add x24, x0, x23", "add x23, x23, #8"])
+    for base, reg in ((8, 3), (4, 2)):
+        program.extend(f"and x{12 + i}, x{reg}, {mask}" for i, mask in enumerate(masks))
+        for k in range(4):
+            program.append(f"mul x{16 + k}, x{base}, x{12 + k}")
+            for i in range(1, 4):
+                program.extend([f"mul x20, x{base + i}, x{12 + ((k-i) % 4)}",
+                                f"eor x{16 + k}, x20, x{16 + k}"])
+            program.append(f"and x{16 + k}, x{16 + k}, {masks[k]}")
+        program.extend(f"orr x16, x16, x{i}" for i in range(17, 20))
+        if reg == 3:
+            program.append("rbit x21, x16")
+    return [*program, "eor x16, x16, x22", "ldr x22, [x24, #8]", "eor x22, x22, x21, lsr #1",
+            "stp x16, x22, [x24]", "cmp x23, #32", f"b.ne {{scalar+{start}}}", "ret"]
+
+
 SOFT = {
     VERIFY: ["ret"], "keccak::armv8::p1600": ACCEL["keccak::armv8::p1600"],
     "aes::soft::fixslice::aes256::encrypt": ["ret"],
     "aes::backends::soft::fixslice::aes256::key_schedule::<u64>": ["ret"],
+    "scalar": scalar_loop(),
 }
 
 
 def test_portable_inventory_counts_software_cipher_calls():
     found = by_function(counts.inventory(image(SOFT), "portable"))
+    assert found["scalar"] == [(1, {"scalar_clmul64": 1})]
     assert found["aes::soft::fixslice::aes256::encrypt"] == [(0, {"soft_aes256_encrypt": 1})]
     assert found["aes::backends::soft::fixslice::aes256::key_schedule::<u64>"] == [
         (0, {"soft_aes256_key_schedule": 1})]
@@ -77,6 +104,36 @@ def test_portable_inventory_counts_software_cipher_calls():
     for missing in ("key_schedule", "encrypt"):
         with pytest.raises(ValueError, match="AES provider is absent"):
             counts.inventory(image({name: body for name, body in SOFT.items() if missing not in name}), "portable")
+
+
+@pytest.mark.parametrize("before,after", [
+    ("mul x16, x8, x12", "mul x16, x8, x13"),
+    ("rbit x21, x16", "rbit x21, x17"),
+    ("eor x16, x16, x22", "eor x16, x16, x2"),
+    ("eor x22, x22, x21, lsr #1", "eor x22, x2, x21, lsr #1"),
+    ("ldr x22, [x0]", "ldr x21, [x0]"),
+    ("mul x16, x8, x12", "mul x16, x8, w12"),
+    ("eor x22, x22, x21, lsr #1", "eor x22, x22, x21, lsr #2"),
+    ("stp x16, x22, [x24]", "stp x22, x16, [x24]"),
+    ("add x24, x0, x23", "add x4, x0, x23"),
+    ("and x4, x1, #0x1111111111111111", "and x4, x1, #0x2222222222222222"),
+    ("mul x16, x4, x12", "bl {scalar}"),
+    ("b.ne {scalar+10}", "b.ne {scalar+11}"),
+])
+def test_scalar_inventory_checks_the_expression_and_control_flow(before, after):
+    body = scalar_loop()
+    body[body.index(before)] = after
+    with pytest.raises(ValueError, match="scalar"):
+        counts.inventory(image(SOFT, scalar=body), "portable")
+
+
+def test_missing_scalar_provider_and_partial_kernels_are_refused():
+    with pytest.raises(ValueError, match="scalar provider"):
+        counts.inventory(image(SOFT, scalar=["ret"]), "portable")
+    with pytest.raises(ValueError, match="scalar masks"):
+        counts.inventory(image(SOFT, other=["and x4, x1, #0x1111111111111111", "ret"]), "portable")
+    with pytest.raises(ValueError, match="reduction width"):
+        counts.scalar.combine("eor", *(("x", i) for i in range(5)))
 
 
 @pytest.mark.parametrize("change,mode,message", [
@@ -196,15 +253,15 @@ MEASURED = {"proof_verifications": 1, "keccak_f1600": 7, "keccak_round_bcax": 7 
             "aesmc": 40 * 13, "aese": 40 * 14 + 5 * 13, "clmul64": 100, "checksum_clmul64": 9, "sha256": 3,
             "soft_aes256_encrypt": 0}
 SOFT_MEASURED = {**{name: value for name, value in MEASURED.items() if name not in ("aesmc", "aese", "clmul64")},
-                 "soft_aes256_encrypt": 11, "soft_aes256_key_schedule": 5}
+                 "soft_aes256_encrypt": 11, "soft_aes256_key_schedule": 5, "scalar_clmul64": 80}
 
 
 def test_compare_accepts_exact_work_only():
     wanted = {"aes256_keys": 5, "aes256_blocks": 40, "keccak_f1600": 7, "checksum_clmul64": 9, "sha256": 3}
     assert counts.compare("accel", MEASURED, WANTED) == {
-        **wanted, "field_word_products": 100, "soft_aes256_encrypt": 0, "scheduled_scalar_word_products": 0}
+        **wanted, "field_word_products": 100, "soft_aes256_encrypt": 0, "scalar_word_products": 0}
     assert counts.compare("portable", SOFT_MEASURED, WANTED) == {
-        **wanted, "field_word_products": 0, "soft_aes256_encrypt": 11, "scheduled_scalar_word_products": 80}
+        **wanted, "field_word_products": 0, "soft_aes256_encrypt": 11, "scalar_word_products": 80}
     with pytest.raises(ValueError, match="unknown build"):
         counts.compare("debug", SOFT_MEASURED, WANTED)
     for invalid in (True, -1, 1.0):
@@ -214,8 +271,9 @@ def test_compare_accepts_exact_work_only():
 
 UNITS = {
     "accel": ("proof_verifications", "keccak_f1600", "keccak_round_bcax", "keccak_round_rax1", "aesmc", "aese", "clmul64",
-              "soft_aes256_encrypt", "soft_aes128_encrypt", "aesimc", "soft_aes256_key_schedule"),
-    "portable": ("soft_aes256_encrypt", "soft_aes256_key_schedule", "clmul64", "aese", "soft_aes256_decrypt"),
+              "soft_aes256_encrypt", "soft_aes128_encrypt", "aesimc", "soft_aes256_key_schedule", "scalar_clmul64"),
+    "portable": ("soft_aes256_encrypt", "soft_aes256_key_schedule", "clmul64", "aese", "soft_aes256_decrypt",
+                 "scalar_clmul64"),
 }
 
 
@@ -229,7 +287,7 @@ def test_one_operation_more_or_less_is_refused(mode, unit, change):
         counts.compare(mode, measured, WANTED)
 
 
-def test_counter_adds_only_the_five_semantic_refusals_to_valid_inputs(tmp_path):
+def test_counter_adds_only_the_seven_semantic_refusals_to_valid_inputs(tmp_path):
     from check_parliament_ballot_canonical_resources_test import fixture
     from parliament_ballot_worker_refusals_test import original
 
@@ -239,11 +297,12 @@ def test_counter_adds_only_the_five_semantic_refusals_to_valid_inputs(tmp_path):
     (tmp_path / "context.norito").write_bytes(source.context)
     (tmp_path / "manifest.json").write_bytes(counts.canonical(manifest))
     name, _, cases = counts.fixture(tmp_path)
-    assert name == "s3-valid" and len(cases) == 23
+    assert name == "s3-valid" and len(cases) == 25
     assert cases[:18] == counts.probe.cases(source.envelope, source.context, "valid", "other")
     assert tuple(cases[18:]) == counts.refusals.semantic_cases(source)
     assert [c.name for c in cases[18:]] == [
-        "other_network", "other_profile", "bad_list_digest", "short_proof", "long_proof"]
+        "other_network", "other_profile", "bad_body_digest", "bad_list_digest", "bad_policy_hash",
+        "short_proof", "long_proof"]
     manifest.update(variant="late-invalid", typed_verifier_result="BallotProofErrorV1::Rejected",
                     observed_backend_stage="ProofError::ChallengeMismatch")
     (tmp_path / "manifest.json").write_bytes(counts.canonical(manifest))
@@ -539,10 +598,10 @@ def test_ledger_reconstructs_early_refusal_without_any_backend_work(mode, tmp_pa
     build = SimpleNamespace(name=mode, json=lambda _: data, image=program, sites=counts.inventory(program, mode),
                             campaign=[{"fixture": "s3-valid", "seats": 3, "case": case}])
     evidence = SimpleNamespace(modes=[build], root=tmp_path, repo=ledger.ROOT, permutations={3: {"work_budget": 0}})
-    with pytest.raises(ledger.Unproven, match="registration and portable scalar") as error:
+    with pytest.raises(ledger.Unproven, match="Compiled registration") as error:
         ledger.kernel_counts(evidence)
     result = error.value.facts[mode]["s3-valid/no_work_budget"]
-    assert result["field_word_products"] == result["scheduled_scalar_word_products"] == 0
+    assert result["field_word_products"] == result["scalar_word_products"] == 0
     assert result["aes256_blocks"] == result["soft_aes256_encrypt"] == result["keccak_f1600"] == 0
     data["sites"][0]["depth"] = False  # False compares equal to 0 unless types are checked.
     with pytest.raises(ValueError, match="inventory|sites differ"):

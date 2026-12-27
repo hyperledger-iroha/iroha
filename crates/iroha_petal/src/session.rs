@@ -48,7 +48,7 @@ use crate::decode::{
     track,
 };
 use crate::image::Luma;
-use crate::kana::{KanaKind, KanaLane, kana_packet, read_kana};
+use crate::kana::{KanaLane, kana_packet, read_kana};
 use crate::lanes::Lane;
 use crate::layout::{KANA_BANDS, SECTORS};
 use crate::stream::{
@@ -223,17 +223,6 @@ struct Held {
     done: [bool; SECTORS],
 }
 
-/// The header every lane starts with.
-fn lane_header(data: &[u8]) -> Option<LaneHeader> {
-    match *data {
-        [tag, high, low, ..] => Some(LaneHeader {
-            tag,
-            frame: u16::from_be_bytes([high, low]),
-        }),
-        _ => None,
-    }
-}
-
 /// The shown frame every decoded lane header of `frame` names; `None` when no lane
 /// decoded or the lanes of a torn capture name different frames.
 fn shown_frame(frame: &DecodedFrame) -> Option<LaneHeader> {
@@ -242,7 +231,7 @@ fn shown_frame(frame: &DecodedFrame) -> Option<LaneHeader> {
         let Some(result) = frame.lane(lane) else {
             continue;
         };
-        let header = lane_header(&result.data)?;
+        let header = LaneHeader::parse(&result.data)?;
         if shown.is_some_and(|s| s != header) {
             return None;
         }
@@ -299,6 +288,54 @@ impl CaptureCadence {
     }
 }
 
+/// Recent reads and back-off for one independent group of supplemental lanes.
+#[derive(Default)]
+struct ReadHistory<const MEMORY: usize, const BACKOFF: usize> {
+    tried: VecDeque<(LaneHeader, u8)>,
+    misses: usize,
+    wait: usize,
+}
+
+impl<const MEMORY: usize, const BACKOFF: usize> ReadHistory<MEMORY, BACKOFF> {
+    /// Decide the whole capture before evicting any old entries. Repeated or
+    /// unreadable lanes do not spend a capture of back-off.
+    fn plan<const N: usize>(
+        &mut self,
+        headers: [Option<LaneHeader>; N],
+        tries: &mut u32,
+    ) -> Option<[bool; N]> {
+        let skip = core::array::from_fn(|i| {
+            headers[i].is_none_or(|header| self.tried.contains(&(header, i as u8)))
+        });
+        if skip.iter().all(|&skipped| skipped) {
+            return None;
+        }
+        if self.wait > 0 {
+            self.wait -= 1;
+            return None;
+        }
+        for (i, header) in headers.into_iter().enumerate() {
+            if let (Some(header), false) = (header, skip[i]) {
+                if self.tried.len() == MEMORY {
+                    self.tried.pop_front();
+                }
+                self.tried.push_back((header, i as u8));
+                *tries += 1;
+            }
+        }
+        Some(skip)
+    }
+
+    fn finish(&mut self, success: bool) {
+        self.misses = if success {
+            0
+        } else {
+            (self.misses + 1).min(BACKOFF)
+        };
+        self.wait = self.misses;
+    }
+}
+
 /// Decodes camera frames and reassembles the stream they carry.
 pub struct ScanSession {
     limits: ScanLimits,
@@ -308,12 +345,8 @@ pub struct ScanSession {
     progress_ms: u64,
     last_pose: Option<(DecodedFrame, u64)>,
     held: VecDeque<Held>,
-    tried: VecDeque<(LaneHeader, u8)>,
-    turn_misses: usize,
-    turn_wait: usize,
-    kana_tried: VecDeque<(LaneHeader, u8)>,
-    kana_misses: usize,
-    kana_wait: usize,
+    turns: ReadHistory<TURN_MEMORY, TURN_BACKOFF>,
+    bands: ReadHistory<KANA_MEMORY, KANA_BACKOFF>,
     /// What a part of a capture cost, given the milliseconds it took.
     work_cost: Box<dyn Fn(Work, f64) -> f64 + Send>,
     /// What the last turn try cost, in milliseconds.
@@ -343,12 +376,8 @@ impl ScanSession {
             progress_ms: 0,
             last_pose: None,
             held: VecDeque::new(),
-            tried: VecDeque::new(),
-            turn_misses: 0,
-            turn_wait: 0,
-            kana_tried: VecDeque::new(),
-            kana_misses: 0,
-            kana_wait: 0,
+            turns: ReadHistory::default(),
+            bands: ReadHistory::default(),
             work_cost: Box::new(work_cost),
             turn_cost_ms: None,
             cadence: CaptureCadence::default(),
@@ -378,18 +407,13 @@ impl ScanSession {
         self.started_ms = None;
         self.last_pose = None;
         self.cadence = CaptureCadence::default();
-        self.held.clear();
-        self.forget_turns();
+        self.clear_evidence();
     }
 
-    /// Forgets the turn lanes and bands tried and any back-off.
-    fn forget_turns(&mut self) {
-        self.tried.clear();
-        self.turn_misses = 0;
-        self.turn_wait = 0;
-        self.kana_tried.clear();
-        self.kana_misses = 0;
-        self.kana_wait = 0;
+    fn clear_evidence(&mut self) {
+        self.held.clear();
+        self.turns = ReadHistory::default();
+        self.bands = ReadHistory::default();
     }
 
     /// Offers one camera luma plane captured at monotonic time `now_ms`.
@@ -532,8 +556,7 @@ impl ScanSession {
         let previous_meta = self.assembler.progress().meta;
         let accepted = frame.feed(&mut self.assembler);
         if previous_meta.is_some() && self.assembler.progress().meta != previous_meta {
-            self.held.clear();
-            self.forget_turns();
+            self.clear_evidence();
         }
         (lanes, accepted)
     }
@@ -542,31 +565,14 @@ impl ScanSession {
     /// tried for their shown frame, and offers the atoms of those it reads; after tries that read
     /// nothing it passes over the next captures that would try one (see the module docs).
     fn turn(&mut self, image: &Luma, frame: &DecodedFrame) -> String {
-        let mut skip = [true; SECTORS];
-        let mut headers = [None; SECTORS];
-        for (sector, field) in frame.fields.iter().enumerate() {
-            let Some(header) = field.as_ref().and_then(|f| lane_header(&f.data)) else {
-                continue;
-            };
-            headers[sector] = Some(header);
-            skip[sector] = self.tried.contains(&(header, sector as u8));
-        }
-        if skip.iter().all(|s| *s) {
+        let headers = frame.fields.each_ref().map(|field| {
+            field
+                .as_ref()
+                .and_then(|result| LaneHeader::parse(&result.data))
+        });
+        let Some(skip) = self.turns.plan(headers, &mut self.stats.turn_tries) else {
             return String::new();
-        }
-        if self.turn_wait > 0 {
-            self.turn_wait -= 1;
-            return String::new();
-        }
-        for (sector, header) in headers.iter().enumerate() {
-            if let (false, Some(header)) = (skip[sector], header) {
-                if self.tried.len() == TURN_MEMORY {
-                    self.tried.pop_front();
-                }
-                self.tried.push_back((*header, sector as u8));
-                self.stats.turn_tries += 1;
-            }
-        }
+        };
         let started = Instant::now();
         let results = read_turns(image, frame, skip);
         self.turn_cost_ms = Some(self.cost(Work::Turns, started));
@@ -582,12 +588,7 @@ impl ScanSession {
             self.stats.turn_lanes += 1;
             turned.push(Lane::Field(sector as u8).letter());
         }
-        if turned.is_empty() {
-            self.turn_misses = (self.turn_misses + 1).min(TURN_BACKOFF);
-            self.turn_wait = self.turn_misses;
-        } else {
-            self.turn_misses = 0;
-        }
+        self.turns.finish(!turned.is_empty());
         turned
     }
 
@@ -598,39 +599,20 @@ impl ScanSession {
         let Some(header) = shown_frame(frame) else {
             return String::new();
         };
-        let skip: [bool; KANA_BANDS] =
-            core::array::from_fn(|band| self.kana_tried.contains(&(header, band as u8)));
-        if skip.iter().all(|s| *s) {
+        let Some(skip) = self
+            .bands
+            .plan([Some(header); KANA_BANDS], &mut self.stats.kana_tries)
+        else {
             return String::new();
-        }
-        if self.kana_wait > 0 {
-            self.kana_wait -= 1;
-            return String::new();
-        }
-        for (band, &skipped) in skip.iter().enumerate() {
-            if !skipped {
-                if self.kana_tried.len() == KANA_MEMORY {
-                    self.kana_tried.pop_front();
-                }
-                self.kana_tried.push_back((header, band as u8));
-                self.stats.kana_tries += 1;
-            }
-        }
+        };
         let mut read = String::new();
         for (band, results) in read_kana(image, frame, header, skip)
             .into_iter()
             .enumerate()
         {
-            for (kind, result) in [KanaKind::Polarity, KanaKind::Glyph]
-                .into_iter()
-                .zip(results)
-            {
+            for (lane, result) in KanaLane::pair(band as u8).into_iter().zip(results) {
                 let Some(result) = result else {
                     continue;
-                };
-                let lane = KanaLane {
-                    band: band as u8,
-                    kind,
                 };
                 let Some(packet) = kana_packet(result.header, lane, &result.result.data) else {
                     continue;
@@ -640,12 +622,7 @@ impl ScanSession {
                 read.push_str(&lane.name());
             }
         }
-        if read.is_empty() {
-            self.kana_misses = (self.kana_misses + 1).min(KANA_BACKOFF);
-            self.kana_wait = self.kana_misses;
-        } else {
-            self.kana_misses = 0;
-        }
+        self.bands.finish(!read.is_empty());
         read
     }
 
@@ -716,8 +693,7 @@ impl ScanSession {
             return None;
         }
         if previous_meta.is_some() && self.assembler.progress().meta != previous_meta {
-            self.held.clear();
-            self.forget_turns();
+            self.clear_evidence();
         }
         Some(merged)
     }
@@ -787,6 +763,27 @@ mod tests {
     /// A session whose work costs what `costs` says, however long it took.
     fn costed(costs: fn(Work) -> f64) -> ScanSession {
         ScanSession::with_work_cost(ScanLimits::default(), move |work, _| costs(work))
+    }
+
+    #[test]
+    fn retry_history_only_counts_eligible_captures_and_preserves_fifo_order() {
+        let mut history = ReadHistory::<2, 1>::default();
+        let mut tries = 0;
+        let a = Some(LaneHeader { tag: 3, frame: 1 });
+        let b = Some(LaneHeader { tag: 3, frame: 2 });
+        assert_eq!(history.plan([None, a], &mut tries), Some([true, false]));
+        history.finish(false);
+        assert_eq!(history.plan([None, a], &mut tries), None);
+        assert_eq!(history.plan([None, None], &mut tries), None);
+        assert_eq!(history.plan([a, a], &mut tries), None);
+        assert_eq!(history.plan([a, a], &mut tries), Some([false, true]));
+        history.finish(false);
+        assert_eq!(history.plan([b, a], &mut tries), None);
+        // Scheduling b evicts lane 1 of a, but that lane was already seen at capture start.
+        assert_eq!(history.plan([b, a], &mut tries), Some([false, true]));
+        history.finish(true);
+        assert_eq!(history.plan([b, a], &mut tries), Some([true, false]));
+        assert_eq!(tries, 4);
     }
 
     #[test]
@@ -1019,7 +1016,7 @@ mod tests {
             (8, 8)
         );
         session.reset();
-        assert!(session.tried.is_empty());
+        assert!(session.turns.tried.is_empty());
     }
 
     #[test]
@@ -1055,13 +1052,13 @@ mod tests {
         // passed over
         assert_eq!(tried_at, [1, 3, 6, 10, 15, 21, 28]);
         // a try that reads a lane ends the back-off
-        session.turn_wait = 0;
+        session.turns.wait = 0;
         let image = capture(
             &source(&encoder.cells(31)),
             &CaptureConfig { seed: 31, ..config },
         );
         assert_eq!(session.push(&image, 31 * 83).turned, "0123");
-        assert_eq!(session.turn_misses, 0);
+        assert_eq!(session.turns.misses, 0);
         let image = capture(
             &source(&encoder.cells(32)),
             &CaptureConfig { seed: 32, ..config },
@@ -1364,7 +1361,7 @@ mod tests {
             } else {
                 assert_eq!(session.merge(&image, &partial).as_deref(), Some("0123"));
                 assert_eq!(session.progress().meta, Some(new.meta()));
-                assert!(session.tried.is_empty() && session.kana_tried.is_empty());
+                assert!(session.turns.tried.is_empty() && session.bands.tried.is_empty());
                 assert!(session.held.is_empty());
             }
         }

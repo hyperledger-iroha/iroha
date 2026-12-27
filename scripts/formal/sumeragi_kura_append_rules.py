@@ -121,6 +121,7 @@ WIRING = {
     "kuraProposalNew": (PROPOSAL_OWNER, "impl <'block> OutputProposal<'block>", "pub fn new(block: &'block mut SignedBlock)"),
     "kuraProposalChecked": (PROPOSAL_OWNER, "impl <'block> OutputProposal<'block>", "pub fn checked(&self)"),
     "kuraProposalDigestSchedule": (PROPOSAL_OWNER, "impl <'block> OutputProposal<'block>", "pub fn prepare_ordered_digest_during<T>("),
+    "kuraComparedTransferDigest": (PROPOSAL_OWNER, "ComparedBlockPayload<'_>", "fn ordered_transfer_digest("),
     "kuraProposalDigest": (PROPOSAL_OWNER, "impl <'block> OutputProposal<'block>", "pub fn ordered_transaction_digest("),
     "kuraPreparedPayload": (PROPOSAL_OWNER, "impl <'wire> PreparedProposal<'wire>", "pub(super) fn compared_payload("),
     "kuraPayloadComparison": (BLOCK, "SignedBlock", "fn compared_proposal_payload<'a>("),
@@ -141,7 +142,7 @@ WIRING = {
     # The keyed membership step was extracted from the seal mint. Its earlier
     # call for AXT receipts and the repeated check must use the same funded source.
     "kuraReceiptSelection": ("crates/iroha_core/src/state/output_network.rs", "StateBlock<'_>", "pub(super) fn axt_source_receipts_selected("),
-    "kuraStageMembership": (SEAL, "StateBlock<'_>", "fn stage_keyed_output_membership<E>("),
+    "kuraStageKeyedMembership": (SEAL, "StateBlock<'_>", "fn stage_keyed_output_membership<E>("),
     "kuraPrepaidMembership": (MEMBERSHIP, "StateBlock<'_>", "pub(crate) fn stage_prepaid_ordinary_carrier_membership("),
     "kuraMembershipSource": (MEMBERSHIP, "PrepaidOrdinaryCarrierMembership", "fn matches("),
     "kuraFinalizeSources": ("crates/iroha_core/src/state/fastpq_source_inventory.rs", "StateBlock<'_>", "pub(super) fn finalize_owned_fastpq_source_inventory_with_pending("),

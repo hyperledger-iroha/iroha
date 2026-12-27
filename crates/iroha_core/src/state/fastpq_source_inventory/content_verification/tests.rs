@@ -116,7 +116,9 @@ fn first_drain_reuses_only_the_original_unchanged_unmetered_recorder() {
                     );
                 }
                 "encode meter" => {
-                    norito::core::with_bounded_encode_work(
+                    // The public seal streams canonical frames. The bounded
+                    // writer refuses that source even with ample work left.
+                    let result = norito::core::with_bounded_encode_work(
                         norito::core::EncodeWorkLimits {
                             max_frame_bytes: 1 << 20,
                             max_byte_visits: usize::MAX,
@@ -124,11 +126,22 @@ fn first_drain_reuses_only_the_original_unchanged_unmetered_recorder() {
                             max_depth: 128,
                         },
                         || {
-                            drain(&inventory);
+                            let error = DrainedWitness::drain(&inventory)
+                                .err()
+                                .expect("a metered drain must recheck the public seal");
+                            assert!(
+                                error.contains("public transcript sealing failed"),
+                                "{error}"
+                            );
                             Ok(())
                         },
-                    )
-                    .unwrap();
+                    );
+                    assert!(matches!(
+                        result,
+                        Err(norito::core::BoundedEncodeWorkError::Refused(
+                            norito::core::EncodeWorkRefusal::Source
+                        ))
+                    ));
                 }
                 _ => unreachable!(),
             }

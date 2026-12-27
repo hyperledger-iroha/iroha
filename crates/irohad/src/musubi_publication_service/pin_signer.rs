@@ -1000,6 +1000,7 @@ mod tests {
                 relay_leases: BTreeMap::new(),
                 capacities: BTreeMap::new(),
                 authority_balances: BTreeMap::new(),
+                swap_input: None,
                 authority_charge_assets: BTreeMap::from([
                     (FeeChargeKind::Nexus, pin_asset.clone()),
                     (FeeChargeKind::PipelineGas, gas_asset.clone()),

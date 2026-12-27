@@ -365,6 +365,7 @@ impl PreparedTransferDigests {
         first.finish(pool);
         let runs = DigestRuns { first, rest: None };
         let pending = tail.map(|rows| PendingPaymentHashes(DigestRun::new(rows, budget)));
+        accounts.index(budget);
         (Self(Some(runs), accounts), pending)
     }
 

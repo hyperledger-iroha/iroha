@@ -265,6 +265,7 @@ isi "iroha.sumeragi.amx.prepare.v1" where
     "crates/iroha_core/src/retail_fee.rs::fn credit_treasury(",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::pub(crate) fn admit_native_amx_delivery(",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn ensure_numeric_asset_holding_limit(",
+    "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn ensure_numeric_asset_holding_limit_for_account(",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::pub(crate) fn execute_verified_amx_movement"]
   model := prepare
   characterization := [prepare_ok]

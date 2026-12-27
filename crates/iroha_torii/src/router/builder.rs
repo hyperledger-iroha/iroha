@@ -191,11 +191,17 @@ impl MatchedRouteMetadata {
 /// route template.
 #[derive(Debug, Clone)]
 pub struct MountedRouteIndex {
-    explicit: Arc<BTreeMap<(&'static str, &'static str), RouteDescriptor>>,
-    by_path: Arc<BTreeMap<&'static str, RouteDescriptor>>,
-    allow_by_path: Arc<BTreeMap<&'static str, HeaderValue>>,
-    private_no_store_paths: Arc<BTreeSet<&'static str>>,
-    cors_paths: Arc<BTreeSet<&'static str>>,
+    tables: Arc<MountedRouteTables>,
+}
+/// Axum clones the index for both method enforcement and request metadata.
+/// The five tables always have one lifetime, so share a single reference count.
+#[derive(Debug)]
+struct MountedRouteTables {
+    explicit: BTreeMap<(&'static str, &'static str), RouteDescriptor>,
+    by_path: BTreeMap<&'static str, RouteDescriptor>,
+    allow_by_path: BTreeMap<&'static str, HeaderValue>,
+    private_no_store_paths: BTreeSet<&'static str>,
+    cors_paths: BTreeSet<&'static str>,
 }
 impl MountedRouteIndex {
     /// Resolve one selected method/template pair without consulting the raw URI.
@@ -208,17 +214,17 @@ impl MountedRouteIndex {
         let Some(path_template) = matched_path else {
             return MatchedRouteMetadata::unmatched();
         };
-        if let Some(descriptor) = self.explicit.get(&(method.as_str(), path_template)) {
+        if let Some(descriptor) = self.tables.explicit.get(&(method.as_str(), path_template)) {
             return MatchedRouteMetadata::from_descriptor(*descriptor);
         }
-        if let Some(descriptor) = self.explicit.get(&("ANY", path_template)) {
+        if let Some(descriptor) = self.tables.explicit.get(&("ANY", path_template)) {
             return MatchedRouteMetadata::from_descriptor(*descriptor);
         }
         if method == Method::OPTIONS
-            && let Some(&template) = self.cors_paths.get(path_template)
+            && let Some(&template) = self.tables.cors_paths.get(path_template)
         {
-            let descriptor = self.by_path.get(path_template).copied();
-            let private_no_store = self.private_no_store_paths.contains(path_template);
+            let descriptor = self.tables.by_path.get(path_template).copied();
+            let private_no_store = self.tables.private_no_store_paths.contains(path_template);
             return MatchedRouteMetadata::framework(
                 "http.cors_preflight",
                 template,
@@ -229,8 +235,8 @@ impl MountedRouteIndex {
                 private_no_store,
             );
         }
-        if let Some(descriptor) = self.by_path.get(path_template) {
-            let private_no_store = self.private_no_store_paths.contains(path_template);
+        if let Some(descriptor) = self.tables.by_path.get(path_template) {
+            let private_no_store = self.tables.private_no_store_paths.contains(path_template);
             return MatchedRouteMetadata::framework(
                 "http.method_not_allowed",
                 descriptor.path(),
@@ -328,11 +334,13 @@ impl MountedRouteManifest {
             })
             .collect();
         MountedRouteIndex {
-            explicit: Arc::new(explicit),
-            by_path: Arc::new(by_path),
-            allow_by_path: Arc::new(allow_by_path),
-            private_no_store_paths: Arc::new(private_no_store_paths),
-            cors_paths: Arc::new(cors_paths),
+            tables: Arc::new(MountedRouteTables {
+                explicit,
+                by_path,
+                allow_by_path,
+                private_no_store_paths,
+                cors_paths,
+            }),
         }
     }
 }
@@ -950,13 +958,14 @@ async fn enforce_catalog_method(
     let path = path.as_str();
     // Unknown paths remain 404s and ANY-only gateways have no finite Allow
     // set. Every explicit non-ANY path has a value in the completed index.
-    let Some(allowed) = index.allow_by_path.get(path) else {
+    let Some(allowed) = index.tables.allow_by_path.get(path) else {
         return next.run(request).await;
     };
     if index
+        .tables
         .explicit
         .contains_key(&(request.method().as_str(), path))
-        || index.explicit.contains_key(&("ANY", path))
+        || index.tables.explicit.contains_key(&("ANY", path))
     {
         return next.run(request).await;
     }
@@ -1468,6 +1477,8 @@ mod tests {
         assert_eq!(head.transport(), None);
         assert!(matches!(head.path_template, Cow::Borrowed(_)));
         let index = manifest.route_index();
+        let cloned = index.clone();
+        assert!(Arc::ptr_eq(&index.tables, &cloned.tables));
         let cors = index.resolve(&Method::OPTIONS, Some(READ.path()));
         assert_eq!(cors.stable_route_id(), "http.cors_preflight");
         assert_eq!(cors.path_template(), READ.path());

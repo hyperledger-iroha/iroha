@@ -46,10 +46,16 @@ fn every_public_vm_constructor_exposes_the_same_v1_stack_top() {
             IVM::try_new_with_memory_budget(GAS_LIMIT, &budget).unwrap(),
             &program,
         ),
-        IVM::try_new_for_external_host_with_memory_budget(GAS_LIMIT, &budget)
-            .unwrap()
-            .memory
-            .stack_top(),
+        {
+            let mut external =
+                IVM::try_new_for_external_host_with_memory_budget(GAS_LIMIT, &budget).unwrap();
+            assert_eq!(external.memory.stack_top(), expected);
+            external.load_program(&program).unwrap();
+            external
+                .run_with_host(&mut ivm::host::DefaultHost::new())
+                .unwrap();
+            external.register(1)
+        },
         observe_stack_top(
             IVM::new_with_config(IvmConfig::adaptive(GAS_LIMIT)),
             &program,
@@ -64,6 +70,7 @@ fn every_public_vm_constructor_exposes_the_same_v1_stack_top() {
         ),
     ];
     assert_eq!(observed, [expected; 7]);
+    assert_eq!(budget.reserved_bytes(), 0);
 }
 #[test]
 fn guest_stack_top_is_an_exclusive_memory_boundary() {

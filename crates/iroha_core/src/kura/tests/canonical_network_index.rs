@@ -159,6 +159,52 @@ fn canonical_network_index_reuses_memberships_without_collapsing_positions() {
 }
 
 #[test]
+fn canonical_network_index_drains_only_the_replaced_heights_keys() {
+    use super::resident_inventory::ResidentOwner;
+    let a = network_index_signal_input(11);
+    let b = network_index_signal_input(22);
+    let c = network_index_signal_input(33);
+    let mut index = super::TransactionEntrypointIndex::complete_empty();
+    let first = nonzero!(2_usize);
+    let next = nonzero!(3_usize);
+    let mut install = |height: NonZeroUsize, inputs: Vec<TransactionEntrypoint>| {
+        let hashes: Vec<_> = inputs.iter().map(TransactionEntrypoint::hash).collect();
+        let block = network_index_block_at(height.get() as u64, inputs);
+        Kura::insert_transaction_entrypoint_heights(&mut index, height, &block);
+        assert_eq!(
+            index.inventories_by_height[&height].entrypoint_hashes,
+            hashes
+        );
+        assert_eq!(
+            index.resident_associations().unwrap(),
+            recount_transaction_resident_associations(&index)
+        );
+    };
+    install(first, vec![b.clone(), a.clone()]);
+    install(next, vec![a.clone(), c.clone()]);
+    install(first, vec![c.clone(), a.clone()]);
+    assert!(!index.heights_by_entrypoint.contains_key(&b.hash()));
+    for hash in [a.hash(), c.hash()] {
+        assert_eq!(
+            index.heights_by_entrypoint[&hash].to_set(),
+            BTreeSet::from([first, next])
+        );
+    }
+    Kura::remove_transaction_entrypoint_height(&mut index, first);
+    assert_eq!(
+        index.heights_by_entrypoint[&c.hash()].to_set(),
+        BTreeSet::from([next])
+    );
+    assert_eq!(
+        index.resident_associations().unwrap(),
+        recount_transaction_resident_associations(&index)
+    );
+    Kura::remove_transaction_entrypoint_height(&mut index, next);
+    assert_eq!(index.resident_associations().unwrap(), 0);
+    assert!(index.kaigi_signal_candidates.is_empty());
+}
+
+#[test]
 fn canonical_network_index_joins_sealed_rejected_and_internal_outputs() {
     use iroha_data_model::{
         block::execution_output::ExecutionOutputV1, transaction::signed::SealedTransactionReveal,

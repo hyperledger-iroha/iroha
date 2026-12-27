@@ -17,6 +17,28 @@ use iroha_model_base::domain::DomainId;
 use iroha_test_samples::{ALICE_ID, ALICE_KEYPAIR, BOB_ID, BOB_KEYPAIR};
 use std::{num::NonZeroU64, time::Duration};
 
+#[test]
+fn world_apply_advances_opened_and_unopened_maps_with_the_quantity_journal() {
+    let world = crate::state::World::default();
+    let mut block = world.block();
+    let domain = DomainId::try_new("quantity-capture", "universal").unwrap();
+    for (apply, expected) in [(true, 1), (false, 1), (true, 2)] {
+        let mut child = block.transaction_without_telemetry(Default::default(), 0);
+        // A missing-key removal opens an ordinary map journal without
+        // changing any balance. The accounts journal stays unopened.
+        assert!(child.domains.remove(domain.clone()).is_none());
+        if apply {
+            child.apply();
+        } else {
+            drop(child);
+        }
+        assert_eq!(block.domains.write_observation().1, expected);
+        assert_eq!(block.accounts.write_observation().1, expected);
+        assert_eq!(block.assets.write_observation().1, expected);
+        assert_eq!(block.asset_definitions.write_observation().1, expected);
+    }
+}
+
 fn fixture() -> (State, AssetId, AssetId) {
     let domain = DomainId::try_new("quantity-capture", "universal").unwrap();
     let definition = AssetDefinitionId::derive_from_components(domain, "units".parse().unwrap());
@@ -1824,11 +1846,13 @@ fn original_signed_owner_typed_writes_and_state_application_match_mv_lineage() {
 #[test]
 fn singleton_frame_uses_the_validated_view_and_only_its_exact_ordinal_at_an_unmetered_root() {
     with_signed_quantity_block(|block, alice, _, call| {
+        let budget = block.pipeline_ivm_prepared_cache.execution_budget().clone();
         let mut transaction = block.transaction();
         let original = prepare_owned_test_mint(&mut transaction, alice, call);
         let archive = original.archive.unwrap();
         let expected = archive.accounting.measurement;
         let effect = &archive.tape.effects[1];
+        let retained = budget.reserved_bytes();
         let before = REUSED_EFFECT_FRAMES.get();
         // Cloning this iterator would let later consumers see a different result.
         let resolutions = std::cell::Cell::new(0);
@@ -1840,10 +1864,31 @@ fn singleton_frame_uses_the_validated_view_and_only_its_exact_ordinal_at_an_unme
             .prepare_quantity_candidate_inputs(&ALICE_ID, call, effect.authorization_context, kinds)
             .unwrap();
         assert_eq!(resolutions.get(), 1);
-        let actual = prepared.archive.unwrap();
+        let actual = prepared.archive.as_ref().unwrap();
         assert_eq!(actual.tape.wire(), archive.tape.wire());
         assert_eq!(actual.accounting.measurement, expected);
         assert_eq!(REUSED_EFFECT_FRAMES.get() - before, 1);
+        let charged = budget.reserved_bytes();
+        assert!(charged > retained);
+        drop(prepared);
+        assert_eq!(budget.reserved_bytes(), retained);
+
+        // Replay the same fact through the general iterator, including its
+        // independent frame measurement and the original write permits.
+        let replayed = transaction
+            .prepare_resolved_quantity_inputs::<false, _>(
+                &ALICE_ID,
+                call,
+                effect.authorization_context,
+                std::iter::once(Ok(QuantityKindInput::from(&effect.kind))),
+            )
+            .unwrap();
+        assert_eq!(budget.reserved_bytes(), charged);
+        let actual = replayed.archive.as_ref().unwrap();
+        assert_eq!(actual.tape.wire(), archive.tape.wire());
+        assert_eq!(actual.accounting.measurement, expected);
+        drop(replayed);
+        assert_eq!(budget.reserved_bytes(), retained);
 
         // An unusable measurement must be ignored even if its length is wrong.
         let replay = |ordinal| {

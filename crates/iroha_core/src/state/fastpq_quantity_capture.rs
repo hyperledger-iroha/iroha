@@ -1062,8 +1062,6 @@ impl StateTransaction<'_, '_> {
         Inputs:
             Clone + ExactSizeIterator<Item = Result<QuantityKindInput<'a>, QuantityCaptureIssue>>,
     {
-        use rayon::iter::Either;
-
         if self.world.assets.has_raw_write() || self.world.asset_definitions.has_raw_write() {
             return Err(QuantityCaptureIssue::UnownedMutation);
         }
@@ -1071,15 +1069,40 @@ impl StateTransaction<'_, '_> {
         // Freeze the singleton once, after the raw-write guard, so validation,
         // commitment, write permits and the funded tape copy all use exactly
         // the same borrowed quantities, scopes and operation tag.
-        let kinds = if kinds.len() == 1 {
+        if kinds.len() == 1 {
             let kind = kinds.next().ok_or(QuantityCaptureIssue::InvalidFacts)??;
             if kinds.next().is_some() {
                 return Err(QuantityCaptureIssue::InvalidFacts);
             }
-            Either::Left(std::iter::once(Ok(kind)))
-        } else {
-            Either::Right(kinds)
-        };
+            // Both transfer and fee preparation now clone one pointer for each
+            // pass over this exact input. Keep the larger caller iterator out
+            // of the journal, write plan and tape loops for the singleton case.
+            return self.prepare_resolved_quantity_inputs::<true, _>(
+                authority,
+                entry_hash,
+                authorization_context,
+                std::iter::once(&kind).copied().map(Ok),
+            );
+        }
+        self.prepare_resolved_quantity_inputs::<false, _>(
+            authority,
+            entry_hash,
+            authorization_context,
+            kinds,
+        )
+    }
+
+    fn prepare_resolved_quantity_inputs<'a, const FROZEN_SINGLETON: bool, Inputs>(
+        &self,
+        authority: &AccountId,
+        entry_hash: Hash,
+        authorization_context: Hash,
+        kinds: Inputs,
+    ) -> Result<PreparedQuantityCapture, QuantityCaptureIssue>
+    where
+        Inputs:
+            Clone + ExactSizeIterator<Item = Result<QuantityKindInput<'a>, QuantityCaptureIssue>>,
+    {
         for kind in kinds.clone() {
             if !self.quantity_kind_matches_live_lifecycle(kind?) {
                 return Err(QuantityCaptureIssue::InvalidFacts);
@@ -1118,7 +1141,7 @@ impl StateTransaction<'_, '_> {
                 context,
                 authority_digest,
                 authorization_context,
-                if kinds.is_left() { frame } else { None },
+                if FROZEN_SINGLETON { frame } else { None },
                 kinds,
             )
         } else {

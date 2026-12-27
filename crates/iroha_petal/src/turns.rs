@@ -24,12 +24,11 @@
 
 use std::{cell::OnceCell, sync::OnceLock};
 
-use crate::crc::crc32c;
 use crate::decode::{DecodedFrame, LaneResult};
 use crate::fountain::Atom;
 use crate::geometry::Pose;
 use crate::image::Luma;
-use crate::lanes::{ATOM_LEN, FIELD_WORD, Lane, encode_lane};
+use crate::lanes::{ATOM_LEN, FIELD_WORD, Lane, LaneCodec, encode_lane};
 use crate::layout::{
     BAND_COUNT, BAND_OFFSETS, BAND_SLOTS, FIELD_CELLS, SECTORS, cell_angle, cell_band_slot,
     cell_center, petal_lit, sector_cells,
@@ -167,8 +166,16 @@ fn extension() -> &'static Extension {
     })
 }
 
+fn turn_codec(sector: u8) -> LaneCodec {
+    LaneCodec {
+        word_len: TURN_WORD,
+        parity: TURN_PARITY,
+        seed: 0x5452_4E30 + u32::from(sector),
+    }
+}
+
 fn full_whitening(sector: u8) -> [u8; FULL_WORD] {
-    let mut rng = Xorshift32::new(0x5452_4E30 + u32::from(sector));
+    let mut rng = Xorshift32::new(turn_codec(sector).seed);
     core::array::from_fn(|_| rng.next_byte())
 }
 
@@ -196,12 +203,7 @@ pub fn turn_first_id(frame: u16, sector: u8) -> u32 {
 /// the atoms, so a turn lane read under the wrong field lane, frame or stream is refused.
 #[must_use]
 pub fn turn_check(header: LaneHeader, sector: u8, atoms: &[u8]) -> u32 {
-    let mut bytes = Vec::with_capacity(4 + atoms.len());
-    bytes.push(header.tag);
-    bytes.extend_from_slice(&header.frame.to_be_bytes());
-    bytes.push(sector);
-    bytes.extend_from_slice(atoms);
-    crc32c(&bytes)
+    header.check(sector, atoms)
 }
 
 /// The data of a turn lane: the atoms followed by their [`turn_check`] (big-endian).
@@ -211,43 +213,28 @@ pub fn turn_check(header: LaneHeader, sector: u8, atoms: &[u8]) -> u32 {
 #[must_use]
 pub fn turn_data(header: LaneHeader, sector: u8, atoms: &[u8]) -> Vec<u8> {
     assert_eq!(atoms.len(), TURN_ATOMS * ATOM_LEN, "turn atoms length");
-    let mut data = atoms.to_vec();
-    data.extend_from_slice(&turn_check(header, sector, atoms).to_be_bytes());
-    data
+    header.checked_data(sector, atoms.iter().copied())
 }
 
 /// The atoms of turn lane data whose check matches `header` and `sector`.
 #[must_use]
 pub fn turn_packet(header: LaneHeader, sector: u8, data: &[u8]) -> Option<AtomPacket> {
-    if data.len() != TURN_DATA || usize::from(sector) >= SECTORS {
+    let atoms = checked_turn_atoms(header, sector, data)?;
+    Some(header.packet(turn_first_id(header.frame, sector), atoms))
+}
+
+fn checked_turn_atoms(header: LaneHeader, sector: u8, data: &[u8]) -> Option<&[Atom]> {
+    if usize::from(sector) >= SECTORS {
         return None;
     }
-    let (atoms, check) = data.split_at(TURN_ATOMS * ATOM_LEN);
-    if turn_check(header, sector, atoms).to_be_bytes() != check {
-        return None;
-    }
-    Some(AtomPacket {
-        beacon: None,
-        header,
-        first_id: turn_first_id(header.frame, sector),
-        atoms: atoms
-            .as_chunks::<ATOM_LEN>()
-            .0
-            .iter()
-            .map(|chunk| {
-                let mut atom: Atom = [0; ATOM_LEN];
-                atom.copy_from_slice(chunk);
-                atom
-            })
-            .collect(),
-    })
+    header.checked_atoms(sector, TURN_ATOMS, data)
 }
 
 /// The whitening sequence of the turn lane of `sector`: one byte per codeword byte from a
 /// [`Xorshift32`] seeded `0x5452_4E30 + sector` ("TRN0" … "TRN3").
 #[must_use]
 pub fn turn_whitening(sector: u8) -> Vec<u8> {
-    full_whitening(sector)[..TURN_WORD].to_vec()
+    turn_codec(sector).masks().collect()
 }
 
 /// Encodes turn lane data into the transmitted (whitened) codeword.
@@ -257,11 +244,7 @@ pub fn turn_whitening(sector: u8) -> Vec<u8> {
 #[must_use]
 pub fn encode_turn_lane(sector: u8, data: &[u8]) -> Vec<u8> {
     assert_eq!(data.len(), TURN_DATA, "turn data length mismatch");
-    let mut word = ReedSolomon::new(TURN_PARITY).encode(data);
-    for (byte, mask) in word.iter_mut().zip(full_whitening(sector)) {
-        *byte ^= mask;
-    }
-    word
+    turn_codec(sector).encode(data)
 }
 
 /// Decodes a transmitted turn codeword, returning its data and how many byte positions the
@@ -274,17 +257,7 @@ pub fn decode_turn_lane_counted(
     transmitted: &[u8],
     erasures: &[usize],
 ) -> Result<(Vec<u8>, usize), RsError> {
-    if transmitted.len() != TURN_WORD {
-        return Err(RsError::InvalidShape);
-    }
-    let mut word: Vec<u8> = transmitted
-        .iter()
-        .zip(full_whitening(sector))
-        .map(|(byte, mask)| byte ^ mask)
-        .collect();
-    let corrected = ReedSolomon::new(TURN_PARITY).decode(&mut word, erasures)?;
-    word.truncate(TURN_DATA);
-    Ok((word, corrected))
+    turn_codec(sector).decode(transmitted, erasures)
 }
 
 /// The turn position carrier `index` of a transmitted turn codeword shows.
@@ -983,7 +956,7 @@ fn decode_turn_word(
         TURN_PARITY,
         |trial, positions| {
             let (data, corrected) = decode_turn_lane_counted(sector, trial, positions).ok()?;
-            turn_packet(header, sector, &data)?;
+            checked_turn_atoms(header, sector, &data)?;
             Some(LaneResult {
                 data,
                 corrected,
@@ -1114,7 +1087,7 @@ fn decode_extension(
             .zip(&ext.scale)
             .map(|(&b, &d)| gf_mul(b, d))
             .collect::<Vec<_>>();
-        turn_packet(header, sector, &data)?;
+        checked_turn_atoms(header, sector, &data)?;
         Some(LaneResult {
             data,
             corrected: corrected.saturating_sub(missing),

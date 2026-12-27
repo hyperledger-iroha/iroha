@@ -9,12 +9,12 @@
 //! parameters to these kernels and map the typed errors to their own
 //! diagnostics.
 //!
-//! It also owns [`bgv`], the exact modular RNS-BGV scheme that RAM-LFE and
-//! `SoraCloud` are to share: profiles, keys, encryption, the leveled
-//! operations, canonical encodings, public noise accounting and shape
-//! planning, slot encodings and a deterministic cost model. That scheme is a starting candidate. Nothing consumes it yet,
-//! no profile is qualified, and the proofs, circuit privacy, wire framing and
-//! policy that a product needs stay with the consumers.
+//! It also owns [`bgv`], the exact modular RNS-BGV scheme used by the RAM-LFE
+//! affine and nonlinear evaluators in `iroha_crypto`. The scheme provides
+//! profiles, keys, encryption, leveled operations, canonical encodings, public
+//! noise accounting, shape planning, slot encodings and a deterministic cost
+//! model. No profile is qualified. Consumers own their proofs, circuit privacy,
+//! wire framing and policy.
 //!
 //! # Modules
 //!

@@ -5,6 +5,7 @@ three Parliament World rows and this invocation's addition to receipt custody on
 and refusal. The Rust lowering matches the block-local AXT next-counter update before World
 publication. That update is outside these rows. This proof makes no claim about AXT admission. -/
 
+-- Rust: crates/mv/src/storage/deferred_transaction.rs::pub fn apply_in_place(
 -- Rust: crates/iroha_core/src/governance/parliament_anonymous/world_pass/runtime_upgrade.rs::pub(super) fn apply(
 -- Rust: crates/iroha_core/src/governance/parliament_anonymous/world_pass/runtime_upgrade.rs::fn with_prepared<
 -- Rust: crates/iroha_core/src/governance/parliament_anonymous/world_pass/runtime_upgrade.rs::fn produce(

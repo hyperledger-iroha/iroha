@@ -185,20 +185,20 @@ fn canonical_query_keeps_sealed_outer_identity_authority_time_and_result_filters
         sealed.entrypoint_hash,
         reveal.signed_transaction().hash_as_entrypoint()
     );
+    // Query literals use display text. Generic Norito JSON encodes a hash
+    // with a tag and checksum, which is invalid in a transaction predicate.
+    let authority = sealed
+        .entrypoint
+        .authority_opt()
+        .expect("sealed authority fixture");
     for (field, value) in [
         (
             "entrypoint_hash",
-            norito::json::to_value(&sealed.entrypoint_hash).unwrap(),
+            norito::json::Value::String(sealed.entrypoint_hash.to_string()),
         ),
         (
             "authority",
-            norito::json::to_value(
-                sealed
-                    .entrypoint
-                    .authority_opt()
-                    .expect("sealed authority fixture"),
-            )
-            .unwrap(),
+            norito::json::Value::String(authority.to_string()),
         ),
         ("timestamp_ms", norito::json::to_value(&901_u64).unwrap()),
         ("result_ok", norito::json::to_value(&false).unwrap()),
@@ -209,10 +209,14 @@ fn canonical_query_keeps_sealed_outer_identity_authority_time_and_result_filters
     let inner = CompoundPredicate::<CommittedTransaction>::build(|p| {
         p.equals(
             "entrypoint_hash",
-            reveal.signed_transaction().hash_as_entrypoint(),
+            reveal.signed_transaction().hash_as_entrypoint().to_string(),
         )
     });
     assert!(!inner.applies(sealed));
+    let tagged = CompoundPredicate::<CommittedTransaction>::build(|p| {
+        p.equals("entrypoint_hash", sealed.entrypoint_hash)
+    });
+    assert!(!tagged.applies(sealed));
     let unknown =
         CompoundPredicate::<CommittedTransaction>::build(|p| p.equals("creation_time_ms", 901_u64));
     assert!(!unknown.applies(sealed));

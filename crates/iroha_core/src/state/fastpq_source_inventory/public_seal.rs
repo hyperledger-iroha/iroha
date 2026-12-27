@@ -56,41 +56,48 @@ pub(super) fn seal_public_transcripts(
     )
 }
 
-/// Reconcile the original calls on the owner while one worker streams the
-/// immutable, finalized transcript map. No worker can retain or publish a
-/// source. A refused census takes precedence, including on the serial path.
-pub(super) fn seal_during_census<T>(
+/// Check the original calls and remeasure their quotas on the owner while
+/// one worker streams the immutable transcript map. No worker sees a ledger.
+/// Report failures in census, public seal, quota order on both paths.
+pub(super) fn seal_during_census<T, Q>(
     transcripts: &BTreeMap<Hash, Vec<TransferTranscript>>,
     pool: Option<&rayon::ThreadPool>,
     census: impl FnOnce() -> Result<T, String>,
-) -> Result<(T, SourceTranscriptSeal), String> {
+    reconcile: impl FnOnce(&T) -> Result<Q, String>,
+) -> Result<(T, SourceTranscriptSeal, Q), String> {
     use iroha_data_model::account::address::{ChainDiscriminantGuard, chain_discriminant};
 
-    let mut ready = None;
-    let checked = if let Some(pool) = pool
+    if let Some(pool) = pool
         && transcripts.len() >= 128
         && pool.current_num_threads() > 1
         && norito::core::unmetered_encode_root()
     {
         let profile = chain_discriminant();
+        let mut ready = None;
         let output = &mut ready;
-        pool.in_place_scope(|scope| {
+        let (checked, quota) = pool.in_place_scope(|scope| {
             scope.spawn(move |_| {
                 let _profile = ChainDiscriminantGuard::enter(profile);
                 if norito::core::unmetered_encode_root() {
                     *output = Some(seal_public_transcripts(transcripts));
                 }
             });
-            census()
-        })
-    } else {
-        census()
-    }?;
-    let seal = match ready {
-        Some(result) => result?,
-        None => seal_public_transcripts(transcripts)?,
-    };
-    Ok((checked, seal))
+            let checked = census()?;
+            // Reconciliation only reads the fixed journals and archive. Keep
+            // even a refusal private until the earlier seal has succeeded.
+            let quota = reconcile(&checked);
+            Ok::<_, String>((checked, quota))
+        })?;
+        let seal = match ready {
+            Some(result) => result?,
+            None => seal_public_transcripts(transcripts)?,
+        };
+        return Ok((checked, seal, quota?));
+    }
+    let checked = census()?;
+    let seal = seal_public_transcripts(transcripts)?;
+    let quota = reconcile(&checked)?;
+    Ok((checked, seal, quota))
 }
 
 #[cfg(test)]

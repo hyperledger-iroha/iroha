@@ -139,7 +139,114 @@ fn proposal_row(network_id: NetworkId, network: SccpNetworkV1) -> (Vec<u8>, Vec<
         created_height: 2,
         status: GovernanceProposalStatus::Proposed,
     };
-    (leaf(&[23_u8; 32]), leaf(&record))
+    (leaf(&record.kind.fingerprint()), leaf(&record))
+}
+
+#[test]
+fn proposal_inspection_copy_and_mirror_require_the_same_network_and_content_id() {
+    use super::super::{Row, barrier, stage};
+    use iroha_data_model::runtime::obligation::{MigrationRecordV1, MigrationStatusV1};
+
+    let state = state();
+    let view = state.view();
+    let source = InstalledSource::bind(&view).unwrap();
+    let name = "world.governance_proposals";
+    let id = release_catalog().unwrap().world_storage[name];
+    let root = view.network_id();
+    let other = NetworkId::from_genesis_hash(iroha_crypto::HashOf::from_untyped_unchecked(
+        Hash::new(b"another genesis"),
+    ));
+    assert_ne!(root, &other);
+    let (key, value) = proposal_row(*root, SccpNetworkV1::TonTestnet);
+    let (foreign, foreign_value) = proposal_row(other, SccpNetworkV1::TonTestnet);
+    let copying = MigrationRecordV1::started(1);
+    let mirrored = MigrationRecordV1 {
+        status: MigrationStatusV1::Complete(1),
+        stages: 1,
+        ..copying.clone()
+    };
+    let row = Row {
+        key: &key,
+        value: &value,
+    };
+    source.check_retained_row(id, row.key, row.value).unwrap();
+    let copied = stage(root, name, &copying, &[row]).unwrap();
+    assert_eq!(
+        barrier(root, name, &mirrored, row.key, Some(row.value))
+            .unwrap()
+            .as_ref(),
+        copied.effects.first()
+    );
+    for (key, value) in [
+        (&foreign, &foreign_value),
+        (&foreign, &value),
+        (&key, &foreign_value),
+    ] {
+        assert!(matches!(
+            source.check_retained_row(id, key, value),
+            Err(Rejected(MigrationError::InvalidSource))
+        ));
+        assert_eq!(
+            stage(root, name, &copying, &[Row { key, value }]),
+            Err(MigrationError::InvalidSource)
+        );
+        assert_eq!(
+            barrier(root, name, &mirrored, key, Some(value)),
+            Err(MigrationError::InvalidSource)
+        );
+    }
+}
+
+#[test]
+fn copied_governance_records_keep_operator_and_exact_height() {
+    use iroha_data_model::governance::types::{
+        AbiVersion, ContractAbiHash, ContractCodeHash, DeployContractProposal,
+        FIRST_RELEASE_MAX_EXACT_JSON_U64,
+    };
+
+    let state = state();
+    let view = state.view();
+    let source = InstalledSource::bind(&view).unwrap();
+    let name = "world.governance_proposals";
+    let id = release_catalog().unwrap().world_storage[name];
+    let mut record = GovernanceProposalRecord {
+        proposer: authority(),
+        kind: ProposalKind::DeployContract(DeployContractProposal {
+            proposal_operator: authority(),
+            contract_address: "irohac1qyqqqqqqqqqqqq95fes93ygegsv5enq9mqsz6x4lv4vp9gg4yxgjw"
+                .parse()
+                .unwrap(),
+            code_hash: ContractCodeHash::new([0x31; 32]),
+            abi_hash: ContractAbiHash::new([0x41; 32]),
+            abi_version: AbiVersion::new(1),
+            manifest_provenance: None,
+        }),
+        created_height: FIRST_RELEASE_MAX_EXACT_JSON_U64,
+        status: GovernanceProposalStatus::Proposed,
+    };
+    let key = leaf(&record.kind.fingerprint());
+    let check = |record: &GovernanceProposalRecord, valid| {
+        let value = leaf(record);
+        let inspected = source.check_retained_row(id, &key, &value);
+        let copied = (table(name).unwrap().transform)(view.network_id(), name, &key, &value);
+        if valid {
+            inspected.unwrap();
+            assert_eq!(copied.unwrap(), value);
+        } else {
+            assert!(matches!(
+                inspected,
+                Err(Rejected(MigrationError::InvalidSource))
+            ));
+            assert_eq!(copied, Err(MigrationError::InvalidSource));
+        }
+    };
+    check(&record, true);
+    record.created_height += 1;
+    check(&record, false);
+    record.created_height = 2;
+    let other = KeyPair::from_seed(vec![27; 32], Algorithm::Ed25519);
+    record.proposer = AccountId::new(other.public_key().clone());
+    check(&record, false);
 }
 
 #[test]

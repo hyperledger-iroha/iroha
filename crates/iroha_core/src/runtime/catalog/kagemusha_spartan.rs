@@ -70,6 +70,10 @@ impl ReleaseCatalog {
                 Some((*id, ledger))
             })
             .collect();
+        // The compiled owners share dependencies across service profiles.
+        // Keep exact ordered inputs as the key. Ironwood can supply interfaces
+        // in wire order, so even the first list must be sorted on a miss.
+        let mut unions = BTreeMap::<(DefinitionIds, DefinitionIds), DefinitionIds>::new();
         for (id, ledger) in owners {
             let mut composed = addition.clone();
             composed.rebinds.insert(wire, ledger);
@@ -125,18 +129,25 @@ impl ReleaseCatalog {
                     successor.parameters.clear();
                     successor.invokes = composed.interfaces.values().copied().collect();
                 }
-                fn include(target: &mut DefinitionIds, source: DefinitionIds) {
-                    target.extend(source);
-                    target.sort_unstable();
-                    target.dedup();
+                for (target, source) in [
+                    (&mut successor.reads, predecessor.reads),
+                    (&mut successor.writes, predecessor.writes),
+                    (&mut successor.scans, predecessor.scans),
+                    (&mut successor.permissions, predecessor.permissions),
+                    (&mut successor.events, predecessor.events),
+                    (&mut successor.parameters, predecessor.parameters),
+                    (&mut successor.invokes, predecessor.invokes),
+                ] {
+                    *target = unions
+                        .entry((target.clone(), source))
+                        .or_insert_with_key(|(left, right)| {
+                            let mut ids: Vec<_> = left.iter().chain(right).copied().collect();
+                            ids.sort_unstable();
+                            ids.dedup();
+                            ids.into()
+                        })
+                        .clone();
                 }
-                include(&mut successor.reads, predecessor.reads);
-                include(&mut successor.writes, predecessor.writes);
-                include(&mut successor.scans, predecessor.scans);
-                include(&mut successor.permissions, predecessor.permissions);
-                include(&mut successor.events, predecessor.events);
-                include(&mut successor.parameters, predecessor.parameters);
-                include(&mut successor.invokes, predecessor.invokes);
                 composed.implementation =
                     self.publish(DefinitionDescriptorV1::Implementation(successor))?;
             }
@@ -235,5 +246,55 @@ impl ReleaseCatalog {
             ));
         }
         Ok(composed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spartan_lifecycle_keeps_the_exact_union_for_each_access_mode() {
+        let catalog = release_catalog().unwrap();
+        let before = &catalog.lifecycle;
+        let owner = before
+            .bindings
+            .iter()
+            .find(|b| b.wire_id == KagemushaWalletLedgerV1::WIRE_ID)
+            .unwrap()
+            .implementation;
+        let base = catalog.spartan_for_selection(&catalog.baseline).unwrap();
+        let composed = catalog.spartan_for_selection(before).unwrap();
+        let implementation = |id: DefinitionId| {
+            let DefinitionDescriptorV1::Implementation(value) = &catalog.definitions[&id] else {
+                panic!("expected a native implementation");
+            };
+            value
+        };
+        let template = implementation(base.implementation);
+        let predecessor = implementation(owner);
+        let successor = implementation(composed.implementation);
+        assert_ne!(base.implementation, composed.implementation);
+        assert_eq!(successor.services_profile, before.services_profile);
+        for (left, right, actual) in [
+            (&template.reads, &predecessor.reads, &successor.reads),
+            (&template.writes, &predecessor.writes, &successor.writes),
+            (&template.scans, &predecessor.scans, &successor.scans),
+            (
+                &template.permissions,
+                &predecessor.permissions,
+                &successor.permissions,
+            ),
+            (&template.events, &predecessor.events, &successor.events),
+            (
+                &template.parameters,
+                &predecessor.parameters,
+                &successor.parameters,
+            ),
+            (&template.invokes, &predecessor.invokes, &successor.invokes),
+        ] {
+            let expected: BTreeSet<_> = left.iter().chain(right).copied().collect();
+            assert!(actual.iter().copied().eq(expected));
+        }
     }
 }

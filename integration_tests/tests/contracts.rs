@@ -3181,10 +3181,18 @@ fn typed_core_query_pagination_builder() -> Result<NetworkBuilder> {
     Ok(builder)
 }
 
-#[tokio::test]
-async fn typed_core_query_pagination_is_deterministic_on_four_peers() -> Result<()> {
-    let builder = typed_core_query_pagination_builder()?;
+#[test]
+fn typed_core_query_pagination_is_deterministic_on_four_peers() -> Result<()> {
     let context = stringify!(typed_core_query_pagination_is_deterministic_on_four_peers);
+    iroha_test_network::run_on_network_test_stack(
+        context,
+        &mut tokio::runtime::Builder::new_current_thread(),
+        move || run_typed_core_query_pagination(context),
+    )
+}
+
+async fn run_typed_core_query_pagination(context: &'static str) -> Result<()> {
+    let builder = typed_core_query_pagination_builder()?;
     let network = Box::pin(sandbox::start_network_async_or_skip(builder, context)).await?;
     let Some(network) = sandbox::enforce_network_start_requirement(network, context)? else {
         return Ok(());

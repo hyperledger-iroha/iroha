@@ -13,6 +13,22 @@ from parliament_ballot_image_double import Image
 probe, counts, shapes = ledger.probe, ledger.counts, ledger.worker_shapes
 
 
+def test_initial_and_replayed_builds_require_six_distinct_example_binaries():
+    assert ledger.BUILD_EXAMPLES == {
+        "canonical_resource_probe": "worker_sha256",
+        "canonical_resource_fixtures": "generator_sha256",
+        "canonical_registration": "registration_sha256",
+    }
+    facts = {mode: {field: probe.digest(f"{mode} {name}".encode())
+                    for name, field in ledger.BUILD_EXAMPLES.items()} for mode in ledger.MODES}
+    ledger.check_example_identities(facts)
+    with pytest.raises(ValueError, match="incomplete build modes"):
+        ledger.check_example_identities({"accel": facts["accel"]})
+    facts["portable"]["registration_sha256"] = facts["accel"]["registration_sha256"]
+    with pytest.raises(ValueError, match="repeated executable"):
+        ledger.check_example_identities(facts)
+
+
 def test_missing_and_stale_worker_pairs_stay_open(tmp_path):
     for directory in (None, tmp_path):
         result = ledger.evaluate(directory)
@@ -51,6 +67,44 @@ def test_checked_manifest_refuses_decoys_and_missing_entries(tmp_path):
     payload.write_bytes(b"changed")
     with pytest.raises(ValueError, match="changed"):
         ledger.checked_manifest(entry, tmp_path, exhaustive=False)
+
+
+@pytest.mark.parametrize("name", ["sample", "SHA256SUMS"])
+def test_campaign_manifest_requires_independent_files(tmp_path, name):
+    root = tmp_path / "campaign"
+    root.mkdir()
+    payload = root / "sample"
+    payload.write_bytes(b"sample")
+    entry = f"{probe.digest(payload.read_bytes())}  sample\n".encode()
+    manifest = root / "SHA256SUMS"
+    manifest.write_bytes(entry)
+    with pytest.raises(ValueError, match="differs from the recorded bytes"):
+        ledger.checked_manifest(entry.rstrip(), root, exhaustive=True)
+    (tmp_path / "alias").hardlink_to(root / name)
+    with pytest.raises(ValueError, match="linked"):
+        ledger.checked_manifest(entry, root, exhaustive=True)
+
+
+def test_replay_refuses_aliases_before_loading_an_image_or_receipt(tmp_path):
+    folder = tmp_path / "portable"
+    folder.mkdir()
+    worker = folder / "canonical_resource_probe"
+    worker.write_bytes(b"worker")
+    mode = ledger.Mode(tmp_path, "portable")
+    (folder / "sites.json").hardlink_to(worker)
+    with pytest.raises(ValueError, match="linked"):
+        ledger.Mode(tmp_path, "portable")
+    with pytest.raises(ValueError, match="linked"):
+        mode.json("sites.json")
+    (folder / "sites.json").unlink()
+    assert ledger.evidence_member(worker, nonempty=True) == worker
+    worker.write_bytes(b"")
+    with pytest.raises(ValueError, match="invalid"):
+        ledger.Mode(tmp_path, "portable")
+    worker.unlink()
+    worker.mkdir()
+    with pytest.raises(ValueError, match="invalid"):
+        ledger.evidence_member(worker)
 
 
 def test_refusal_requires_the_actual_budget_and_exact_output_path(tmp_path):
@@ -288,7 +342,7 @@ def test_counted_policy_and_stamp_use_real_widths(seats, bodies, bond, limbs, po
 
 
 @pytest.mark.parametrize("seats,expected", [(3, 638), (500, 1522), (1000, 2411)])
-def test_list_mismatch_counts_only_the_verified_prefix(seats, expected, monkeypatch):
+def test_digest_mismatch_counts_only_the_verified_prefix(seats, expected, monkeypatch):
     from dataclasses import replace
     from parliament_ballot_worker_refusals_test import original
     from parliament_ballot_worker_shapes_test import structure
@@ -301,18 +355,24 @@ def test_list_mismatch_counts_only_the_verified_prefix(seats, expected, monkeypa
             schedule = ledger.fixture_permutations(child, seats, upper, original=source)
             work = ledger.counts.required(child, schedule)
             assert work["proof_verifications"] == work["aes256_blocks"] == work["field_word_products"] == 0
-            if child.name == "bad_list_digest":
+            if child.name == "bad_body_digest":
+                assert work["keccak_f1600"] == 631
+            elif child.name == "bad_list_digest":
                 # Nine maximum-policy and five scope permutations never execute.
                 assert work["keccak_f1600"] == expected == upper["context_check"] - 14
+            elif child.name == "bad_policy_hash":
+                assert work["keccak_f1600"] == expected + (6 if bodies == 2 else 9)
             else:
                 assert work["keccak_f1600"] == upper[child.stage] - (3 if bodies == 2 else 0)
-    mismatch = controls[2]
-    for wrong in (replace(mismatch, context=source.context), replace(mismatch, name="other_check")):
-        with pytest.raises(ValueError, match="unrecognized list"):
-            ledger.fixture_permutations(wrong, seats, upper, original=source)
+        for mismatch in controls[2:5]:
+            for wrong in (replace(mismatch, context=source.context), replace(mismatch, name="other_check"),
+                          replace(mismatch, context=controls[3 if mismatch == controls[2] else 2].context)):
+                with pytest.raises(ValueError, match="unrecognized derived"):
+                    ledger.fixture_permutations(wrong, seats, upper, original=source)
+    mismatch = controls[3]
     with pytest.raises(ValueError, match="roster size"):
         ledger.fixture_permutations(mismatch, seats + 1, upper, original=source)
-    with pytest.raises(ValueError, match="inconsistent list"):
+    with pytest.raises(ValueError, match="inconsistent context"):
         ledger.fixture_permutations(mismatch, seats, {"context_check": 14}, original=source)
     monkeypatch.setattr(ledger.schedule, "_canonical", lambda *args: ([], [], {}))
     with pytest.raises(ValueError, match="hash order"):
@@ -411,16 +471,18 @@ def test_refusal_replay_stops_at_the_exact_checked_prefix(tmp_path, monkeypatch)
                               ("wrong_trusted_body", "envelope_scope", 1),
                               ("other_network", "envelope_network", 1),
                               ("other_profile", "envelope_profile", 1),
-                              ("bad_list_digest", "context_check", 4)):
+                              ("bad_body_digest", "context_check", 4),
+                              ("bad_list_digest", "context_check", 4),
+                              ("bad_policy_hash", "context_check", 4)):
         path = tmp_path / name
         frames = shapes.split(context[shapes.HEADER:])
-        if name == "bad_list_digest":
-            frames[3] = bytes(64)
+        if stage == "context_check":
+            frames[ledger.refusals.DIGEST_FIELDS[name[4:]]] = bytes(64)
         data = shapes.frame("AuthenticatedBallotContextV1", shapes.join(frames))
         child = probe.Case(name, envelope, data, (), code, "worker_error" if code == 4 else "rejected", stage)
         group = mode.campaign if name.startswith("wrong_trusted_") else mode.boundaries
         group.append({"case": child, "fixture": fixture, "journal": path})
-        layouts = ledger.allocations.requests(*shape, "list_digest" if name == "bad_list_digest" else stage)
+        layouts = ledger.allocations.requests(*shape, name[4:] if stage == "context_check" else stage)
         path.write_bytes(trace(layouts + [("unexpected", 1, 1)]))
         with pytest.raises(ValueError, match=f"{name}: 1 requests follow"):
             ledger.allocation_sequence(evidence)
@@ -428,7 +490,9 @@ def test_refusal_replay_stops_at_the_exact_checked_prefix(tmp_path, monkeypatch)
     with pytest.raises(ledger.Unproven) as exc:
         ledger.allocation_sequence(evidence)
     facts = exc.value.facts["accel"]["refusal_prefixes"]
-    assert len(facts) == 5 and facts[f"{fixture}/bad_list_digest"]["stage"] == "list_digest"
+    assert len(facts) == 7
+    for field in ("body_digest", "list_digest", "policy_hash"):
+        assert facts[f"{fixture}/bad_{field}"]["stage"] == field
     mode.boundaries[-1]["journal"] = None
     with pytest.raises(ValueError, match="missing typed journal"):
         ledger.allocation_sequence(evidence)
@@ -448,3 +512,51 @@ def test_stamp_sweep_must_replay_the_verified_original(tmp_path, monkeypatch):
                     "worker_sha256": "test", "base_context_sha256": "wrong"})
     with pytest.raises(ValueError, match="another worker or fixture"):
         _ = mode.stamp_sweep
+
+
+def test_worker_root_alias_is_refused_before_any_member_is_opened(tmp_path):
+    root = tmp_path.resolve() / "workers"
+    root.mkdir()
+    assert ledger.evidence_root(root) == root
+    alias = root.parent / "alias"
+    alias.symlink_to(root, target_is_directory=True)
+    for path in (alias, alias / "nested", root / ".." / "workers"):
+        with pytest.raises(ValueError, match="worker root"):
+            ledger.evidence_root(path)
+        result = ledger.evaluate(path)
+        assert len(result["obligations"]) == 13
+        assert all(not row["closed"] and "worker root" in row["open_because"]
+                   for row in result["obligations"])
+    loop = root.parent / "cycle"
+    loop.symlink_to(loop, target_is_directory=True)
+    with pytest.raises((ValueError, OSError)):
+        ledger.evidence_root(loop)
+
+
+def test_registration_counts_require_distinct_campaigns_and_matched_public_inputs(tmp_path, monkeypatch):
+    import parliament_ballot_registration_sites as standalone
+    import parliament_ballot_signed_sites as signed
+
+    evidence = SimpleNamespace(root=tmp_path.resolve(), repo=ledger.ROOT)
+    votes = {mode: {"case": "counted"} for mode in ledger.MODES}
+    for mode in ledger.MODES:
+        folder = evidence.root / mode / "registration"
+        folder.mkdir(parents=True)
+        (folder / "SHA256SUMS").touch()
+    monkeypatch.setattr(standalone, "campaign", lambda root, name: {"record": name})
+    with pytest.raises(ValueError, match="both vote builds"):
+        ledger.registration_counts(evidence, {"accel": {}})
+    with pytest.raises(ledger.Unproven, match="Canonical signed") as err:
+        ledger.registration_counts(evidence, votes)
+    assert err.value.facts["registration_test_record"]["portable"] == {"record": "portable"}
+    for mode in ledger.MODES:
+        folder = evidence.root / mode / "signed-registration"
+        folder.mkdir()
+        (folder / "SHA256SUMS").touch()
+    monkeypatch.setattr(signed, "campaign", lambda root, name: {"inputs": name})
+    with pytest.raises(ValueError, match="differ between modes"):
+        ledger.registration_counts(evidence, votes)
+    monkeypatch.setattr(signed, "campaign", lambda root, name: {"inputs": "same", "mode": name})
+    observed = ledger.registration_counts(evidence, votes)
+    assert observed["signed_registration"]["accel"] == {"inputs": "same", "mode": "accel"}
+    assert observed.keys() == {*ledger.MODES, "signed_registration", "registration_test_record"}

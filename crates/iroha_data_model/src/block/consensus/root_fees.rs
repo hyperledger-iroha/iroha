@@ -78,6 +78,10 @@ pub enum RootFeePolicyError {
 }
 
 impl RootFeePolicy {
+    /// Native work in the single-asset transfer used as the public fee reference.
+    /// Shared with the instruction meter so changes cannot silently drift.
+    pub const NATIVE_TRANSFER_GAS: u64 = 180;
+
     /// Canonical identity of the committed root fee parameter.
     pub const PARAMETER_ID_STR: &'static str = "root_fees_v1";
 

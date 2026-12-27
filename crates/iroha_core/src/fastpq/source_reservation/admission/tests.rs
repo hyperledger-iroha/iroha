@@ -644,6 +644,58 @@ fn reconciled_dual_pool() -> (
 }
 
 #[test]
+fn reconciliation_counts_present_empty_bundles_and_rejects_foreign_keys() {
+    let (quota, entries, mut transcripts) = reconciled_dual_pool();
+    let empty = entries[0].entry_hash;
+    quota.reconcile(&entries, &transcripts).unwrap();
+    transcripts.insert(empty, Vec::new());
+    quota.reconcile(&entries, &transcripts).unwrap();
+
+    // Preserve both cardinality and measured usage while moving the empty
+    // bundle outside the inventory. Only the identity check can reject this.
+    transcripts.remove(&empty);
+    let foreign = Hash::new(b"outside the original inventory");
+    for bundle in [Vec::new(), vec![transcript(foreign)]] {
+        transcripts.insert(foreign, bundle);
+        assert_eq!(
+            quota.reconcile(&entries, &transcripts).unwrap_err(),
+            "FASTPQ final source archive differs from its execution-owned quota journals"
+        );
+    }
+}
+
+#[test]
+fn mixed_inventory_checks_duplicates_across_kinds_in_source_order() {
+    let (mut quota, [empty, ordinary, mandatory], mut transcripts) = reconciled_dual_pool();
+    let hash = Hash::new(b"native maintenance alongside governance");
+    let native = iroha_data_model::fastpq::FastpqSourceExecutionEntryV1 {
+        entry_hash: hash,
+        ..mandatory
+    };
+    transcripts.insert(hash, vec![transcript(hash)]);
+    let mut attempt = quota.transaction().unwrap();
+    attempt.authorize_native_purpose(hash).unwrap();
+    attempt
+        .replace_entry(hash, true, &transcripts[&hash])
+        .unwrap();
+    attempt.commit();
+    let mut entries = [native, ordinary, mandatory, empty];
+    quota.reconcile(&entries, &transcripts).unwrap();
+    for purpose in [native, mandatory] {
+        entries[3].entry_hash = purpose.entry_hash;
+        assert_eq!(
+            quota.reconcile(&entries, &transcripts).unwrap_err(),
+            "FASTPQ source inventory repeats an entry"
+        );
+    }
+    transcripts.remove(&hash);
+    assert_eq!(
+        quota.reconcile(&entries, &transcripts).unwrap_err(),
+        "native source inventory contains an unapplied purpose"
+    );
+}
+
+#[test]
 fn retained_dual_quota_requires_complete_reconciliation_and_original_frozen_policy() {
     let (quota, entries, transcripts) = reconciled_dual_pool();
     assert!(

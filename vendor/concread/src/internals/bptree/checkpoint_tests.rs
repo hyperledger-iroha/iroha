@@ -285,6 +285,26 @@ fn prepaid_reserved_apply_keeps_only_untouched_generation_advances() {
 }
 
 #[test]
+fn prepaid_reserved_apply_consumes_the_final_generation_only_on_success() {
+    let mut f = fixture();
+    let original = identity(&f.cursor);
+    let last = (TXID_MASK >> TXID_SHF) - 1;
+    f.cursor.txid = last - 1;
+    without_allocations(|| {
+        drop(CursorCheckpoint::new_deferred(&mut f.cursor).unwrap());
+        assert_eq!(f.cursor.txid, last - 1);
+        CursorCheckpoint::new_deferred(&mut f.cursor)
+            .unwrap()
+            .apply_reserved();
+        assert_eq!(f.cursor.txid, last);
+        assert!(CursorCheckpoint::new_deferred(&mut f.cursor).is_none());
+    });
+    f.cursor.txid = original.txid;
+    assert_eq!(identity(&f.cursor), original);
+    finish(f);
+}
+
+#[test]
 fn prepaid_deferred_root_matches_eager_generations_and_nested_buffer_ownership() {
     fn open(cursor: &mut Cursor, sparse: bool) -> Option<Checkpoint<'_>> {
         if sparse {

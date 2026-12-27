@@ -30,6 +30,24 @@ fn busy(state: &State) -> ReleaseWait {
 }
 
 #[test]
+fn smart_contract_state_view_reads_the_committed_table_in_isolation() {
+    let key: StatePath = "sorafs_pin_accounting_v1/global".parse().unwrap();
+    let mut world = World::new();
+    world.smart_contract_state.insert(key.clone(), vec![7, 8]);
+    let state = State::new_for_testing(
+        world,
+        Kura::blank_kura_for_testing(),
+        LiveQueryStore::start_test(),
+    );
+    let expected = state.world_view().smart_contract_state().get(&key).cloned();
+    assert_eq!(expected, Some(vec![7, 8]));
+    let unrelated = state.world.accounts.observe_reader_release();
+    let contracts = state.try_smart_contract_state_view().unwrap();
+    assert_eq!(contracts.get(&key), expected.as_ref());
+    assert_eq!(unrelated, state.world.accounts.observe_reader_release());
+}
+
+#[test]
 fn status_world_sample_matches_full_view_and_releases_readers() {
     let state = state();
     let sample = state

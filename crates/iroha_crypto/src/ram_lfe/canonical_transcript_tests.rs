@@ -111,7 +111,8 @@ fn policy_and_prf_ignore_ambient_layout_and_keep_borrowed_frame_identity() {
     let receipt = Hash::new_from_chunks(&[RECEIPT_HASH_DOMAIN, &receipt_material, opaque.as_ref()]);
     assert_eq!(expected.opaque_id, opaque);
     assert_eq!(expected.receipt_hash, receipt);
-    assert_eq!(expected.output, request.normalized_input);
+    assert_eq!(expected.output.as_slice(), opaque.as_ref());
+    assert_ne!(expected.output, request.normalized_input);
     for flags in [0, norito::core::default_encode_flags()] {
         let _guard = norito::core::DecodeFlagsGuard::enter(flags);
         assert_eq!(
@@ -137,6 +138,8 @@ fn policy_and_prf_ignore_ambient_layout_and_keep_borrowed_frame_identity() {
         },
     ] {
         let changed = evaluate_commitment(secret, &commitment, &altered).unwrap();
+        assert_eq!(changed.output.as_slice(), changed.opaque_id.as_ref());
+        assert_ne!(changed.output, altered.normalized_input);
         assert_ne!(changed.opaque_id, expected.opaque_id);
         assert_ne!(changed.receipt_hash, expected.receipt_hash);
     }

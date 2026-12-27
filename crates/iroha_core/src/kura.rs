@@ -598,7 +598,8 @@ impl Kura {
         witness: Option<PreparedIndexWitness<'_>>,
     ) {
         Self::remove_transaction_entrypoint_height(index, height);
-        if u64::try_from(height.get()).ok() != Some(block.header().height().get())
+        let block_height = block.header().height().get();
+        if u64::try_from(height.get()).ok() != Some(block_height)
             || block
                 .execution_context()
                 .is_some_and(|context| !context.has_current_version())
@@ -611,7 +612,10 @@ impl Kura {
         }
         // Validate the entire carrier before any membership is exposed, including
         // internal outputs, source joins and every retained Merkle cache node.
-        index.inventories_by_height.entry(height).or_default();
+        let inventory = index.inventories_by_height.entry(height).or_default();
+        inventory
+            .entrypoint_hashes
+            .reserve_exact(block.network_entrypoint_count());
         let mut carrier_hash = None;
         let unmetered = norito::core::unmetered_encode_root();
         for (input_index, entrypoint) in block.network_entrypoints().enumerate() {
@@ -620,15 +624,13 @@ impl Kura {
                 .network_execution_output_at(input_index)
                 .expect("validated complete Network output join");
             let hash = entrypoint.hash();
-            // Each per-height inventory is built from empty. Only the first
-            // occurrence needs to update the reverse height membership. Signal
-            // positions below remain per input, including repeated senders.
-            let inventory = index.inventories_by_height.entry(height).or_default();
-            if inventory.entrypoint_hashes.insert(hash) {
-                index.nested_associations.inserted(true);
-                let inserted =
-                    EntrypointHeights::insert(&mut index.heights_by_entrypoint, hash, height);
-                index.nested_associations.inserted(inserted);
+            // Removing the previous height above also removed all its reverse
+            // memberships. A new reverse membership therefore identifies the
+            // first occurrence here, including when the hash spans other heights.
+            if EntrypointHeights::insert(&mut index.heights_by_entrypoint, hash, height) {
+                inventory.entrypoint_hashes.push(hash);
+                index.nested_associations.inserted(true); // reverse height
+                index.nested_associations.inserted(true); // inventory key
             }
             if let Some(authority) = entrypoint.authority_opt()
                 && inventory.authorities.insert(authority.clone())
@@ -669,13 +671,27 @@ impl Kura {
             } else {
                 block.hash()
             };
+            let Some((call_id, authority)) =
+                Self::kaigi_signal_candidate_identity(entrypoint, output.result())
+            else {
+                continue;
+            };
+            let locator = KaigiSignalCandidateLocator {
+                position: KaigiSignalCandidatePosition {
+                    block_height,
+                    network_input_index: input_index,
+                    block_hash,
+                    entrypoint_hash: entrypoint.hash(),
+                },
+                authority,
+            };
             if !Self::insert_kaigi_signal_candidate(
-                index,
+                &mut index.kaigi_signal_candidates,
+                &mut index.nested_associations,
+                inventory,
                 height,
-                block_hash,
-                input_index,
-                entrypoint,
-                output.result(),
+                call_id,
+                locator,
             ) {
                 Self::remove_transaction_entrypoint_height(index, height);
                 index.incomplete_heights.insert(height);
@@ -737,50 +753,28 @@ impl Kura {
     }
 
     fn insert_kaigi_signal_candidate(
-        index: &mut TransactionEntrypointIndex,
+        candidates: &mut KaigiSignalCandidatesByCall,
+        associations: &mut AssociationCount,
+        inventory: &mut TransactionEntrypointHeightInventory,
         height: NonZeroUsize,
-        block_hash: HashOf<BlockHeader>,
-        network_input_index: u32,
-        entrypoint: &TransactionEntrypoint,
-        result: iroha_data_model::block::execution_output::TransactionResultRef<'_>,
+        call_id: KaigiId,
+        locator: KaigiSignalCandidateLocator,
     ) -> bool {
-        let Some((call_id, authority)) = Self::kaigi_signal_candidate_identity(entrypoint, result)
-        else {
-            return true;
-        };
-        let Ok(block_height) = u64::try_from(height.get()) else {
-            return false;
-        };
-        let position = KaigiSignalCandidatePosition {
-            block_height,
-            network_input_index,
-            block_hash,
-            entrypoint_hash: entrypoint.hash(),
-        };
-        let locator = KaigiSignalCandidateLocator {
-            position,
-            authority,
-        };
-        let inserted = index
-            .inventories_by_height
-            .entry(height)
-            .or_default()
-            .kaigi_calls
-            .insert(call_id.clone());
-        index.nested_associations.inserted(inserted);
-        match index
-            .kaigi_signal_candidates
+        use std::collections::btree_map::Entry;
+        associations.inserted(inventory.kaigi_calls.insert(call_id.clone()));
+        match candidates
             .entry(call_id)
             .or_default()
             .entry(height)
             .or_default()
-            .insert(network_input_index, locator.clone())
+            .entry(locator.position.network_input_index)
         {
-            None => {
-                index.nested_associations.inserted(true);
+            Entry::Vacant(slot) => {
+                slot.insert(locator);
+                associations.inserted(true);
                 true
             }
-            Some(existing) => existing == locator,
+            Entry::Occupied(slot) => slot.get() == &locator,
         }
     }
     fn remove_transaction_entrypoint_height(

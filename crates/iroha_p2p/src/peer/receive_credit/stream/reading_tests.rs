@@ -250,6 +250,176 @@ async fn bulk_low_reader_finishes_eight_ready_fragments_but_never_waits_for_more
 }
 
 #[tokio::test]
+async fn large_wire_storage_only_grows_for_an_equal_funded_successor() {
+    const SIZE: usize = 64 * 1024;
+    let overhead = record::encrypted_len::<ChaCha20Poly1305>(0).unwrap();
+    let binding = Binding {
+        incoming: [1; 32],
+        outgoing: [2; 32],
+    };
+    let cipher = crypto();
+    let frames = InboundFrameByteBudgets::new(256 * 1024, 4 * 1024 * 1024, 256 * 1024, 2).unwrap();
+    assert!(frames.install_protected_sources(HashSet::new()));
+    let mut maximum = [1024; CLASS_COUNT];
+    maximum[Class::Low.index()] = 4 * SIZE;
+    let pool = Pool::new(
+        frames,
+        InboundDispatchByteBudgets::new(256 * 1024, 4 * 1024 * 1024, 4096).unwrap(),
+        8,
+        maximum,
+    )
+    .unwrap();
+    for (size, next_size, funded, reuse) in [
+        (SIZE, SIZE, false, false),
+        (SIZE, SIZE + 1, true, false),
+        (SIZE - 1, SIZE - 1, true, false),
+        (2 * SIZE, 2 * SIZE, true, true),
+        (4 * SIZE, 4 * SIZE, true, true),
+        (SIZE, SIZE, true, true),
+    ] {
+        let mut reading = Reading::new(8, overhead).unwrap();
+        let mut ledger = Ledger::new(pool.bind(peer(41).id()).unwrap());
+        for (seq, length) in [(1, size), (2, next_size)] {
+            ledger
+                .request(Header::request(binding.incoming, Class::Low, seq, length).unwrap())
+                .unwrap();
+        }
+        let first = ledger.next_grant().unwrap().unwrap();
+        let second = funded.then(|| ledger.next_grant().unwrap().unwrap());
+        // Two different extents cross the 30 KiB allocation boundary.
+        // Only the sealed transport bytes are under test here.
+        let mut allocation = None;
+        for (grant, kib) in [(Some(first), 29), (second, 31)] {
+            let Some(grant) = grant else { break };
+            let mut data = grant.with_kind(Kind::Data);
+            let stored = vec![0x31; kib * 1024];
+            data.zstd_len = u32::try_from(stored.len()).unwrap();
+            let wire = record::seal_record(&cipher, &data, &stored).unwrap();
+            let mut input = wire.as_slice();
+            assert!(
+                reading
+                    .advance::<ChaCha20Poly1305>(&mut input, &mut ledger, &binding, false)
+                    .await
+                    .unwrap()
+            );
+            assert!(input.is_empty());
+            assert_eq!(
+                reading.body.capacity(),
+                if reuse { 32 * 1024 } else { 30 * 1024 }
+            );
+            assert!(reading.body.capacity() <= size + ENVELOPE_BYTES);
+            assert_eq!(
+                *allocation.get_or_insert(reading.body.as_ptr()),
+                reading.body.as_ptr()
+            );
+            assert_eq!(
+                record::open(
+                    &cipher,
+                    &data.bytes().unwrap(),
+                    &mut reading.body[reading.body_start..]
+                )
+                .unwrap(),
+                stored
+            );
+            if !reuse {
+                break;
+            }
+            if let Some(next) = ledger.low_storage_successor(data.plaintext) {
+                reading.body.clear();
+                next.wire_buffer = std::mem::take(&mut reading.body);
+            }
+            reading.reset();
+        }
+    }
+}
+
+#[tokio::test]
+async fn control_storage_survives_partial_large_reads_and_grant_handoff() {
+    let overhead = record::encrypted_len::<ChaCha20Poly1305>(0).unwrap();
+    let mut reading = Reading::new(8, overhead).unwrap();
+    let binding = Binding {
+        incoming: [1; 32],
+        outgoing: [2; 32],
+    };
+    let cipher = crypto();
+    let payload = vec![0x31; 20 * 1024];
+    let pool = super::super::tests::pool_with_sources(16, payload.len(), 1);
+    let mut ledger = Ledger::new(pool.bind(peer(41).id()).unwrap());
+    let low = Class::Low.index();
+    let mut records = Vec::new();
+    for seq in 1..=2 {
+        let request = Header::request(binding.incoming, Class::Low, seq, payload.len()).unwrap();
+        ledger.request(request).unwrap();
+        let data = ledger.next_grant().unwrap().unwrap().with_kind(Kind::Data);
+        records.push(data);
+    }
+    let mut control = None;
+    let mut large = None;
+    for data in records {
+        let ping = Header::ping(binding.incoming, data.sequence).unwrap();
+        let wire = record::seal_record(&cipher, &ping, &[]).unwrap();
+        let mut input = wire.as_slice();
+        assert!(
+            reading
+                .advance::<ChaCha20Poly1305>(&mut input, &mut ledger, &binding, false)
+                .await
+                .unwrap()
+        );
+        assert!(input.is_empty());
+        assert_eq!(reading.body.len(), overhead);
+        assert!(reading.body.capacity() <= MAX_CRYPTO_OVERHEAD);
+        let ptr = *control.get_or_insert(reading.body.as_ptr());
+        assert_eq!(reading.body.as_ptr(), ptr);
+        assert!(
+            record::open(&cipher, &ping.bytes().unwrap(), &mut reading.body)
+                .unwrap()
+                .is_empty()
+        );
+        reading.reset();
+
+        let wire = record::seal_record(&cipher, &data, &payload).unwrap();
+        let mut input = Fragmented {
+            bytes: &wire,
+            polls: 0,
+            chunk: wire.len(),
+            pending_at: Some(2),
+        };
+        // Cancel after the header spends its grant, before any body byte.
+        assert!(
+            reading
+                .advance::<ChaCha20Poly1305>(&mut input, &mut ledger, &binding, false)
+                .now_or_never()
+                .is_none()
+        );
+        assert_eq!(reading.parked_control.as_ptr(), ptr);
+        assert!(reading.parked_control.is_empty());
+        assert!(
+            reading
+                .advance::<ChaCha20Poly1305>(&mut input, &mut ledger, &binding, false)
+                .await
+                .unwrap()
+        );
+        assert!(input.bytes.is_empty());
+        let allocation = reading.body.as_ptr();
+        assert_eq!(*large.get_or_insert(allocation), allocation);
+        let sealed = &mut reading.body[reading.body_start..];
+        assert_eq!(
+            record::open(&cipher, &data.bytes().unwrap(), sealed).unwrap(),
+            payload
+        );
+        // Transfer the first body to a funded successor. Drop the last one.
+        if let Some(next) = ledger.requests[low].front_mut() {
+            reading.body.clear();
+            next.reservation.as_mut().unwrap().wire_buffer = std::mem::take(&mut reading.body);
+        }
+        reading.reset();
+        assert_eq!(reading.body.as_ptr(), ptr);
+        assert!(reading.body.is_empty());
+        assert_eq!(reading.parked_control.capacity(), 0);
+    }
+}
+
+#[tokio::test]
 async fn invalid_header_length_fails_on_the_fourth_prefix_byte() {
     let overhead = record::encrypted_len::<ChaCha20Poly1305>(0).unwrap();
     let mut ledger = Ledger::new(pool(3).bind(peer(42).id()).unwrap());

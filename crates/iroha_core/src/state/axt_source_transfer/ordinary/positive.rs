@@ -33,6 +33,7 @@ pub(super) fn prove_spends(
     issuer: &KeyPair,
     transcripts: &[TransferTranscript],
     opening: &FastpqOrdinarySourceStatementOpeningV1,
+    source_dataspace: &str,
 ) -> Vec<AxtAnchoredSpendV1> {
     let anchor = spend.authorization.anchor;
     let receipt = &spend.draft.source_receipt;
@@ -137,7 +138,7 @@ pub(super) fn prove_spends(
     let binding = AxtFastpqBinding {
         parameter: AXT_DEFAULT_PARAMETER.to_owned(),
         source_dsid: leaf.dataspace_id.as_u64(),
-        source_dataspace: "universal".into(),
+        source_dataspace: source_dataspace.into(),
         source_receipt_id: hex::encode(receipt.digest_v1()),
         source_tx_commitment: hex::encode(receipt.source_tx_commitment),
         claim_type: "tx_predicate".into(),

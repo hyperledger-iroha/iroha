@@ -121,8 +121,7 @@ def repairAccount (w : World State) (r : Resolved) (owner : AccountId) (primary 
   let next := bindLabel w.ledger b k owner
   let h ← reassigned next k owner
   let next := replaceHistory next h
-  let finalB := if primary && current.isNone then
-    Primary.setLabel next owner (some k) else next
+  let finalB := if primary && current.isNone then setPrimaryLabel next owner (some k) else next
   return {w.fam with bindings := finalB}
 
 def grantBundle (i : Intent) : Prog State Unit := do

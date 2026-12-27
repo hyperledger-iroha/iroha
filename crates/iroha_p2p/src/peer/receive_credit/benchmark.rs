@@ -14,6 +14,7 @@ const BINDING: [u8; 32] = [7; 32];
 /// A fixed plaintext and authenticated record header, prepared outside timing.
 pub struct RecordFixture {
     crypto: cryptographer::Cryptographer<ChaCha20Poly1305>,
+    layout: ncore::FixedFrameLayout<Header>,
     header: Header,
     plaintext: Vec<u8>,
 }
@@ -22,6 +23,7 @@ impl RecordFixture {
     /// Prepare a nonempty Data record of the requested plaintext length.
     pub fn new(bytes: usize) -> Self {
         Self {
+            layout: Header::layout().expect("benchmark record layout"),
             crypto: cryptographer::Cryptographer::new(&iroha_crypto::SessionKey::new(vec![19; 32]))
                 .expect("benchmark cipher"),
             header: Header::request(BINDING, Class::Lane, 1, bytes)
@@ -40,12 +42,13 @@ impl RecordFixture {
     /// Seal, parse and authenticate a Request, returning its declared Data size.
     pub fn request_roundtrip(&self) -> u64 {
         let request = self.header.with_kind(Kind::Request);
-        let mut wire = Writing::control(&self.crypto, request)
+        let mut wire = Writing::controls(&self.crypto, &self.layout, &[request], Vec::new())
             .expect("seal benchmark request")
             .record;
         let len = u32::from_be_bytes(wire[..4].try_into().unwrap()) as usize;
         let (encoded, body) = wire[4..].split_at_mut(len);
-        let header = Header::decode(encoded).expect("decode benchmark request");
+        let header =
+            Header::decode_with_layout(&self.layout, encoded).expect("decode benchmark request");
         header.check(&BINDING).expect("check benchmark request");
         assert!(
             record::open(&self.crypto, encoded, body)
@@ -62,7 +65,8 @@ impl RecordFixture {
     /// Panics if the record prefix or Data header is invalid.
     pub fn check_data_header(&self, wire: &[u8]) -> u64 {
         let len = u32::from_be_bytes(wire[..4].try_into().unwrap()) as usize;
-        let header = Header::decode(&wire[4..][..len]).expect("decode benchmark Data header");
+        let header = Header::decode_with_layout(&self.layout, &wire[4..][..len])
+            .expect("decode benchmark Data header");
         header.check(&BINDING).expect("check benchmark Data header");
         assert_eq!(header.kind().unwrap(), Kind::Data);
         header.plaintext
@@ -88,10 +92,10 @@ impl RecordFixture {
         let request = Header::request(BINDING, Class::Lane, 1, length).expect("benchmark request");
         record::PreparedRecord::data::<ChaCha20Poly1305>(
             request,
-            length,
+            &self.layout,
             &self.plaintext,
             crate::network::message::Topic::Consensus,
-            record::GossipPath::Unknown,
+            None,
             (Vec::new(), Vec::new()),
             false,
         )

@@ -11,7 +11,7 @@ import re
 import secrets
 import time
 import unicodedata
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from decimal import Decimal
 from itertools import pairwise
 from typing import (
@@ -26,6 +26,7 @@ from typing import (
     Optional,
     Sequence,
     Tuple,
+    TypeVar,
     Union,
     cast,
 )
@@ -3709,6 +3710,9 @@ _ToriiClientAtomicPrivateSettlementMixin: type[Any] = (
         operator_context_type=ToriiOperatorSigningContext,
     )
 )
+
+
+_ConnectPolicy = TypeVar("_ConnectPolicy", ConnectStatusPolicy, ConnectAppPolicyControls)
 
 
 class ToriiClient(
@@ -9599,86 +9603,17 @@ class ToriiClient(
             if isinstance(policy_value, Mapping)
             else None
         )
+        enabled = bool(record.get("enabled"))
+        counters = {
+            item.name: ToriiClient._coerce_int(record.get(item.name), f"{context}.{item.name}")
+            for item in fields(ConnectStatusSnapshot)
+            if item.name not in {"enabled", "per_ip_sessions", "policy"}
+        }
         return ConnectStatusSnapshot(
-            enabled=bool(record.get("enabled")),
-            sessions_total=ToriiClient._coerce_int(record.get("sessions_total"), f"{context}.sessions_total"),
-            sessions_active=ToriiClient._coerce_int(record.get("sessions_active"), f"{context}.sessions_active"),
+            enabled=enabled,
             per_ip_sessions=per_ip_sessions,
-            buffered_sessions=ToriiClient._coerce_int(record.get("buffered_sessions"), f"{context}.buffered_sessions"),
-            total_buffer_bytes=ToriiClient._coerce_int(
-                record.get("total_buffer_bytes"),
-                f"{context}.total_buffer_bytes",
-            ),
-            dedupe_size=ToriiClient._coerce_int(record.get("dedupe_size"), f"{context}.dedupe_size"),
-            frames_in_total=ToriiClient._coerce_int(record.get("frames_in_total"), f"{context}.frames_in_total"),
-            frames_out_total=ToriiClient._coerce_int(record.get("frames_out_total"), f"{context}.frames_out_total"),
-            ciphertext_total=ToriiClient._coerce_int(record.get("ciphertext_total"), f"{context}.ciphertext_total"),
-            dedupe_drops_total=ToriiClient._coerce_int(
-                record.get("dedupe_drops_total"),
-                f"{context}.dedupe_drops_total",
-            ),
-            buffer_drops_total=ToriiClient._coerce_int(
-                record.get("buffer_drops_total"),
-                f"{context}.buffer_drops_total",
-            ),
-            plaintext_control_drops_total=ToriiClient._coerce_int(
-                record.get("plaintext_control_drops_total"),
-                f"{context}.plaintext_control_drops_total",
-            ),
-            monotonic_drops_total=ToriiClient._coerce_int(
-                record.get("monotonic_drops_total"),
-                f"{context}.monotonic_drops_total",
-            ),
-            sequence_violation_closes_total=ToriiClient._coerce_int(
-                record.get("sequence_violation_closes_total"),
-                f"{context}.sequence_violation_closes_total",
-            ),
-            role_direction_mismatch_total=ToriiClient._coerce_int(
-                record.get("role_direction_mismatch_total"),
-                f"{context}.role_direction_mismatch_total",
-            ),
-            ping_miss_total=ToriiClient._coerce_int(record.get("ping_miss_total"), f"{context}.ping_miss_total"),
-            p2p_rebroadcasts_total=ToriiClient._coerce_int(
-                record.get("p2p_rebroadcasts_total"),
-                f"{context}.p2p_rebroadcasts_total",
-            ),
-            p2p_rebroadcast_skipped_total=ToriiClient._coerce_int(
-                record.get("p2p_rebroadcast_skipped_total"),
-                f"{context}.p2p_rebroadcast_skipped_total",
-            ),
-            p2p_auth_failures_total=ToriiClient._coerce_int(
-                record.get("p2p_auth_failures_total"),
-                f"{context}.p2p_auth_failures_total",
-            ),
-            p2p_ttl_drops_total=ToriiClient._coerce_int(
-                record.get("p2p_ttl_drops_total"),
-                f"{context}.p2p_ttl_drops_total",
-            ),
-            p2p_unknown_session_drops_total=ToriiClient._coerce_int(
-                record.get("p2p_unknown_session_drops_total"),
-                f"{context}.p2p_unknown_session_drops_total",
-            ),
-            p2p_session_claims_in_total=ToriiClient._coerce_int(
-                record.get("p2p_session_claims_in_total"),
-                f"{context}.p2p_session_claims_in_total",
-            ),
-            p2p_session_claims_installed_total=ToriiClient._coerce_int(
-                record.get("p2p_session_claims_installed_total"),
-                f"{context}.p2p_session_claims_installed_total",
-            ),
-            p2p_session_claim_conflicts_total=ToriiClient._coerce_int(
-                record.get("p2p_session_claim_conflicts_total"),
-                f"{context}.p2p_session_claim_conflicts_total",
-            ),
-            p2p_role_consumed_total=ToriiClient._coerce_int(
-                record.get("p2p_role_consumed_total"),
-                f"{context}.p2p_role_consumed_total",
-            ),
-            p2p_session_terminated_total=ToriiClient._coerce_int(
-                record.get("p2p_session_terminated_total"),
-                f"{context}.p2p_session_terminated_total",
-            ),
             policy=policy,
+            **counters,
         )
 
     @staticmethod
@@ -9691,82 +9626,31 @@ class ToriiClient(
         return ConnectPerIpSessions(ip=ip_value, sessions=sessions)
 
     @staticmethod
+    def _parse_connect_policy(
+        model: type[_ConnectPolicy], record: Mapping[str, Any], *, context: str
+    ) -> _ConnectPolicy:
+        """Validate fields in declaration order and preserve each policy's extensions."""
+
+        values: Dict[str, Any] = {}
+        for item in fields(model):
+            name = item.name
+            if name == "extra":
+                continue
+            value = record.get(name)
+            path = f"{context}.{name}"
+            if name in {"relay_enabled", "relay_p2p_attached"}:
+                values[name] = ToriiClient._optional_bool(value, path)
+            elif name in {"relay_strategy", "relay_effective_strategy"}:
+                values[name] = ToriiClient._optional_string(value, path)
+            else:
+                values[name] = ToriiClient._coerce_optional_unsigned(value, context=path)
+        extra = {key: value for key, value in record.items() if key not in values}
+        return model(**values, extra=extra)
+
+    @staticmethod
     def _parse_connect_status_policy(payload: Mapping[str, Any], *, context: str) -> ConnectStatusPolicy:
         record = ToriiClient._ensure_mapping(payload, context)
-
-        return ConnectStatusPolicy(
-            relay_enabled=ToriiClient._optional_bool(record.get("relay_enabled"), f"{context}.relay_enabled"),
-            ws_max_sessions=ToriiClient._coerce_optional_unsigned(
-                record.get("ws_max_sessions"),
-                context=f"{context}.ws_max_sessions",
-            ),
-            ws_per_ip_max_sessions=ToriiClient._coerce_optional_unsigned(
-                record.get("ws_per_ip_max_sessions"),
-                context=f"{context}.ws_per_ip_max_sessions",
-            ),
-            ws_rate_per_ip_per_min=ToriiClient._coerce_optional_unsigned(
-                record.get("ws_rate_per_ip_per_min"),
-                context=f"{context}.ws_rate_per_ip_per_min",
-            ),
-            session_ttl_ms=ToriiClient._coerce_optional_unsigned(
-                record.get("session_ttl_ms"),
-                context=f"{context}.session_ttl_ms",
-            ),
-            frame_max_bytes=ToriiClient._coerce_optional_unsigned(
-                record.get("frame_max_bytes"),
-                context=f"{context}.frame_max_bytes",
-            ),
-            session_buffer_max_bytes=ToriiClient._coerce_optional_unsigned(
-                record.get("session_buffer_max_bytes"),
-                context=f"{context}.session_buffer_max_bytes",
-            ),
-            relay_strategy=ToriiClient._optional_string(record.get("relay_strategy"), f"{context}.relay_strategy"),
-            relay_effective_strategy=ToriiClient._optional_string(
-                record.get("relay_effective_strategy"),
-                f"{context}.relay_effective_strategy",
-            ),
-            relay_p2p_attached=ToriiClient._optional_bool(
-                record.get("relay_p2p_attached"),
-                f"{context}.relay_p2p_attached",
-            ),
-            p2p_ttl_hops=ToriiClient._coerce_optional_unsigned(
-                record.get("p2p_ttl_hops"),
-                context=f"{context}.p2p_ttl_hops",
-            ),
-            heartbeat_interval_ms=ToriiClient._coerce_optional_unsigned(
-                record.get("heartbeat_interval_ms"),
-                context=f"{context}.heartbeat_interval_ms",
-            ),
-            heartbeat_miss_tolerance=ToriiClient._coerce_optional_unsigned(
-                record.get("heartbeat_miss_tolerance"),
-                context=f"{context}.heartbeat_miss_tolerance",
-            ),
-            heartbeat_min_interval_ms=ToriiClient._coerce_optional_unsigned(
-                record.get("heartbeat_min_interval_ms"),
-                context=f"{context}.heartbeat_min_interval_ms",
-            ),
-            extra={
-                key: value
-                for key, value in record.items()
-                if key
-                not in {
-                    "relay_enabled",
-                    "ws_max_sessions",
-                    "ws_per_ip_max_sessions",
-                    "ws_rate_per_ip_per_min",
-                    "session_ttl_ms",
-                    "frame_max_bytes",
-                    "session_buffer_max_bytes",
-                    "relay_strategy",
-                    "relay_effective_strategy",
-                    "relay_p2p_attached",
-                    "p2p_ttl_hops",
-                    "heartbeat_interval_ms",
-                    "heartbeat_miss_tolerance",
-                    "heartbeat_min_interval_ms",
-                }
-            },
-        )
+        return ToriiClient._parse_connect_policy(ConnectStatusPolicy, record, context=context)
 
     @staticmethod
     def _parse_connect_session(payload: Mapping[str, Any], *, context: str) -> ConnectSessionInfo:
@@ -9833,71 +9717,9 @@ class ToriiClient(
     @staticmethod
     def _parse_connect_app_policy(payload: Mapping[str, Any], *, context: str) -> ConnectAppPolicyControls:
         record = ToriiClient._ensure_mapping(payload, context)
-        policy_record = record.get("policy")
-        if isinstance(policy_record, Mapping):
-            source = policy_record
-        else:
-            source = record
-
-        return ConnectAppPolicyControls(
-            relay_enabled=ToriiClient._optional_bool(
-                source.get("relay_enabled"),
-                f"{context}.relay_enabled",
-            ),
-            ws_max_sessions=ToriiClient._coerce_optional_unsigned(
-                source.get("ws_max_sessions"),
-                context=f"{context}.ws_max_sessions",
-            ),
-            ws_per_ip_max_sessions=ToriiClient._coerce_optional_unsigned(
-                source.get("ws_per_ip_max_sessions"),
-                context=f"{context}.ws_per_ip_max_sessions",
-            ),
-            ws_rate_per_ip_per_min=ToriiClient._coerce_optional_unsigned(
-                source.get("ws_rate_per_ip_per_min"),
-                context=f"{context}.ws_rate_per_ip_per_min",
-            ),
-            session_ttl_ms=ToriiClient._coerce_optional_unsigned(
-                source.get("session_ttl_ms"),
-                context=f"{context}.session_ttl_ms",
-            ),
-            frame_max_bytes=ToriiClient._coerce_optional_unsigned(
-                source.get("frame_max_bytes"),
-                context=f"{context}.frame_max_bytes",
-            ),
-            session_buffer_max_bytes=ToriiClient._coerce_optional_unsigned(
-                source.get("session_buffer_max_bytes"),
-                context=f"{context}.session_buffer_max_bytes",
-            ),
-            heartbeat_interval_ms=ToriiClient._coerce_optional_unsigned(
-                source.get("heartbeat_interval_ms"),
-                context=f"{context}.heartbeat_interval_ms",
-            ),
-            heartbeat_miss_tolerance=ToriiClient._coerce_optional_unsigned(
-                source.get("heartbeat_miss_tolerance"),
-                context=f"{context}.heartbeat_miss_tolerance",
-            ),
-            heartbeat_min_interval_ms=ToriiClient._coerce_optional_unsigned(
-                source.get("heartbeat_min_interval_ms"),
-                context=f"{context}.heartbeat_min_interval_ms",
-            ),
-            extra={
-                key: value
-                for key, value in source.items()
-                if key
-                not in {
-                    "relay_enabled",
-                    "ws_max_sessions",
-                    "ws_per_ip_max_sessions",
-                    "ws_rate_per_ip_per_min",
-                    "session_ttl_ms",
-                    "frame_max_bytes",
-                    "session_buffer_max_bytes",
-                    "heartbeat_interval_ms",
-                    "heartbeat_miss_tolerance",
-                    "heartbeat_min_interval_ms",
-                }
-            },
-        )
+        policy = record.get("policy")
+        source = policy if isinstance(policy, Mapping) else record
+        return ToriiClient._parse_connect_policy(ConnectAppPolicyControls, source, context=context)
 
     @staticmethod
     def _parse_connect_manifest(payload: Mapping[str, Any], *, context: str) -> ConnectAdmissionManifest:

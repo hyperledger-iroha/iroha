@@ -128,12 +128,12 @@
    {
     "id": "R6-2",
     "addressed_by": ["ram_lfe/backends"],
-    "note": "The HKDF backend is listed as accepted without effect, with its consumers' rejections."
+    "note": "Signed owner receipts and identifier claims consume HKDF policies. Both consumers must migrate before retirement."
    },
    {
     "id": "R6-12",
     "addressed_by": ["ram_lfe/backends"],
-    "note": "Same retirement obligation; the backend is recorded as a no-effect tag, not as an encrypted-route substitute."
+    "note": "R.6 retires the plaintext owner PRF and signed receipts once encrypted execution and verified claim delivery cover their callers."
    },
    {
     "id": "R6-20",
@@ -309,7 +309,7 @@
    "title": "RAM-LFE programs, identifier claims and openings",
    "requirements": ["REQ-023", "REQ-032", "REQ-111"],
    "owner_tasks": ["R.12", "R.5", "R.8", "R.6", "R.10", "R.7", "R.9"],
-   "summary": "Signed HKDF policies support owner receipts and identifier claims. Taira also accepts signed BFV programs for public test inputs on the generic execute route. Their exact-lift profile lacks confidentiality. Execution and opening proofs remain unavailable. Phone claims still require an independent canonicality attestor."
+   "summary": "Signed HKDF policies support owner receipts and identifier claims. Taira also accepts signed BFV programs for public test inputs on the generic execute route. Their exact-lift profile lacks confidentiality. Core refuses proof mode. Experimental affine execution and opening proofs run outside ledger admission. Phone claims still require an independent canonicality attestor."
   },
   {
    "id": "soracloud_fhe",
@@ -756,9 +756,9 @@
   },
   {
    "id": "ram_lfe.execution",
-   "family": "none compiled",
+   "family": "experimental affine VOLE",
    "status": "unavailable",
-   "guarantee": "Hidden-program execution over encrypted input. No relation is compiled; proof mode is refused before any verifier.",
+   "guarantee": "The experimental affine verifier links hidden program projections to the encrypted result. Core refuses proof mode. Backend qualification, circuit privacy and authenticated inputs and keys remain open.",
    "refusal": {"path": "crates/iroha_core/src/smartcontracts/isi/ram_lfe.rs", "symbol": "Err(PROOF_RELATION_UNAVAILABLE.to_owned())"},
    "references": [
     {"inventory": "fastpq", "key": "roles_without_an_engine/ram-lfe"},
@@ -794,9 +794,10 @@
   },
   {
    "id": "ram_lfe.opening",
-   "family": "none compiled",
-   "status": "absent",
-   "guarantee": "Verifiable decryption of the committed output and PRF derivation under the registered key. Not implemented; openings rely on the resolver signature.",
+   "family": "experimental single-key affine VOLE",
+   "status": "unavailable",
+   "guarantee": "The experimental affine verifier checks single-key decryption, ordered output and identifier derivation against the receipt and registered keys. Ledger claims still require signed owner receipts.",
+   "refusal": {"path": "crates/iroha_core/src/smartcontracts/isi/ram_lfe.rs", "symbol": "Err(PROOF_RELATION_UNAVAILABLE.to_owned())"},
    "owner_tasks": ["R.8"]
   },
   {
@@ -6415,7 +6416,7 @@
     "missing": "Verifiable decryption opening and identifier PRF (R.8); one-call and prepared SDK operation in the six SDK families, Kotodama binding, canonical fixtures, four-validator flow, cold restart and current-genesis replay"
    },
    "owner_tasks": ["R.8"],
-   "note": "No opening instruction or opening proof exists."
+   "note": "No opening instruction is registered. The experimental single-key opening proof has no ledger admission path."
   },
   {
    "id": "ram_lfe.threshold_opening",
@@ -13400,8 +13401,13 @@
    },
    {
     "product": "ram_lfe",
-    "owner_paths": ["crates/iroha_crypto/src/ram_lfe.rs", "crates/iroha_crypto/src/ram_lfe"],
-    "census": {"blake2b": 1, "blake3": 2, "hkdf": 4, "iroha_hash": 1, "sha3_384": 6, "sha3_512": 3},
+    "owner_paths": [
+     "crates/iroha_crypto/src/ram_lfe.rs",
+     "crates/iroha_crypto/src/ram_lfe",
+     "crates/iroha_core_zk/src/ram_lfe_proof.rs",
+     "crates/iroha_core_zk/src/ram_lfe_proof"
+    ],
+    "census": {"blake2b": 1, "blake3": 3, "hkdf": 4, "iroha_hash": 1, "sha3_384": 14, "sha3_512": 3},
     "native": [
      {
       "role": "receipt associated data and output hashes",
@@ -13432,9 +13438,40 @@
       "algorithm": "SHA3-384",
       "path": "crates/iroha_crypto/src/ram_lfe/canonical.rs",
       "symbol": "digest: Sha3_384::digest(bytes).into(),"
+     },
+     {
+      "role": "blinded packed plaintext of the affine opening",
+      "algorithm": "SHA3-384",
+      "path": "crates/iroha_crypto/src/ram_lfe/bgv_affine.rs",
+      "symbol": "let mut packed = Sha3_384::new()"
      }
     ],
-    "in_circuit": {"none": "No execution relation is compiled."},
+    "in_circuit": [
+     {
+      "role": "initial state lanes for the hidden affine tape",
+      "algorithm": "BLAKE3",
+      "path": "crates/iroha_core_zk/src/ram_lfe_proof/execution.rs",
+      "symbol": "let lanes = initialize::lanes(cs, &mut bind, &state);"
+     },
+     {
+      "role": "committed packed affine columns",
+      "algorithm": "SHA3-384",
+      "path": "crates/iroha_core_zk/src/ram_lfe_proof/execution.rs",
+      "symbol": "fn packed_hash<C: ConstraintSystem<Field = Gf256>>("
+     },
+     {
+      "role": "secret, coefficient and packed plaintext commitments across decryption rows",
+      "algorithm": "SHA3-384",
+      "path": "crates/iroha_core_zk/src/ram_lfe_proof/decryption/relation.rs",
+      "symbol": "let packed_hash = circuit::sha3_384(cs, packed, &mut bind);"
+     },
+     {
+      "role": "identifier from the function identity and ordered outputs",
+      "algorithm": "HMAC-SHA3-384",
+      "path": "crates/iroha_core_zk/src/ram_lfe_proof/circuit.rs",
+      "symbol": "let identifier = sha3_384(cs, outer, &mut checkpoint);"
+     }
+    ],
     "primitive_roles": [
      {"inventory": "primitive", "key": "digest_roles/ram-lfe.private-commitment-sha3-384"},
      {"inventory": "primitive", "key": "digest_roles/ram-lfe.public-commitment-sha3-384"},
@@ -14614,6 +14651,12 @@
      "read_moderation_ballot_payload_file",
      "write_moderation_ballots_executor_bundle"
     ]
+   },
+   {
+    "family": "rust",
+    "path": "crates/iroha_cli/src/deployment_genesis_fixture.rs",
+    "product": "voting",
+    "symbols": ["referendum_governance_uses_taira_xor_and_the_fixture_ballot_custody"]
    },
    {"family": "rust", "path": "crates/iroha_cli/src/gov/anonymous_parliament/driver.rs", "product": "voting", "symbols": ["ballot_board"]},
    {
