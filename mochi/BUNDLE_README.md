@@ -79,7 +79,7 @@ contract state.
 
 Advanced developer bundle generation is `kagami localnet generate`; managed
 startup needs none of its input files or generated scripts. Sora network
-bundles (Nexus, Taira and the private dataspace presets) come from
+bundles (Nexus, Taira and a restricted example) come from
 `kagami sora-network generate`.
 
 ## Artifact verification and qualification

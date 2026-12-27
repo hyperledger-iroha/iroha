@@ -10,7 +10,7 @@ fn private_profile_rejects_public_taira_before_writing() {
         public_host: DEFAULT_PUBLIC_HOST.to_owned(),
         base_api_port: 29_080,
         base_p2p_port: 33_337,
-        out_dir: temp.path().join("paynet"),
+        out_dir: temp.path().join("restricted"),
         block_cadence_ms: None,
     };
     let error = generate_network_with_chain(
@@ -19,7 +19,7 @@ fn private_profile_rejects_public_taira_before_writing() {
         Some(PUBLIC_TAIRA_CHAIN_ID),
         None,
     )
-    .expect_err("a local private preset must not become public Taira allocation");
+    .expect_err("the local restricted data space must not become public Taira allocation");
     assert!(error.to_string().contains("Nexus Sora profile"));
     assert!(!opts.out_dir.exists());
 }
